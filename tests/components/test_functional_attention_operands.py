@@ -30,12 +30,13 @@ def test_varlen_releases_templates_and_preserves_strided_output(monkeypatch):
     seen = []
 
     def execute(q, k, v, cu, *, out, scratch, **kwargs):
-        seen.append((cu.clone(), scratch))
+        seen.append((cu.clone(), scratch, kwargs.get("softmax_scale")))
         out[:2].copy_((q + k + v)[:2])
 
     monkeypatch.setattr(module.varlen, "run_out", execute)
     q = torch.ones(4, 2, 3)
     first = op(q, q * 2, q * 3, torch.tensor([0, 2], dtype=torch.int32))
+    op.softmax_scale = 1.0
     second = op(q * 4, q * 2, q, torch.tensor([0, 1], dtype=torch.int32))
     assert first.stride() == second.stride() == (8, 3, 1)
     assert torch.equal(first[:2], torch.full((2, 2, 3), 6.))
@@ -43,8 +44,28 @@ def test_varlen_releases_templates_and_preserves_strided_output(monkeypatch):
     assert not first[2:].count_nonzero() and not second[2:].count_nonzero()
     assert first.data_ptr() != second.data_ptr()
     assert seen[0][1].data_ptr() != seen[1][1].data_ptr()
+    assert seen[0][2] == pytest.approx(3 ** -0.5)
+    assert seen[1][2] == 1.0
     op._finalize_functional()
     assert op.q is op.out is op.scratch is None
+
+
+def test_varlen_validates_max_seqlen_and_softmax_scale():
+    from hyperflare_recipes.components import varlen_attention as module
+
+    q = torch.zeros(4, 2, 3, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 4], dtype=torch.int32)
+    out = torch.empty_like(q)
+    for bad_seqlen in (0, 5, True):
+        with pytest.raises(ValueError, match="maximum attention sequence"):
+            module.PreparedVarlenAttention(
+                q, q, q, cu, out, session=None, workspace=None, name="v", max_seqlen=bad_seqlen
+            )
+    for bad_scale in (0.0, -1.0, float("inf"), float("nan"), True, 1):
+        with pytest.raises(ValueError, match="softmax_scale"):
+            module.PreparedVarlenAttention(
+                q, q, q, cu, out, session=None, workspace=None, name="v", softmax_scale=bad_scale
+            )
 
 
 def test_dense_attention_runtime_cache_lengths_and_lse(monkeypatch):
