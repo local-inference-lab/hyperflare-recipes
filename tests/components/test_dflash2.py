@@ -558,3 +558,107 @@ def test_parallel_draft_prepare_binds_2d_shortlist_scores_example(monkeypatch):
         assert id_stride == (block * top_k, 1)
     kernel = draft_sampling._draft_shortlist_score_candidates
     assert {"candidate_stride", "score_stride", "id_stride"}.issubset(set(kernel.do_not_specialize))
+
+
+def test_selector_after_correction_softcap_and_valid_vocab_mask():
+    """Post-correction softcap applies after selector addition while preserving -inf for masked/OOB IDs."""
+    from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
+
+    batch, block, top_k, vocab, valid_vocab, rank_dim = 2, 2, 4, 32, 28, 8
+    gen = torch.Generator().manual_seed(77)
+    selector = object.__new__(PreparedCandidateSelector)
+    selector.top_k = top_k
+    selector.post_softcap = 30.0
+    selector.valid_vocabulary = valid_vocab
+    selector.weights = {
+        "predecessor": torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16),
+        "successor": torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16),
+    }
+    features = torch.randn((batch, block, rank_dim), generator=gen, dtype=torch.bfloat16)
+    predecessor = torch.tensor([1, 2], dtype=torch.int64)
+    unary = torch.tensor([[[10.0, -5.0, -torch.inf, 2.0]] * block, [[40.0, 1.0, 0.0, 5.0]] * block], dtype=torch.float32)
+    ids = torch.tensor([[[3, 4, 5, 29]] * block, [[6, 7, -1, 27]] * block], dtype=torch.int64)
+    got = selector.score_shortlist(predecessor, 1, features, unary, ids)
+    # Index 2 of row 0 has unary=-inf (must stay -inf, NOT -30.0); index 3 of row 0 has id=29 >= valid_vocab (must be -inf).
+    assert got[0, 2] == -torch.inf
+    assert got[0, 3] == -torch.inf
+    assert got[1, 2] == -torch.inf
+    coded = selector.weights["predecessor"][predecessor] * features[:, 1]
+    for b_idx, k_idx in ((0, 0), (0, 1), (1, 0), (1, 1), (1, 3)):
+        tok = int(ids[b_idx, 1, k_idx])
+        raw = unary[b_idx, 1, k_idx] + torch.dot(selector.weights["successor"][tok], coded[b_idx]).float()
+        expected = 30.0 * torch.tanh(raw / 30.0)
+        assert torch.allclose(got[b_idx, k_idx], expected, atol=1e-6)
+
+
+def test_dflash2_config_final_norm_tap_and_selector_softcap_validation():
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+
+    expected = {
+        "hidden_size": 2304,
+        "intermediate_size": 6912,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 201024,
+        "num_target_layers": 48,
+        "rms_norm_eps": 1e-6,
+        "sliding_window": 2048,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+        "dflash_config": {
+            "block_size": 8,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "mask_token_id": 200056,
+            "final_logit_softcapping": 30.0,
+            "selector_softcap_mode": "after_correction",
+            "target_layer_ids": [5, 23, 41, 48],
+        },
+    }
+    raw = {
+        "model_type": "qwen3",
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_act": "silu",
+        "dtype": "bfloat16",
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "tie_word_embeddings": False,
+        "use_sliding_window": True,
+        "is_causal": False,
+        "layer_types": ["sliding_attention"] * 5,
+        **expected,
+        "dflash_config": dict(expected["dflash_config"]),
+    }
+    cfg = DFlash2Config.from_dict(
+        raw, target_hidden=2304, target_vocabulary=201024, target_layers=48,
+        expected=expected, allow_final_norm_tap=True,
+    )
+    assert cfg.is_causal is False
+    assert cfg.final_logit_softcapping == 30.0
+    assert cfg.selector_softcap_mode == "after_correction"
+    assert cfg.target_layers == (5, 23, 41, 48)
+
+    with pytest.raises(ValueError, match="distinct ordered decoder indices"):
+        DFlash2Config.from_dict(
+            raw, target_hidden=2304, target_vocabulary=201024, target_layers=48,
+            expected=expected, allow_final_norm_tap=False,
+        )
+
+    bad_taps = {**raw, "dflash_config": {**raw["dflash_config"], "target_layer_ids": [5, 23, 41, 47]}}
+    bad_expected = {**expected, "dflash_config": {**expected["dflash_config"], "target_layer_ids": [5, 23, 41, 47]}}
+    with pytest.raises(ValueError, match="distinct ordered decoder indices"):
+        DFlash2Config.from_dict(
+            bad_taps, target_hidden=2304, target_vocabulary=201024, target_layers=48,
+            expected=bad_expected, allow_final_norm_tap=True,
+        )
+
+    bad_mode = {**raw, "dflash_config": {**raw["dflash_config"], "selector_softcap_mode": "invalid"}}
+    bad_mode_expected = {**expected, "dflash_config": {**expected["dflash_config"], "selector_softcap_mode": "invalid"}}
+    with pytest.raises(ValueError, match="selector softcap mode"):
+        DFlash2Config.from_dict(
+            bad_mode, target_hidden=2304, target_vocabulary=201024, target_layers=48,
+            expected=bad_mode_expected, allow_final_norm_tap=True,
+        )

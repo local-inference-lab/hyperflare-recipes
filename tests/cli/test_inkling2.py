@@ -184,3 +184,217 @@ def test_inkling_terminal_prefill_catalog_split(chunk, expected):
     assert terminal == expected
     if terminal:
         assert max(c for c in caps if c not in terminal) == 128
+
+
+def _mini_text_config():
+    from hyperflare_recipes.recipes.inkling2.config import LoopConfig, MiniTextConfig
+
+    return MiniTextConfig(
+        hidden=2304, layers=24, vocabulary=201024, valid_vocabulary=200058, heads=24, kv_heads=8, head_dim=128,
+        relative_width=16, relative_extent=1024, window=1024,
+        local_layers=frozenset(i for i in range(24) if i % 6 != 5),
+        eps=1e-6, qk_clip=22.627416997969522, relative_clip=8.0, log_scaling_floor=8192, log_scaling_alpha=0.1,
+        convolution_width=4, softcap=30.0, residual_block=6, experts=128, experts_per_token=8, intermediate=1152,
+        gate_softcap=4.0, up_softcap=25.0, route_scale=8.0, max_positions=1048576, eos_token=200006,
+        loop=LoopConfig(core_start=6, core_end=18, num_passes=3, gate_rank=64),
+    )
+
+
+def _mini_dflash2_config(text):
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+    from hyperflare_recipes.recipes.inkling2 import dflash
+
+    # Explicit literal config matching incoai/Inkling-2-Mini-DFlash2.
+    dflash_text = {
+        "model_type": "qwen3",
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_act": "silu",
+        "dtype": "bfloat16",
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "tie_word_embeddings": False,
+        "use_sliding_window": True,
+        "is_causal": False,
+        "layer_types": ["sliding_attention"] * 5,
+        "hidden_size": 2304,
+        "intermediate_size": 6912,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 201024,
+        "num_target_layers": 48,
+        "rms_norm_eps": 1e-6,
+        "sliding_window": 2048,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+        "dflash_config": {
+            "block_size": 8,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+            "mask_token_id": 200056,
+            "final_logit_softcapping": 30.0,
+            "selector_softcap_mode": "after_correction",
+            "target_layer_ids": [5, 23, 41, 48],
+        },
+    }
+    return DFlash2Config.from_dict(
+        dflash_text, target_hidden=text.hidden, target_vocabulary=text.vocabulary,
+        target_layers=len(text.visits), expected=dflash.EXPECTED, allow_final_norm_tap=True,
+    )
+
+
+def test_mini_dflash2_planning_and_rank_costs():
+    from ignition.parameters import ParameterScope
+    from hyperflare_recipes.recipes.inkling2 import dflash, pool
+
+    model = ResolvedModel(MINI_RECIPE, MINI_RECIPE.checkpoints[0])
+    args = parse_args([
+        "export", model.checkpoint.alias,
+        "--speculative-method", "dflash2",
+        "--online-mxfp8",
+        "--draft-head-quantization", "nvfp4",
+    ], recipes=recipes())
+    params = replace(preparation.resolve_parameters(model, args), max_concurrency=8)
+    plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=params)
+    assert plan.speculation.method == "dflash2"
+    assert plan.parameters.online_mxfp8.enabled is True
+    assert plan.parameters.online_mxfp8.effective_scope == "all"
+    assert plan.parameters.draft_quantization.draft_head_quantization == "nvfp4"
+    manifest_entries = {
+        key: (scope, value)
+        for key, scope, value in plan.parameters.manifest_parameters(plan.parameter_context)
+    }
+    assert manifest_entries["speculation.draft_body_quantization"] == (ParameterScope.DRAFT_WEIGHT, "mxfp8")
+    assert MINI_RECIPE.speculative_methods["dflash2"].draft_bytes == dflash.WEIGHT_BYTES
+
+    # Verify RankCosts match continuation_layout and page_specs down to the byte.
+    text = _mini_text_config()
+    dflash_cfg = _mini_dflash2_config(text)
+    cache_text = text.cache_config
+    geom = pool.RankGeometry.of(cache_text, 1)
+    layout = pool.continuation_layout(cache_text, geom, dflash_cfg)
+    pbytes = sum(shape[0] for _, shape in pool.page_specs(cache_text, geom, dflash_cfg))
+    declared = MINI_RECIPE.speculative_methods["dflash2"].ranks[1]
+    assert layout.row_bytes == declared.state_row_bytes, (layout.row_bytes, declared.state_row_bytes)
+    assert pbytes == declared.page_bytes, (pbytes, declared.page_bytes)
+
+
+def test_mini_dflash2_rejects_varloop_and_invalid_options(tmp_path):
+    from types import SimpleNamespace
+    from ignition import planning
+    from ignition.errors import UsageError
+    from hyperflare_recipes.recipes.inkling2.bootstrap import PreparationConfig
+
+    varloop = resolve("tml-d24-varloop-research")
+    args = parse_args(["export", varloop.checkpoint.alias, "--speculative-method", "dflash2"], recipes=recipes())
+    with pytest.raises(UsageError, match="tml-d24-varloop-research"):
+        preparation.resolve_parameters(varloop, args)
+    params = replace(
+        MINI_RECIPE.parameters,
+        max_concurrency=8,
+        speculation=replace(MINI_RECIPE.parameters.speculation, method="dflash2"),
+    )
+    with pytest.raises(UsageError, match="tml-d24-varloop-research"):
+        planning.plan(MINI_RECIPE, varloop.checkpoint, (gpu(0, 95),), selected=(0,), parameters=params, reserve_bytes=0)
+
+    fake_plan = SimpleNamespace(
+        checkpoint=varloop.checkpoint,
+        speculation=params.speculation,
+        parameters=params,
+    )
+    with pytest.raises(UsageError, match="tml-d24-varloop-research"):
+        MINI_RECIPE.prepare(tmp_path, fake_plan, compile_forwards=False, kernel_cache=None, progress=None)
+
+    # --online-mxfp8 requires --speculative-method dflash2 (rejected on DSpark and --no-mtp).
+    dspark_mxfp8 = replace(
+        MINI_RECIPE.parameters,
+        max_concurrency=8,
+        online_mxfp8=replace(MINI_RECIPE.parameters.online_mxfp8, enabled=True),
+    )
+    with pytest.raises(UsageError, match="requires --speculative-method dflash2"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=dspark_mxfp8)
+    with pytest.raises(ValueError, match="requires --speculative-method dflash2"):
+        PreparationConfig(devices=(0,), parameters=dspark_mxfp8)
+
+    # --markov-head-quantization is rejected under DFlash2.
+    bad_markov = replace(
+        MINI_RECIPE.parameters,
+        max_concurrency=8,
+        speculation=replace(MINI_RECIPE.parameters.speculation, method="dflash2"),
+        draft_quantization=replace(MINI_RECIPE.parameters.draft_quantization, markov_head_quantization="nvfp4"),
+    )
+    with pytest.raises(UsageError, match="Markov head"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=bad_markov)
+    with pytest.raises(ValueError, match="Markov head"):
+        PreparationConfig(devices=(0,), parameters=bad_markov, draft_snapshot=tmp_path)
+
+
+def test_inkling2_dflash2_speculative_preparation_rejects_tp_gt_one():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.inkling2.dflash import SpeculativePreparation
+
+    weights = SimpleNamespace(shard=SimpleNamespace(world_size=2))
+    with pytest.raises(ValueError, match="single-GPU"):
+        SpeculativePreparation(
+            weights, None, None, None, None,
+            decoder=None, completion=None, frame=None, sequence=None,
+            session=None, workspace=None, collectives={},
+        )
+
+
+def test_mini_dflash2_codec_layout_covers_fp8_draft_rings():
+    from types import SimpleNamespace
+    import torch
+    from google.protobuf.json_format import ParseDict
+    from ignition.preparation import contract as c
+    from ignition.preparation import runtime_core_pb2 as wire
+    from hyperflare_recipes.recipes.inkling2 import contract as inkling2_contract, pool
+
+    text = _mini_text_config()
+    dflash_cfg = _mini_dflash2_config(text)
+    cache_text = text.cache_config
+    geom = pool.RankGeometry.of(cache_text, 1)
+    layout = pool.continuation_layout(cache_text, geom, dflash_cfg)
+    pages = {
+        name: torch.zeros((2, *shape), dtype=torch.uint8)
+        for name, shape in pool.page_specs(cache_text, geom, dflash_cfg)
+    }
+    assert not any(name.startswith("draft") for name in pages)
+    assert len(pages) == 16
+
+    fake_pool = SimpleNamespace(layout=layout, pages=pages)
+    buffers = {"state_pool": torch.zeros((2, layout.row_bytes), dtype=torch.uint8)}
+    contract_dict = inkling2_contract.prepare(
+        {}, buffers, fake_pool, vocabulary=text.valid_vocabulary, vision=False, drafting=True,
+    )
+    parsed = ParseDict(contract_dict, wire.ModelContract())
+    assert parsed.cache.HasField("codec_layout")
+
+    fields_by_buf = {}
+    for field in parsed.cache.codec_layout.fields:
+        fields_by_buf.setdefault(field.buffer, []).append(field)
+    assert not any(buf.startswith("cache.draft") for buf in fields_by_buf)
+    assert len([buf for buf in fields_by_buf if buf.startswith("cache.layer")]) == 16
+
+    state_fields = fields_by_buf["state_pool"]
+    prev_end = 0
+    for field in state_fields:
+        enc = c.CodecEncoding(field.encoding)
+        assert field.length > 0
+        assert field.offset >= prev_end
+        assert field.offset + field.length <= layout.row_bytes
+        assert field.length % enc.block_bytes == 0
+        assert field.offset % enc.offset_alignment == 0
+        prev_end = field.offset + field.length
+
+    by_offset = {f.offset: f for f in state_fields}
+    for layer in range(5):
+        for kind in ("key", "value"):
+            region = layout.region(f"draft{layer}.{kind}")
+            assert region.dtype == torch.float8_e4m3fn
+            assert region.shape == (2048, 8, 128)
+            entry = by_offset[region.offset]
+            assert entry.length == region.nbytes == 2048 * 8 * 128
+            assert entry.encoding == c.CodecEncoding.BYTES

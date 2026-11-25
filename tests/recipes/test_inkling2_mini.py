@@ -367,3 +367,64 @@ def test_prepared_residual_mix_tracks_triton_prepared_boolean(monkeypatch):
     mix2.mix(src)
     assert mix2.triton_prepared is True
     assert len(prepared) == 2
+
+
+def test_mini_loop_decoder_non_sampling_prefill_captures_dflash2_taps():
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.dflash2 import PreparedContextCapture
+    from hyperflare_recipes.recipes.inkling2.mini_decoder import PreparedLoopDecoder
+
+    tokens, hidden = 6, 4
+    metadata = SimpleNamespace(
+        token_ids=torch.tensor([0, 1, 2, 3, 0, 1], dtype=torch.int64),
+        positions=torch.tensor([0, 1, 2, 3, 4, 5], dtype=torch.int64),
+        starts=torch.tensor([0], dtype=torch.int32),
+        lengths=torch.tensor([tokens], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+        sample_indices=torch.tensor([tokens - 1], dtype=torch.int64),
+    )
+    target_layers = (1, 3, 4)
+    decoder = object.__new__(PreparedLoopDecoder)
+    decoder.mode = "prefill"
+    decoder.sample = False
+    decoder.need_output = True
+    decoder.vision_state = None
+    decoder.vocabulary_parallel = False
+    decoder.reduction_dtype = torch.bfloat16
+    decoder.reduce = lambda x: x
+    decoder.embedding_norm = lambda x: x
+    decoder.first_token = torch.tensor([0], dtype=torch.int64)
+    decoder.visits = ((0, 0), (1, 0), (2, 0), (3, 0))
+    decoder.context_capture = PreparedContextCapture(
+        metadata, hidden * len(target_layers), window=4, compact_prefill=True,
+    ).functional()
+    decoder.logits = None
+    decoder.gather = None
+
+    def make_layer(step):
+        def layer(state, _m, _cross_pass=None):
+            return SimpleNamespace(blocks=state.blocks, partial=state.partial + step), None
+        return layer
+
+    decoder.layers = [make_layer(i + 1) for i in range(4)]
+    decoder.output_mix = lambda sources: (sources[-1] * 2.0,)
+    decoder.weights = SimpleNamespace(
+        embedding=torch.arange(4 * hidden, dtype=torch.bfloat16).view(4, hidden),
+        draft=object(),
+        config=SimpleNamespace(
+            text=SimpleNamespace(hidden=hidden, loop=None, valid_vocabulary=4),
+            draft=SimpleNamespace(target_layers=target_layers),
+        ),
+    )
+
+    sampled_hidden, logits, auxiliary, records = decoder(metadata)
+    assert sampled_hidden is None
+    assert logits is None
+    assert records == ()
+    assert auxiliary.shape == (4, hidden * len(target_layers))
+    # Compact prefill keeps the last 4 live rows (indices 2..5).
+    base = decoder.weights.embedding[metadata.token_ids[2:]]
+    # Before visit 1: +1; before visit 3: +1+2+3=+6; after visit 3 & output_mix (*2): (base+10)*2.
+    assert torch.equal(auxiliary[:, 0:hidden], base + 1)
+    assert torch.equal(auxiliary[:, hidden:2 * hidden], base + 6)
+    assert torch.equal(auxiliary[:, 2 * hidden:3 * hidden], (base + 10) * 2.0)
