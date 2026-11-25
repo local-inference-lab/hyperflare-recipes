@@ -17,7 +17,9 @@ from ignition.components.engram import EngramInputs, PreparedEngramLookup, Prepa
 from ignition.components.readiness import ReadinessTimings
 from hyperflare_recipes.components.embedding_partition import EmbeddingHeadPartition
 from hyperflare_recipes.components.linear import QuantizedProjection
-from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllToAll, PreparedChunkedAllReduce
+from hyperflare_recipes.components.collectives import (
+    PreparedAllGather, PreparedAllToAll, PreparedChunkedAllReduce, PreparedGatherShards, row_shard_surfaces,
+)
 from ignition.components.state import gather_rows, save_hidden
 from ignition.preparation.runtime_core import FileSource
 from ignition.preparation.persistent import persistent_copy
@@ -331,9 +333,29 @@ class PreparedEngram:
             raise ValueError("Engram staged head width must match full or rank-local heads")
         self.compact_lookup = self.sharded and staged_heads == expected_local_heads
         from b12x.comm import pcie
-        needs_gathered = (not self.compact_lookup) or (
-            isinstance(runtime, pcie.DmaAllReduce) and "projection_full" in weights and tokens >= 512
+        # For prefills >= 512 tokens on local PCIe DMA runtimes (and RoCE row-sharded
+        # prefills with full projection), gather the 6144-col Engram activations first
+        # and run one full projection (`projection_full`).
+        # Note: the full projection accumulates across all 24 heads in FP32 before a
+        # single BF16 round, whereas the sharded <512-token path rounds each rank's
+        # partial sum to BF16 before the all-reduce. The two paths share identical
+        # weights/precision but are not bit-identical across the 512-token boundary.
+        is_dma = isinstance(runtime, pcie.DmaAllReduce)
+        use_roce_gather = (
+            self.sharded
+            and not is_dma
+            and row_shard is not None
+            and row_shard_surfaces(runtime)
+            and "projection_full" in weights
+            and tokens >= 512
         )
+        self.use_all_gather = (
+            self.sharded
+            and "projection_full" in weights
+            and tokens >= 512
+            and (is_dma or use_roce_gather)
+        )
+        needs_gathered = (not self.compact_lookup) or self.use_all_gather
         checks = [(self.mask, (tokens,), torch.bool),
                   (self.local, (tokens, 6144 // tables.shard.world_size), torch.bfloat16),
                   (self.partial, (tokens, 25600), torch.bfloat16),
@@ -352,34 +374,36 @@ class PreparedEngram:
             barrier=readiness_barrier(device, runtime=tables.readiness_runtime, session=session,
                                       coordinator=coordinator, name=name + ".lookup.readiness"),
             world_size=tables.shard.world_size).functional(session=session)
-        # For prefills >= 512 tokens on local PCIe DMA runtimes, gather the 6144-col
-        # Engram activations first and run one full projection (`projection_full`).
-        # Note: the full projection accumulates across all 24 heads in FP32 before a
-        # single BF16 round, whereas the sharded <512-token path rounds each rank's
-        # partial sum to BF16 before the all-reduce. The two paths share identical
-        # weights/precision but are not bit-identical across the 512-token boundary.
-        self.use_all_gather = (
-            self.sharded
-            and isinstance(runtime, pcie.DmaAllReduce)
-            and "projection_full" in weights
-            and tokens >= 512
-        )
         self.world_size = tables.shard.world_size
         self.local_cols = 6144 // self.world_size
         self.row_shard = True if (row_shard is not None and self.use_all_gather) else None
         self.use_all_to_all = False
         if self.row_shard is not None:
-            rank, half_tokens, shard_rows = row_shard
-            if 2 * half_tokens != tokens or shard_rows <= 0 or rank < 0 or (rank + 1) * shard_rows > half_tokens:
-                raise ValueError("Engram row shard must partition both microbatch halves within the chunk")
-            s0 = rank * shard_rows
-            self.half_tokens = half_tokens
-            self.shard_rows = shard_rows
-            self.row_shard_indices = persistent_copy(torch.cat((
-                torch.arange(s0, s0 + shard_rows, dtype=torch.int64, device=device),
-                torch.arange(half_tokens + s0, half_tokens + s0 + shard_rows, dtype=torch.int64, device=device),
-            )))
-            mix_tokens = 2 * shard_rows
+            if len(row_shard) == 3:
+                rank, half_tokens, shard_rows = row_shard
+                if 2 * half_tokens != tokens or shard_rows <= 0 or rank < 0 or (rank + 1) * shard_rows > half_tokens:
+                    raise ValueError("Engram row shard must partition both microbatch halves within the chunk")
+                s0 = rank * shard_rows
+                self.half_tokens = half_tokens
+                self.shard_rows = shard_rows
+                self.row_shard_indices = persistent_copy(torch.cat((
+                    torch.arange(s0, s0 + shard_rows, dtype=torch.int64, device=device),
+                    torch.arange(half_tokens + s0, half_tokens + s0 + shard_rows, dtype=torch.int64, device=device),
+                )))
+                mix_tokens = 2 * shard_rows
+            elif len(row_shard) == 2:
+                rank, shard_rows = row_shard
+                if shard_rows <= 0 or rank < 0 or (rank + 1) * shard_rows > tokens or shard_rows * self.world_size != tokens:
+                    raise ValueError("Engram row shard must partition the chunk evenly across ranks")
+                s0 = rank * shard_rows
+                self.half_tokens = 0
+                self.shard_rows = shard_rows
+                self.row_shard_indices = persistent_copy(
+                    torch.arange(s0, s0 + shard_rows, dtype=torch.int64, device=device)
+                )
+                mix_tokens = shard_rows
+            else:
+                raise ValueError("Engram row shard must be (rank, shard_rows) or (rank, half_tokens, shard_rows)")
         else:
             self.half_tokens = 0
             self.shard_rows = 0
@@ -392,52 +416,69 @@ class PreparedEngram:
                 raise ValueError("Engram min_gather_chunks must be a positive integer")
             world = self.world_size
             local_cols = self.local_cols
-            if self.row_shard is not None and PreparedAllToAll is not None:
-                total_a2a_rows = 2 * self.shard_rows
-                max_a2a_rows = min(
-                    runtime.shard_capacity // (local_cols * 2),
-                    runtime.max_bytes // (world * local_cols * 2),
-                )
-                if max_a2a_rows >= 1:
-                    a2a_chunks = min(
-                        total_a2a_rows,
-                        max(min_gather_chunks, (total_a2a_rows + max_a2a_rows - 1) // max_a2a_rows),
+            if is_dma:
+                if self.row_shard is not None and PreparedAllToAll is not None:
+                    total_a2a_rows = 2 * self.shard_rows
+                    max_a2a_rows = min(
+                        runtime.shard_capacity // (local_cols * 2),
+                        runtime.max_bytes // (world * local_cols * 2),
                     )
-                    a2a_step = min(max_a2a_rows, (total_a2a_rows + a2a_chunks - 1) // a2a_chunks)
-                    a2a_bounds = tuple(
-                        (start, min(start + a2a_step, total_a2a_rows))
-                        for start in range(0, total_a2a_rows, a2a_step)
-                    )
-                    if all(
-                        PreparedAllToAll.fits(
-                            runtime,
-                            self.local[:world * (end - begin)].view(world, end - begin, local_cols),
-                            self.gathered[:end - begin].view(world, end - begin, local_cols),
+                    if max_a2a_rows >= 1:
+                        a2a_chunks = min(
+                            total_a2a_rows,
+                            max(min_gather_chunks, (total_a2a_rows + max_a2a_rows - 1) // max_a2a_rows),
                         )
-                        for begin, end in a2a_bounds
-                    ):
-                        self.use_all_to_all = True
-                        self.gather_bounds = a2a_bounds
-                        self.gather_parts = tuple(
-                            PreparedAllToAll(
+                        a2a_step = min(max_a2a_rows, (total_a2a_rows + a2a_chunks - 1) // a2a_chunks)
+                        a2a_bounds = tuple(
+                            (start, min(start + a2a_step, total_a2a_rows))
+                            for start in range(0, total_a2a_rows, a2a_step)
+                        )
+                        if all(
+                            PreparedAllToAll.fits(
+                                runtime,
                                 self.local[:world * (end - begin)].view(world, end - begin, local_cols),
                                 self.gathered[:end - begin].view(world, end - begin, local_cols),
-                                runtime=runtime, session=session, coordinator=coordinator,
-                                name=name + ".a2a" if len(a2a_bounds) == 1 else f"{name}.a2a.{index}",
                             )
-                            for index, (begin, end) in enumerate(a2a_bounds)
+                            for begin, end in a2a_bounds
+                        ):
+                            self.use_all_to_all = True
+                            self.gather_bounds = a2a_bounds
+                            self.gather_parts = tuple(
+                                PreparedAllToAll(
+                                    self.local[:world * (end - begin)].view(world, end - begin, local_cols),
+                                    self.gathered[:end - begin].view(world, end - begin, local_cols),
+                                    runtime=runtime, session=session, coordinator=coordinator,
+                                    name=name + ".a2a" if len(a2a_bounds) == 1 else f"{name}.a2a.{index}",
+                                )
+                                for index, (begin, end) in enumerate(a2a_bounds)
+                            )
+                if not self.use_all_to_all:
+                    max_rows = runtime.shard_capacity // (local_cols * 2)
+                    if max_rows < 1:
+                        raise ValueError("DMA runtime shard capacity is too small for Engram all-gather")
+                    chunks = max(min_gather_chunks, (tokens + max_rows - 1) // max_rows)
+                    step = min(max_rows, (tokens + chunks - 1) // chunks)
+                    self.gather_bounds = tuple((start, min(start + step, tokens)) for start in range(0, tokens, step))
+                    self.gather_parts = tuple(
+                        PreparedAllGather(
+                            self.local[begin:end],
+                            self.gathered[begin:end].view(world, end - begin, local_cols),
+                            runtime=runtime, session=session, coordinator=coordinator,
+                            name=name + ".gather" if len(self.gather_bounds) == 1 else f"{name}.gather.{index}",
                         )
-            if not self.use_all_to_all:
-                max_rows = runtime.shard_capacity // (local_cols * 2)
+                        for index, (begin, end) in enumerate(self.gather_bounds)
+                    )
+            else:
+                max_rows = runtime.pipe_bytes // (world * local_cols * 2)
                 if max_rows < 1:
-                    raise ValueError("DMA runtime shard capacity is too small for Engram all-gather")
+                    raise ValueError("RoCE runtime pipe capacity is too small for Engram shard gather")
                 chunks = max(min_gather_chunks, (tokens + max_rows - 1) // max_rows)
                 step = min(max_rows, (tokens + chunks - 1) // chunks)
                 self.gather_bounds = tuple((start, min(start + step, tokens)) for start in range(0, tokens, step))
                 self.gather_parts = tuple(
-                    PreparedAllGather(
+                    PreparedGatherShards(
                         self.local[begin:end],
-                        self.gathered[begin:end].view(world, end - begin, local_cols),
+                        self.gathered[begin:end].view(world * (end - begin), local_cols),
                         runtime=runtime, session=session, coordinator=coordinator,
                         name=name + ".gather" if len(self.gather_bounds) == 1 else f"{name}.gather.{index}",
                     )
@@ -495,7 +536,10 @@ class PreparedEngram:
         return partial[begin:end]
 
     def project_gathered(self, gathered_chunks):
-        reordered = [chunk.permute(1, 0, 2).reshape(chunk.shape[1], 6144) for chunk in gathered_chunks]
+        reordered = [
+            chunk.view(self.world_size, -1, self.local_cols).permute(1, 0, 2).reshape(-1, 6144)
+            for chunk in gathered_chunks
+        ]
         full = reordered[0].contiguous() if len(reordered) == 1 else torch.cat(reordered, dim=0)
         if self.row_shard_indices is not None and not getattr(self, "use_all_to_all", False):
             full = torch.index_select(full, 0, self.row_shard_indices)

@@ -15,6 +15,7 @@ from b12x.attention import mla_compress
 from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components import sm103_projection
+from hyperflare_recipes.components.collectives import PreparedGatherShards
 from hyperflare_recipes.components.compressed_mla import PreparedCompressedCacheWriter, PreparedCompressedMLA
 from hyperflare_recipes.components.attention_output import PreparedGroupedOutputProjection
 from hyperflare_recipes.components.dense_epilogues import (
@@ -263,20 +264,28 @@ class AttentionScratch:
     normalized_keys: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens, world, device, *, candidate_tokens=None):
+    def allocate(cls, tokens, world, device, *, candidate_tokens=None, shard_rows=None, examples=None):
         candidate_tokens = tokens if candidate_tokens is None else candidate_tokens
         if type(candidate_tokens) is not int or not 0 < candidate_tokens <= tokens:
             raise ValueError("candidate row capacity must fit the attention token capacity")
-        def zeros(shape, dtype=torch.bfloat16):
+        def alloc(role, shape, dtype=torch.bfloat16):
+            if examples is not None:
+                return declaration_tensor(examples, role, shape, dtype, device)
             return torch.zeros(shape, dtype=dtype, device=device)
         first, last = TensorParallelShard(0, world).padded_partition(8)
-        heads = (last - first) * 8
-        return cls(zeros((tokens, 1792)),
-            zeros((tokens, 1280)), zeros((tokens, heads, 512)),
-            zeros((tokens, 512)), zeros((tokens, heads, 512)),
-            zeros((tokens, 5120)), zeros((tokens, 512), torch.int32).fill_(-1),
-            zeros((candidate_tokens, 16384), torch.int32).fill_(-1), zeros(candidate_tokens, torch.int32),
-            zeros((tokens, 32, 128)), zeros((tokens, 32)), zeros((tokens, 128)), zeros((tokens, 128)))
+        if shard_rows is not None:
+            rows, candidates, heads = shard_rows, min(candidate_tokens, shard_rows), 64
+        else:
+            rows, candidates, heads = tokens, candidate_tokens, (last - first) * 8
+        return cls(alloc("attn.projected", (rows, 1792)),
+            alloc("attn.query_low", (rows, 1280)), alloc("attn.query", (rows, heads, 512)),
+            alloc("attn.window_values", (rows, 512)), alloc("attn.attended", (rows, heads, 512)),
+            alloc("attn.output", (rows, 5120)),
+            alloc("attn.selected", (rows, 512), torch.int32).fill_(-1),
+            alloc("attn.candidates", (candidates, 16384), torch.int32).fill_(-1),
+            alloc("attn.candidate_counts", (candidates,), torch.int32),
+            alloc("attn.index_query", (rows, 32, 128)), alloc("attn.index_weights", (rows, 32)),
+            alloc("attn.index_keys", (tokens, 128)), alloc("attn.normalized_keys", (tokens, 128)))
 
 
 @triton.jit
@@ -305,24 +314,42 @@ def _commit_ratio2_pending(
 
 class PreparedCompressor:
     def __init__(self, layer, weights, source, metadata, pool, slots, *, session, name,
-                 deferred=False, examples=None, proj_tokens=None, compress_tokens=None):
+                 deferred=False, examples=None, proj_tokens=None, compress_tokens=None,
+                 row_shard=False, runtime=None, coordinator=None):
         self.pool, self.layer = pool, layer
         self.weight = weights["norm"]
         self.deferred = deferred
         ratio = pool.config.text["compress_ratios"][layer]
         self.ratio = ratio
         total_tokens, rows = source.shape[0], metadata.starts.numel()
-        c_tokens = total_tokens if compress_tokens is None else compress_tokens
-        p_tokens = c_tokens if proj_tokens is None else proj_tokens
-        if not 0 < p_tokens <= c_tokens <= total_tokens:
-            raise ValueError("compressor projection and compression capacities must fit the source rows")
+        if row_shard:
+            if proj_tokens is not None or compress_tokens is not None:
+                raise ValueError("row-sharded compressor cannot combine with half-chunk projection capacities")
+            c_tokens = metadata.positions.numel()
+            p_tokens = total_tokens
+        else:
+            c_tokens = total_tokens if compress_tokens is None else compress_tokens
+            p_tokens = c_tokens if proj_tokens is None else proj_tokens
+            if not 0 < p_tokens <= c_tokens <= total_tokens:
+                raise ValueError("compressor projection and compression capacities must fit the source rows")
+        self.total = c_tokens
         device = source.device
         def zeros(shape, dtype):
             return torch.zeros(shape, device=device, dtype=dtype)
         values_dtype = torch.float32 if ratio == 2 else torch.bfloat16
         self.values = declaration_tensor(examples, f"compressor.values.r{ratio}",
             (c_tokens, 512), values_dtype, device)
-        self.project_values = UnquantizedProjection(source[:p_tokens], weights["values"], self.values[:p_tokens],
+        self.local_values = (
+            declaration_tensor(examples, f"compressor.local_values.r{ratio}", (p_tokens, 512), values_dtype, device)
+            if row_shard else self.values[:p_tokens]
+        )
+        self.values_gather = (
+            PreparedGatherShards(
+                self.local_values.view(torch.bfloat16), self.values.view(torch.bfloat16),
+                runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.values_gather")
+            if row_shard else None
+        )
+        self.project_values = UnquantizedProjection(source[:p_tokens], weights["values"], self.local_values,
             session=session, name=f"{name}.values").functional(session=session)
         self.output = declaration_tensor(examples, "compressor.output", (c_tokens, 512), torch.bfloat16, device)
         self.emitted = declaration_tensor(examples, "compressor.emitted", (c_tokens,), torch.bool, device)
@@ -334,10 +361,21 @@ class PreparedCompressor:
         self.arguments = dict(values=self.values, weight=weights["norm"], query_start_loc=metadata.query_start_loc,
             positions=metadata.starts, state_ids=self.state_ids, destination_slots=slots[:c_tokens],
             live_counts=metadata.live_counts, out=self.output, emitted=self.emitted, emitted_slots=self.slots)
+        self.gates_gather = None
         if ratio == 2:
             self.gates = declaration_tensor(examples, "compressor.gates",
                 self.values.shape, self.values.dtype, device)
-            self.project_gates = UnquantizedProjection(source[:p_tokens], weights["gates"], self.gates[:p_tokens],
+            self.local_gates = (
+                declaration_tensor(examples, "compressor.local_gates", self.local_values.shape, values_dtype, device)
+                if row_shard else self.gates[:p_tokens]
+            )
+            self.gates_gather = (
+                PreparedGatherShards(
+                    self.local_gates.view(torch.bfloat16), self.gates.view(torch.bfloat16),
+                    runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.gates_gather")
+                if row_shard else None
+            )
+            self.project_gates = UnquantizedProjection(source[:p_tokens], weights["gates"], self.local_gates,
                 session=session, name=f"{name}.gates").functional(session=session)
             self.pending = {key: zeros((rows, 512) if key != "pending_position" else (rows,),
                 torch.float32 if key != "pending_position" else torch.int64)
@@ -362,12 +400,16 @@ class PreparedCompressor:
         declare(session, (self.plan.request(name=name, prepare_call=prepare),))
     def functional(self, *, session):
         register_finalizer(session, self.release_examples)
+        if self.values_gather is not None:
+            self.values_gather.functional(session=session)
+        if self.gates_gather is not None:
+            self.gates_gather.functional(session=session)
         return self
 
     def release_examples(self):
-        self.values = self.output = self.emitted = self.slots = self.arguments = None
+        self.values = self.local_values = self.output = self.emitted = self.slots = self.arguments = None
         if self.ratio == 2:
-            self.gates = self.pending = None
+            self.gates = self.local_gates = self.pending = None
 
     def project_shard(self, source_shard):
         values = self.project_values(source_shard)
@@ -428,9 +470,10 @@ class PreparedCompressor:
         from b12x.attention.mla_compress._impl import _run_ratio1, _run_ratio2
 
         m = metadata
-        output = torch.empty((source.shape[0], 512), dtype=torch.bfloat16, device=source.device)
-        emitted = torch.empty(source.shape[0], dtype=torch.bool, device=source.device)
-        emitted_slots = torch.empty((source.shape[0],), dtype=torch.int64, device=source.device)
+        total = self.total if self.values_gather is not None else source.shape[0]
+        output = torch.empty((total, 512), dtype=torch.bfloat16, device=source.device)
+        emitted = torch.empty(total, dtype=torch.bool, device=source.device)
+        emitted_slots = torch.empty((total,), dtype=torch.int64, device=source.device)
         state_ids = self.state_ids
         gates = None
         if self.ratio == 2:
@@ -440,7 +483,11 @@ class PreparedCompressor:
             gather_rows_three(tuple(self.pool.region(f"layer{self.layer}.{key}") for key in pending),
                               m.state_rows, tuple(pending.values()))
             gates = self.project_gates(source)
+            if self.gates_gather is not None:
+                gates = self.gates_gather(gates.view(torch.bfloat16)).view(torch.float32)
             values = self.project_values(source)
+            if self.values_gather is not None:
+                values = self.values_gather(values.view(torch.bfloat16)).view(torch.float32)
             _run_ratio2(self.plan.handle, values, gates, self.weight, m.query_start_loc, m.starts,
                 state_ids, slots, m.live_counts, *pending.values(), output, emitted, emitted_slots)
             if not self.deferred:
@@ -449,6 +496,8 @@ class PreparedCompressor:
                                 m.state_rows, m.lengths > 0)
         else:
             values = self.project_values(source)
+            if self.values_gather is not None:
+                values = self.values_gather(values.view(torch.bfloat16))
             _run_ratio1(self.plan.handle, values, self.weight, m.query_start_loc, m.starts,
                        state_ids, slots, m.live_counts, output, emitted, emitted_slots)
         return output, emitted_slots, (values, gates)
@@ -484,17 +533,20 @@ class PreparedGlobalKV:
 
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *,
                  session, name, indices, deferred=False, examples=None,
-                 proj_tokens=None, compress_tokens=None):
+                 proj_tokens=None, compress_tokens=None,
+                 row_shard=False, runtime=None, coordinator=None):
         self.rotary = rotary
         self.ratio = pool.config.text["compress_ratios"][layer]
-        if indices.metadata is not metadata or indices.position.shape != (source.shape[0],):
+        total = metadata.positions.numel() if row_shard else source.shape[0]
+        if indices.metadata is not metadata or indices.position.shape != (total,):
             raise ValueError("global KV indices must describe every source row")
-        c_tokens = source.shape[0] if compress_tokens is None else compress_tokens
+        c_tokens = total if compress_tokens is None else compress_tokens
         slots = indices.compressed(self.ratio).slots
         self.angles = indices.rotary_angles(rotary, compressed=True, ratio=self.ratio)
         self.compressor = PreparedCompressor(layer, weights["compressor"], source, metadata,
             pool, slots, session=session, name=f"{name}.compress", deferred=deferred,
-            examples=examples, proj_tokens=proj_tokens, compress_tokens=compress_tokens)
+            examples=examples, proj_tokens=proj_tokens, compress_tokens=compress_tokens,
+            row_shard=row_shard, runtime=runtime, coordinator=coordinator)
         self.index_key = UnquantizedProjection(self.compressor.output, weights["index_k"],
             scratch.index_keys[:c_tokens], session=session, name=f"{name}.index_key").functional(session=session)
         self.eps = pool.config.text["rms_norm_eps"]
@@ -652,7 +704,8 @@ class PreparedAttention:
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
                  world, session, name, workspace, replay_start=None, window_staging=None,
                  mla_compute_mode="auto", window_metadata=None, examples=None, pipelined_mode=None,
-                 qkv_encoded=None, shard_tokens=None, replicated_weights=None, dfly_target_layer=None):
+                 qkv_encoded=None, shard_tokens=None, replicated_weights=None, dfly_target_layer=None,
+                 shard_rows=None, window_target=None, runtime=None, coordinator=None):
         self.layer, self.weights, self.scratch, self.metadata = layer, weights, scratch, metadata
         self.pool, self.rotary, self.mode = pool, rotary, mode
         self.replay_start = replay_start
@@ -667,7 +720,12 @@ class PreparedAttention:
             raise ValueError("full pipelined attention requires a non-source, non-indexer layer")
         if pipelined_mode == "mla_wo" and "compressor" not in weights and "index_q" not in weights:
             raise ValueError("mla_wo pipelined attention requires a source or indexer layer")
-        if (shard_tokens is None) != (replicated_weights is None):
+        sharded = shard_rows is not None
+        if sharded and pipelined_mode is not None:
+            raise ValueError("row-sharded attention cannot be combined with half-chunk pipelined attention")
+        if sharded and shard_tokens is not None:
+            raise ValueError("row-sharded attention cannot combine DMA shard_tokens and RoCE shard_rows")
+        if not sharded and (shard_tokens is None) != (replicated_weights is None):
             raise ValueError("row-sharded attention requires both shard_tokens and replicated_weights")
         self.row_shard_attention = shard_tokens is not None
         if self.row_shard_attention:
@@ -687,6 +745,9 @@ class PreparedAttention:
         self.use_compressed_rope = bool(self.ratio) or self.dfly_indexed
         self.eps = config.text["rms_norm_eps"]
         tokens, device = source.shape[0], source.device
+        total = metadata.positions.numel() if sharded else tokens
+        self.shard_rows = shard_rows
+        self.total = total
         if pipelined_mode is not None and (tokens < 2 or tokens % 2 != 0):
             raise ValueError("pipelined attention requires an even token capacity >= 2")
         self.half_tokens = tokens // 2
@@ -738,34 +799,46 @@ class PreparedAttention:
         window_width = self.window_page_size if draft else 128
         self.owns_window_metadata = window_metadata is None
         if window_metadata is None:
-            window_metadata = AttentionIndices(metadata, mode=mode, tokens=tokens,
+            window_metadata = AttentionIndices(metadata, mode=mode, tokens=total,
                 page_size=self.window_page_size, width=window_width, replay_start=replay_start,
                 ratios=(self.ratio,) if self.ratio else ())
         elif (window_metadata.metadata is not metadata or window_metadata.mode != mode
                 or window_metadata.window_page_size != self.window_page_size
-                or window_metadata.window_indices.shape != (tokens, window_width)
+                or window_metadata.window_indices.shape != (total, window_width)
                 or window_metadata.replay_start is not replay_start or window_metadata.visible is not None
                 or not isinstance(window_metadata, AttentionIndices)):
             raise ValueError("shared window indices must match the attention metadata and cache geometry")
         self.window_metadata = window_metadata
         self.window_slots = window_metadata.window_slots
-        self.window_indices = window_metadata.window_indices
-        self.window_lengths = window_metadata.window_lengths
-        self.token_offsets = window_metadata.token_offsets
+        self.window_indices = window_metadata.window_indices[:tokens] if sharded else window_metadata.window_indices
+        self.window_lengths = window_metadata.window_lengths[:tokens] if sharded else window_metadata.window_lengths
+        self.token_offsets = window_metadata.token_offsets[:tokens] if sharded else window_metadata.token_offsets
         self.angles = window_metadata.rotary_angles(rotary, compressed=self.use_compressed_rope, ratio=0)
         self.index_angles = (window_metadata.rotary_angles(rotary, compressed=True, ratio=0)
                              if "index_q" in weights else None)
         geometry = window_metadata.compressed(self.ratio) if self.ratio else None
-        self.lengths = zeros(tokens, torch.int32) if geometry is None else geometry.lengths
+        self.lengths = (zeros(tokens, torch.int32) if geometry is None
+                        else (geometry.lengths[:tokens] if sharded else geometry.lengths))
         self.active_width = zeros(1, torch.int32) if geometry is None else geometry.active_width
-        self.index_lengths = zeros(tokens, torch.int32) if geometry is None else geometry.index_lengths
-        self.page_table = metadata.token_page_table
+        self.index_lengths = (zeros(tokens, torch.int32) if geometry is None
+                              else (geometry.index_lengths[:tokens] if sharded else geometry.index_lengths))
+        self.page_table = metadata.token_page_table[:tokens] if sharded else metadata.token_page_table
         self.projections = {}
         if self.row_shard_attention:
             query_buf = declaration_tensor(
                 examples, "row_shard.attn_query", (prefix_tokens, num_heads, head_dim), torch.bfloat16, device)
             attended_buf = declaration_tensor(
                 examples, "row_shard.attn_attended", (mla_tokens, num_heads, head_dim), torch.bfloat16, device)
+        elif sharded:
+            rep = replicated_weights if replicated_weights is not None else weights
+            if (not isinstance(rep, Mapping)
+                    or any(rep.get(k) is None for k in ("q_b_full", "output_full", "sink_full"))):
+                raise ValueError("row-sharded attention requires replicated attention weights")
+            q_b_weight = rep["q_b_full"]
+            output_weight = rep["output_full"]
+            sink_weight = rep["sink_full"]
+            query_buf = scratch.query[:prefix_tokens]
+            attended_buf = scratch.attended[:mla_tokens]
         else:
             q_b_weight = weights["q_b"]
             output_weight = weights["output"]
@@ -846,8 +919,21 @@ class PreparedAttention:
                 heads_per_group=attended_buf.shape[1] // getattr(output_weight, "groups", 1),
                 nope_dim=448, rope_dim=64, positions=self.token_offsets[:mla_tokens],
                 cos_sin_cache=None if self.angles is None else self.angles.values[:mla_tokens])
-        self.window_writer = PreparedCompressedCacheWriter(scratch.window_values[:window_tokens], self.window_cache,
-            self.window_slots[:window_tokens], page_size=self.window_page_size, kind="swa", session=session,
+        if sharded:
+            if window_target is None or window_target.shape != (total, 512):
+                raise ValueError("row-sharded attention gathers its KV latent into a full-row buffer")
+            self.window_gather = PreparedGatherShards(scratch.window_values[:prefix_tokens], window_target,
+                runtime=runtime, session=session, coordinator=coordinator, name=name + ".window_gather")
+            writer_values = window_target
+            writer_slots = self.window_slots
+        else:
+            if window_target is not None:
+                raise ValueError("a full-row attention writes its own KV latent")
+            self.window_gather = None
+            writer_values = scratch.window_values[:window_tokens]
+            writer_slots = self.window_slots[:window_tokens]
+        self.window_writer = PreparedCompressedCacheWriter(writer_values, self.window_cache,
+            writer_slots, page_size=self.window_page_size, kind="swa", session=session,
             name=f"{name}.window_write",
             history=self.window if mode in ("verify", "draft") else None,
             history_rows=metadata.state_rows if mode in ("verify", "draft") else None,
@@ -859,7 +945,8 @@ class PreparedAttention:
                 session=session, name=name, indices=window_metadata, deferred=mode == "verify",
                 examples=examples,
                 proj_tokens=self.shard_tokens if self.row_shard_attention else None,
-                compress_tokens=self.half_tokens if self.row_shard_attention else None)
+                compress_tokens=self.half_tokens if self.row_shard_attention else None,
+                row_shard=sharded, runtime=runtime, coordinator=coordinator)
         self.kv_pack_cols = 512 + (0 if self.global_kv is None else (2048 if self.ratio == 2 else 512))
         self.candidate_source = config.text["candidate_source_layer_id"]
         self.indexer_query_rows = indexer_query_rows_for_layer(layer, self.candidate_source)
@@ -976,6 +1063,8 @@ class PreparedAttention:
             self.query_norm = self.query_norm.functional()
             self.window_norm = self.window_norm.functional()
         self.output_projection.functional(session=session)
+        if self.window_gather is not None:
+            self.window_gather.functional(session=session)
         self.window_writer.functional(session=session, cache=None)
         self.attention.functional(session=session, window=None)
         if self.selectors and not overlap_indexer:
@@ -990,7 +1079,8 @@ class PreparedAttention:
 
     def _finalize_standalone_rope(self):
         q_b = self.projections["q_b"]
-        if (not self.row_shard_attention and self.concurrent_query is None
+        if (not self.row_shard_attention and self.shard_rows is None
+                and self.concurrent_query is None
                 and self.angles is not None and self.angles.split
                 and isinstance(q_b, QuantizedProjection)
                 and q_b.encoded is None and q_b.encoded_layout is None):
@@ -1000,7 +1090,7 @@ class PreparedAttention:
                 and isinstance(q_b, QuantizedProjection)):
             self.q_b_dense_rope = register_dense_gemm_rope(
                 q_b.plan, head_dim=512, rope_dim=64, rope_split=True)
-        if (not self.row_shard_attention and self.selectors
+        if (not self.row_shard_attention and self.shard_rows is None and self.selectors
                 and (self.concurrent_query is None or not self.concurrent_query.has_indexer)
                 and self.index_angles is not None and self.index_angles.split
                 and self.index_query.encoded is None and self.index_query.encoded_layout is None):
@@ -1386,7 +1476,12 @@ class PreparedAttention:
         m = metadata
         indices = (self.window_metadata(m, replay_start=replay_start)
                    if self.owns_window_metadata else indices)
-        position = indices.position
+        rows_index = getattr(self, "shard_rows", None)
+        def rank_rows(full):
+            return full if rows_index is None else full.index_select(0, rows_index)
+        window_indices = rank_rows(indices.window_indices)
+        window_lengths = rank_rows(indices.window_lengths)
+        page_table = rank_rows(m.token_page_table)
         if window_cache is None:
             window_cache = self.window if self.mode == "decode" else torch.empty(
                 (m.starts.numel(), self.window_page_size * 528), dtype=torch.uint8, device=source.device)
@@ -1398,7 +1493,7 @@ class PreparedAttention:
         projected = (qkv(source, encoded_bases=qkv_encoded_bases) if isinstance(qkv, QuantizedProjection)
                      else qkv(source))
         encoded_bases = None
-        layer_angles = indices.angles[(self.use_compressed_rope, 0)]
+        layer_angles = rank_rows(indices.angles[(self.use_compressed_rope, 0)])
         if self.fused_qkv_norm_rope:
             query_low, window_values = _q_kv_norm_rope(
                 projected, self.q_norm_weight, self.kv_norm_weight, layer_angles, self.eps)
@@ -1413,7 +1508,7 @@ class PreparedAttention:
         if self.concurrent_query is not None:
             pending = self.concurrent_query.start(
                 query_low, source, layer_angles,
-                index_angles=indices.angles[(True, 0)] if self.concurrent_query.has_indexer else None,
+                index_angles=rank_rows(indices.angles[(True, 0)]) if self.concurrent_query.has_indexer else None,
                 encoded_bases=encoded_bases)
         if not self.fused_qkv_norm_rope and not getattr(self, "norm_quant_fused_kv_rope", False):
             if self.window_norm is not None:
@@ -1421,6 +1516,8 @@ class PreparedAttention:
             self.angles.apply(window_values, layer_angles)
         if self.concurrent_query is None:
             query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
+        if getattr(self, "window_gather", None) is not None:
+            window_values = self.window_gather(window_values)
         self.window_writer(window_values, indices.window_slots,
                            history_rows=m.state_rows if self.mode in ("verify", "draft") else None, cache=window_cache)
         dependency = window_cache
@@ -1428,6 +1525,8 @@ class PreparedAttention:
         records = None
         if self.ratio:
             geometry = indices.compressed(self.ratio)
+            lengths = rank_rows(geometry.lengths)
+            index_lengths = rank_rows(geometry.index_lengths)
             global_dep = None
             if self.global_kv is not None:
                 records = self.global_kv(source, self.selectors[0], m, geometry,
@@ -1440,7 +1539,8 @@ class PreparedAttention:
                         pending, window_cache, global_dependency=global_dep)
                     index_query = iq_flat.view(source.shape[0], 32, 128)
                 else:
-                    index_query = self._project_index_q_with_rope(query_low, indices.angles[(True, 0)], source.shape[0])
+                    index_layer_angles = rank_rows(indices.angles[(True, 0)])
+                    index_query = self._project_index_q_with_rope(query_low, index_layer_angles, source.shape[0])
                     index_weights = self.index_weight(source)
                     index_weights.mul_(128 ** -.5 * 32 ** -.5)
                 use_req_table = getattr(self, "use_request_page_table", False)
@@ -1448,7 +1548,7 @@ class PreparedAttention:
                     getattr(sel, "uses_multiquery", False) for sel in self.selectors
                 )
                 selector_req_ids = (
-                    m.requests[:source.shape[0]].clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous()
+                    rank_rows(m.requests)[:source.shape[0]].clamp(0, m.page_table.shape[0] - 1).to(torch.int32).contiguous()
                     if use_req_any
                     else None
                 )
@@ -1461,8 +1561,8 @@ class PreparedAttention:
                     last = min(source.shape[0], first + step)
                     use_req = use_req_table and getattr(selector, "uses_multiquery", False)
                     result = selector(index_query[first:last], index_weights[first:last],
-                        m.page_table if use_req else m.token_page_table[first:last],
-                        geometry.lengths[first:last], geometry.active_width,
+                        m.page_table if use_req else page_table[first:last],
+                        lengths[first:last], geometry.active_width,
                         candidates=None if self.layer <= self.candidate_source else candidates[first:last],
                         counts=None if self.layer <= self.candidate_source else candidate_counts[first:last],
                         quantized=None if quantized_list is None else quantized_list[ordinal],
@@ -1480,14 +1580,14 @@ class PreparedAttention:
         if self.concurrent_query is not None:
             query = self.concurrent_query.finish(pending, dependency).view(self.query_shape)
         if self.dfly_indexed:
-            attended = self.attention(query, indices.window_indices, indices.window_lengths,
+            attended = self.attention(query, window_indices, window_lengths,
                 indexed_indices=selected, indexed_lengths=candidates,
-                page_table=m.token_page_table, window=window_cache)
+                page_table=page_table, window=window_cache)
         else:
-            attended = self.attention(query, indices.window_indices, indices.window_lengths,
+            attended = self.attention(query, window_indices, window_lengths,
                 indexed_indices=selected if self.ratio else None,
-                indexed_lengths=geometry.index_lengths if self.ratio else None,
-                page_table=m.token_page_table if self.ratio else None, window=window_cache)
+                indexed_lengths=index_lengths if self.ratio else None,
+                page_table=page_table if self.ratio else None, window=window_cache)
         output = self.output_projection(attended, positions=self.token_offsets, cos_sin_cache=layer_angles)
         record = window_cache, records
         if self.mode == "prefill":

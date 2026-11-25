@@ -533,8 +533,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     coordinator = CollectivePreparation(group)
     load_engram_full = (
         shard.world_size > 1
-        and not coordinator.spans_hosts
         and max(config.prefill_capacities, default=0) >= 512
+        and (not coordinator.spans_hosts or config.row_shard_prefill)
     )
     dfly_identity = None
     with core_storage.transient():
