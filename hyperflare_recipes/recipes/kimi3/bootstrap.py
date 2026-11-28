@@ -388,6 +388,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         collective = create_all_reduce_runtime(group, device, max_tokens=reduce_rows,
             hidden_size=weights.config.hidden, ipc=core_storage.peer_storage)
         prefill_collective = None
+        dma_overlap_collective = None
+        if config.row_shard_prefill and shard.world_size == 16 and max_tokens >= 1024:
+            dma_overlap_collective = create_dma_all_reduce_runtime(
+                group, device, max_tokens=reduce_rows,
+                hidden_size=weights.config.hidden, ipc=core_storage.peer_storage)
         vocabulary_collective = create_all_gather_runtime(group, device,
             max_rows=max(config.decode_samples, slots * (config.draft_tokens or 1)),
             columns=weights.config.vocabulary, ipc=core_storage.peer_storage)
@@ -642,7 +647,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                             scoring=scoring if kind == "scored_prefill" else None,
                             session=session, name=name, workspace=arena, buffers=decoder_buffers, examples=examples,
                             row_shard_prefill=config.row_shard_prefill,
-                            prefill_runtime=prefill_collective if mode == "prefill" else None, **collectives)
+                            prefill_runtime=prefill_collective if mode == "prefill" else None,
+                            dma_overlap_runtime=dma_overlap_collective if mode == "prefill" else None,
+                            **collectives)
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and patches else None,
                             page_tokens=config.page_tokens)
@@ -751,9 +758,26 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             vision_inputs.vision_slot.fill_(-1)
         pool.clear_for_preparation()
 
+    class _CompositeCapture:
+        def __init__(self, *runtimes):
+            self._runtimes = tuple(r for r in runtimes if r is not None)
+
+        @contextlib.contextmanager
+        def capture(self, stream=None):
+            with contextlib.ExitStack() as stack:
+                for rt in self._runtimes:
+                    stack.enter_context(rt.capture(stream=stream))
+                yield self
+
+    capture_collective = (
+        _CompositeCapture(collective, dma_overlap_collective)
+        if dma_overlap_collective is not None
+        else collective
+    )
+
     try:
         graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,
-            stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
+            stream=stream, pool=graph_pool, collective=capture_collective, coordinator=coordinator,
             compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
             retain_graphs=config.retain_graphs, materialize=materialize,
             warmup_storage=core_storage,
@@ -767,7 +791,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         selected = {name: forward for name, forward in forwards.items()
                     if signatures[name].kind in ("prefill", "speculative")}
         observers = capture_observers(selected, signatures, session=session, device=device,
-            stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
+            stream=stream, pool=graph_pool, collective=capture_collective, coordinator=coordinator,
             compile_decoder=config.compile_decoder, progress=progress, cache_root=config.kernel_cache,
             retain_graphs=config.retain_graphs, materialize=materialize, warmup_storage=core_storage)
     session.freeze()
@@ -826,6 +850,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             if signatures[name].kind == "speculative"},
         close_resources=(() if scoring is None else (scoring,)) +
                         (() if prefill_collective is None else (prefill_collective,)) +
+                        (() if dma_overlap_collective is None else (dma_overlap_collective,)) +
                         (() if context is None or getattr(context, "candidate_owners", None) is None
                          else (context.candidate_owners,)) +
                         (() if context is None or getattr(context, "published_candidates", None) is None
@@ -841,6 +866,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                *(() if not patches else (vision_state.arena,))]), *completion.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, forwards, context,
                    compiled, stream, graph_pool, session, coordinator, collective, prefill_collective,
+                   dma_overlap_collective,
                    vocabulary_collective, embedding_collective, router_collective, route_collective,
                    prefill_route_collective,
                    vision_inputs, vision_prefill, vision_state, deferred_pool,
