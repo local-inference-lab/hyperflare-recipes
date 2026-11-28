@@ -196,3 +196,103 @@ def test_batch_groups_splits_deterministically_at_budget():
     assert len(batches) == 2
     assert len(batches[0]) == 2 and len(batches[1]) == 1
     assert _batch_groups([], budget_bytes=budget) == []
+
+
+def test_row_reduction_tuning_races_and_selects_island_rsag_and_ab4_variants(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import torch
+    from hyperflare_recipes.recipes.kimi3 import row_reductions
+
+    island_layout = lambda: SimpleNamespace(
+        owner=SimpleNamespace(device=torch.device("cpu"), rank=0, stream=None, _slab_ptrs=()),
+        is_tp8_ro=False,
+    )
+    tp8_layout = SimpleNamespace(
+        owner=SimpleNamespace(device=torch.device("cpu"), rank=0, stream=None, _slab_ptrs=()),
+        is_tp8_ro=True,
+    )
+
+    assert [k for k, _ in row_reductions._candidate_variants(RowGeometry(7168, rows=4), island_layout())] == [
+        "separate", "fused",
+    ]
+    assert [k for k, _ in row_reductions._candidate_variants(RowGeometry(7168, rows=8), island_layout())] == [
+        "separate", "fused", "fused_rsag",
+    ]
+    assert [k for k, _ in row_reductions._candidate_variants(RowGeometry(3584, rows=12), island_layout())] == [
+        "separate", "fused", "fused_rsag",
+    ]
+    assert [k for k, _ in row_reductions._candidate_variants(RowGeometry(7168, rows=8), tp8_layout)] == [
+        "separate", "fused",
+    ]
+
+    monkeypatch.setattr(row_reductions, "get_island_mix7168_wide_launcher", object())
+    assert [k for k, _ in row_reductions._candidate_variants(RowGeometry(7168, rows=48), island_layout())] == [
+        "separate", "fused", "fused_ab4",
+    ]
+    assert [k for k, _ in row_reductions._candidate_variants(RowGeometry(7168, rows=64), island_layout())] == [
+        "separate", "fused",
+    ]
+
+    geometries = (
+        RowGeometry(7168, sources=4, mode=1, blocks=8, rows=8, addend=True),
+        RowGeometry(3584, rows=12),
+        RowGeometry(7168, sources=4, mode=1, blocks=8, rows=48, addend=True),
+    )
+    choices, grouped = [], []
+    for idx, geom in enumerate(geometries):
+        control = SimpleNamespace(handle=100 + idx, plan=f"plan-{idx}", stream=None)
+        choice = row_reductions.RowReductionChoice(SimpleNamespace(parts=[control]), geom)
+        row_reductions._BINDINGS[choice].layout = island_layout()
+        choices.append(choice)
+        grouped.append(((geom, (f"ctrl-{idx}",)), [choice]))
+
+    class FakeGraph:
+        def reset(self):
+            pass
+
+    class FakeCompiled:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __call__(self):
+            return self.fn()
+
+        def retire_after_capture(self):
+            pass
+
+    def fake_capture(forwards, signatures, **kwargs):
+        return (
+            {name: FakeGraph() for name in forwards},
+            {name: FakeCompiled(lambda f=fn: f.out.zero_()) for name, fn in forwards.items()},
+        )
+
+    seen = []
+
+    def fake_race(candidates, *, geometry, numerics, **kwargs):
+        seen.append((geometry["rows"], geometry["width"], tuple(sorted(candidates)), numerics["direct_fo"]))
+        winner = "fused_ab4" if "fused_ab4" in candidates else "fused_rsag"
+        return {"implementation": winner, "source": "tuned", "rejected_candidates": 0}
+
+    monkeypatch.setattr(row_reductions, "capture_forwards", fake_capture)
+    monkeypatch.setattr(row_reductions, "composition_race_session", lambda *a, **kw: nullcontext(object()))
+    monkeypatch.setattr(row_reductions, "race_compositions", fake_race)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    coordinator = SimpleNamespace(ranks=(0, 1), barrier=lambda name, ranks: None)
+    catalog = row_reductions.RowReductionTuning(coordinator, torch.device("cpu"), 1e-5, None)
+    monkeypatch.setattr(catalog, "groups", lambda: grouped)
+    session = SimpleNamespace(autotune=True, autotune_effort="default", _tuning_clocks=lambda: nullcontext())
+    catalog.tune(session)
+
+    assert seen == [
+        (8, 7168, ("fused", "fused_rsag", "separate"), "sw4_ro1_mix_v20"),
+        (12, 3584, ("fused", "fused_rsag", "separate"), "sw4_ro1_v20"),
+        (48, 7168, ("fused", "fused_ab4", "separate"), "sw4_ro1_mix_v20"),
+    ]
+    assert choices[0].fused and choices[0].variant == row_reductions._FUSED_RSAG
+    assert choices[1].fused and choices[1].variant == row_reductions._FUSED_RSAG
+    assert choices[2].fused and choices[2].variant == row_reductions._FUSED_AB4
