@@ -499,8 +499,8 @@ class PreparedCausalConvolution:
                 output, previous, addend0, addend1, group, float(self.scale),
             )
             return output, previous
-        if self.width == 4 and not has_add0 and not has_add1 and tokens >= 64 and requests <= tokens:
-            block_m = 32 if self.channels <= 512 else 64
+        if self.width == 4 and not has_add0 and not has_add1 and tokens >= 1024 and tokens >= 64 * requests:
+            block_m = 32
             block_c = 128
             torch.library.wrap_triton(_forward_prefill_ring)[(triton.cdiv(tokens, block_m), triton.cdiv(self.channels, block_c))](
                 source, self.weight, dynamic, self.history, metadata.requests, metadata.positions,
