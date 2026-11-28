@@ -231,3 +231,66 @@ def test_paired_columns_dma_pack_and_unpack_bit_exact(monkeypatch, device, funct
         o1, o2 = fn(first, second)
         assert torch.equal(o1.view(torch.int16), first.repeat(1, 16).view(torch.int16))
         assert torch.equal(o2.view(torch.int32), second.repeat(1, 16).view(torch.int32))
+
+
+@pytest.mark.parametrize("functional", [False, True])
+@pytest.mark.parametrize("rows", [16, 128, 2048])
+def test_single_column_gather_preserves_bits_and_rejects_aliases(monkeypatch, functional, rows):
+    runtime = SimpleNamespace(
+        world_size=16,
+        _island_rs=SimpleNamespace(max_elements=16 * 1024 * 224),
+        offset=0,
+        variation=0,
+    )
+    monkeypatch.setattr(column_pair_gather, "_is_island_gather_runtime", lambda rt: rt is runtime)
+
+    class FakeGatherShards:
+        def __init__(self, source, output, **kwargs):
+            assert tuple(output.shape) == (16 * source.shape[0], source.shape[1])
+            self.output = output
+
+        def functional(self, *, session):
+            self.output = None
+
+        def __call__(self, source, dependencies=()):
+            count = source.shape[0]
+            parts = [
+                fields(rows, rank, runtime.variation)[0][runtime.offset:runtime.offset + count]
+                for rank in range(16)
+            ]
+            assert torch.equal(source.view(torch.int16), parts[0].view(torch.int16))
+            result = torch.stack(parts, dim=0).reshape(16 * count, source.shape[1]).contiguous()
+            if self.output is not None:
+                self.output.copy_(result)
+                result = self.output
+            runtime.offset += count
+            return result
+
+    monkeypatch.setattr(column_pair_gather, "PreparedGatherShards", FakeGatherShards)
+    first, _ = fields(rows, 0, 0)
+    output_first = torch.empty((rows, 3584), dtype=torch.bfloat16)
+    buffers = {}
+    op = column_pair_gather.PreparedColumnGather(
+        first, output_first, runtime=runtime, session=None, coordinator=None,
+        name="single_cols", buffers=buffers,
+    )
+    assert op.received.shape == (16, min(rows, 1024), 224)
+    if functional:
+        op.functional(session=None)
+    for variation in range(2):
+        runtime.variation, runtime.offset = variation, 0
+        left, _ = fields(rows, 0, variation)
+        first.copy_(left)
+        out = op(first) if functional else op()
+        expected = torch.cat([fields(rows, rank, variation)[0] for rank in range(16)], dim=1)
+        assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+        assert runtime.offset == rows
+
+    # Alias detection between input and output storage.
+    shared = torch.empty(16 * 3584, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="overlaps: first and output_first"):
+        column_pair_gather.PreparedColumnGather(
+            shared[:16 * 224].view(16, 224),
+            shared[:16 * 3584].view(16, 3584),
+            runtime=runtime, session=None, coordinator=None, name="alias", buffers={},
+        )

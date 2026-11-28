@@ -345,7 +345,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     draft_head_quantization=config.draft_head_quantization,
                                     draft_body_quantization=config.draft_body_quantization,
                                     markov_head_quantization=config.markov_head_quantization,
-                                    speculative_method=config.speculative_method)
+                                    speculative_method=config.speculative_method,
+                                    row_shard_prefill=config.row_shard_prefill)
         del manifest
         release_unused()
     transient = contextlib.ExitStack()

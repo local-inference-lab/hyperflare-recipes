@@ -25,7 +25,7 @@ from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.moe import PreparedRouter, PreparedRoutedExperts, RouterScratch
 from hyperflare_recipes.components.projection_overlap import ConcurrentProjectionChain
-from hyperflare_recipes.components.column_pair_gather import PreparedColumnPairGather
+from hyperflare_recipes.components.column_pair_gather import PreparedColumnGather, PreparedColumnPairGather
 from hyperflare_recipes.components.recurrent import DeltaMetadata, _commit_convolution
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from hyperflare_recipes.components.kda_speculation import KDARecords, PreparedKDAReplay
@@ -374,9 +374,17 @@ class PreparedLatentMoE:
             route_buf("route_ids", top_k, torch.int32),
             route_buf("route_weights", top_k, torch.float32).fill_(1 / top_k))
         self.route_gather = self.prefill_route_gather = self.prefill_route_gather_sm = None
+        self.prefill_down_gather = self.prefill_down_gather_sm = None
+        self.replicated_router = False
         self.dual_down_router = None
+        use_replicated_router = bool(
+            self.row_shard_prefill
+            and self.pipelined
+            and prefill_route_runtime is not None
+            and "router_full" in weights
+        )
         use_dual = False
-        if route_runtime is not None and work_tokens <= ROUTE_ROWS:
+        if not use_replicated_router and route_runtime is not None and work_tokens <= ROUTE_ROWS:
             import importlib.util
             from hyperflare_recipes.components import sm103_projection
             w_down = weights["latent_down_rows"]
@@ -433,6 +441,35 @@ class PreparedLatentMoE:
             self.route_gather = PreparedRouteGather(down_output, local_logits, weights["correction"],
                 latent_full, routes.weights, routes.ids, runtime=route_runtime, session=session,
                 coordinator=coordinator, name=name + ".route_gather")
+        elif use_replicated_router:
+            from hyperflare_recipes.components.collectives import _island_row_shard
+
+            self.replicated_router = True
+            logits_chunk = buffer("router_chunk", c["num_experts"], torch.float32)
+            logits_full = (
+                full_buffer("router", c["num_experts"], torch.float32)
+                if not self.split_moe
+                else logits_chunk
+            )
+            self.router_projection = UnquantizedProjection(work_source, weights["router_full"], logits_chunk,
+                session=session, name=name + ".router").functional(session=session)
+            down_output = buffer("local_down", latent // shard.world_size)
+            self.down = prepare_projection(work_source, weights["latent_down_rows"], down_output,
+                session=session, name=name + ".latent_down_rows", workspace=workspace)
+            single_buffers = examples.setdefault("kimi.moe.single_columns", {})
+            self.prefill_down_gather = PreparedColumnGather(
+                down_output, latent_chunk, runtime=prefill_route_runtime, session=session, coordinator=coordinator,
+                name=name + ".latent_down_gather", buffers=single_buffers, concurrent=True,
+            )
+            if _island_row_shard(prefill_route_runtime):
+                self.prefill_down_gather_sm = PreparedColumnGather(
+                    down_output, latent_chunk, runtime=prefill_route_runtime, session=session, coordinator=coordinator,
+                    name=name + ".latent_down_gather.sm", buffers=single_buffers, concurrent=False,
+                )
+            self.router = PreparedRouter(logits_full, weights["correction"], routes,
+                top_k=top_k, groups=c["n_group"], active_groups=c["topk_group"],
+                scaling=c["routed_scaling_factor"], session=session,
+                name=name + ".route").functional(session=session)
         else:
             self.router_projection = UnquantizedProjection(work_source, weights["router"], local_logits,
                 session=session, name=name + ".router").functional(session=session)
@@ -510,11 +547,18 @@ class PreparedLatentMoE:
                 self.router.plan,
                 self.experts.plan,
             )
-            self.prefill_route_gather.enable_concurrent(
-                workspace=workspace, session=session, parallel_plans=self.all_plans)
-            if self.prefill_route_gather_sm is not None:
-                self.prefill_route_gather_sm.enable_concurrent(
+            if self.prefill_down_gather is not None:
+                self.prefill_down_gather.enable_concurrent(
                     workspace=workspace, session=session, parallel_plans=self.all_plans)
+                if self.prefill_down_gather_sm is not None:
+                    self.prefill_down_gather_sm.enable_concurrent(
+                        workspace=workspace, session=session, parallel_plans=self.all_plans)
+            else:
+                self.prefill_route_gather.enable_concurrent(
+                    workspace=workspace, session=session, parallel_plans=self.all_plans)
+                if self.prefill_route_gather_sm is not None:
+                    self.prefill_route_gather_sm.enable_concurrent(
+                        workspace=workspace, session=session, parallel_plans=self.all_plans)
             if self.row_shard_prefill:
                 self.concurrent_expert_rs = ConcurrentReduceScatter(
                     self._concurrent_expert_rs_op, workspace=workspace, session=session,
@@ -541,6 +585,10 @@ class PreparedLatentMoE:
             self.prefill_route_gather.functional(session=session)
         if self.prefill_route_gather_sm is not None:
             self.prefill_route_gather_sm.functional(session=session)
+        if self.prefill_down_gather is not None:
+            self.prefill_down_gather.functional(session=session)
+        if self.prefill_down_gather_sm is not None:
+            self.prefill_down_gather_sm.functional(session=session)
         self.concurrent_down = (ConcurrentProjectionChain((self.down,), parallel_plans=(self.router_projection.plan,),
             session=session, workspace=workspace).functional(session=session)
             if self.dual_down_router is None and self.route_gather is not None and workspace is not None and workspace.overlap else None)
@@ -828,10 +876,17 @@ class PreparedDecoder:
                     ConcurrentGatherShards(p, workspace=workspace, session=session, parallel_plans=ag_parallel).functional(session=session)
                     for p in ag_parts
                 )
-                if isinstance(mlp, PreparedLatentMoE) and mlp.prefill_route_gather is not None and mlp.prefill_route_gather.concurrent is not None:
-                    for item in mlp.prefill_route_gather.concurrent:
-                        for local_plan in attn_plans:
-                            workspace.register_parallel(item.gather.plan, local_plan)
+                if isinstance(mlp, PreparedLatentMoE):
+                    for gather_op in (
+                        mlp.prefill_route_gather,
+                        mlp.prefill_route_gather_sm,
+                        mlp.prefill_down_gather,
+                        mlp.prefill_down_gather_sm,
+                    ):
+                        if gather_op is not None and gather_op.concurrent is not None:
+                            for item in gather_op.concurrent:
+                                for local_plan in attn_plans:
+                                    workspace.register_parallel(item.gather.plan, local_plan)
                 row_shard_ops = (rs_parts, ag_parts, crs, cag, crs_sm, cag_sm)
             else:
                 reduce = PreparedChunkedAllReduce(source, total, runtime=runtime, coordinator=coordinator,
@@ -1131,8 +1186,13 @@ class PreparedDecoder:
                     and not isinstance(mlp, PreparedMLP)
                     and pending_tail is not None
                 ):
-                    rg = mlp.prefill_route_gather
-                    rg_sm = getattr(mlp, "prefill_route_gather_sm", None) or rg
+                    rep_router = getattr(mlp, "replicated_router", False)
+                    rg = mlp.prefill_down_gather if rep_router else mlp.prefill_route_gather
+                    rg_sm = (
+                        (mlp.prefill_down_gather_sm or rg)
+                        if rep_router
+                        else (getattr(mlp, "prefill_route_gather_sm", None) or rg)
+                    )
                     er_rs = mlp.concurrent_expert_rs
                     tail_kind = pending_tail[0]
                     sharded_deltas = None
@@ -1179,9 +1239,15 @@ class PreparedDecoder:
                     shared_0 = mlp.shared(mlp_in_0)
                     hidden_1 = finish_ag_half(cag_halves[1], p_ag_1, shared_0)
 
-                    p_rg_0 = rg.start(down_0, logits_0, dependencies=(hidden_1,))
-                    att_out_1 = attention(hidden_1, d1)
-                    latent_0, full_logits_0 = rg.finish(p_rg_0, att_out_1)
+                    if rep_router:
+                        p_rg_0 = rg.start(down_0, dependencies=(hidden_1,))
+                        att_out_1 = attention(hidden_1, d1)
+                        latent_0 = rg.finish(p_rg_0, att_out_1)
+                        full_logits_0 = logits_0
+                    else:
+                        p_rg_0 = rg.start(down_0, logits_0, dependencies=(hidden_1,))
+                        att_out_1 = attention(hidden_1, d1)
+                        latent_0, full_logits_0 = rg.finish(p_rg_0, att_out_1)
 
                     if sc == 1:
                         p_att_rs_1 = start_rs_half(crs_halves[1], att_out_1, dependencies=(latent_0,))
@@ -1212,9 +1278,15 @@ class PreparedDecoder:
                     normed_0 = mlp.norm_expert_shard(normed_0_raw)
                     col_0 = mlp.expert_a2a(normed_0, dependencies=(normed_0_raw,))
 
-                    p_rg_1 = rg_sm.start(down_1, logits_1, dependencies=(col_0,))
-                    out_0 = mlp.post_moe_sharded(col_0, shared_0)
-                    latent_1, full_logits_1 = rg_sm.finish(p_rg_1, out_0)
+                    if rep_router:
+                        p_rg_1 = rg_sm.start(down_1, dependencies=(col_0,))
+                        out_0 = mlp.post_moe_sharded(col_0, shared_0)
+                        latent_1 = rg_sm.finish(p_rg_1, out_0)
+                        full_logits_1 = logits_1
+                    else:
+                        p_rg_1 = rg_sm.start(down_1, logits_1, dependencies=(col_0,))
+                        out_0 = mlp.post_moe_sharded(col_0, shared_0)
+                        latent_1, full_logits_1 = rg_sm.finish(p_rg_1, out_0)
 
                     can_chain_next = (
                         defer_to_next
@@ -1336,8 +1408,13 @@ class PreparedDecoder:
                     delta_sh_1 = run_rs_half_sync(rs_halves[1], out_1, dependencies=(delta_sh_0,))
                     sharded_deltas = [delta_sh_0, delta_sh_1]
                 elif getattr(mlp, "split_moe", False):
-                    rg = mlp.prefill_route_gather
-                    rg_sm = getattr(mlp, "prefill_route_gather_sm", None) or rg
+                    rep_router = getattr(mlp, "replicated_router", False)
+                    rg = mlp.prefill_down_gather if rep_router else mlp.prefill_route_gather
+                    rg_sm = (
+                        (mlp.prefill_down_gather_sm or rg)
+                        if rep_router
+                        else (getattr(mlp, "prefill_route_gather_sm", None) or rg)
+                    )
                     er_rs = mlp.concurrent_expert_rs
                     m_sh_0 = post_attn_mix_sh(0, att_sh_0)
                     mlp_in_0 = run_ag_half_sync(ag_halves[0], m_sh_0, dependencies=(att_sh_0,))
@@ -1349,7 +1426,11 @@ class PreparedDecoder:
                     att_sh_1 = finish_rs_half(crs_halves[1], p_att_rs_1, shared_0)
 
                     m_sh_1 = post_attn_mix_sh(1, att_sh_1)
-                    latent_0, full_logits_0 = rg_sm(down_0, logits_0, dependencies=(att_sh_1,))
+                    if rep_router:
+                        latent_0 = rg_sm(down_0, dependencies=(att_sh_1,))
+                        full_logits_0 = logits_0
+                    else:
+                        latent_0, full_logits_0 = rg_sm(down_0, logits_0, dependencies=(att_sh_1,))
 
                     p_mlp_ag_1 = start_ag_half(cag_halves[1], m_sh_1, dependencies=(latent_0,))
                     routes_0 = mlp.router(full_logits_0)
@@ -1365,9 +1446,15 @@ class PreparedDecoder:
                     normed_0 = mlp.norm_expert_shard(normed_0_raw)
                     col_0 = mlp.expert_a2a(normed_0, dependencies=(normed_0_raw,))
 
-                    p_rg_1 = rg_sm.start(down_1, logits_1, dependencies=(col_0,))
-                    out_0 = mlp.post_moe_sharded(col_0, shared_0)
-                    latent_1, full_logits_1 = rg_sm.finish(p_rg_1, out_0)
+                    if rep_router:
+                        p_rg_1 = rg_sm.start(down_1, dependencies=(col_0,))
+                        out_0 = mlp.post_moe_sharded(col_0, shared_0)
+                        latent_1 = rg_sm.finish(p_rg_1, out_0)
+                        full_logits_1 = logits_1
+                    else:
+                        p_rg_1 = rg_sm.start(down_1, logits_1, dependencies=(col_0,))
+                        out_0 = mlp.post_moe_sharded(col_0, shared_0)
+                        latent_1, full_logits_1 = rg_sm.finish(p_rg_1, out_0)
 
                     can_chain_next = (
                         defer_to_next
@@ -1416,7 +1503,8 @@ class PreparedDecoder:
                             delta_sh_1 = run_rs_half_sync(rs_halves[1], out_1, dependencies=(col_1,))
                             sharded_deltas = [delta_sh_0, delta_sh_1]
                 else:
-                    rg = mlp.prefill_route_gather
+                    rep_router = getattr(mlp, "replicated_router", False)
+                    rg = mlp.prefill_down_gather if rep_router else mlp.prefill_route_gather
                     er_rs = mlp.concurrent_expert_rs
                     att_sh_1 = run_rs_half_sync(rs_halves[1], att_out_1, dependencies=(att_sh_0,))
                     m_sh_0 = post_attn_mix_sh(0, att_sh_0)
@@ -1429,14 +1517,26 @@ class PreparedDecoder:
                     shared_0 = mlp.shared(mlp_in_0)
                     mlp_in_1 = finish_ag_half(cag_halves[1], p_att_ag_1, shared_0)
 
-                    p_rg_0 = rg.start(down_0, logits_0, dependencies=(mlp_in_1,))
-                    logits_1 = mlp.router_projection(mlp_in_1)
-                    down_1 = mlp.down(mlp_in_1)
-                    latent_0, full_logits_0 = rg.finish(p_rg_0, down_1)
+                    if rep_router:
+                        p_rg_0 = rg.start(down_0, dependencies=(mlp_in_1,))
+                        logits_1 = mlp.router_projection(mlp_in_1)
+                        down_1 = mlp.down(mlp_in_1)
+                        latent_0 = rg.finish(p_rg_0, down_1)
+                        full_logits_0 = logits_0
 
-                    p_rg_1 = rg.start(down_1, logits_1, dependencies=(latent_0,))
-                    shared_1 = mlp.shared(mlp_in_1)
-                    latent_1, full_logits_1 = rg.finish(p_rg_1, shared_1)
+                        p_rg_1 = rg.start(down_1, dependencies=(latent_0,))
+                        shared_1 = mlp.shared(mlp_in_1)
+                        latent_1 = rg.finish(p_rg_1, shared_1)
+                        full_logits_1 = logits_1
+                    else:
+                        p_rg_0 = rg.start(down_0, logits_0, dependencies=(mlp_in_1,))
+                        logits_1 = mlp.router_projection(mlp_in_1)
+                        down_1 = mlp.down(mlp_in_1)
+                        latent_0, full_logits_0 = rg.finish(p_rg_0, down_1)
+
+                        p_rg_1 = rg.start(down_1, logits_1, dependencies=(latent_0,))
+                        shared_1 = mlp.shared(mlp_in_1)
+                        latent_1, full_logits_1 = rg.finish(p_rg_1, shared_1)
 
                     # Keep routed MoE unsplit so 896-expert W4 weights are read once per layer.
                     latent = torch.cat((latent_0, latent_1), dim=0)

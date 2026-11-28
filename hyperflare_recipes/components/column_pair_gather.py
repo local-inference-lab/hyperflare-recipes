@@ -107,6 +107,43 @@ def _unpack_dma_columns(received, out_first, out_second, world, first_width, sec
     out_second.view(count, world, second_width).view(torch.bfloat16).copy_(rec[:, :, first_width:])
 
 
+@triton.jit
+def _unpack_dma_single_column_kernel(
+    Received, OutFirst,
+    rec_rank_stride, rec_row_stride,
+    out1_row_stride,
+    ROWS,
+    FIRST_W: tl.constexpr,
+    BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr,
+):
+    row_tile = tl.program_id(0).to(tl.int64)
+    rank = tl.program_id(1).to(tl.int64)
+    rows = row_tile * BLOCK_R + tl.arange(0, BLOCK_R)
+    cols = tl.arange(0, BLOCK_C)
+    m_row = rows < ROWS
+    rec_base = Received + rank * rec_rank_stride + rows[:, None] * rec_row_stride
+    m1 = m_row[:, None] & (cols[None, :] < FIRST_W)
+    v1 = tl.load(rec_base + cols[None, :], mask=m1, other=0)
+    tl.store(OutFirst + rows[:, None] * out1_row_stride + rank * FIRST_W + cols[None, :], v1, mask=m1)
+
+
+def _unpack_dma_single_column(received, out_first, world, first_width):
+    count = out_first.shape[0]
+    if received.is_cuda:
+        block_r = 4
+        block_c = triton.next_power_of_2(first_width)
+        grid = (triton.cdiv(count, block_r), world)
+        torch.library.wrap_triton(_unpack_dma_single_column_kernel)[grid](
+            received, out_first,
+            received.stride(0), received.stride(1),
+            out_first.stride(0),
+            count, first_width, block_r, block_c,
+            num_warps=4,
+        )
+        return
+    out_first.view(count, world, first_width).copy_(received.transpose(0, 1))
+
+
 @dataclass(frozen=True)
 class PendingColumnPairGather:
     chunks: tuple
@@ -333,3 +370,142 @@ class PreparedColumnPairGather:
                 output_second[begin:end].view(count, self.world, self.second_width).view(torch.bfloat16).copy_(
                     received[:, :, self.first_width:])
         return output_first, output_second
+
+
+def _validate_single_storage(first, **destinations):
+    fields = (("first", first), *destinations.items())
+    ranges = [(name, value.untyped_storage()._cdata, value.storage_offset() * value.element_size(),
+               (value.storage_offset() + value.numel()) * value.element_size()) for name, value in fields]
+    for index, (name, storage, begin, end) in enumerate(ranges):
+        for other, other_storage, other_begin, other_end in ranges[max(index + 1, 1):]:
+            if storage == other_storage and max(begin, other_begin) < min(end, other_end):
+                raise ValueError(f"single-column live storage overlaps: {name} and {other}")
+
+
+class PreparedColumnGather:
+    """Gather a single BF16 column shard across TP ranks without pack/send staging.
+
+    Used when router weights are replicated locally so only the latent down-projection
+    columns travel across PCIe (14 MiB instead of 21 MiB per 2048-row half-chunk at TP16).
+    """
+
+    def __init__(self, first, output_first, *, runtime, session, coordinator, name,
+                 buffers, allocator=None, concurrent=False):
+        world = runtime.world_size
+        self.dma = _is_dma_runtime(runtime)
+        self.island = _is_island_gather_runtime(runtime)
+        if not (self.dma or self.island):
+            raise ValueError("PreparedColumnGather requires PCIe DMA or TP16 island runtime")
+        if type(world) is not int or world < 2:
+            raise ValueError("single-column gather requires multiple ranks")
+        if first.ndim != 2 or output_first.ndim != 2:
+            raise ValueError("single-column gather requires 2D matrices")
+        rows, width = first.shape
+        if (min(rows, width) <= 0 or width % 8
+                or output_first.shape != (rows, world * width)
+                or first.dtype != torch.bfloat16 or output_first.dtype != torch.bfloat16
+                or first.device != output_first.device
+                or not first.is_contiguous() or not output_first.is_contiguous()):
+            raise ValueError("single-column gather requires contiguous BF16 matrices matching world*width")
+        max_rows = (
+            runtime.shard_capacity // (width * 2)
+            if self.dma
+            else (runtime._island_rs.max_elements // world) // width
+        )
+        if max_rows <= 0:
+            raise ValueError("single-column gather width exceeds runtime shard capacity")
+        self.first, self.output_first = first, output_first
+        self.world, self.width = world, width
+        chunk_rows = min(rows, max_rows)
+        key = f"received_single_{width}"
+        value = buffers.get(key)
+        if value is not None and (value.ndim != 3 or value.shape[0] != world or value.shape[2] != width
+                or value.dtype != torch.bfloat16 or value.device != first.device or not value.is_contiguous()):
+            raise ValueError("shared single-column buffers have incompatible geometry")
+        if value is None or value.shape[1] < chunk_rows:
+            shape = (world, chunk_rows, width)
+            value = (torch.zeros(shape, dtype=torch.bfloat16, device=first.device) if allocator is None
+                     else allocator.zeros(shape, torch.bfloat16))
+            buffers[key] = value
+        self.received = value.view(-1)[:world * chunk_rows * width].view(world, chunk_rows, width)
+        _validate_single_storage(first, output_first=output_first, received=self.received)
+        self.bounds = tuple((begin, min(begin + chunk_rows, rows))
+                            for begin in range(0, rows, chunk_rows))
+        self.parts = tuple(
+            PreparedGatherShards(
+                first[begin:end],
+                self.received.view(-1)[:world * (end - begin) * width].view(world * (end - begin), width),
+                runtime=runtime, session=session, coordinator=coordinator, name=f"{name}.{index}",
+                concurrent=concurrent,
+            )
+            for index, (begin, end) in enumerate(self.bounds)
+        )
+        self.concurrent = None
+
+    def enable_concurrent(self, *, workspace, session, parallel_plans, send_buffer=None):
+        if send_buffer is not None and len(self.parts) != 1:
+            raise ValueError("shared send_buffer requires a single column-gather chunk")
+        self.concurrent = tuple(
+            ConcurrentGatherShards(
+                part, workspace=workspace, session=session,
+                parallel_plans=parallel_plans, send_buffer=send_buffer,
+            )
+            for part in self.parts
+        )
+        return self
+
+    def functional(self, *, session):
+        self.rows = self.first.shape[0]
+        for part in self.parts:
+            part.functional(session=session)
+        if self.concurrent is not None:
+            for item in self.concurrent:
+                item.functional(session=session)
+        self.first = self.output_first = self.received = None
+        return self
+
+    def start(self, first, *, dependencies=()):
+        if self.concurrent is None:
+            raise ValueError("column gather concurrency was not enabled")
+        pending = []
+        deps = tuple(dependencies)
+        for (begin, end), item in zip(self.bounds, self.concurrent, strict=True):
+            token = item.start(first[begin:end], dependencies=deps, clone=False)
+            pending.append((begin, end, token))
+            deps = (token.output,)
+        return PendingColumnPairGather(tuple(pending))
+
+    def finish(self, pending, dependency):
+        output_first = torch.empty((self.rows, self.world * self.width),
+                                   dtype=torch.bfloat16, device=dependency.device)
+        dep = dependency
+        for (begin, end, token), item in zip(pending.chunks, self.concurrent, strict=True):
+            count = end - begin
+            raw = item.finish(token, dep)
+            _unpack_dma_single_column(
+                raw.view(self.world, count, self.width),
+                output_first[begin:end],
+                self.world, self.width,
+            )
+            dep = raw
+        return output_first
+
+    def __call__(self, first=None, *, dependencies=()):
+        local = self.first is None
+        if local:
+            if first is None:
+                raise ValueError("functional single-column gather requires input shard")
+            output_first = torch.empty((self.rows, self.world * self.width), dtype=first.dtype, device=first.device)
+        else:
+            first, output_first = self.first, self.output_first
+        deps = tuple(dependencies)
+        for (begin, end), gather in zip(self.bounds, self.parts, strict=True):
+            count = end - begin
+            raw = gather(first[begin:end], dependencies=deps) if deps else gather(first[begin:end])
+            deps = (raw,) if deps else ()
+            _unpack_dma_single_column(
+                raw.view(self.world, count, self.width),
+                output_first[begin:end],
+                self.world, self.width,
+            )
+        return output_first

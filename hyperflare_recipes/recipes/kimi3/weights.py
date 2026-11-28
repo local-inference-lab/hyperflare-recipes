@@ -40,7 +40,8 @@ class ModelWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None, online_mxfp8=False,
              online_mxfp8_scope="all", peers=None, vision=True, draft_head_quantization=None,
-             draft_body_quantization=None, markov_head_quantization=None, speculative_method=None):
+             draft_body_quantization=None, markov_head_quantization=None, speculative_method=None,
+             row_shard_prefill=False):
         """``peers``, a host's Gloo group and peer storage, reads column-sharded projections once per host.
 
         ``draft_checkpoint`` loads the declared DSpark or DFlash2 checkpoint.
@@ -48,7 +49,8 @@ class ModelWeights:
         """
         before = allocated_tensor_bytes(device)
         with KimiWeightLoader(manifest, device, shard=shard, progress=progress, online_mxfp8=online_mxfp8,
-                              online_mxfp8_scope=online_mxfp8_scope, peers=peers) as loader:
+                              online_mxfp8_scope=online_mxfp8_scope, peers=peers,
+                              row_shard_prefill=row_shard_prefill) as loader:
             config = loader.config
             embedding = loader.linear(f"{PREFIX}.embed_tokens", columns=shard.partition(config.hidden, alignment=64))
             norm = loader.load_tensor(f"{PREFIX}.norm.weight")
@@ -119,7 +121,7 @@ class ModelWeights:
 
 class KimiWeightLoader(DirectWeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, online_mxfp8=False,
-                 online_mxfp8_scope="all", peers=None):
+                 online_mxfp8_scope="all", peers=None, row_shard_prefill=False):
         if online_mxfp8_scope not in ("all", "kda-input", "kda-all"):
             raise ValueError("online MXFP8 scope must be all, kda-input, or kda-all")
         super().__init__(manifest, device, prefixes=prefixes, progress=progress)
@@ -128,6 +130,7 @@ class KimiWeightLoader(DirectWeightLoader):
         # Scope selects stored E4M3 weights with E8M0 block-32 scales; activations stay BF16.
         self.online_mxfp8 = online_mxfp8
         self.online_mxfp8_scope = online_mxfp8_scope
+        self.row_shard_prefill = bool(row_shard_prefill)
         self.config.validate_shard(shard)
         self.scale_scratch = None
         if self.config.text.get("quantization_config", {}).get("quant_method") == "exl3":
@@ -285,7 +288,13 @@ class KimiWeightLoader(DirectWeightLoader):
         m = prefix + ".block_sparse_moe"
         result["shared"] = self.mlp(m + ".shared_experts", c["num_shared_experts"] * c["moe_intermediate_size"],
                                     online_mxfp8=self.online_mxfp8 and self.online_mxfp8_scope == "all")
-        result["router"] = self.linear(m + ".gate", rows=shard.partition(c["num_experts"], alignment=8))
+        r0, r1 = shard.partition(c["num_experts"], alignment=8)
+        if self.row_shard_prefill and shard.world_size > 1:
+            result["router_full"] = self.linear(m + ".gate")
+            # Decode graphs expect storage_offset == 0 on the rank-local router shard.
+            result["router"] = result["router_full"][r0:r1].clone()
+        else:
+            result["router"] = self.linear(m + ".gate", rows=(r0, r1))
         result["correction"] = self.load_tensor(m + ".gate.e_score_correction_bias")
         convert_latent = self.online_mxfp8 and self.online_mxfp8_scope == "all"
         # Multi-rank graphs always gather row-sharded latent projections via route_runtime / prefill_route_runtime;
