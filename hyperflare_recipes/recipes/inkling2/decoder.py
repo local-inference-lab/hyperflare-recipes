@@ -53,7 +53,7 @@ class ResidualState:
 
 class PreparedLayer(torch.nn.Module):
     def __init__(self, layer, weights, text, pool, metadata, reduction, reduction_dtype, *, mode, tokens,
-                 session, workspace, name, examples=None, cache_layer=None):
+                 session, workspace, name, examples=None, cache_layer=None, attention_output_dtype=torch.float32):
         super().__init__()
         self.layer, self.weights, self.text, self.mode = layer, weights, text, mode
         self.reduction, self.reduction_dtype = reduction, reduction_dtype
@@ -61,7 +61,8 @@ class PreparedLayer(torch.nn.Module):
         self.attention = PreparedAttention(layer, weights.attention, text, LayerCache.of(pool, cache_layer), metadata,
             mode=mode, tokens=tokens, session=session, workspace=workspace, name=name + ".attention", examples=examples,
             tuning_page_count=((int(pool.memory_capacity[0].item()) - 1) * pool.ring_row_pages + pool.geometry.ring // 128
-                               if text.local(layer) else int(pool.memory_capacity[1].item())))
+                               if text.local(layer) else int(pool.memory_capacity[1].item())),
+            output_dtype=attention_output_dtype)
         device = weights.router.device
         def example(role, shape, dtype=torch.bfloat16):
             return declaration_tensor(examples, "inkling.mlp." + role, shape, dtype, device)
@@ -102,7 +103,7 @@ class PreparedLayer(torch.nn.Module):
                    else self.input_mix((*state.blocks, state.partial)))
         _, attention_partial, attention_values = self.attention.attend(streams, m)
         attention_raw = self.reduction(attention_partial.to(self.reduction_dtype)).to(torch.bfloat16)
-        attention, attention_previous = self.attention_convolution(attention_raw, m)
+        attention, attention_previous = self.attention_convolution(attention_raw, m, commit=self.mode != "verify")
         if self.layer % t.residual_block == 0:
             mlp_input = self.mlp_mix((*state.blocks, state.partial, attention))[0]
         else:
@@ -110,10 +111,7 @@ class PreparedLayer(torch.nn.Module):
         routes = self.router(self.router_projection(mlp_input.float()), num_valid_tokens=m.live_counts[:1])
         expert_partial = self.experts(mlp_input, routes.ids, routes.weights)
         mlp_raw = self.reduction(expert_partial.to(self.reduction_dtype)).to(torch.bfloat16)
-        mlp, mlp_previous = self.mlp_convolution(mlp_raw, m)
-        if self.mode != "verify":
-            self.attention_convolution.commit(attention_previous, attention_raw, m)
-            self.mlp_convolution.commit(mlp_previous, mlp_raw, m)
+        mlp, mlp_previous = self.mlp_convolution(mlp_raw, m, commit=self.mode != "verify")
         records = (attention_values, attention_previous, attention_raw, mlp_previous, mlp_raw)
         if self.layer % t.residual_block == 0:
             state = ResidualState((*state.blocks, state.partial), (attention.float() + mlp.float()).to(torch.bfloat16))

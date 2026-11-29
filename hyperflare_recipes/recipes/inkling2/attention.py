@@ -26,6 +26,7 @@ from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from ignition.preparation.persistent import persistent_empty
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from ignition.preparation.triton import launch_triton, prepare_triton
 
 from .arithmetic import l2_clip, log_scaling
@@ -33,6 +34,12 @@ from .pool import KV_DTYPE, PAGE_TOKENS
 from ignition.preparation.rebuild_manifest import weight_container
 
 RELATIVE_RANK = 16
+
+
+def _launch_compiled(owner, attr, kernel, args, grid, **options):
+    # Compiled forwards trace the kernel, never the process-local Triton handle.
+    compiled = None if torch.compiler.is_compiling() or get_proxy_mode() is not None else getattr(owner, attr)
+    launch_triton(kernel, compiled, args, grid, **options)
 
 
 @dataclass(frozen=True)
@@ -179,7 +186,7 @@ class PreparedAttention(torch.nn.Module):
     """A rank's attention for prefill, decode or speculative verification."""
 
     def __init__(self, layer, weights: AttentionWeights, text, cache: LayerCache, metadata, *, mode, tokens,
-                 session, workspace, name, examples=None, tuning_page_count=None):
+                 session, workspace, name, examples=None, tuning_page_count=None, output_dtype=torch.float32):
         super().__init__()
         if mode not in ("prefill", "decode", "verify"):
             raise ValueError(f"unsupported Inkling attention mode: {mode}")
@@ -208,13 +215,14 @@ class PreparedAttention(torch.nn.Module):
             for index, (weight, width) in enumerate(zip(weights.projections, self.columns.widths(), strict=True)))
         attended = example("inkling.attention.attended", (tokens, self.heads * self.dim))
         self.output_projection = UnquantizedProjection(attended, weights.output,
-            example("inkling.attention.partial", (tokens, text.hidden), torch.float32),
+            example("inkling.attention.partial", (tokens, text.hidden), output_dtype),
             session=session, name=f"{name}.output").functional(session=session)
         query = example("inkling.attention.query", (tokens, self.heads, self.dim))
         output = example("inkling.attention.output", (tokens, self.heads, self.dim))
         sink = example("inkling.attention.sink", (tokens, self.heads), torch.float32)
         key = example("inkling.attention.key", (tokens, self.kv_heads, self.dim))
         value = example("inkling.attention.value", (tokens, self.kv_heads, self.dim))
+        relative_ex = example("inkling.attention.relative_factor", (tokens, self.heads, RELATIVE_RANK))
         gain_key = ("inkling.attention.value_norm_gain", self.dim, device)
         gain = examples.get(gain_key)
         if gain is None:
@@ -222,7 +230,86 @@ class PreparedAttention(torch.nn.Module):
         self.value_norm = PreparedRMSNorm(value.view(-1, self.dim), gain,
             example("inkling.attention.normalized_value", (tokens * self.kv_heads, self.dim)),
             eps=text.eps, session=session, name=f"{name}.value_norm").functional()
-        projection = example("inkling.attention.projection0", (tokens, self.columns.widths()[0]))
+        proj_exs = [example(f"inkling.attention.projection{i}", (tokens, w)) for i, w in enumerate(self.columns.widths())]
+        projection = proj_exs[0]
+        parts_ex = self.columns.split(proj_exs)
+        self._kv_strides = (parts_ex["key"].stride(0), parts_ex["value"].stride(0))
+        # Prepared fused Triton L2-clip kernels (query + relative + sink + log_scaling, and key).
+        self._use_qrs = (
+            device.type == "cuda" and (self.dim & (self.dim - 1)) == 0 and (RELATIVE_RANK & (RELATIVE_RANK - 1)) == 0
+        )
+        self._use_kv_verify = (
+            self._use_qrs
+            and self.local
+            and mode == "verify"
+            and self.key_convolution.width == 4
+            and self.value_convolution.width == 4
+        )
+        self._qrs_compiled = self._key_clip_compiled = self._kv_verify_compiled = None
+        self._qrs_opts = self._key_clip_opts = self._kv_verify_opts = None
+        self._qrs_grid = self._key_clip_grid = self._kv_verify_grid = None
+        if self._use_qrs:
+            col_offsets, off = {}, 0
+            for col_name, col_w in self.columns.streams[0]:
+                col_offsets[col_name] = off
+                off += col_w
+            qs = weights.query_clip_scale
+            rs = weights.relative_clip_scale
+            qs0 = qs.stride(0)
+            qs1 = 0 if (qs.ndim < 2 or qs.shape[1] == 1) else qs.stride(1)
+            rs0 = rs.stride(0)
+            rs1 = 0 if (rs.ndim < 2 or rs.shape[1] == 1) else rs.stride(1)
+            self._qrs_grid = (tokens, self.heads, 1)
+            self._qrs_opts = dict(
+                PROJ_STRIDE=projection.stride(0),
+                Q_OFF=col_offsets["query"], R_OFF=col_offsets["relative"], S_OFF=col_offsets["sink"],
+                HEADS=self.heads, DIM=self.dim, REL_RANK=RELATIVE_RANK,
+                QS0=qs0, QS1=qs1, RS0=rs0, RS1=rs1,
+                QK_CLIP=float(text.qk_clip), REL_CLIP=float(text.relative_clip), EPS=1e-6,
+                USE_TAU=not self.local, LOG_FLOOR=float(text.log_scaling_floor), LOG_ALPHA=float(text.log_scaling_alpha),
+                num_warps=2, enable_fp_fusion=False,
+            )
+            self._qrs_compiled = prepare_triton(
+                _qrs_clip_kernel,
+                (projection, qs, rs, metadata.positions, query, relative_ex, sink),
+                self._qrs_grid, **self._qrs_opts,
+            ).compiled
+            key_flat_ex = example("inkling.attention.key_flat", (tokens, self.kv_heads * self.dim))
+            self._key_clip_grid = (tokens, self.kv_heads, 1)
+            self._key_clip_opts = dict(
+                KV_HEADS=self.kv_heads, DIM=self.dim,
+                QK_CLIP=float(text.qk_clip), EPS=1e-6,
+                num_warps=2, enable_fp_fusion=False,
+            )
+            self._key_clip_compiled = prepare_triton(
+                _key_l2_clip_kernel,
+                (key_flat_ex, key),
+                self._key_clip_grid, **self._key_clip_opts,
+            ).compiled
+            if self.local and mode == "verify" and self.key_convolution.width == 4 and self.value_convolution.width == 4:
+                reqs = metadata.state_rows.numel()
+                kv_ch = self.kv_heads * self.dim
+                prev_k_ex = example("inkling.attention.prev_k", (reqs, 3, kv_ch))
+                prev_v_ex = example("inkling.attention.prev_v", (reqs, 3, kv_ch))
+                self._kv_verify_grid = (max(tokens, reqs), self.kv_heads, 1)
+                self._kv_verify_opts = dict(
+                    TOKENS=tokens, SEQS=reqs, KV_HEADS=self.kv_heads, DIM=self.dim,
+                    XKS=self._kv_strides[0], XVS=self._kv_strides[1],
+                    HKS0=cache.key_history.stride(0), HKS1=cache.key_history.stride(1),
+                    HVS0=cache.value_history.stride(0), HVS1=cache.value_history.stride(1),
+                    SCALE=float(self.key_convolution.scale), QK_CLIP=float(text.qk_clip),
+                    CLIP_EPS=1e-6, NORM_EPS=float(text.eps),
+                    num_warps=2, enable_fp_fusion=False,
+                )
+                self._kv_verify_compiled = prepare_triton(
+                    _local_kv_sconv_clip_norm_verify,
+                    (parts_ex["key"], parts_ex["value"],
+                     self.key_convolution.weight, self.value_convolution.weight,
+                     cache.key_history, cache.value_history,
+                     metadata.requests, metadata.positions, metadata.query_start_loc, metadata.state_rows,
+                     key, value, prev_k_ex, prev_v_ex),
+                    self._kv_verify_grid, **self._kv_verify_opts,
+                ).compiled
         channels = self.heads * self.dim
         self.gate = PreparedHeadGate(attended.view(tokens, channels, 1), projection[:, channels:2 * channels],
             session=session, name=f"{name}.gate").functional(session=session)
@@ -296,44 +383,92 @@ class PreparedAttention(torch.nn.Module):
             **({"relative_bias_factors": None, "relative_bias_projection": None} if mode == "prefill"
                else {"relative_bias": None}))
 
+    def __getstate__(self):
+        return {k: v for k, v in self.__dict__.items() if not k.endswith("_compiled")}
+
     def project(self, streams, metadata):
         """Fused projections, convolved and clipped K/V and queries, sinks and gates of `streams`."""
         t, m = self.text, metadata
         inputs = streams if len(streams) == len(self.projections) else streams * len(self.projections)
-        parts = self.columns.split([projection(source) for projection, source in zip(self.projections, inputs,
-                                                                                    strict=True)])
+        projected = [projection(source) for projection, source in zip(self.projections, inputs, strict=True)]
+        parts = self.columns.split(projected)
         tokens = m.positions.shape[0]
         heads, kv_heads, dim = self.heads, self.kv_heads, self.dim
         key_raw, value_raw = parts["key"], parts["value"]
+        if self._use_kv_verify:
+            device = projected[0].device
+            reqs = m.state_rows.numel()
+            kv_ch = kv_heads * dim
+            key = torch.empty((tokens, kv_heads, dim), dtype=torch.bfloat16, device=device)
+            value = torch.empty((tokens, kv_heads, dim), dtype=torch.bfloat16, device=device)
+            key_previous = torch.empty((reqs, 3, kv_ch), dtype=torch.bfloat16, device=device)
+            value_previous = torch.empty((reqs, 3, kv_ch), dtype=torch.bfloat16, device=device)
+            _launch_compiled(
+                self, "_kv_verify_compiled", _local_kv_sconv_clip_norm_verify,
+                (key_raw, value_raw, self.key_convolution.weight, self.value_convolution.weight,
+                 self.cache.key_history, self.cache.value_history,
+                 m.requests, m.positions, m.query_start_loc, m.state_rows,
+                 key, value, key_previous, value_previous),
+                self._kv_verify_grid, **self._kv_verify_opts,
+            )
+            query = torch.empty((tokens, heads, dim), dtype=torch.bfloat16, device=device)
+            relative = torch.empty((tokens, heads, RELATIVE_RANK), dtype=torch.bfloat16, device=device)
+            sink = torch.empty((tokens, heads), dtype=torch.float32, device=device)
+            _launch_compiled(
+                self, "_qrs_compiled", _qrs_clip_kernel,
+                (projected[0], self.weights.query_clip_scale, self.weights.relative_clip_scale,
+                 m.positions, query, relative, sink),
+                self._qrs_grid, **self._qrs_opts,
+            )
+            return dict(query=query, key=key, value=value, relative=relative, sink=sink,
+                        gate=parts["gate"].reshape(tokens, heads, dim), key_raw=key_raw, value_raw=value_raw,
+                        key_previous=key_previous, value_previous=value_previous)
         dynamic_shape = (tokens, kv_heads, t.convolution_width)
         key, key_previous = self.key_convolution(key_raw, m,
-            dynamic=None if self.local else parts["key_lags"].reshape(dynamic_shape))
+            dynamic=None if self.local else parts["key_lags"].reshape(dynamic_shape), commit=self.mode != "verify")
         value, value_previous = self.value_convolution(value_raw, m,
-            dynamic=None if self.local else parts["value_lags"].reshape(dynamic_shape))
-        tau = None if self.local else log_scaling(m.positions, t.log_scaling_floor, t.log_scaling_alpha)
-        if self.mode != "verify":
-            self.key_convolution.commit(key_previous, key_raw, m)
-            self.value_convolution.commit(value_previous, value_raw, m)
-        query = l2_clip(parts["query"].reshape(tokens, heads, dim), t.qk_clip, scale=self.weights.query_clip_scale,
-                        tau=tau)
-        key = l2_clip(key.reshape(tokens, kv_heads, dim), t.qk_clip)
+            dynamic=None if self.local else parts["value_lags"].reshape(dynamic_shape), commit=self.mode != "verify")
+        if self._use_qrs:
+            device = projected[0].device
+            query = torch.empty((tokens, heads, dim), dtype=torch.bfloat16, device=device)
+            relative = torch.empty((tokens, heads, RELATIVE_RANK), dtype=torch.bfloat16, device=device)
+            sink = torch.empty((tokens, heads), dtype=torch.float32, device=device)
+            _launch_compiled(
+                self, "_qrs_compiled", _qrs_clip_kernel,
+                (projected[0], self.weights.query_clip_scale, self.weights.relative_clip_scale,
+                 m.positions, query, relative, sink),
+                self._qrs_grid, **self._qrs_opts,
+            )
+            key_clipped = torch.empty((tokens, kv_heads, dim), dtype=torch.bfloat16, device=device)
+            _launch_compiled(
+                self, "_key_clip_compiled", _key_l2_clip_kernel,
+                (key, key_clipped),
+                self._key_clip_grid, **self._key_clip_opts,
+            )
+            key = key_clipped
+        else:
+            tau = None if self.local else log_scaling(m.positions, t.log_scaling_floor, t.log_scaling_alpha)
+            query = l2_clip(parts["query"].reshape(tokens, heads, dim), t.qk_clip, scale=self.weights.query_clip_scale,
+                            tau=tau)
+            key = l2_clip(key.reshape(tokens, kv_heads, dim), t.qk_clip)
+            relative = l2_clip(parts["relative"].reshape(tokens, heads, RELATIVE_RANK), t.relative_clip,
+                               scale=self.weights.relative_clip_scale, tau=tau)
+            sink = parts["sink"].to(dtype=torch.float32, memory_format=torch.contiguous_format)
         value = self.value_norm(value.view(-1, dim)).view(tokens, kv_heads, dim)
-        relative = l2_clip(parts["relative"].reshape(tokens, heads, RELATIVE_RANK), t.relative_clip,
-                           scale=self.weights.relative_clip_scale, tau=tau)
-        return dict(query=query, key=key, value=value, relative=relative, sink=parts["sink"].to(dtype=torch.float32, memory_format=torch.contiguous_format),
+        return dict(query=query, key=key, value=value, relative=relative, sink=sink,
                     gate=parts["gate"].reshape(tokens, heads, dim), key_raw=key_raw, value_raw=value_raw,
                     key_previous=key_previous, value_previous=value_previous)
 
-    def attend(self, streams, metadata):
+    def attend(self, streams, metadata, *, global_cache=None):
         """The gated attention `[tokens, heads * dim]` and its partial output projection."""
         m = metadata
         values = self.project(streams, m)
         if self.mode == "prefill":
-            attended = self._prefill(values, m)
+            attended = self._prefill(values, m, global_cache=global_cache)
         elif self.mode == "verify":
-            attended = self._verify(values, m)
+            attended = self._verify(values, m, global_cache=global_cache)
         else:
-            attended = self._decode(values, m)
+            attended = self._decode(values, m, global_cache=global_cache)
         attended = self.gate(attended.view(attended.shape[0], -1, 1),
             values["gate"].reshape(attended.shape[0], -1)).flatten(1)
         return attended, self.output_projection(attended), values
@@ -363,7 +498,7 @@ class PreparedAttention(torch.nn.Module):
             self._retain_grid, **self._retain_opts,
         )
 
-    def _prefill(self, v, m):
+    def _prefill(self, v, m, *, global_cache=None):
         key, value = v["key"], v["value"]
         if self.local:
             staged_key, staged_value, staged = self._stage_kv(key, value, m)
@@ -372,20 +507,19 @@ class PreparedAttention(torch.nn.Module):
                                   relative_bias_projection=self.weights.relative_rows,
                                   k_cache=staged_key, v_cache=staged_value, cache_seqlens=staged,
                                   page_table=self.staged_table, cu_seqlens_q=m.query_start_loc)
-        self.writer(key, value, _page_slots(m))
-        lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
+        slots, lengths = (_page_slots(m), torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()) if global_cache is None else global_cache
+        self.writer(key, value, slots)
         return self.attention(v["query"], sink=v["sink"], relative_bias_factors=v["relative"],
                                   relative_bias_projection=self.weights.relative_rows,
                               cache_seqlens=lengths, page_table=m.page_table, cu_seqlens_q=m.query_start_loc)
 
-    def _decode(self, v, m):
+    def _decode(self, v, m, *, global_cache=None):
         if self.local:
             slots = ring_slots(m.positions, m.state_rows[m.requests], self.ring, self.cache.ring_row_pages)
             pages, lengths = rotated_ring(m, self.ring, self.window, self.cache.ring_row_pages)
         else:
-            slots = _page_slots(m)
+            slots, lengths = (_page_slots(m), torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()) if global_cache is None else global_cache
             pages = m.page_table
-            lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
         self.writer(v["key"], v["value"], slots)
         tokens = v["relative"].shape[0]
         bias = (v["relative"].reshape(tokens * self.heads, RELATIVE_RANK) @ self.weights.relative_projection)
@@ -393,14 +527,15 @@ class PreparedAttention(torch.nn.Module):
                                   cache_seqlens=lengths, page_table=pages, cu_seqlens_q=m.query_start_loc)
         return attended
 
-    def _verify(self, v, m):
+    def _verify(self, v, m, *, global_cache=None):
         if self.local:
             cache_key, cache_value, lengths = self._stage_kv(v["key"], v["value"], m)
             pages = self.staged_table
             kwargs = dict(k_cache=cache_key, v_cache=cache_value)
         else:
-            self.writer(v["key"], v["value"], _page_slots(m))
-            lengths, pages = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int(), m.page_table
+            slots, lengths = (_page_slots(m), torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()) if global_cache is None else global_cache
+            self.writer(v["key"], v["value"], slots)
+            pages = m.page_table
             kwargs = {}
         bias = (v["relative"].flatten(0, 1) @ self.weights.relative_projection).view(
             v["relative"].shape[0], self.heads, -1)
@@ -412,6 +547,135 @@ class PreparedAttention(torch.nn.Module):
         self.value_convolution.commit(values["value_previous"], values["value_raw"], metadata, counts=counts)
         if self.local:
             self._retain_kv(values["key"], values["value"], counts.int(), metadata)
+
+
+@triton.jit
+def _qrs_clip_kernel(
+    Proj0, QScale, RScale, Positions,
+    OutQ, OutR, OutS,
+    PROJ_STRIDE: tl.constexpr,
+    Q_OFF: tl.constexpr, R_OFF: tl.constexpr, S_OFF: tl.constexpr,
+    HEADS: tl.constexpr, DIM: tl.constexpr, REL_RANK: tl.constexpr,
+    QS0: tl.constexpr, QS1: tl.constexpr, RS0: tl.constexpr, RS1: tl.constexpr,
+    QK_CLIP: tl.constexpr, REL_CLIP: tl.constexpr, EPS: tl.constexpr,
+    USE_TAU: tl.constexpr, LOG_FLOOR: tl.constexpr, LOG_ALPHA: tl.constexpr,
+):
+    """Fused Q/Relative scaled L2-clip (+ exact BF16 round before global log-scaling) and FP32 sink extraction."""
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    row_base = t * PROJ_STRIDE
+    if USE_TAU:
+        pos = tl.maximum(tl.load(Positions + t).to(tl.int64), 0).to(tl.float32)
+        ratio = tl.maximum((pos + 1.0) / LOG_FLOOR, 1.0)
+        tau = 1.0 + LOG_ALPHA * tl.log(ratio)
+    else:
+        tau = 1.0
+
+    d = tl.arange(0, DIM)
+    qv = tl.load(Proj0 + row_base + Q_OFF + h * DIM + d).to(tl.float32)
+    qs = tl.load(QScale + h * QS0 + d * QS1).to(tl.float32)
+    qv = qv * qs
+    qnorm = tl.sqrt(tl.sum(qv * qv, axis=0))
+    qy = (qv * tl.minimum(QK_CLIP / (qnorm + EPS), 1.0)).to(tl.bfloat16)
+    if USE_TAU:
+        qy = (qy.to(tl.float32) * tau).to(tl.bfloat16)
+    tl.store(OutQ + (t * HEADS + h) * DIM + d, qy)
+
+    rd = tl.arange(0, REL_RANK)
+    rv = tl.load(Proj0 + row_base + R_OFF + h * REL_RANK + rd).to(tl.float32)
+    rs = tl.load(RScale + h * RS0 + rd * RS1).to(tl.float32)
+    rv = rv * rs
+    rnorm = tl.sqrt(tl.sum(rv * rv, axis=0))
+    ry = (rv * tl.minimum(REL_CLIP / (rnorm + EPS), 1.0)).to(tl.bfloat16)
+    if USE_TAU:
+        ry = (ry.to(tl.float32) * tau).to(tl.bfloat16)
+    tl.store(OutR + (t * HEADS + h) * REL_RANK + rd, ry)
+
+    sv = tl.load(Proj0 + row_base + S_OFF + h).to(tl.float32)
+    tl.store(OutS + t * HEADS + h, sv)
+
+
+@triton.jit
+def _local_kv_sconv_clip_norm_verify(
+    XK, XV, WK, WV, HK, HV,
+    Requests, Positions, QueryStarts, Slots,
+    OutK, OutV, PrevK, PrevV,
+    TOKENS: tl.constexpr, SEQS: tl.constexpr, KV_HEADS: tl.constexpr, DIM: tl.constexpr,
+    XKS: tl.constexpr, XVS: tl.constexpr,
+    HKS0: tl.constexpr, HKS1: tl.constexpr, HVS0: tl.constexpr, HVS1: tl.constexpr,
+    SCALE: tl.constexpr, QK_CLIP: tl.constexpr, CLIP_EPS: tl.constexpr, NORM_EPS: tl.constexpr,
+):
+    """Fused local static width-4 K/V conv (verify, commit=False) + K L2-clip + V RMSNorm (gain=1)."""
+    row = tl.program_id(0)
+    h = tl.program_id(1)
+    d = tl.arange(0, DIM)
+    ch = h * DIM + d
+    channels = KV_HEADS * DIM
+
+    if row < SEQS:
+        slot = tl.load(Slots + row).to(tl.int64)
+        valid_slot = slot >= 0
+        for lag in tl.static_range(3):
+            vk = tl.load(HK + slot * HKS0 + lag * HKS1 + ch, mask=valid_slot, other=0.0)
+            vv = tl.load(HV + slot * HVS0 + lag * HVS1 + ch, mask=valid_slot, other=0.0)
+            tl.store(PrevK + (row * 3 + lag) * channels + ch, vk)
+            tl.store(PrevV + (row * 3 + lag) * channels + ch, vv)
+
+    if row < TOKENS:
+        req = tl.load(Requests + row).to(tl.int32)
+        pos = tl.load(Positions + row)
+        live = (pos >= 0) & (req >= 0) & (req < SEQS)
+        begin = tl.load(QueryStarts + req, live, other=0)
+        slot = tl.load(Slots + req, live, other=-1).to(tl.int64)
+        live = live & (slot >= 0)
+        r64 = row.to(tl.int64)
+
+        cur_k = tl.load(XK + r64 * XKS + ch, live, other=0.0).to(tl.float32)
+        cur_v = tl.load(XV + r64 * XVS + ch, live, other=0.0).to(tl.float32)
+        tot_k = tl.zeros((DIM,), dtype=tl.float32)
+        tot_v = tl.zeros((DIM,), dtype=tl.float32)
+        for tap in tl.static_range(4):
+            lag = 3 - tap
+            rel = row - begin - lag
+            from_b = rel >= 0
+            valid = live & (pos - lag >= 0)
+            vk_b = tl.load(XK + (r64 - lag) * XKS + ch, valid & from_b, other=0.0).to(tl.float32)
+            vk_h = tl.load(HK + slot * HKS0 + (3 + rel) * HKS1 + ch, valid & ~from_b, other=0.0).to(tl.float32)
+            wk = tl.load(WK + ch * 4 + tap).to(tl.float32)
+            pk = tl.where(from_b, vk_b, vk_h) * wk
+            tot_k = pk if tap == 0 else tot_k + pk
+
+            vv_b = tl.load(XV + (r64 - lag) * XVS + ch, valid & from_b, other=0.0).to(tl.float32)
+            vv_h = tl.load(HV + slot * HVS0 + (3 + rel) * HVS1 + ch, valid & ~from_b, other=0.0).to(tl.float32)
+            wv = tl.load(WV + ch * 4 + tap).to(tl.float32)
+            pv = tl.where(from_b, vv_b, vv_h) * wv
+            tot_v = pv if tap == 0 else tot_v + pv
+
+        yk = tl.where(live, (tot_k + cur_k) * SCALE, 0.0).to(tl.bfloat16).to(tl.float32)
+        knorm = tl.sqrt(tl.sum(yk * yk, axis=0))
+        yk_clip = (yk * tl.minimum(QK_CLIP / (knorm + CLIP_EPS), 1.0)).to(tl.bfloat16)
+        tl.store(OutK + r64 * channels + ch, yk_clip)
+
+        yv = tl.where(live, (tot_v + cur_v) * SCALE, 0.0).to(tl.bfloat16).to(tl.float32)
+        vinv = tl.rsqrt(tl.sum(yv * yv, axis=0) / DIM + NORM_EPS)
+        tl.store(OutV + r64 * channels + ch, (yv * vinv).to(tl.bfloat16))
+
+
+@triton.jit
+def _key_l2_clip_kernel(
+    KeyIn, OutK,
+    KV_HEADS: tl.constexpr, DIM: tl.constexpr,
+    QK_CLIP: tl.constexpr, EPS: tl.constexpr,
+):
+    """Fused unscaled K L2-clip in FP32 with BF16 output."""
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    d = tl.arange(0, DIM)
+    off = (t * KV_HEADS + h) * DIM + d
+    kv = tl.load(KeyIn + off).to(tl.float32)
+    knorm = tl.sqrt(tl.sum(kv * kv, axis=0))
+    ky = (kv * tl.minimum(QK_CLIP / (knorm + EPS), 1.0)).to(tl.bfloat16)
+    tl.store(OutK + off, ky)
 
 
 @triton.jit

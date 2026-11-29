@@ -509,3 +509,52 @@ def test_checkpoint_sidecar_preserves_fp8_values_scales_and_feature_coefficients
                 expected_scales = source.get_slice(name + ".weight_scale")[:1].view(torch.uint8)
                 assert torch.equal(matrix[offset:offset + 1].cpu(), expected)
                 assert torch.equal(scales[offset:offset + 1].cpu(), expected_scales)
+
+
+@torch.no_grad()
+def test_recurrent_step_direct_strided_out_matches_copy():
+    device = torch.device("cuda:0")
+    generator = torch.Generator().manual_seed(423)
+    batch, depth, hidden, rank, vocabulary, local = 4, 7, 128, 256, 513, 576
+
+    def values(*shape, denominator=64):
+        return (torch.randint(-2, 3, shape, generator=generator).float() / denominator).to(device, torch.bfloat16)
+
+    weight = values(3 * rank, 2 * rank + 2 * hidden)
+    recurrent = SimpleNamespace(
+        embedding=values(vocabulary, rank),
+        state_weight=weight[:, :2 * rank].contiguous(),
+        context_weight=weight[:, 2 * rank:].contiguous(),
+        bias=values(3 * rank).float(),
+        head=values(local, rank),
+        head_bias=values(local),
+        softcap=30.0,
+    )
+    features = values(batch, depth, hidden, denominator=8)
+    context = values(batch, hidden, denominator=8)
+    backing = values(batch, 8, local, denominator=2)
+    base = backing[:, 1:depth + 1]
+    pending = torch.arange(batch, dtype=torch.int64, device=device)
+
+    with RecordedPreparationSession(
+        device=device, checkpoint="synthetic-recurrent-head-out",
+        workload_schema="conditional-proposals", numerical_policy="bf16-checkpoint",
+        autotune_effort="off", compile_workers=2,
+    ) as session:
+        head = PreparedRecurrentProposalHead(recurrent, pending, session=session, name="head")
+        session.tune(show_progress=False)
+
+        copied = torch.empty_like(backing)[:, 1:depth + 1]
+        direct = torch.empty_like(backing)[:, 1:depth + 1]
+        state_copy = head.begin(context)
+        state_direct = head.begin(context)
+        for index in range(depth):
+            token = (pending + index) % vocabulary
+            state_copy, logits = head.step(state_copy, token, features[:, index].contiguous(), context, base[:, index])
+            copied[:, index].copy_(logits)
+            state_direct, returned = head.step(
+                state_direct, token, features[:, index].contiguous(), context, base[:, index], out=direct[:, index]
+            )
+            assert returned.data_ptr() == direct[:, index].data_ptr()
+            assert torch.equal(state_direct, state_copy)
+            assert torch.equal(direct[:, index], copied[:, index])
