@@ -125,8 +125,7 @@ def test_live_row_state_survives_width_one_and_retains_accepted_endpoint():
 
 
 @pytest.mark.parametrize("temperature", [.7, 1.])
-@pytest.mark.parametrize("copy_epoch", [12, 13])
-def test_recursive_draft_reorders_residuals_and_physical_copy_hints(temperature, copy_epoch):
+def test_recursive_draft_reorders_residuals_and_tokens(temperature):
     from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState, RequestAdmission
     from hyperflare_recipes.recipes.qwen38.speculative_model import PreparedSpeculativeRound
 
@@ -144,16 +143,12 @@ def test_recursive_draft_reorders_residuals_and_physical_copy_hints(temperature,
 
     cache = SimpleNamespace(**{name: torch.zeros((1,), dtype=torch.int64) for name in DRAFT_RAW_FIELDS})
     owner = SimpleNamespace(requests=requests, pool=pool,
-        copy_generation=torch.tensor([0, 0, 0, copy_epoch]),
         inputs=SimpleNamespace(request_state_rows=torch.arange(1, 5)[:, None].expand(4, 8),
             row_slot_ids=slots, row_generations=epochs, live_rows=torch.tensor([2], dtype=torch.int32),
             query_lengths=torch.full((batch,), width, dtype=torch.int32)),
         cache={48: cache},
         draft_rng_generation=torch.zeros(4, dtype=torch.int64), draft_rng_offset=torch.zeros(4, dtype=torch.int64),
-        copy_expected=torch.tensor([-1, -1, -1, 64]), copy_count=torch.tensor([0, 0, 0, 1]),
-        copy_ids=torch.full((4, 7), -1, dtype=torch.int64),
         draft_tables=torch.ones((4, 4), dtype=torch.int32))
-    owner.copy_ids[3, 0] = 27
     operation = PreparedSpeculativeRound.__new__(PreparedSpeculativeRound)
     operation.owner, operation.batch, operation.width = owner, batch, width
     operation.gdn_commit = None
@@ -196,10 +191,7 @@ def test_recursive_draft_reorders_residuals_and_physical_copy_hints(temperature,
             return object()
 
     class Commit:
-        mask = None
-
-        def __call__(self, logits, *, copy_offered_mask, **kwargs):
-            self.mask = copy_offered_mask.clone()
+        def __call__(self, logits, **kwargs):
             return SimpleNamespace(emitted_count=torch.tensor([0, 1], dtype=torch.int32))
 
     verification, commit = Verify(), Commit()
@@ -213,88 +205,14 @@ def test_recursive_draft_reorders_residuals_and_physical_copy_hints(temperature,
     operation.decoder = lambda runtime: (torch.zeros((batch * width, 2560), dtype=torch.bfloat16),
         torch.zeros((batch * width, 128)), SimpleNamespace(residual=torch.zeros((batch * width, 10240), dtype=torch.bfloat16)), None)
     operation()
-    chosen = 27 if copy_epoch == 13 else 21
-    assert verification.drafts[1].tolist() == [chosen, 21, 21]
-    assert commit.mask.tolist() == [0, int(copy_epoch == 13)]
-    assert verification.probabilities[1, 0, chosen] == 1
+    assert verification.drafts[1].tolist() == [21, 21, 21]
+    assert verification.probabilities[1, 0, 21] == 1
     assert verification.probabilities[1, 0].count_nonzero() == 1
-    assert operation.draft.tokens[1][0] == chosen
+    assert operation.draft.tokens[1][0] == 21
     assert operation.draft.inputs[1][0].eq(100).all()
     assert operation.draft.inputs[2][0].eq(101).all()
     assert owner.draft_rng_offset.tolist() == [0, 0, 0, 12]
     assert owner.draft_rng_generation.tolist() == [0, 0, 0, 13]
-
-
-@pytest.mark.parametrize("copy_epoch, expected_mask", [(13, 7), (12, 0)])
-def test_functional_round_passes_physical_copy_mask_to_commit(copy_epoch, expected_mask):
-    from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState, RequestAdmission
-    from hyperflare_recipes.recipes.qwen38.speculative_model import PreparedSpeculativeRound
-    from hyperflare_recipes.recipes.qwen38.draft_state import DRAFT_RAW_FIELDS
-
-    batch, width = 1, 4
-    requests = DeviceRequestState.allocate("cpu", vocab_size=128)
-    requests.admit(3, RequestAdmission(13, 42, eos_token_ids=()), [3] * 64, consumed_tokens=64)
-    requests.pending_token[3] = 17
-    slots = torch.tensor([3], dtype=torch.int32)
-    regions = {"target_residual": torch.zeros((5, 10240), dtype=torch.bfloat16),
-               "target_residual_position": torch.zeros((5, 3), dtype=torch.int64)}
-    pool = SimpleNamespace(region=lambda name: regions[name], rope_delta=torch.zeros((5, 1), dtype=torch.int64))
-    cache = SimpleNamespace(**{name: torch.zeros((1,), dtype=torch.int64) for name in DRAFT_RAW_FIELDS})
-    owner = SimpleNamespace(requests=requests, pool=pool, cache={48: cache},
-        inputs=SimpleNamespace(request_state_rows=torch.arange(1, 5)[:, None].expand(4, 8),
-            row_slot_ids=slots, row_generations=torch.tensor([13]), live_rows=torch.tensor([1], dtype=torch.int32), query_lengths=torch.tensor([width], dtype=torch.int32)),
-        copy_generation=torch.tensor([0, 0, 0, copy_epoch]), copy_expected=torch.tensor([-1, -1, -1, 64]),
-        copy_count=torch.tensor([0, 0, 0, 3]), copy_ids=torch.full((4, 7), -1, dtype=torch.int64),
-        draft_rng_generation=torch.zeros(4, dtype=torch.int64), draft_rng_offset=torch.zeros(4, dtype=torch.int64),
-        draft_tables=torch.ones((4, 4), dtype=torch.int32))
-    owner.copy_ids[3, :3] = torch.tensor([27, 28, 29])
-    operation = PreparedSpeculativeRound.__new__(PreparedSpeculativeRound)
-    operation.owner, operation.batch, operation.width, operation.token_limits = owner, batch, width, None
-    operation.gdn_commit = None
-    operation.draft_metadata = DraftMetadata(tokens=batch, rows=batch, context=256, device="cpu").functional()
-    operation.absorb_metadata = DraftMetadata(tokens=batch * width, rows=batch, context=256, device="cpu").functional()
-
-    class Proposal:
-        layout = {"valid": ((batch, 1), torch.bool)}
-
-        def run(self, scratch, logits, *, sampled, **kwargs):
-            sampled.fill_(21)
-            scratch["valid"].fill_(True)
-            return torch.nn.functional.one_hot(torch.full((batch, 1), 21), 128).float()
-
-    class Target:
-        layout, vocab_ids = {}, torch.arange(128)
-
-        def run(self, scratch, logits, *, candidates, **kwargs):
-            scratch["valid"] = torch.ones((batch, width), dtype=torch.bool)
-            return torch.full((batch, width, 128), 1 / 128)
-
-    class Verify:
-        layout = {}
-
-        def run(self, scratch, draft_probs, target_probs, target_valid, **kwargs):
-            return object()
-
-    class Commit:
-        seen = None
-
-        def __call__(self, logits, *, acceptance, inputs, copy_offered_mask, **kwargs):
-            self.seen = copy_offered_mask.clone()
-            return SimpleNamespace(emitted_count=torch.ones(batch, dtype=torch.int32))
-
-    commit = Commit()
-    operation.operations = (Target(), (Proposal(),) * 3, Verify(), commit)
-    operation.draft = lambda *args: SimpleNamespace(residual=torch.zeros((batch, 10240), dtype=torch.bfloat16),
-                                                     logits=torch.zeros((batch, 128)))
-    operation.absorb = lambda *args: None
-    operation.state = SimpleNamespace(_validate=lambda: None,
-        begin_runtime=lambda candidates, inputs: SimpleNamespace(ple=SimpleNamespace(token_ids=candidates[:, :width].reshape(-1)),
-            qsa=SimpleNamespace(rope_positions=torch.zeros((batch * width, 3), dtype=torch.int64))),
-        commit_runtime=lambda *args: None)
-    operation.decoder = lambda runtime: (torch.zeros((batch * width, 2560), dtype=torch.bfloat16),
-        torch.zeros((batch * width, 128)), SimpleNamespace(residual=torch.zeros((batch * width, 10240), dtype=torch.bfloat16)), None)
-    operation()
-    assert commit.seen.tolist() == [expected_mask]
 
 
 @CUDA

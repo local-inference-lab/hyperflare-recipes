@@ -463,8 +463,6 @@ def _finish_distribution(
     Generation,
     Status,
     Params,
-    CopyActive,
-    CopyTokens,
     SampleIndices,
     SampleLimits,
     Gate,
@@ -483,7 +481,6 @@ def _finish_distribution(
     HAS_MASSES: tl.constexpr = False,
     HAS_LIMITS: tl.constexpr = False,
     HAS_CONFIDENCE: tl.constexpr = False,
-    HAS_COPY: tl.constexpr = False,
     HAS_INDICES: tl.constexpr = False,
     HAS_GATE: tl.constexpr = False,
 ):
@@ -515,24 +512,6 @@ def _finish_distribution(
                     tl.store(Tokens + row * WIDTH + position, 0)
                 if HAS_CONFIDENCE:
                     tl.store(Confidence + row * WIDTH + position, 0.0)
-            return
-    if HAS_COPY:
-        if tl.load(CopyActive + row * WIDTH + position) != 0:
-            copy_tok = tl.load(CopyTokens + row * WIDTH + position)
-            col = tile * BLOCK + tl.arange(0, BLOCK)
-            token_id = tl.load(VocabularyOffset).to(tl.int64) + col.to(tl.int64)
-            final_prob = (token_id == copy_tok).to(tl.float32)
-            destination = Probabilities + (row * WIDTH + position) * LOCAL + col
-            tl.store(destination, final_prob, col < LOCAL)
-            if HAS_MASSES:
-                masked_prob = tl.where(col < LOCAL, final_prob, 0.0)
-                tl.store(TileMass + (row * WIDTH + position) * BLOCKS + tile, tl.sum(masked_prob, 0))
-            if tile == 0:
-                tl.store(Valid + row * WIDTH + position, True)
-                if SAMPLE:
-                    tl.store(Tokens + row * WIDTH + position, copy_tok)
-                if HAS_CONFIDENCE:
-                    tl.store(Confidence + row * WIDTH + position, 1.0)
             return
     rank = tl.arange(0, RANK_PAD)
     records = Gathered + (distribution * WORLD + rank) * _WORDS
@@ -903,8 +882,6 @@ class PreparedVocabularySoftmax:
         tile_masses=None,
         token_limits=None,
         confidence=None,
-        copy_active=None,
-        copy_tokens=None,
         sample_indices=None,
         sample_limits=None,
         active_steps=None,
@@ -962,13 +939,6 @@ class PreparedVocabularySoftmax:
             _tensor(token_limits, (b,), torch.int32, device, "token limits")
         if confidence is not None:
             _tensor(confidence, (b, w), torch.float32, device, "distribution confidence")
-        if (copy_active is None) != (copy_tokens is None):
-            raise ValueError("copy proposals require both copy_active and copy_tokens tensors")
-        if copy_active is not None:
-            if not sample:
-                raise ValueError("target softmax cannot attach copy proposals")
-            _tensor(copy_active, (b, w), torch.bool, device, "copy proposal mask")
-            _tensor(copy_tokens, (b, w), torch.int64, device, "copy proposal tokens")
         self.markov = embedding is not None
         fp8 = isinstance(head, RowScaledFP8MarkovWeight)
         values = head.values if fp8 else head
@@ -1003,7 +973,6 @@ class PreparedVocabularySoftmax:
         self.tile_masses, self.has_masses = tile_masses, tile_masses is not None
         self.limits, self.has_token_limits = token_limits, token_limits is not None
         self.confidence, self.has_confidence = confidence, confidence is not None
-        self.copy_active, self.copy_tokens, self.has_copy = copy_active, copy_tokens, copy_active is not None
         self.state, self.slots, self.generations, self.live_rows = requests, slots, generations, live_rows
         self.candidates, self.start, self.world, self.batch, self.width, self.local = (
             candidates,
@@ -1181,8 +1150,6 @@ class PreparedVocabularySoftmax:
                     state.generation,
                     state.status,
                     state.parameters,
-                    self.copy_active,
-                    self.copy_tokens,
                     self.sample_indices,
                     self.sample_limits,
                     step_gate_arg,
@@ -1203,7 +1170,6 @@ class PreparedVocabularySoftmax:
                 HAS_MASSES=self.has_masses,
                 HAS_LIMITS=self.has_token_limits,
                 HAS_CONFIDENCE=self.has_confidence,
-                HAS_COPY=self.has_copy,
                 HAS_INDICES=self.has_indices,
                 HAS_GATE=self.step_gated,
                 num_warps=4,
@@ -1219,7 +1185,6 @@ class PreparedVocabularySoftmax:
             valid=self.valid, candidates=self.candidates, pending=self.pending,
             seeds=self.seeds, offsets=self.offsets, tokens=self.tokens,
             tile_masses=self.tile_masses, limits=self.limits, confidence=self.confidence,
-            copy_active=self.copy_active, copy_tokens=self.copy_tokens,
             sample_indices=self.sample_indices, sample_limits=self.sample_limits)
         self.local_layout = {name: (tuple(value.shape), value.dtype) for name, value in values.items()
                              if value is not None}
@@ -1239,7 +1204,7 @@ class PreparedVocabularySoftmax:
         self.gather.functional(session=session)
         self.logits = self.probabilities = self.valid = self.candidates = self.pending = None
         self.seeds = self.offsets = self.tokens = self.scratch = self.tile_masses = self.limits = self.confidence = None
-        self.copy_active = self.copy_tokens = self.sample_indices = self.sample_limits = None
+        self.sample_indices = self.sample_limits = None
         self._step_gate_views = ()
         return self
 
@@ -1274,18 +1239,18 @@ class PreparedVocabularySoftmax:
 
     def run(self, logits, candidates, *, pending=None, seeds=None, offsets=None,
             probabilities=None, valid=None, tokens=None, tile_masses=None, token_limits=None,
-            confidence=None, copy_active=None, copy_tokens=None, sample_indices=None, sample_limits=None,
+            confidence=None, sample_indices=None, sample_limits=None,
             step_gates=None):
         return self._run_steps(self.steps, logits, candidates, pending=pending, seeds=seeds,
             offsets=offsets, probabilities=probabilities, valid=valid, tokens=tokens,
             tile_masses=tile_masses, token_limits=token_limits,
-            confidence=confidence, copy_active=copy_active, copy_tokens=copy_tokens,
+            confidence=confidence,
             sample_indices=sample_indices, sample_limits=sample_limits,
             step_gates=step_gates, start_step=0)
 
     def run_step(self, step, logits, candidates, *, pending=None, seeds=None, offsets=None,
                  probabilities=None, valid=None, tokens=None, tile_masses=None, token_limits=None,
-                 confidence=None, copy_active=None, copy_tokens=None, sample_indices=None, sample_limits=None,
+                 confidence=None, sample_indices=None, sample_limits=None,
                  step_gates=None):
         """Draw one prepared position after its recurrent correction becomes available."""
         if not self.sample or not 0 <= step < self.active_steps:
@@ -1293,12 +1258,12 @@ class PreparedVocabularySoftmax:
         return self._run_steps(self.steps[step:step + 1], logits, candidates, pending=pending,
             seeds=seeds, offsets=offsets, probabilities=probabilities, valid=valid, tokens=tokens,
             tile_masses=tile_masses, token_limits=token_limits,
-            confidence=confidence, copy_active=copy_active, copy_tokens=copy_tokens,
+            confidence=confidence,
             sample_indices=sample_indices, sample_limits=sample_limits,
             step_gates=step_gates, start_step=step)
 
     def _run_steps(self, steps, logits, candidates, *, pending, seeds, offsets, probabilities, valid, tokens,
-                   tile_masses=None, token_limits=None, confidence=None, copy_active=None, copy_tokens=None,
+                   tile_masses=None, token_limits=None, confidence=None,
                    sample_indices=None, sample_limits=None, step_gates=None, start_step=0):
         if (token_limits is not None) != self.has_token_limits:
             raise ValueError("vocabulary distribution token limits must match the prepared mask contract")
@@ -1306,15 +1271,13 @@ class PreparedVocabularySoftmax:
             raise ValueError("vocabulary distribution requires caller-owned tile_masses when prepared with masses")
         if self.has_confidence and confidence is None:
             raise ValueError("vocabulary distribution requires caller-owned confidence when prepared with confidence")
-        if (copy_active is not None) != self.has_copy or (copy_tokens is not None) != self.has_copy:
-            raise ValueError("vocabulary distribution copy proposals must match the prepared copy contract")
         if (sample_indices is not None) != self.has_indices or (sample_limits is not None) != self.has_indices:
             raise ValueError("vocabulary distribution sample indices must match the prepared compact contract")
         if step_gates is not None and not self.step_gated:
             raise ValueError("proposal step gates require a step-gated proposal distribution")
         skip = {
             "logits", "candidates", "pending", "seeds", "offsets", "limits",
-            "tile_masses", "confidence", "copy_active", "copy_tokens",
+            "tile_masses", "confidence",
             "sample_indices", "sample_limits",
         }
         if step_gates is not None:
@@ -1323,7 +1286,7 @@ class PreparedVocabularySoftmax:
                  for name, (shape, dtype) in self.local_layout.items()
                  if name not in skip}
         local.update(logits=logits, candidates=candidates, pending=pending, seeds=seeds, offsets=offsets,
-                     limits=token_limits, copy_active=copy_active, copy_tokens=copy_tokens,
+                     limits=token_limits,
                      sample_indices=sample_indices, sample_limits=sample_limits)
         for name, value in (("probabilities", probabilities), ("valid", valid), ("tokens", tokens),
                             ("tile_masses", tile_masses), ("confidence", confidence)):

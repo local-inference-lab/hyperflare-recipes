@@ -675,7 +675,7 @@ class PreparedSpeculativeStateCommit:
 
     def __init__(self, requests: DeviceRequestState, acceptance: SpeculativeAcceptance,
                  input_ids, slots, generations, live_rows, completion, frame_index,
-                 submission_sequence, *, logits=None, logprobs=None, rng=None, copy_offered_mask=None, draft_context_lag=1, token_limits=None, buffers=None):
+                 submission_sequence, *, logits=None, logprobs=None, rng=None, draft_context_lag=1, token_limits=None, buffers=None):
         records = None if completion is None else completion.records
         batch, width = input_ids.shape
         tokens = width if completion is None else completion.token_capacity
@@ -711,9 +711,6 @@ class PreparedSpeculativeStateCommit:
             _tensor(records, (2, requests.capacity, record_fields), torch.int64, device, "completion_records")
             _tensor(frame_index, (1,), torch.int32, device, "frame_index")
             _tensor(submission_sequence, (1,), torch.int64, device, "submission_sequence")
-        self._default_copy_offered_mask = copy_offered_mask is None
-        self.copy_offered_mask = torch.zeros(batch, dtype=torch.int64, device=device) if copy_offered_mask is None else copy_offered_mask
-        _tensor(self.copy_offered_mask, (batch,), torch.int64, device, "copy_offered_mask")
         if rng is not None:
             for name in ("generation", "target_offset"):
                 _tensor(getattr(rng, name), (requests.capacity,), torch.int64, device, f"rng.{name}")
@@ -768,7 +765,6 @@ class PreparedSpeculativeStateCommit:
         for name in (*self._output_names, *self._temporary_names, "acceptance", "inputs",
                      "rows", "columns", "eos_columns", "history_columns", "survival_columns", "idle_record"):
             setattr(self, name, None)
-        self.copy_offered_mask = None
         if dynamic_inputs:
             self.slots = self.generations = self.live = self.token_limits = None
         if self.logprobs is not None:
@@ -776,7 +772,7 @@ class PreparedSpeculativeStateCommit:
         self._functional = True
         return self
 
-    def __call__(self, logits=None, *, acceptance=None, inputs=None, copy_offered_mask=None,
+    def __call__(self, logits=None, *, acceptance=None, inputs=None,
                  slots=None, generations=None, live_rows=None, token_limits=None, sample_indices=None):
         functional = getattr(self, "_functional", False)
         state = self.state
@@ -810,11 +806,6 @@ class PreparedSpeculativeStateCommit:
         owners = scratch["owners"]
         consumed_after, history_after = scratch["consumed_after"], scratch["history_after"]
         record_output, survival_output = scratch.get("_records"), scratch.get("_survival")
-        if copy_offered_mask is None:
-            if functional and not self._default_copy_offered_mask:
-                raise ValueError("speculative commit requires its runtime offered-token mask")
-            copy_offered_mask = (torch.zeros(inputs.shape[0], dtype=torch.int64, device=inputs.device)
-                                 if self.copy_offered_mask is None else self.copy_offered_mask)
         width = columns.numel()
         safe = slots.long().clamp(0, state.capacity - 1)
         selected = ((rows < live_rows[0]) & (live_rows[0] >= 0) & (live_rows[0] <= rows.numel())
@@ -893,7 +884,7 @@ class PreparedSpeculativeStateCommit:
         if self.records is not None:
             record = torch.cat((torch.stack((generation, self.sequence.expand_as(generation), consumed, generated,
                 torch.where(emitted > 0, pending, -1), status.long(), error.long(), torch.zeros_like(emitted), emitted,
-                torch.where(live, offered, 0), emitted_drafts, torch.where(live, copy_offered_mask[row], 0),
+                torch.where(live, offered, 0), emitted_drafts, torch.zeros_like(emitted),
                 torch.full_like(emitted, -1),
                 ((consumed - self.draft_context_lag).clamp_min(0) if self.draft_context_lag is not None
                  else torch.full_like(emitted, -1)),

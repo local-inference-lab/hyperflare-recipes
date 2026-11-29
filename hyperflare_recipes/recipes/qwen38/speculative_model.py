@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Captured MTP proposals with optional history augmentation, target verification, and commit rounds."""
+"""Captured MTP proposals, target verification, and commit rounds."""
 
 from __future__ import annotations
 
@@ -54,10 +54,6 @@ class SpeculativePreparation:
         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
         self.candidates = torch.zeros((requests.capacity, 8), dtype=torch.int64, device=device)
         self.draft_tables = torch.full((requests.capacity, context // 64), -1, dtype=torch.int32, device=device)
-        self.copy_ids = torch.full((requests.capacity, 7), -1, dtype=torch.int64, device=device)
-        self.copy_count = torch.zeros(requests.capacity, dtype=torch.int32, device=device)
-        self.copy_expected = torch.full((requests.capacity,), -1, dtype=torch.int64, device=device)
-        self.copy_generation = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
         self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity)
         self.draft_rng_generation = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
         self.draft_rng_offset = torch.zeros(requests.capacity, dtype=torch.int64, device=device)
@@ -73,10 +69,7 @@ class SpeculativePreparation:
                              hidden=self.feedback_hidden[:tokens])
 
     def buffers(self):
-        buffers = {"copy_token_ids": self.copy_ids, "copy_token_count": self.copy_count,
-                   "copy_expected_consumed": self.copy_expected, "copy_generation": self.copy_generation,
-                   "draft_page_tables": self.draft_tables}
-        return buffers
+        return {"draft_page_tables": self.draft_tables}
 
     def mtp(self, metadata, name, *, cache_only=False):
         module = PreparedMTP(self.mtp_weights, self.mtp_scratch.rows(metadata.tokens, metadata.rows),
@@ -215,7 +208,6 @@ class PreparedSpeculativeRound:
                                                dtype=torch.float32, device=device)
         self.draft_valid = torch.zeros((batch, width - 1), dtype=torch.bool, device=device)
         self.offered = torch.full((batch,), width - 1, dtype=torch.int32, device=device)
-        self.copy_mask = torch.zeros(batch, dtype=torch.int64, device=device)
         self.raw_backup = owner.raw_backup
         self.rows = torch.arange(batch, device=device)
         self.columns = torch.arange(width, device=device)
@@ -248,7 +240,7 @@ class PreparedSpeculativeRound:
                                     name=self.name, result_runtime=getattr(o, "result_runtime", None))
         commit = PreparedSpeculativeCommit(o.requests, verify.output,
             self.state.token_ids.view(b, w), slots, epochs, o.inputs.live_rows,
-            o.completion, o.frame, o.sequence, logits=self.decoder.scratch.logits.view(b, w, -1), rng=o.rng, copy_offered_mask=self.copy_mask,
+            o.completion, o.frame, o.sequence, logits=self.decoder.scratch.logits.view(b, w, -1), rng=o.rng,
             draft_context_lag=1, token_limits=self.token_limits)
         commit.prepare()
         self.state.prepare_commit(commit.emitted_count, commit.consumed_before,
@@ -287,7 +279,7 @@ class PreparedSpeculativeRound:
         self.operations = (target, proposals, verify, commit)
         self.draft_probabilities = None
         self.before = self.pending = self.previous = self.previous_rope = self.rope_delta = self.active = None
-        self.drafts = self.draft_valid = self.offered = self.copy_mask = self.raw_backup = None
+        self.drafts = self.draft_valid = self.offered = self.raw_backup = None
         self.rows = self.columns = self.seed = self.offset = self.base_offset = self.sampled = None
         self.target_residual = None
         if dynamic_inputs:
@@ -317,7 +309,6 @@ class PreparedSpeculativeRound:
         drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=slots.device)
         draft_valid = torch.zeros((b, w - 1), dtype=torch.bool, device=slots.device)
         draft_probabilities = torch.empty((b, w - 1, o.requests.vocab_size), dtype=torch.float32, device=slots.device)
-        copy_mask = torch.zeros(b, dtype=torch.int64, device=slots.device)
         base_offset = torch.where(o.draft_rng_generation[safe] == o.requests.generation[safe],
                                   o.draft_rng_offset[safe], 0)
         seed = o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
@@ -336,15 +327,9 @@ class PreparedSpeculativeRound:
             probabilities = proposal.run(proposal_scratch, draft_result.logits.view(b, 1, -1),
                 candidates=drafts, seed=seed, offset=base_offset + 4 * index, sampled=sampled,
                 slots=slots, generations=inputs.row_generations[:b], live_rows=inputs.live_rows)
-            copy = (active & (o.copy_generation[safe] == o.requests.generation[safe])
-                    & (o.copy_expected[safe] == before) & (index < o.copy_count[safe])
-                    & (o.copy_ids[safe, index] >= 0) & (o.copy_ids[safe, index] < o.requests.vocab_size))
-            point_mass = (target.vocab_ids == o.copy_ids[safe, index, None]).float()
-            draft_probabilities[:, index].copy_(torch.where(copy[:, None], point_mass, probabilities[:, 0]))
-            sampled = torch.where(copy, o.copy_ids[safe, index], sampled)
-            copy_mask = copy_mask | (copy.long() * (1 << index))
+            draft_probabilities[:, index].copy_(probabilities[:, 0])
             drafts[:, index].copy_(sampled)
-            draft_valid[:, index].copy_(copy | proposal_scratch["valid"][:, 0])
+            draft_valid[:, index].copy_(proposal_scratch["valid"][:, 0])
         if w > 1:
             slot_ids = torch.arange(o.requests.capacity, device=slots.device)
             match = active[None, :] & (slots[None, :] == slot_ids[:, None])
@@ -368,7 +353,7 @@ class PreparedSpeculativeRound:
                                 drafts=drafts, draft_valid=draft_valid, slots=slots,
                                 generations=inputs.row_generations[:b], live_rows=inputs.live_rows, token_limits=token_limits)
         committed = commit(logits.view(b, w, -1), acceptance=acceptance,
-                           inputs=runtime.ple.token_ids.view(b, w), copy_offered_mask=copy_mask,
+                           inputs=runtime.ple.token_ids.view(b, w),
                            slots=slots, generations=inputs.row_generations[:b],
                            live_rows=inputs.live_rows, token_limits=token_limits)
         self.state.commit_runtime(runtime, hidden, auxiliary.residual, committed.emitted_count)

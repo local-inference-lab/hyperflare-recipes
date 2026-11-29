@@ -499,10 +499,6 @@ prefill. This mode prepares no decode or speculative round graphs.
 
 ## Qwen3.8 Flash
 
-Enable hybrid history drafting at serving startup with
-`flare run CORE --history-drafts`; disable it with `--no-history-drafts`.
-These options use the core's existing MTP graphs and are not export settings.
-
 Export Qwen with up to five MTP draft tokens per round:
 
 ```sh
@@ -1559,7 +1555,7 @@ Pass the printed `Exported cache entry` path to `flare run`:
 
 ```sh
 flare-cli/target/release/flare run CACHE_ENTRY --gpus 0,1,2,3 \
-  --mtp-draft-tokens 7 --no-history-drafts
+  --mtp-draft-tokens 7
 ```
 
 On four RTX PRO 6000 Blackwell Max-Q GPUs, this configuration compiled and
@@ -1610,7 +1606,7 @@ On each peer, with its rank from 1 through 3:
 ```
 
 Serve with `flare run CACHE_ENTRY --rank 0 --rendezvous 10.200.0.13:29800
---gpus 0 --mtp-draft-tokens 7 --no-history-drafts --memory-limit=-0G` on rank
+--gpus 0 --mtp-draft-tokens 7 --memory-limit=-0G` on rank
 zero and `flare run --rank R --rendezvous 10.200.0.13:29800 --gpus 0` with the
 same serving options on each peer. `--memory-limit=-0G` replaces the exported
 4 GiB reserve, so the cache takes everything outside the integrated-memory

@@ -497,9 +497,6 @@ def run(args):
     try:
         initial = idle_metrics(args.base_url, args.output, "initial", args.timeout)
         measurements["initial_metrics"] = initial
-        expected_history = int(arm.get("history_drafts", False))
-        if initial.get("flare_history_drafts_enabled") != expected_history:
-            raise ValueError("runtime history_drafts differs from the selected benchmark arm")
         if (initial.get("flare_cached_checkpoints") != 0 or initial.get("flare_cached_kv_pages") != 0
                 or initial.get("flare_requests_admitted_total") != 0):
             raise ValueError("paired workload requires a fresh unused server/cache for this arm/concurrency trial")

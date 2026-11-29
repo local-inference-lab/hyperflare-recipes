@@ -101,12 +101,11 @@ def main():
     parser.add_argument("--snapshot", type=Path, required=True)
     parser.add_argument("--bind", default="127.0.0.1:8000")
     parser.add_argument("--fixed-width", type=int, choices=range(1, 9))
-    parser.add_argument("--history-drafts", action="store_true")
     parser.add_argument("--keep-serving", action="store_true")
     args = parser.parse_args()
     config = PreparationConfig(mtp=True, speculative_fixed_width=args.fixed_width)
     with prepare_model(args.snapshot, config, progress=lambda text: print(text, flush=True)) as model:
-        server = model.start_server(bind=args.bind, options={"history_drafts": args.history_drafts})
+        server = model.start_server(bind=args.bind)
         print(f"Listening on {server.address}", flush=True)
         run(args, model, server)
         if args.keep_serving:

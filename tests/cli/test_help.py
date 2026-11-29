@@ -45,10 +45,11 @@ def test_core_commands_reject_shard_size(command, capsys):
     assert 'unrecognized arguments: --shard-size 32G' in capsys.readouterr().err
 
 
+@pytest.mark.parametrize('command', ['export', 'debug-serve'])
 @pytest.mark.parametrize('flags', [['--history-drafts'], ['--no-history-drafts'], ['--mtp-proposal-source', 'copy']])
-def test_export_rejects_history_preferences_and_copy_only_preparation(flags):
+def test_commands_reject_history_preferences_and_copy_only_preparation(command, flags):
     with pytest.raises(SystemExit) as error:
-        parse(['export', 'qwen3.8-flash', *flags])
+        parse([command, 'qwen3.8-flash', *flags])
     assert error.value.code == 2
 
 

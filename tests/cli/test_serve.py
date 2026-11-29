@@ -335,26 +335,6 @@ def test_preparation_flags_reach_the_exported_plan(host):
     assert host["exports"] == 2 and host["plan"].speculation is None
 
 
-@pytest.mark.parametrize('flags,enabled', [
-    ([], None), (['--history-drafts'], True), (['--no-history-drafts'], False),
-    (['--history-drafts', '--no-history-drafts'], False),
-])
-def test_history_drafts_reach_serving_without_changing_preparation(host, monkeypatch, flags, enabled):
-    received = []
-    monkeypatch.setattr(serve, '_serve_prepared', lambda prepared, bind, options: received.append(options) or 0)
-    assert main(['debug-serve', 'qwen3.8-flash', '--port', str(free_port()), *flags]) == 0
-    assert host['plan'].speculation == resolve('qwen3.8-flash').recipe.speculation
-    assert received[0].get('history_drafts') is enabled
-    assert host['exports'] == 0
-
-
-@pytest.mark.parametrize('flags', [['--no-mtp'], ['--mtp-draft-tokens', '0'], ['--direct']])
-def test_history_drafts_reject_disabled_or_direct_execution(host, capsys, flags):
-    assert main(['debug-serve', 'qwen3.8-flash', '--port', str(free_port()), '--history-drafts', *flags]) == 2
-    assert '--history-drafts requires' in capsys.readouterr().err
-    assert 'prepared' not in host
-
-
 @pytest.mark.parametrize("overlap", [False, True])
 def test_mixed_prefill_opt_in_reaches_export(host, capsys, overlap):
     options = () if overlap else ("--no-stream-overlap",)

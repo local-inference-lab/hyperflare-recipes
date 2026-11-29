@@ -92,7 +92,7 @@ def definitions():
     cases = []
 
     def add(identifier, category, messages, semantics, *, tools=(), budget=512,
-            copy_opportunity="low", stage=None, **request_fields):
+            stage=None, **request_fields):
         request = dict(model=MODEL_ID, messages=deepcopy(messages), tools=deepcopy(list(tools)),
                        chat_template_kwargs={"enable_thinking": False, "add_generation_prompt": True},
                        **SAMPLING, seed=48100 + len(cases), max_tokens=budget,
@@ -101,7 +101,6 @@ def definitions():
         request.update(request_fields)
         cases.append(dict(id=identifier, category=category, request=request,
                           expected_output_semantics=semantics,
-                          copy_opportunity=copy_opportunity,
                           schedule_stage=stage or identifier))
 
     tools = [_tool("read_incident", "Read a recorded incident, without changing it.",
@@ -136,7 +135,7 @@ def definitions():
                           "expected_arguments": {"incident_id": incident_id} if turn == 0 else {"service": service}}
                          if turn < 2 else {"kind": "text", "requirements": ["cite recorded values", "no claimed external actions"]})
             add(f"{name}-turn-{turn + 1}", "tool_turn", messages, semantics, tools=tools,
-                copy_opportunity="recorded_tool_values", stage=f"tools-turn-{turn + 1}",
+                stage=f"tools-turn-{turn + 1}",
                 tool_choice="auto" if turn < 2 else "none")
 
     source = _code()
@@ -149,8 +148,7 @@ def definitions():
     for name, instruction, extra in edits:
         add(f"code-{name}", "code_edit", [_message("system", "Make the requested Python edit. Preserve unrelated behavior."),
             _message("user", f"File validation.py:\n```python\n{source}```\n{instruction}")],
-            {"kind": "code", "requirements": [instruction]}, budget=1024,
-            copy_opportunity="supplied_source", **extra)
+            {"kind": "code", "requirements": [instruction]}, budget=1024, **extra)
 
     for name, prompt in [
         ("capacity", "A queue receives 90 jobs/s. Four workers each handle 20 jobs/s. Explain the stability problem and two remedies; distinguish throughput from latency."),
@@ -181,15 +179,14 @@ def definitions():
         if name == "literal-tags":
             semantics["string_contains"] = {"text": ["<think>", "<tool_call>"]}
         add(f"json-{name}", "structured_json", [_message("user", prompt)],
-            semantics, budget=256, copy_opportunity="supplied_values",
+            semantics, budget=256,
             response_format={"type": "json_schema", "json_schema": {"name": name.replace("-", "_"), "strict": True, "schema": schema}})
 
     for count in (192, 768):
         add(f"long-services-{count}", "long_context", [_message("system", "Use only the supplied service records."),
             _message("user", _catalog(count)),
             _message("user", f"Compare service-0007, service-{count // 2:04d}, and service-{count - 1:04d}. Quote each timeout, retry limit, and owner, then recommend which deserves the first retry-policy review.")],
-            {"kind": "text", "requirements": ["extract all three records accurately", "justify prioritization"]},
-            copy_opportunity="long_record_values")
+            {"kind": "text", "requirements": ["extract all three records accurately", "justify prioritization"]})
 
     common = [_message("system", "Review these service records without inventing missing data."),
               _message("user", _catalog(96)),
@@ -199,7 +196,7 @@ def definitions():
                        ("branch-owner", "List the owners of service-0007, service-0041, and service-0089."),
                        ("branch-retry", "Compare retry limits of service-0007, service-0041, and service-0089; recommend one change.")]:
         add(f"prefix-{name}", "prefix_branch", common + [_message("user", tail)],
-            {"kind": "text", "requirements": [tail]}, copy_opportunity="shared_records",
+            {"kind": "text", "requirements": [tail]},
             seed=49100)
     return cases
 
@@ -260,17 +257,15 @@ def build_workload(tokenizer):
             "construction": {"source": "Authored deterministic fixtures in qualify/speculative_workload.py",
                 "history": "Recorded assistant calls and tool results are fixed inputs; benchmark outputs never enter later requests.",
                 "external_tool_execution": False, "token_hash_encoding": "little-endian uint32",
-                "completion": "Record actual EOS, stop, budget and error outcomes; no minimum output length or forced EOS suppression.",
-                "copy_opportunity": "Fixture intent only; actual offered/accepted copy counts require runtime metrics."}}
+                "completion": "Record actual EOS, stop, budget and error outcomes; no minimum output length or forced EOS suppression."}}
 
 
 def arms():
     return [{"id": "no-mtp", "mtp": False}] + [
         {"id": f"mtp-fixed-{width}", "mtp": True,
-         "speculative_fixed_width": width, "history_drafts": False} for width in range(1, 9)
-    ] + [{"id": f"mtp-adaptive-copy-{str(copy).lower()}", "mtp": True,
-          "speculative_fixed_width": None,
-          "history_drafts": copy} for copy in (False, True)]
+         "speculative_fixed_width": width} for width in range(1, 9)
+    ] + [{"id": "mtp-adaptive", "mtp": True,
+          "speculative_fixed_width": None}]
 
 
 def request_groups(workload, concurrency):

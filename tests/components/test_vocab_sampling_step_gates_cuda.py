@@ -399,14 +399,13 @@ def test_proposal_step_gates_run_step_once_per_round_cudagraph(monkeypatch):
         graph.reset()
 
 
-class _TempZeroCopyFwd:
+class _TempZeroFwd:
     def __init__(self, proposal_op, target_op, verify_op, draft_logits, target_logits, pending,
-                 seeds, offsets, limits, copy_active, copy_tokens, out_q, out_qv, out_qt,
+                 seeds, offsets, limits, out_q, out_qv, out_qt,
                  out_qtm, out_conf, out_pv, out_acc_valid, out_acc_tokens, out_acc_offered):
         self.proposal_op, self.target_op, self.verify_op = proposal_op, target_op, verify_op
         self.draft_logits, self.target_logits = draft_logits, target_logits
         self.pending, self.seeds, self.offsets, self.limits = pending, seeds, offsets, limits
-        self.copy_active, self.copy_tokens = copy_active, copy_tokens
         self.out_q, self.out_qv, self.out_qt = out_q, out_qv, out_qt
         self.out_qtm, self.out_conf, self.out_pv = out_qtm, out_conf, out_pv
         self.out_acc_valid = out_acc_valid
@@ -418,7 +417,6 @@ class _TempZeroCopyFwd:
             self.draft_logits, self.out_qt, pending=self.pending, seeds=self.seeds, offsets=self.offsets,
             probabilities=self.out_q, valid=self.out_qv, tokens=self.out_qt,
             tile_masses=self.out_qtm, token_limits=self.limits, confidence=self.out_conf,
-            copy_active=self.copy_active, copy_tokens=self.copy_tokens,
         )
         target_tm = torch.empty(
             (self.target_logits.shape[0], self.target_logits.shape[1], self.out_qtm.shape[2]),
@@ -438,8 +436,8 @@ class _TempZeroCopyFwd:
 
 
 @torch.no_grad()
-def test_proposal_step_gates_temperature_zero_and_copy_cudagraph():
-    """Step gating preserves 0-ULP parity with temperature=0, HAS_COPY=True, and all-zero limits."""
+def test_proposal_step_gates_temperature_zero_cudagraph():
+    """Step gating preserves 0-ULP parity with temperature=0 and all-zero limits."""
     from hyperflare_recipes.components.speculation import DRAFT_RNG_DOMAIN
 
     torch._dynamo.reset()
@@ -467,10 +465,8 @@ def test_proposal_step_gates_temperature_zero_and_copy_cudagraph():
     seeds = state.seed[:batch].view(torch.int64) ^ DRAFT_RNG_DOMAIN
     offsets = torch.full((batch,), 41, dtype=torch.int64, device=device)
     limits = torch.full((batch,), width + 1, dtype=torch.int32, device=device)
-    copy_active = torch.zeros((batch, width), dtype=torch.bool, device=device)
-    copy_tokens = torch.randint(0, vocab, (batch, width), generator=gen, dtype=torch.int64).to(device)
 
-    # Ungated reference with HAS_COPY=True (token_limits=None).
+    # Ungated reference (token_limits=None).
     ref_q = torch.empty((batch, width, vocab), dtype=torch.float32, device=device)
     ref_qv = torch.empty((batch, width), dtype=torch.bool, device=device)
     ref_qt = torch.zeros((batch, width), dtype=torch.int64, device=device)
@@ -481,7 +477,6 @@ def test_proposal_step_gates_temperature_zero_and_copy_cudagraph():
         start=0, runtime=None, session=None, coordinator=None, name="tzc.ref",
         pending=pending, seeds=seeds, offsets=offsets, tokens=ref_qt,
         tile_masses=ref_qtm, token_limits=None, confidence=ref_conf,
-        copy_active=copy_active, copy_tokens=copy_tokens,
     )
     assert not ref_proposal.step_gated
     ref_proposal.prepare()
@@ -497,7 +492,6 @@ def test_proposal_step_gates_temperature_zero_and_copy_cudagraph():
         start=0, runtime=None, session=None, coordinator=None, name="tzc.gated",
         pending=pending, seeds=seeds, offsets=offsets, tokens=g_qt,
         tile_masses=g_qtm, token_limits=limits, confidence=g_conf,
-        copy_active=copy_active, copy_tokens=copy_tokens,
     )
     assert g_proposal.step_gated
     g_proposal.prepare()
@@ -535,9 +529,9 @@ def test_proposal_step_gates_temperature_zero_and_copy_cudagraph():
     out_acc_tokens = torch.empty((batch, width + 1), dtype=torch.int64, device=device)
     out_acc_offered = torch.empty((batch,), dtype=torch.int32, device=device)
 
-    fwd = _TempZeroCopyFwd(
+    fwd = _TempZeroFwd(
         g_proposal, g_target, g_verify, draft_logits, target_logits, pending,
-        seeds, offsets, limits, copy_active, copy_tokens, out_q, out_qv, out_qt,
+        seeds, offsets, limits, out_q, out_qv, out_qt,
         out_qtm, out_conf, out_pv, out_acc_valid, out_acc_tokens, out_acc_offered,
     )
     compiled = aot_forward(fwd)
@@ -548,18 +542,13 @@ def test_proposal_step_gates_temperature_zero_and_copy_cudagraph():
         compiled(fwd)
     try:
         cases = [
-            ([0, 0, 0, 0], [0, 0, 0, 0]),
-            ([1, 1, 1, 1], [0, 0, 0, 0]),
-            ([5, 3, 1, 4], [2, 2, 0, 1]),
-            ([width + 1] * batch, [3, 0, 7, 2]),
+            [0, 0, 0, 0],
+            [1, 1, 1, 1],
+            [5, 3, 1, 4],
+            [width + 1] * batch,
         ]
-        for sched, copy_lens in cases:
+        for sched in cases:
             limits.copy_(torch.tensor(sched, dtype=torch.int32, device=device))
-            copy_active.zero_()
-            for r, cl in enumerate(copy_lens):
-                if cl > 0:
-                    copy_active[r, :cl] = True
-            # Run ungated reference with the same copy_active mask.
             ref_proposal()
             torch.cuda.synchronize()
 
@@ -575,7 +564,7 @@ def test_proposal_step_gates_temperature_zero_and_copy_cudagraph():
             max_d = max(max(0, lim - 1) for lim in sched)
             if max_d < width:
                 assert (out_qtm[:, max_d:] == -77.0).all()
-            for r, (lim, cl) in enumerate(zip(sched, copy_lens)):
+            for r, lim in enumerate(sched):
                 nd = max(0, lim - 1)
                 assert bool(out_acc_valid[r].item()) == (lim >= 1)
                 assert int(out_acc_offered[r].item()) == nd
@@ -584,12 +573,6 @@ def test_proposal_step_gates_temperature_zero_and_copy_cudagraph():
                     assert torch.equal(out_qt[r, :nd], ref_qt[r, :nd])
                     assert torch.equal(out_q[r, :nd].view(torch.int32), ref_q[r, :nd].view(torch.int32))
                     assert torch.equal(out_conf[r, :nd].view(torch.int32), ref_conf[r, :nd].view(torch.int32))
-                    for pos in range(min(nd, cl)):
-                        tok = int(copy_tokens[r, pos].item())
-                        assert int(out_qt[r, pos].item()) == tok
-                        assert float(out_conf[r, pos].item()) == 1.0
-                        assert float(out_q[r, pos, tok].item()) == 1.0
-                        assert float(out_q[r, pos].sum().item()) == 1.0
                 if nd < width:
                     assert not out_qv[r, nd:].any()
                     assert (out_qt[r, nd:] == 0).all()

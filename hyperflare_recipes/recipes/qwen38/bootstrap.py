@@ -654,9 +654,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                             decoders.append(decoder)
 
             if speculation is not None:
-                forward_fields = (*inputs.buffers(), "sampling_grammar_mask",
-                                  *(("draft_page_tables",) if has_mtp else ()))
-                fields = (*forward_fields, *(name for name in speculation.buffers() if name != "draft_page_tables"))
+                fields = (*inputs.buffers(), "sampling_grammar_mask",
+                          *(("draft_page_tables",) if has_mtp else ()))
                 for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
                     name = f"speculative{batch}x{width}"
                     operation = speculation.round(batch, width, name)
