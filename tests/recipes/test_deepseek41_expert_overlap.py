@@ -348,3 +348,163 @@ def test_split_mhc_layer_passes_num_valid_tokens_before_prequant_experts():
                            live_counts=torch.tensor([3, 1], dtype=torch.int32))
     layer((torch.ones((4, 4)),), torch.zeros((4, 4)), meta, None, (torch.zeros((4, 1), dtype=torch.int32), None, None))
     assert seen == [("route", None, [3]), ("experts", True, True)]
+
+
+def test_roce_split_mhc_max_tokens_checks_wide_grid_ctas_parameter():
+    def uncapped(ordinal, hidden, rms_eps, hc_eps, sinkhorn_iters, *, max_tokens=None, m8_grid_ctas=None):
+        return None
+
+    def capped(
+        ordinal, hidden, rms_eps, hc_eps, sinkhorn_iters, *,
+        max_tokens=None, m8_grid_ctas=None, wide_grid_ctas=None,
+    ):
+        return None
+
+    assert decoder._roce_split_mhc_max_tokens(uncapped) == 48
+    assert decoder._roce_split_mhc_max_tokens(capped) == 128
+    assert decoder._roce_split_mhc_max_tokens(object()) == 48
+
+
+@pytest.mark.parametrize("rows", [1, 16, 32, 48, 49, 64, 128, 129])
+@pytest.mark.parametrize("is_roce", [False, True])
+@pytest.mark.parametrize("has_wide_grid_ctas", [False, True])
+def test_layer_split_mhc_roce_token_cap_tracks_wide_grid_ctas(monkeypatch, rows, is_roce, has_wide_grid_ctas):
+    from b12x.norm import mhc
+    from hyperflare_recipes.components import collectives
+
+    scratch = decoder.Scratch.allocate(rows, 1, 4, "meta")
+
+    class Component:
+        plan = object()
+
+        def functional(self, **kwargs):
+            return self
+
+    class FakeArena(decoder.ScratchArena):
+        def __init__(self):
+            self.overlap = True
+
+    for name in ("PreparedMHC", "PreparedAttention", "PreparedAllReduce", "UnquantizedProjection",
+                 "PreparedRouter", "PreparedRoutedExperts", "PreparedMLP", "PreparedMHCPost",
+                 "ConcurrentSharedExpert", "SplitLaggedMHC"):
+        monkeypatch.setattr(decoder, name, lambda *args, **kwargs: Component())
+    monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: None)
+    monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr(collectives, "_roce", lambda rt: is_roce)
+    monkeypatch.setattr(
+        mhc,
+        "supports_split_lagged",
+        lambda device, max_tokens, hidden, dtype: 1 <= int(max_tokens) <= mhc.SPLIT_LAGGED_MAX_TOKENS,
+    )
+
+    def uncapped_compile(ordinal, hidden, rms_eps, hc_eps, sinkhorn_iters, *, max_tokens=None, m8_grid_ctas=None):
+        return None
+
+    def capped_compile(
+        ordinal, hidden, rms_eps, hc_eps, sinkhorn_iters, *,
+        max_tokens=None, m8_grid_ctas=None, wide_grid_ctas=None,
+    ):
+        return None
+
+    monkeypatch.setattr(
+        mhc,
+        "compile_readonly_fn_sinkhorn",
+        capped_compile if has_wide_grid_ctas else uncapped_compile,
+    )
+
+    text = dict(rms_norm_eps=1e-6, hc_eps=1e-6, hc_sinkhorn_iters=20,
+                scoring_func="sigmoid", norm_topk_prob=True, routed_scaling_factor=1., swiglu_limit=10.)
+    residual_weights = {
+        "attn_norm.weight": torch.empty(5120, dtype=torch.bfloat16, device="meta"),
+        "ffn_norm.weight": torch.empty(5120, dtype=torch.bfloat16, device="meta"),
+    }
+    weights = SimpleNamespace(
+        engram=None,
+        attention=None,
+        residual=residual_weights,
+        experts=SimpleNamespace(
+            vision_correction=None, router=None, correction=None, experts=None, shared=None
+        ),
+    )
+    layer = decoder.PreparedLayer(
+        3, weights, None, scratch,
+        SimpleNamespace(token_ids=torch.empty(rows, device="meta")),
+        SimpleNamespace(config=SimpleNamespace(text=text)), None,
+        shard=SimpleNamespace(world_size=4), mode="decode", runtime=object(), coordinator=None,
+        session=object(), name="layer", workspace=FakeArena(), carry=False, defer_post=True,
+    )
+    roce_cap = 128 if has_wide_grid_ctas else 48
+    expected = (
+        rows <= min(roce_cap, mhc.SPLIT_LAGGED_MAX_TOKENS)
+        if is_roce
+        else rows <= mhc.SPLIT_LAGGED_MAX_TOKENS
+    )
+    assert layer.split_mhc is expected
+
+
+@pytest.mark.parametrize("defer_mlp_reduce", [False, True])
+def test_split_mhc_layer_fuses_shared_residual_only_without_deferred_reduce(defer_mlp_reduce):
+    layer = object.__new__(decoder.PreparedLayer)
+    layer.engram = layer.concurrent_shared = layer.boundary = layer.post = None
+    layer.pipelined_ffn = False
+    layer.pipelined_attn = None
+    layer.pipelined_attn_hc = False
+    layer.split_mhc = True
+    layer.has_valid_tokens = False
+    layer.has_image_mask = False
+    layer.defer_mlp_reduce = defer_mlp_reduce
+
+    pending = SimpleNamespace(pre_out=torch.zeros((4, 4)))
+    layer.attention_hc = SimpleNamespace(
+        post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
+        start_sinkhorn=lambda *args: pending,
+        finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
+    )
+    layer.attention = lambda source, m, selected, **kwargs: (source, None, selected)
+    layer.attention_reduce = lambda source, **kwargs: source
+    if defer_mlp_reduce:
+        layer.ffn_fused_mhc = lambda attended, res, post, comb, *, pre_mix, dependencies=(): (
+            res, attended, None, None,
+        )
+    else:
+        layer.ffn_fused_mhc = None
+    sinkhorn_triggers = []
+    layer.ffn_hc = SimpleNamespace(
+        post_y_norm=lambda *args, **kwargs: (args[0], args[0], None, None),
+        start_sinkhorn=lambda *args: sinkhorn_triggers.append(args) or pending,
+        finish_sinkhorn=lambda p, dep: (dep, dep, p.pre_out),
+    )
+    layer.router_projection = lambda source: source
+    layer.router = lambda logits, **kwargs: SimpleNamespace(
+        ids=torch.zeros((4, 1), dtype=torch.int32),
+        weights=torch.ones((4, 1), dtype=torch.float32),
+        selected_logits=logits[:, :1],
+    )
+    layer.experts = lambda source, ids, weights, **kwargs: source * 2
+    shared_calls = []
+
+    class FakeShared:
+        supports_residual = True
+
+        def __call__(self, source, *, residual=None):
+            shared_calls.append(residual is not None)
+            base = source * 3
+            return base if residual is None else base + residual
+
+    layer.shared = FakeShared()
+    reduce_calls = []
+    layer.mlp_reduce = lambda source, **kwargs: reduce_calls.append(source.clone()) or source
+
+    meta = SimpleNamespace(token_ids=torch.zeros(4, dtype=torch.int64))
+    x = torch.ones((4, 4))
+    incoming, _, _, _ = layer((x,), torch.zeros((4, 4)), meta, None, (torch.zeros((4, 1), dtype=torch.int32), None, None))
+    if defer_mlp_reduce:
+        assert shared_calls == [False]
+        assert reduce_calls == []
+        assert len(incoming) == 5
+        assert torch.equal(incoming[0], x * 2) and torch.equal(incoming[1], x * 3)
+    else:
+        assert shared_calls == [True]
+        assert len(reduce_calls) == 1
+        assert torch.equal(reduce_calls[0], x * 5)
+        assert len(sinkhorn_triggers[-1]) == 2
