@@ -942,7 +942,9 @@ Use an ordinary export when first changing either head's weight format.
 `--vocabulary-parallel-sampling` keeps DeepSeek V4.1 proposal and verification
 probabilities on their vocabulary-owning GPUs. Only normalization statistics,
 selected-token probabilities, and residual winners cross ranks. The default is
-disabled. DeepSeek V4.1 requires TP4 for this option; its TP3 gather is unavailable.
+disabled. Single-host PCIe requires TP4 for this option because `DcpAllToAll`
+has no TP3 gather; cross-host SM121 (GB10) deployments over RoCE support TP3,
+TP4, and TP6.
 The option requires positive learned draft depth and supports BF16 or
 row-scaled FP8 Markov weights; NVFP4 Markov weights are unsupported. Target
 vocabulary weights and logits retain BF16 and FP32 precision. Full softmax and

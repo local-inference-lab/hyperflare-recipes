@@ -149,6 +149,27 @@ def test_vocabulary_sampling_selects_tp4_and_rejects_tp3_hosts():
         derive(model=RECIPE, gpus=gpus[:3], parameters=params)
 
 
+def test_vocabulary_sampling_and_row_shard_accept_sm121_tp3_hosts():
+    from hyperflare_recipes.recipes.deepseek41.recipe import RECIPE
+
+    params = replace(
+        RECIPE.parameters,
+        max_concurrency=4,
+        vocabulary_parallel_sampling=True,
+        row_shard_prefill=True,
+    )
+    sm121_gpus = tuple(spark(i, 120) for i in range(3))
+    auto_plan = derive(model=RECIPE, gpus=sm121_gpus, parameters=params)
+    assert auto_plan.world_size == 3
+    assert auto_plan.parameters.vocabulary_parallel_sampling is True
+    assert auto_plan.parameters.row_shard_prefill is True
+
+    selected_plan = derive(model=RECIPE, gpus=sm121_gpus, selected=(0, 1, 2), parameters=params)
+    assert selected_plan.world_size == 3
+    assert selected_plan.parameters.vocabulary_parallel_sampling is True
+    assert selected_plan.parameters.row_shard_prefill is True
+
+
 @pytest.mark.parametrize("filtering", [{"ranges": {"top_p": SamplingRange(.95, 1.)}}, {"top_p": .95},
                                        {"top_k": 20}, {"min_p": .05}])
 def test_vocabulary_sampling_rejects_declared_token_filtering(filtering):

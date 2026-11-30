@@ -103,8 +103,21 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "row-sharded attention" if v else None,
     )
     # Recipe capability constraints (never CLI flags or manifest entries).
+    # Single-host PCIe collectives (DcpAllToAll / DmaAllReduce) lack a TP3 gather and
+    # 24-element-aligned DMA fallback chunks; cross-host SM121 (GB10, 1 GPU/host over RoCE)
+    # uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
     vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6)
     row_shard_prefill_world_sizes: tuple[int, ...] = (4,)
+
+    def _allowed_vocabulary_parallel_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
+        if context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus):
+            return (3, *self.vocabulary_parallel_world_sizes)
+        return self.vocabulary_parallel_world_sizes
+
+    def _allowed_row_shard_prefill_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
+        if context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus):
+            return (3, *self.row_shard_prefill_world_sizes)
+        return self.row_shard_prefill_world_sizes
 
     def __post_init__(self):
         if type(self.row_shard_prefill) is not bool:
@@ -121,9 +134,11 @@ class DeepSeek41Parameters(RecipeParameters):
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
         if self.vocabulary_parallel_sampling:
-            sizes = tuple(size for size in sizes if size in self.vocabulary_parallel_world_sizes)
+            allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
+            sizes = tuple(size for size in sizes if size in allowed_vocab)
         if self.row_shard_prefill:
-            sizes = tuple(size for size in sizes if size in self.row_shard_prefill_world_sizes)
+            allowed_row_shard = self._allowed_row_shard_prefill_world_sizes(context)
+            sizes = tuple(size for size in sizes if size in allowed_row_shard)
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
@@ -154,8 +169,9 @@ class DeepSeek41Parameters(RecipeParameters):
                         "--vocabulary-parallel-sampling requires a sampling policy without"
                         " top-k, top-p, or min-p filtering"
                     )
-            if context.world_size is not None and context.world_size not in self.vocabulary_parallel_world_sizes:
-                allowed = " or ".join(map(str, self.vocabulary_parallel_world_sizes))
+            allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
+            if context.world_size is not None and context.world_size not in allowed_vocab:
+                allowed = " or ".join(map(str, allowed_vocab))
                 raise UsageError(
                     f"--vocabulary-parallel-sampling has no TP{context.world_size} gather; select {allowed} GPUs"
                 )
@@ -165,8 +181,9 @@ class DeepSeek41Parameters(RecipeParameters):
             if context.world_size is not None:
                 if context.world_size < 2:
                     raise UsageError("--row-shard-prefill requires tensor parallelism")
-                if context.world_size not in self.row_shard_prefill_world_sizes:
-                    supported = ", ".join(map(str, self.row_shard_prefill_world_sizes))
+                allowed_row_shard = self._allowed_row_shard_prefill_world_sizes(context)
+                if context.world_size not in allowed_row_shard:
+                    supported = ", ".join(map(str, allowed_row_shard))
                     raise UsageError(
                         f"--row-shard-prefill is not supported at TP{context.world_size} for {context.alias};"
                         f" supported tensor-parallel sizes: {supported}"
