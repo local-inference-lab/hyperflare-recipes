@@ -212,6 +212,36 @@ _OWNERS = weakref.WeakValueDictionary()
 # and mounted programs belong exclusively to the process that records the graph.
 _BINDINGS = weakref.WeakKeyDictionary()
 
+# Fused TP16 island row-reduction kernel variants raced by RowReductionTuning:
+# 0 uses the b12x launcher default; 1 forces two-stage RS+AG (use_full=False)
+# where all-push can saturate single-uplink switches; 2 uses active_blocks=4 on
+# wide reductions (33..59 rows) to limit cross-switch uplink contention.
+_FUSED_DEFAULT = 0
+_FUSED_RSAG = 1
+_FUSED_AB4 = 2
+
+
+def _candidate_variants(geometry, layout):
+    candidates = [("separate", None), ("fused", _FUSED_DEFAULT)]
+    owner = getattr(layout, "owner", None)
+    if getattr(layout, "is_tp8_ro", False) or not hasattr(owner, "_slab_ptrs"):
+        return tuple(candidates)
+    rows, width = geometry.rows, geometry.width
+    if width == 7168:
+        if 5 <= rows <= 8:
+            candidates.append(("fused_rsag", _FUSED_RSAG))
+        elif 33 <= rows <= 59:
+            wide_launcher = (
+                get_island_resnorm7168_wide_launcher
+                if geometry.residual_norm
+                else get_island_mix7168_wide_launcher
+            )
+            if wide_launcher is not None:
+                candidates.append(("fused_ab4", _FUSED_AB4))
+    elif width == 3584 and 9 <= rows <= 15:
+        candidates.append(("fused_rsag", _FUSED_RSAG))
+    return tuple(candidates)
+
 
 @dataclass
 class _Binding:
@@ -228,6 +258,7 @@ def _norm_rows(
     begin: torch.Tensor,
     eps: float,
     handle: int,
+    variant: int = _FUSED_DEFAULT,
 ) -> None:
     layout = _OWNERS[handle].layout
     owner = layout.owner
@@ -304,7 +335,11 @@ def _norm_rows(
     ):
         if layout.rows <= 32:
             launcher = get_island_norm3584_launcher(
-                owner.rank, layout.rows, owner.device.index or 0, blocks=owner.blocks
+                owner.rank,
+                layout.rows,
+                owner.device.index or 0,
+                blocks=owner.blocks,
+                use_full=False if variant == _FUSED_RSAG else None,
             )
         else:
             launcher = get_island_norm3584_wide_launcher(
@@ -341,7 +376,7 @@ def _norm_rows(
 
 
 @_norm_rows.register_fake
-def _fake_norm_rows(source, full, weight, out, begin, eps, handle):
+def _fake_norm_rows(source, full, weight, out, begin, eps, handle, variant=_FUSED_DEFAULT):
     pass
 
 
@@ -361,6 +396,7 @@ def _mix_rows(
     eps: float,
     output_eps: float,
     handle: int,
+    variant: int = _FUSED_DEFAULT,
 ) -> None:
     target = _OWNERS[handle]
     layout, spec = target.layout, target.spec
@@ -512,6 +548,7 @@ def _mix_rows(
                 has_addend,
                 owner.device.index or 0,
                 blocks=owner.blocks,
+                use_full=False if variant == _FUSED_RSAG else None,
             )
         else:
             launcher = get_island_mix7168_wide_launcher(
@@ -524,6 +561,7 @@ def _mix_rows(
                 has_addend,
                 owner.device.index or 0,
                 blocks=owner.blocks,
+                active_blocks=4 if variant == _FUSED_AB4 else None,
             )
         launcher(
             owner._slab_ptrs,
@@ -584,7 +622,10 @@ def _mix_rows(
 
 
 @_mix_rows.register_fake
-def _fake_mix_rows(source, addend, full, prefix, blocks, score, norm, out, mixture, eps, output_eps, handle):
+def _fake_mix_rows(
+    source, addend, full, prefix, blocks, score, norm, out, mixture, eps, output_eps, handle,
+    variant=_FUSED_DEFAULT,
+):
     pass
 
 
@@ -600,6 +641,7 @@ def _residual_norm_rows(
     norm_out: torch.Tensor,
     eps: float,
     handle: int,
+    variant: int = _FUSED_DEFAULT,
 ) -> None:
     layout = _OWNERS[handle].layout
     owner = layout.owner
@@ -690,11 +732,19 @@ def _residual_norm_rows(
     ):
         if layout.rows <= 32:
             launcher = get_island_resnorm7168_launcher(
-                owner.rank, layout.rows, owner.device.index or 0, blocks=owner.blocks
+                owner.rank,
+                layout.rows,
+                owner.device.index or 0,
+                blocks=owner.blocks,
+                use_full=False if variant == _FUSED_RSAG else None,
             )
         else:
             launcher = get_island_resnorm7168_wide_launcher(
-                owner.rank, layout.rows, owner.device.index or 0, blocks=owner.blocks
+                owner.rank,
+                layout.rows,
+                owner.device.index or 0,
+                blocks=owner.blocks,
+                active_blocks=4 if variant == _FUSED_AB4 else None,
             )
         launcher(
             owner._slab_ptrs,
@@ -735,7 +785,9 @@ def _residual_norm_rows(
 
 
 @_residual_norm_rows.register_fake
-def _fake_residual_norm_rows(source, residual, full, weight, residual_out, norm_out, eps, handle):
+def _fake_residual_norm_rows(
+    source, residual, full, weight, residual_out, norm_out, eps, handle, variant=_FUSED_DEFAULT
+):
     pass
 
 
@@ -776,6 +828,7 @@ class RowReductionChoice:
         self.control = _ControlInvocation(control.handle)
         self.spec = geometry
         self.fused = False
+        self.variant = _FUSED_DEFAULT
         _BINDINGS[self] = _Binding(control)
         self.handle = next(_HANDLES)
         _OWNERS[self.handle] = self
@@ -797,7 +850,9 @@ class RowReductionChoice:
     def norm(self, source, weight, begin, eps):
         output = torch.empty((source.shape[0], weight.shape[0]), dtype=source.dtype, device=source.device)
         if self.fused:
-            _norm_rows(source, torch.empty_like(source), weight, output, begin, float(eps), self.handle)
+            _norm_rows(
+                source, torch.empty_like(source), weight, output, begin, float(eps), self.handle, self.variant
+            )
             return output
         return rms_norm_columns(self.sum(source), weight, output, eps, begin=begin)
 
@@ -806,7 +861,15 @@ class RowReductionChoice:
         norm_out = torch.empty_like(residual)
         if self.fused:
             _residual_norm_rows(
-                source, residual, torch.empty_like(source), weight, residual_out, norm_out, float(eps), self.handle
+                source,
+                residual,
+                torch.empty_like(source),
+                weight,
+                residual_out,
+                norm_out,
+                float(eps),
+                self.handle,
+                self.variant,
             )
             return residual_out, norm_out
         residual_out.copy_(residual + self.sum(source))
@@ -827,6 +890,7 @@ class RowReductionChoice:
             float(eps),
             float(output_eps),
             self.handle,
+            self.variant,
         )
         return output
 
@@ -972,8 +1036,9 @@ class _ReductionFixture:
 class _PreparedTrial:
     """The complete two-kernel or fused invocation, without calibration-only tensors or IPC resources."""
 
-    def __init__(self, fixture, fused):
+    def __init__(self, fixture, fused, variant=_FUSED_DEFAULT):
         self.fused = fused
+        self.variant = int(variant)
         self.choice, self.eps = fixture.choice, fixture.eps
         self.source, self.full, self.out = fixture.source, fixture.full, fixture.out
         self.addend = fixture.addend
@@ -1002,6 +1067,7 @@ class _PreparedTrial:
                     self.out,
                     self.eps,
                     choice.handle,
+                    self.variant,
                 )
             elif spec.width == 3584:
                 _norm_rows(
@@ -1012,6 +1078,7 @@ class _PreparedTrial:
                     self.begin,
                     self.eps,
                     choice.handle,
+                    self.variant,
                 )
             else:
                 _mix_rows(
@@ -1027,6 +1094,7 @@ class _PreparedTrial:
                     self.eps,
                     self.eps,
                     choice.handle,
+                    self.variant,
                 )
         else:
             reduced_in = self.source if self.addend is None else (self.source + self.addend)
@@ -1157,16 +1225,23 @@ class RowReductionTuning:
                     # ForwardCache keys compiled templates by name and graph signature.
                     # Distinct reductions and epilogues need distinct persistent templates.
                     identity = sha256(json.dumps((vars(geometry), controls), sort_keys=True).encode()).hexdigest()
+                    representative = next(t for t in targets_for_plan if t.spec == geometry)
+                    variant_specs = _candidate_variants(geometry, representative.layout)
                     names = {
                         kind: f"kimi-row-{geometry.rows}x{geometry.width}-{kind}-{identity}"
-                        for kind in ("separate", "fused")
+                        for kind, _ in variant_specs
                     }
-                    representative = next(t for t in targets_for_plan if t.spec == geometry)
+                    variant_map = {kind: variant for kind, variant in variant_specs if variant is not None}
                     fixture = _ReductionFixture(representative, self.eps, defer_patterns=True)
-                    for kind, name in names.items():
-                        forwards[name] = _PreparedTrial(fixture, kind == "fused")
+                    for kind, variant in variant_specs:
+                        name = names[kind]
+                        forwards[name] = _PreparedTrial(
+                            fixture,
+                            variant is not None,
+                            _FUSED_DEFAULT if variant is None else variant,
+                        )
                         signatures[name] = GraphSignature("decode", 1, geometry.rows)
-                    entries.append((geometry, targets_for_plan, representative, fixture, names))
+                    entries.append((geometry, targets_for_plan, representative, fixture, names, variant_map))
                 first_representative = entries[0][2]
                 graphs, compiled = capture_forwards(
                     forwards,
@@ -1191,7 +1266,7 @@ class RowReductionTuning:
                         session, coordinator=self.coordinator, cache_policy="warm"
                     ) as race_session,
                 ):
-                    for geometry, targets_for_plan, representative, fixture, names in entries:
+                    for geometry, targets_for_plan, representative, fixture, names, variant_map in entries:
                         fixture.prepare_patterns()
                         try:
                             for i in range(len(fixture.patterns)):
@@ -1225,13 +1300,14 @@ class RowReductionTuning:
                                 if geometry.residual_norm
                                 else f"kimi-row-normalization-{geometry.width}"
                             )
+                            has_extra_variants = len(variant_map) > 1
                             direct_fo_tag = (
                                 "tp8_ro_fused_v3"
                                 if getattr(representative.layout, "is_tp8_ro", False)
                                 else (
-                                    "sw4_ro1_v19"
+                                    ("sw4_ro1_v20" if has_extra_variants else "sw4_ro1_v19")
                                     if (geometry.residual_norm or geometry.width == 3584)
-                                    else "sw4_ro1_mix_v19"
+                                    else ("sw4_ro1_mix_v20" if has_extra_variants else "sw4_ro1_mix_v19")
                                 )
                             )
                             resident_bytes = sum(item[3].nbytes for item in entries)
@@ -1260,8 +1336,12 @@ class RowReductionTuning:
                             compiled[names[result["implementation"]]]()
                             torch.cuda.synchronize(self.device)
                             fixture.validate()
+                            winner = result["implementation"]
+                            is_fused = winner != "separate"
+                            chosen_variant = variant_map.get(winner, _FUSED_DEFAULT)
                             for target in targets_for_plan:
-                                target.fused = result["implementation"] == "fused"
+                                target.fused = is_fused
+                                target.variant = chosen_variant
                             report.append(dict(geometry=vars(geometry), **result))
                         finally:
                             fixture.release_patterns()
