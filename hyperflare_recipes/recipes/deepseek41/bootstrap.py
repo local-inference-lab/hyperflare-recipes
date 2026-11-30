@@ -251,6 +251,14 @@ class PreparationConfig(BasePreparationConfig):
                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
                 or any(type(d) is not int or d < 0 for d in self.devices)):
             raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs")
+        spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
+        if len(self.devices) == 3 and not spans_hosts and (
+            self.vocabulary_parallel_sampling or self.row_shard_prefill
+        ):
+            raise ValueError(
+                "TP3 vocabulary-parallel sampling and row-sharded prefill require cross-host RoCE ranks;"
+                " single-host PCIe TP3 has no native TP3 gather"
+            )
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
