@@ -16,7 +16,7 @@ from ignition.cli.preparation import Host, derive
 from hyperflare_recipes.recipes import ResolvedModel, recipes
 
 
-@pytest.mark.parametrize("name,embedded", [("nemotron_h", False), ("kimi3", False), ("kimi3", True), ("muse_spark", False), ("qwen38_dense", False)])
+@pytest.mark.parametrize("name,embedded", [("nemotron_h", False), ("kimi3", False), ("kimi3", True), ("muse_spark", False), ("qwen38_dense", False), ("muse_glimmer_nvfp4", False)])
 @pytest.mark.parametrize("custom_cache", [False, True])
 @pytest.mark.parametrize("drafting", [False, True])
 def test_draft_preparation_selects_local_or_hub_snapshot(monkeypatch, tmp_path, name, custom_cache, drafting, embedded):
@@ -72,15 +72,16 @@ def test_draft_preparation_selects_local_or_hub_snapshot(monkeypatch, tmp_path, 
         snapshot.mkdir(parents=True)
     config = recipe.prepare(target, plan, compile_forwards=True, kernel_cache=None, progress=None)
     assert (config.parameters.speculation is not None) is drafting
-    if name in ("muse_spark", "qwen38_dense"):
+    if name == "muse_glimmer_nvfp4":
+        assert model.checkpoint.alias == "muse-glimmer-30b-w4a4"
+    if name in ("muse_spark", "qwen38_dense", "muse_glimmer_nvfp4"):
         assert getattr(config, "draft_snapshot", None) == (snapshot if drafting else None)
         if drafting:
             spec = config.parameters.speculation
             assert spec.widths == plan.speculation.widths
             assert spec.fixed_width == plan.speculation.fixed_width
-            assert spec.effective_token_capacity(config.parameters.max_concurrency) == (
-                128 if name == "qwen38_dense" else 32
-            )
+            assert spec.effective_token_capacity(config.parameters.max_concurrency) == {
+                "qwen38_dense": 128, "muse_spark": 32, "muse_glimmer_nvfp4": recipe.speculation.token_capacity}[name]
             assert spec.graph_budget == 64
     else:
         assert config.draft_checkpoint == (str(snapshot) if drafting else None)

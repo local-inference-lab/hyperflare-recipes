@@ -1886,6 +1886,75 @@ top-p 0.95, and top-k 64.
 .venv/bin/ignition export gemma-4-12b --gpus 0
 ```
 
+## Muse Glimmer 30B
+
+The `muse-glimmer-30b-w4a4` alias selects
+[`original-el8/Muse-Glimmer-30B-NVFP4`](https://huggingface.co/original-el8/Muse-Glimmer-30B-NVFP4)
+at revision `b47e1e9f77d9a86e18cda5e318c68c632a7fbe59` through the
+`muse_glimmer_nvfp4` recipe, which prepares checkpoints whose eight decoder
+projections per layer are uniformly quantized to NVFP4 (W4A4). Preparation uses
+one SM120 GPU, the checkpoint's NVFP4 text projections (`q`/`k`/`v` fused, the
+attention gate separate, and MLP `gate`/`up` fused, selected from ModelOpt
+`config_groups` metadata with activation scales read from
+`model-inputscales.safetensors`), and FP8 E4M3 KV storage. The recipe declares a
+1,048,576-token context over the trained 131,072-token window without rotary
+scaling (`--max-context-tokens` serves a smaller window), eight concurrent
+requests by default and up to sixteen with `--max-concurrency 16`, and
+4096-token prefill chunks.
+
+The 52 decoder layers alternate 39 sliding-window layers (2048 tokens, rotary
+base 500000) with 13 full-context layers without positional encoding; the
+sigmoid attention gate multiplies the raw attended value, the four per-layer
+norms are centered RMS norms, and the vocabulary head applies
+`output_multiplier` followed by `20 * tanh(x / 20)` softcapping. The vision
+tower is prepared by default for up to four 32 MiB images per request through
+the `muse_glimmer` image profile (`smart_resize` at factor 28 under 4096 merged
+tokens, antialiased Lanczos resampling, window-ordered patches in 32x32-patch
+cells, and four-tap bilinear position-table interpolation) across 37 window and
+13 full vision layers, a 2x2 pixel shuffle, and the adapter and projection
+injected at `<|patch|>` positions between `<|image_start|>` and `<|image_end|>`.
+Video inputs (`<|video|>`) are rejected, and `--language-model-only` prepares
+text alone.
+
+DFlash2 drafting uses
+[`z-lab/Muse-Glimmer-30B-DFlash2`](https://huggingface.co/z-lab/Muse-Glimmer-30B-DFlash2)
+at revision `b54ffdd11fa9cfe2af370012e5763d492c904128`, downloaded into the
+configured Hugging Face hub cache during preparation. The five-layer BF16
+drafter runs sixteen-token blocks with fifteen proposed tokens over target
+layers 1, 13, 25, 37, and 49 (`fc` and `hidden_norm`), 2048-token sliding
+attention, mask token 201818, two-tap grouped convolutions (kernel 2, group 16)
+before each attention and MLP, a rank-256 top-16 candidate selector, and the
+target's output multiplier and softcap on the draft head. The default packed
+catalog captures 64 speculative rounds across batches one, two, four, and eight
+(one through sixteen at `--max-concurrency 16`) with up to 128 packed target
+rows; `--mtp-draft-tokens N` selects zero through fifteen proposals, and
+`--no-mtp` skips the draft download, weights, state, and speculative graphs.
+
+Draft weights occupy 5,544,328,424 bytes, and both target and draft histories
+use unit-scale FP8 E4M3 storage. Each continuation row occupies 62,914,560 bytes
+with draft history or 41,943,040 bytes with `--no-mtp`, and each 128-token paged
+KV block occupies 851,968 bytes. An RTX PRO 6000 Blackwell export at
+`--max-concurrency 16` retains 28,885.60 MiB of resident weights (text, vision
+tower, and drafter) and 6,226,612,060 bytes of graph scratch, capture pool,
+vision arena, owned tensors, and graph I/O, which the recipe declares as its
+rank-one costs.
+
+Neither the `meta-models/Muse-Glimmer-30B` nor the
+`original-el8/Muse-Glimmer-30B-NVFP4` model card publishes sampling parameters;
+the recipe sets temperature 1.0, top-p 1.0, top-k disabled, and neutral
+penalties. The chat template's `reasoning_strength`, `knowledge_cutoff`, and
+`current_date` retain their template defaults unless overridden through
+`chat_template_kwargs`. Ignition applies
+`hyperflare_recipes/recipes/muse_glimmer_nvfp4/assets/chat_template.patch.json`
+to the checkpoint template, and the frontend otherwise uses Muse Spark's
+recipient headers, ATEM tools, and message-end markers.
+
+```sh
+.venv/bin/ignition export muse-glimmer-30b-w4a4 --gpus 0 --prompt-logprobs
+.venv/bin/ignition convert CACHE_ENTRY --form packed --output /data/flare-runtime/muse-glimmer-tp1.safetensors
+flare-cli/target/release/flare run /data/flare-runtime/muse-glimmer-tp1.safetensors --gpus 0
+```
+
 ## Storage and graph capacities
 
 Gemma 4 and Muse Spark default to four concurrent requests. Gemma 4's speculative

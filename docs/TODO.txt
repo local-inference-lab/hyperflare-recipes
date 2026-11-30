@@ -425,3 +425,32 @@
 [ ] Qualify `deepseek-v4.1-flash` valid-token MoE routing at TP3 and TP6.
     Close when TP3 and TP6 compiled-layer replay and signed serving pass
     validation with padded rows.
+
+[ ] Fold Muse Glimmer's attention back onto Muse Spark's.
+    `hyperflare_recipes/recipes/muse_glimmer_nvfp4/attention.py` takes packed
+    metadata per forward and returns local values, which `PreparedGeneration`
+    and `PreparedParallelDraftRound` require;
+    `hyperflare_recipes/recipes/muse_spark/attention.py` binds its metadata and
+    scratch at construction. Remove the Glimmer module when Spark's attention
+    accepts per-forward metadata, by importing it with Glimmer's separate gate
+    projection and unnormalized gate input.
+
+[ ] Run `tests/frontend/test_muse_glimmer.py` (`test_native_muse_glimmer_chat_matches_checkpoint`); gate: requires pinned Muse Glimmer checkpoint frontend assets. Close when every listed case passes.
+
+[ ] Run `tests/preparation/test_frontend_metadata.py` (`test_cached_checkpoint_structural_metadata_extracts_without_model_weights[deepseek41]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[deepseek4]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[gemma4]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[glm53]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[inkling2]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[inkling2_mini]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[kimi31]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[kimi3]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[mimo_v2]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[minimax_m3]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[muse_spark]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[nemotron_h]`, `test_cached_checkpoint_structural_metadata_extracts_without_model_weights[step5]`); gate: checkpoint structural metadata is not cached. Close when every listed case passes.
+
+[ ] Run `tests/recipes/muse_glimmer_nvfp4/test_attention_cuda.py` (`test_decode_wrap_and_inactive_lanes[-1]`, `test_decode_wrap_and_inactive_lanes[2048]`, `test_sliding_prefill_gates_the_raw_attended_value`) on a 96 GB SM120 GPU with `FLARE_RUN_CUDA_TESTS=1` and `CUDA_VISIBLE_DEVICES`; gate: requires assigned CUDA GPU. Close when every listed case passes.
+
+[ ] Run `tests/recipes/muse_glimmer_nvfp4/test_config.py` (`test_pinned_checkpoint_matches_the_fixture_and_declared_stored_bytes`); gate: FLARE_MUSE_GLIMMER_SNAPSHOT names no checkpoint. Close when every listed case passes.
+
+[ ] Run `tests/recipes/muse_glimmer_nvfp4/test_dflash_cuda.py` (`test_width_16_round_proposes_the_dflash2_block`) on a 96 GB SM120 GPU with `FLARE_RUN_CUDA_TESTS=1` and `CUDA_VISIBLE_DEVICES`; gate: FLARE_MUSE_GLIMMER_DFLASH2 names no DFlash2 checkpoint. Close when every listed case passes.
+
+[ ] Run `tests/recipes/muse_glimmer_nvfp4/test_draft_weights.py` (`test_dflash2_load_reads_the_projection_convolutions_and_selector`); gate: requires assigned CUDA_VISIBLE_DEVICES. Close when every listed case passes.
+
+[ ] Run `tests/recipes/muse_glimmer_nvfp4/test_reference_cuda.py` (`test_prepared_prefill_and_decode_match_the_reference_across_the_window`) on a 96 GB SM120 GPU with `FLARE_RUN_CUDA_TESTS=1` and `CUDA_VISIBLE_DEVICES`; gate: FLARE_MUSE_GLIMMER_SNAPSHOT names no checkpoint. Close when every listed case passes.
+
+[ ] Run `tests/recipes/muse_glimmer_nvfp4/test_vision_cuda.py` (`test_checkpoint_parity_on_evaluation_images`) on a 96 GB SM120 GPU with `FLARE_RUN_CUDA_TESTS=1` and `CUDA_VISIBLE_DEVICES`; gate: FLARE_MUSE_GLIMMER_SNAPSHOT names no checkpoint. Close when every listed case passes.
+
+[ ] Run `tests/recipes/muse_glimmer_nvfp4/test_vision_cuda.py` (`test_synthetic_parity_on_random_weights[1024-grid0]`, `test_synthetic_parity_on_random_weights[4096-grid1]`) on a 96 GB SM120 GPU with `FLARE_RUN_CUDA_TESTS=1` and `CUDA_VISIBLE_DEVICES`; gate: requires explicit GPU assignment and FLARE_RUN_CUDA_TESTS=1. Close when every listed case passes.
+
+[ ] Run `tests/recipes/test_gemma4.py` (`test_canonical_chat_templates_match_pinned_google_sources[gemma-4-12b]`, `test_canonical_chat_templates_match_pinned_google_sources[gemma-4-26b-a4b]`, `test_canonical_chat_templates_match_pinned_google_sources[gemma-4-31b]`, `test_canonical_chat_templates_match_pinned_google_sources[gemma-4-e2b]`, `test_canonical_chat_templates_match_pinned_google_sources[gemma-4-e4b]`); gate: Google checkpoint configuration and chat template are not cached. Close when every listed case passes.
