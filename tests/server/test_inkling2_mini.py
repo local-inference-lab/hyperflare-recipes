@@ -8,6 +8,8 @@ server uses --no-mtp-adaptive-verification. Leave it unset for adaptive
 selection, which may legitimately offer no drafts on an individual request.
 """
 
+import base64
+import io
 import json
 import os
 import urllib.request
@@ -135,9 +137,20 @@ def test_tml_tool_call(service):
     assert json.loads(call["function"]["arguments"])["city"] == "Paris"
 
 
-def test_images_and_cached_image_prefixes(service):
-    from .test_minimax_m3 import image
+def image(color, label, size=(672, 672)):
+    from PIL import Image, ImageDraw, ImageFont
 
+    picture = Image.new("RGB", size, color)
+    draw = ImageDraw.Draw(picture)
+    draw.rectangle((24, 200, 648, 320), fill="white")
+    draw.text((40, 220), label, fill="black", font=ImageFont.load_default(size=64))
+    buffer = io.BytesIO()
+    picture.save(buffer, format="PNG")
+    return dict(type="image_url", image_url=dict(url="data:image/png;base64,"
+                + base64.b64encode(buffer.getvalue()).decode()))
+
+
+def test_images_and_cached_image_prefixes(service):
     ask, settings = service
     if "image" not in settings["input_modalities"]:
         pytest.skip("requires a vision-enabled Mini core")
