@@ -14,8 +14,27 @@ normalized hidden state in FP32, apply `softcap * tanh(x / softcap)` and are
 from __future__ import annotations
 
 import torch
+import triton
+import triton.language as tl
 
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from hyperflare_recipes.components.linear import UnquantizedProjection
+from ignition.preparation.triton import launch_triton, prepare_triton
+
+
+@triton.jit
+def _softcap_mask_kernel(
+    In, ValidCols, Out,
+    WIDTH: tl.constexpr, SOFTCAP: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    in_bounds = col < WIDTH
+    off = row * WIDTH + col
+    x = tl.load(In + off, mask=in_bounds, other=0.0).to(tl.float32)
+    capped = SOFTCAP * tl.extra.cuda.libdevice.tanh(x / SOFTCAP)
+    valid = tl.load(ValidCols + col, mask=in_bounds, other=False)
+    tl.store(Out + off, tl.where(valid, capped, -float("inf")), mask=in_bounds)
 
 
 def embedding_rows(table, ids, first):
@@ -38,15 +57,40 @@ class PreparedLogits:
 
         examples = {} if examples is None else examples
         device = weight.device
+        width = weight.shape[0]
         source = declaration_tensor(examples, "inkling.logits.source", (tokens, text.hidden), torch.bfloat16, device)
-        output = declaration_tensor(examples, "inkling.logits.local", (tokens, weight.shape[0]), torch.float32, device)
-        self.projection = UnquantizedProjection(source, weight, output, session=session,
+        raw_output = declaration_tensor(examples, "inkling.logits.local", (tokens, width), torch.float32, device)
+        self.projection = UnquantizedProjection(source, weight, raw_output, session=session,
                                                 name=f"{name}.projection").functional(session=session)
         self.softcap = text.softcap
         # Rank-dependent values are device data, so every rank binds the same compiled code.
-        self.valid_columns = rank * weight.shape[0] + torch.arange(weight.shape[0], device=device) < text.valid_vocabulary
+        self.valid_columns = rank * width + torch.arange(width, device=device) < text.valid_vocabulary
+        self.tokens, self.width = tokens, width
+        self._use_fused_softcap = device.type == "cuda"
+        self._softcap_compiled = None
+        if self._use_fused_softcap:
+            block = 1024
+            self._softcap_grid = (tokens, triton.cdiv(self.width, block), 1)
+            self._softcap_opts = dict(WIDTH=self.width, SOFTCAP=float(self.softcap), BLOCK=block, num_warps=8, enable_fp_fusion=False)
+            out_ex = declaration_tensor(examples, "inkling.logits.capped", (tokens, self.width), torch.float32, device)
+            self._softcap_compiled = prepare_triton(
+                _softcap_mask_kernel, (raw_output, self.valid_columns, out_ex),
+                self._softcap_grid, **self._softcap_opts,
+            ).compiled
+
+    def __getstate__(self):
+        return {k: v for k, v in self.__dict__.items() if not k.endswith("_compiled")}
 
     def __call__(self, hidden):
         logits = self.projection(hidden)
-        capped = self.softcap * torch.tanh(logits / self.softcap)
+        if self._use_fused_softcap:
+            out = torch.empty((self.tokens, self.width), dtype=torch.float32, device=logits.device)
+            compiled = None if torch.compiler.is_compiling() or get_proxy_mode() is not None else self._softcap_compiled
+            launch_triton(
+                _softcap_mask_kernel, compiled,
+                (logits, self.valid_columns, out),
+                self._softcap_grid, **self._softcap_opts,
+            )
+            return out
+        capped = self.softcap * torch.tanh(logits.float() / self.softcap)
         return torch.where(self.valid_columns, capped, float("-inf"))

@@ -196,8 +196,8 @@ def _fused_fg_mix_to_buf(
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
     """2D Tensor-Core tiled fusion of `Z @ [ForgetT, GainT]`, tanh gating, cross-pass mix, and sum-of-squares."""
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
     rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rmask = rows < T
@@ -234,6 +234,22 @@ def _scale_rmsnorm(
     inv = tl.rsqrt(ss / HIDDEN + EPS)
     gamma = tl.load(NormW + cols, valid, other=0.0).to(tl.float32)
     tl.store(Out + row * HIDDEN + cols, (x * inv * gamma).to(tl.bfloat16), valid)
+
+
+@triton.jit
+def _scale_rmsnorm_2304(Mixed, RowSumSq, NormW, Out, EPS: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    c0 = tl.arange(0, 2048)
+    c1 = tl.arange(0, 256)
+    base = row * 2304
+    ss = tl.load(RowSumSq + row).to(tl.float32)
+    inv = tl.rsqrt(ss * (1.0 / 2304.0) + EPS)
+    x0 = tl.load(Mixed + base + c0).to(tl.float32)
+    x1 = tl.load(Mixed + base + 2048 + c1).to(tl.float32)
+    g0 = tl.load(NormW + c0).to(tl.float32)
+    g1 = tl.load(NormW + 2048 + c1).to(tl.float32)
+    tl.store(Out + base + c0, (x0 * inv * g0).to(tl.bfloat16))
+    tl.store(Out + base + 2048 + c1, (x1 * inv * g1).to(tl.bfloat16))
 
 
 @weight_container(("down", "forget_gain", "forget_t", "gain_t"))
@@ -355,16 +371,21 @@ class PreparedMessageGate:
             self._tiled_opts = dict(
                 STREAM_IDX=stream_idx, NUM_STREAMS=num_streams,
                 T=tokens, HIDDEN=hidden, RANK=rank,
-                BLOCK_M=bm, BLOCK_N=bn, num_warps=4, num_stages=2,
+                BLOCK_M=bm, BLOCK_N=bn, num_warps=8, num_stages=3,
             )
             self._tiled_compiled = prepare_triton(
                 _fused_fg_mix_to_buf,
                 (fp32_h, bf16_n0, bf16_n1, probs, z_bf16, self.forget_t, self.gain_t, mixed_bf16, row_ss),
                 self._tiled_grid, **self._tiled_opts,
             ).compiled
-            self._scale_opts = dict(HIDDEN=hidden, EPS=eps, BLOCK=block, num_warps=8, enable_fp_fusion=False)
+            if hidden == 2304:
+                self._scale_fn = _scale_rmsnorm_2304
+                self._scale_opts = dict(EPS=eps, num_warps=8, enable_fp_fusion=False)
+            else:
+                self._scale_fn = _scale_rmsnorm
+                self._scale_opts = dict(HIDDEN=hidden, EPS=eps, BLOCK=block, num_warps=8, enable_fp_fusion=False)
             self._scale_compiled = prepare_triton(
-                _scale_rmsnorm, (mixed_bf16, row_ss, norm_weight, out_bf16),
+                self._scale_fn, (mixed_bf16, row_ss, norm_weight, out_bf16),
                 (tokens, 1, 1), **self._scale_opts,
             ).compiled
             self._mix_norm_compiled = None
@@ -399,7 +420,7 @@ class PreparedMessageGate:
                 self._tiled_grid, **self._tiled_opts,
             )
             launch_triton(
-                _scale_rmsnorm, self._scale_compiled,
+                self._scale_fn, self._scale_compiled,
                 (mixed, row_ss, self.norm_weight, out),
                 (self.tokens, 1, 1), **self._scale_opts,
             )

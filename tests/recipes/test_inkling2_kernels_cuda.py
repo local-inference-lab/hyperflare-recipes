@@ -276,3 +276,236 @@ def test_cross_pass_router_and_fused_message_gates_match_reference(tokens):
         rel_l2 = (outs[idx].float() - ref.float()).norm() / ref.float().norm()
         assert cos.item() >= 0.9999, f"shared tokens={tokens} stream={idx} cos={cos.item()}"
         assert rel_l2.item() <= 1.5e-2, f"shared tokens={tokens} stream={idx} rel_l2={rel_l2.item()}"
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("local", [True, False])
+def test_qrs_and_key_l2_clip_kernels_match_reference(local):
+    from hyperflare_recipes.recipes.inkling2.arithmetic import l2_clip, log_scaling
+    from hyperflare_recipes.recipes.inkling2.attention import (
+        Columns,
+        RELATIVE_RANK,
+        _key_l2_clip_kernel,
+        _qrs_clip_kernel,
+    )
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(61)
+    tokens, heads, kv_heads, dim = 33, 16, 8, 128
+    qk_clip, rel_clip, eps = 6.0, 4.0, 1e-6
+    log_floor, log_alpha = 512.0, 0.12
+    columns = Columns.of(local, heads, kv_heads, dim, 4)
+    proj0 = torch.randn(tokens, columns.widths()[0], device=device, dtype=torch.bfloat16) * 2.5
+    parts = columns.split([proj0] + [torch.empty((tokens, w), device=device, dtype=torch.bfloat16) for w in columns.widths()[1:]])
+    q_scale = torch.randn(heads, dim, device=device, dtype=torch.bfloat16) * 0.5 + 1.0
+    r_scale = torch.randn(heads, RELATIVE_RANK, device=device, dtype=torch.bfloat16) * 0.5 + 1.0
+    positions = torch.tensor([-1, 0, 1, 511, 512, 4096] + [i * 19 for i in range(tokens - 6)], device=device, dtype=torch.int64)
+
+    offsets, off = {}, 0
+    for col_name, col_w in columns.streams[0]:
+        offsets[col_name] = off
+        off += col_w
+
+    out_q = torch.empty((tokens, heads, dim), dtype=torch.bfloat16, device=device)
+    out_r = torch.empty((tokens, heads, RELATIVE_RANK), dtype=torch.bfloat16, device=device)
+    out_s = torch.empty((tokens, heads), dtype=torch.float32, device=device)
+    qrs_opts = dict(
+        PROJ_STRIDE=proj0.stride(0),
+        Q_OFF=offsets["query"], R_OFF=offsets["relative"], S_OFF=offsets["sink"],
+        HEADS=heads, DIM=dim, REL_RANK=RELATIVE_RANK,
+        QS0=q_scale.stride(0), QS1=q_scale.stride(1), RS0=r_scale.stride(0), RS1=r_scale.stride(1),
+        QK_CLIP=qk_clip, REL_CLIP=rel_clip, EPS=eps,
+        USE_TAU=not local, LOG_FLOOR=log_floor, LOG_ALPHA=log_alpha,
+        num_warps=2, enable_fp_fusion=False,
+    )
+    qrs_args = (proj0, q_scale, r_scale, positions, out_q, out_r, out_s)
+    qrs_compiled = prepare_triton(_qrs_clip_kernel, qrs_args, (tokens, heads, 1), **qrs_opts).compiled
+    launch_triton(_qrs_clip_kernel, qrs_compiled, qrs_args, (tokens, heads, 1), **qrs_opts)
+
+    tau = None if local else log_scaling(positions, log_floor, log_alpha)
+    ref_q = l2_clip(parts["query"].reshape(tokens, heads, dim), qk_clip, scale=q_scale, tau=tau)
+    ref_r = l2_clip(parts["relative"].reshape(tokens, heads, RELATIVE_RANK), rel_clip, scale=r_scale, tau=tau)
+    ref_s = parts["sink"].to(dtype=torch.float32, memory_format=torch.contiguous_format)
+    torch.testing.assert_close(out_q, ref_q, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(out_r, ref_r, rtol=1e-2, atol=1e-2)
+    assert torch.equal(out_s, ref_s)
+
+    key_in = torch.randn(tokens, kv_heads * dim, device=device, dtype=torch.bfloat16) * 2.5
+    key_out = torch.empty((tokens, kv_heads, dim), dtype=torch.bfloat16, device=device)
+    key_opts = dict(KV_HEADS=kv_heads, DIM=dim, QK_CLIP=qk_clip, EPS=eps, num_warps=2, enable_fp_fusion=False)
+    key_compiled = prepare_triton(_key_l2_clip_kernel, (key_in, key_out), (tokens, kv_heads, 1), **key_opts).compiled
+    launch_triton(_key_l2_clip_kernel, key_compiled, (key_in, key_out), (tokens, kv_heads, 1), **key_opts)
+    ref_k = l2_clip(key_in.reshape(tokens, kv_heads, dim), qk_clip)
+    torch.testing.assert_close(key_out, ref_k, rtol=1e-2, atol=1e-2)
+
+
+@torch.no_grad()
+def test_local_kv_sconv_clip_norm_verify_matches_reference_with_inactive_slots():
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
+    from hyperflare_recipes.recipes.inkling2.arithmetic import l2_clip
+    from hyperflare_recipes.recipes.inkling2.attention import _local_kv_sconv_clip_norm_verify
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(73)
+    seqs, tokens, kv_heads, dim = 4, 24, 8, 128
+    kv_ch = kv_heads * dim
+    qk_clip, clip_eps, norm_eps = 6.0, 1e-6, 1e-6
+    xk = torch.randn(tokens, kv_ch + 16, device=device, dtype=torch.bfloat16)[:, :kv_ch]
+    xv = torch.randn(tokens, kv_ch + 24, device=device, dtype=torch.bfloat16)[:, :kv_ch]
+    wk = torch.randn(kv_ch, 1, 4, device=device, dtype=torch.bfloat16)
+    wv = torch.randn(kv_ch, 1, 4, device=device, dtype=torch.bfloat16)
+    hk = torch.randn(6, 3, kv_ch, device=device, dtype=torch.bfloat16)
+    hv = torch.randn(6, 3, kv_ch, device=device, dtype=torch.bfloat16)
+
+    # Row 3 is inactive with a sentinel -1 state row; trailing tokens are padded with pos=-1.
+    state_rows = torch.tensor([4, 1, 5, -1], dtype=torch.int64, device=device)
+    lengths = torch.tensor([6, 5, 4, 0], dtype=torch.int32, device=device)
+    starts = torch.tensor([0, 17, 1023, 0], dtype=torch.int64, device=device)
+    qstart = torch.tensor([0, 6, 11, 15, 15], dtype=torch.int32, device=device)
+    req_ids = torch.tensor([0] * 6 + [1] * 5 + [2] * 4 + [3] * 9, dtype=torch.int64, device=device)
+    positions = torch.tensor(
+        list(range(0, 6)) + list(range(17, 22)) + list(range(1023, 1027)) + [-1] * 9,
+        dtype=torch.int64,
+        device=device,
+    )
+    meta = SimpleNamespace(
+        requests=req_ids, positions=positions, query_start_loc=qstart,
+        state_rows=state_rows, starts=starts, lengths=lengths, max_query_tokens=8,
+    )
+
+    conv_k = PreparedCausalConvolution(wk, hk.clone(), dynamic_heads=0)
+    conv_v = PreparedCausalConvolution(wv, hv.clone(), dynamic_heads=0)
+    out_k = torch.empty((tokens, kv_heads, dim), dtype=torch.bfloat16, device=device)
+    out_v = torch.empty((tokens, kv_heads, dim), dtype=torch.bfloat16, device=device)
+    prev_k = torch.empty((seqs, 3, kv_ch), dtype=torch.bfloat16, device=device)
+    prev_v = torch.empty((seqs, 3, kv_ch), dtype=torch.bfloat16, device=device)
+    opts = dict(
+        TOKENS=tokens, SEQS=seqs, KV_HEADS=kv_heads, DIM=dim,
+        XKS=xk.stride(0), XVS=xv.stride(0),
+        HKS0=hk.stride(0), HKS1=hk.stride(1),
+        HVS0=hv.stride(0), HVS1=hv.stride(1),
+        SCALE=float(conv_k.scale), QK_CLIP=qk_clip, CLIP_EPS=clip_eps, NORM_EPS=norm_eps,
+        num_warps=2, enable_fp_fusion=False,
+    )
+    args = (xk, xv, conv_k.weight, conv_v.weight, hk, hv, req_ids, positions, qstart, state_rows, out_k, out_v, prev_k, prev_v)
+    compiled = prepare_triton(_local_kv_sconv_clip_norm_verify, args, (max(tokens, seqs), kv_heads, 1), **opts).compiled
+    launch_triton(_local_kv_sconv_clip_norm_verify, compiled, args, (max(tokens, seqs), kv_heads, 1), **opts)
+
+    # Reference uses valid slot 0 for the inactive row because _forward reads Slots[row] unconditionally.
+    ref_meta = SimpleNamespace(**{**meta.__dict__, "state_rows": torch.tensor([4, 1, 5, 0], dtype=torch.int64, device=device)})
+    rk_conv, ref_pk = conv_k(xk, ref_meta, commit=False)
+    rv_conv, ref_pv = conv_v(xv, ref_meta, commit=False)
+    ref_k = l2_clip(rk_conv.reshape(tokens, kv_heads, dim), qk_clip)
+    rv_f = rv_conv.reshape(tokens, kv_heads, dim).float()
+    ref_v = (rv_f * torch.rsqrt(rv_f.square().mean(-1, keepdim=True) + norm_eps)).to(torch.bfloat16)
+
+    torch.testing.assert_close(out_k, ref_k, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(out_v, ref_v, rtol=1e-2, atol=1e-2)
+    assert torch.equal(prev_k[:3], ref_pk[:3])
+    assert torch.equal(prev_v[:3], ref_pv[:3])
+    assert torch.count_nonzero(prev_k[3]) == 0 and torch.count_nonzero(prev_v[3]) == 0
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("is_local", [True, False])
+def test_fused_layer_commit_kernel_matches_separate_commits(is_local):
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
+    from hyperflare_recipes.recipes.inkling2.mini_decoder import _fused_layer_commit_kernel
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(89)
+    seqs, tokens, kv_heads, dim, hidden = 4, 32, 8, 128, 2304
+    kv_ch = kv_heads * dim
+    ring_len, retain_w = 1024 + PAGE_TOKENS, 8
+
+    xk = torch.randn(tokens, kv_ch + 8, device=device, dtype=torch.bfloat16)[:, :kv_ch]
+    xv = torch.randn(tokens, kv_ch + 16, device=device, dtype=torch.bfloat16)[:, :kv_ch]
+    xa = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16)
+    xm = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16)
+    pk = torch.randn(seqs, 3, kv_ch, device=device, dtype=torch.bfloat16)
+    pv = torch.randn(seqs, 3, kv_ch, device=device, dtype=torch.bfloat16)
+    pa = torch.randn(seqs, 3, hidden, device=device, dtype=torch.bfloat16)
+    pm = torch.randn(seqs, 3, hidden, device=device, dtype=torch.bfloat16)
+    hk = torch.randn(6, 3, kv_ch, device=device, dtype=torch.bfloat16)
+    hv = torch.randn(6, 3, kv_ch, device=device, dtype=torch.bfloat16)
+    ha = torch.randn(6, 3, hidden, device=device, dtype=torch.bfloat16)
+    hm = torch.randn(6, 3, hidden, device=device, dtype=torch.bfloat16)
+
+    key_rings_u8 = (torch.randn(6, ring_len, kv_heads, dim, device=device) * 4.0).clamp(-448, 448).to(KV_DTYPE).view(torch.uint8).view(6, -1).contiguous()
+    val_rings_u8 = (torch.randn(6, ring_len, kv_heads, dim, device=device) * 4.0).clamp(-448, 448).to(KV_DTYPE).view(torch.uint8).view(6, -1).contiguous()
+    kc = torch.randn(tokens, kv_heads, dim, device=device, dtype=torch.bfloat16) * 20.0
+    vn = torch.randn(tokens, kv_heads, dim, device=device, dtype=torch.bfloat16) * 20.0
+
+    # Covers start=0, wrap-around start, short count=1, and inactive row with slot=-1.
+    starts = torch.tensor([0, 1021, 2300, 1500], dtype=torch.int64, device=device)
+    qstart = torch.tensor([0, 8, 16, 24, 24], dtype=torch.int32, device=device)
+    state_rows = torch.tensor([5, 1, 3, -1], dtype=torch.int64, device=device)
+    counts = torch.tensor([3, 8, 1, 0], dtype=torch.int32, device=device)
+
+    hk_ref, hv_ref, ha_ref, hm_ref = hk.clone(), hv.clone(), ha.clone(), hm.clone()
+    kr_ref, vr_ref = key_rings_u8.clone(), val_rings_u8.clone()
+
+    num_kinds = 5 if is_local else 4
+    n_blks = max(triton.cdiv(hidden, 128), retain_w if is_local else 1)
+    opts = dict(
+        TOKENS=tokens, KV_CH=kv_ch, H_CH=hidden,
+        XKS=xk.stride(0), XVS=xv.stride(0), XAS=xa.stride(0), XMS=xm.stride(0),
+        HKS0=hk.stride(0), HKS1=hk.stride(1),
+        HVS0=hv.stride(0), HVS1=hv.stride(1),
+        HAS0=ha.stride(0), HAS1=ha.stride(1),
+        HMS0=hm.stride(0), HMS1=hm.stride(1),
+        IS_LOCAL=is_local, RING_LEN=ring_len if is_local else 1,
+        RING_ROW_STRIDE=key_rings_u8.stride(0) if is_local else 1,
+        RETAIN_W=retain_w if is_local else 1,
+        BLOCK=128, num_warps=4, enable_fp_fusion=False,
+    )
+    args = (
+        pk, xk, hk, pv, xv, hv, pa, xa, ha, pm, xm, hm,
+        key_rings_u8.view(KV_DTYPE), val_rings_u8.view(KV_DTYPE), kc, vn,
+        starts, qstart, state_rows, counts,
+    )
+    compiled = prepare_triton(_fused_layer_commit_kernel, args, (seqs, num_kinds, n_blks), **opts).compiled
+    launch_triton(_fused_layer_commit_kernel, compiled, args, (seqs, num_kinds, n_blks), **opts)
+
+    meta = SimpleNamespace(starts=starts, query_start_loc=qstart, state_rows=state_rows, lengths=counts)
+    w_kv = torch.zeros(kv_ch, 1, 4, device=device, dtype=torch.bfloat16)
+    w_h = torch.zeros(hidden, 1, 4, device=device, dtype=torch.bfloat16)
+    PreparedCausalConvolution(w_kv, hk_ref).commit(pk, xk, meta, counts=counts)
+    PreparedCausalConvolution(w_kv, hv_ref).commit(pv, xv, meta, counts=counts)
+    PreparedCausalConvolution(w_h, ha_ref).commit(pa, xa, meta, counts=counts)
+    PreparedCausalConvolution(w_h, hm_ref).commit(pm, xm, meta, counts=counts)
+
+    assert torch.equal(hk, hk_ref)
+    assert torch.equal(hv, hv_ref)
+    assert torch.equal(ha, ha_ref)
+    assert torch.equal(hm, hm_ref)
+    if is_local:
+        ref_rows = torch.tensor([5, 1, 3, 0], dtype=torch.int32, device=device)
+        assert torch.equal(key_rings_u8, _reference_retain(kr_ref, kc, ref_rows, starts.int(), counts, qstart))
+        assert torch.equal(val_rings_u8, _reference_retain(vr_ref, vn, ref_rows, starts.int(), counts, qstart))
+    else:
+        assert torch.equal(key_rings_u8, kr_ref)
+        assert torch.equal(val_rings_u8, vr_ref)
+
+
+@torch.no_grad()
+def test_softcap_mask_kernel_matches_reference():
+    from hyperflare_recipes.recipes.inkling2.vocabulary import _softcap_mask_kernel
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(97)
+    tokens, width, valid_vocab = 8, 50304, 50257
+    softcap = 30.0
+    logits = torch.randn(tokens, width, device=device, dtype=torch.float32) * 15.0
+    valid_cols = torch.arange(width, device=device) < valid_vocab
+    out = torch.empty_like(logits)
+    block = 1024
+    opts = dict(WIDTH=width, SOFTCAP=softcap, BLOCK=block, num_warps=8, enable_fp_fusion=False)
+    compiled = prepare_triton(_softcap_mask_kernel, (logits, valid_cols, out), (tokens, triton.cdiv(width, block), 1), **opts).compiled
+    launch_triton(_softcap_mask_kernel, compiled, (logits, valid_cols, out), (tokens, triton.cdiv(width, block), 1), **opts)
+
+    ref = torch.where(valid_cols, softcap * torch.tanh(logits / softcap), float("-inf"))
+    torch.testing.assert_close(out[:, :valid_vocab], ref[:, :valid_vocab], rtol=1e-6, atol=1e-6)
+    assert torch.isneginf(out[:, valid_vocab:]).all()

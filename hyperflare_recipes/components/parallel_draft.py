@@ -184,6 +184,9 @@ class PreparedParallelDraftRound:
             )
         )
         self.recurrent = getattr(self.draft, "recurrent", None)
+        self._recurrent_supports_out = (
+            self.recurrent is not None and "out" in inspect.signature(self.recurrent.step).parameters
+        )
         if self.draft is not None and self.vocabulary_parallel and self.recurrent is None:
             from .dspark import PreparedMarkovEmbedding
 
@@ -585,10 +588,16 @@ class PreparedParallelDraftRound:
                     step_gate_kwargs = {"step_gates": step_gates} if step_gates is not None else {}
                     proposal_steps = getattr(self.full_proposal, "active_steps", w - 1)
                     for index in range(proposal_steps):
-                        state, logits = self.recurrent.step(state, markov_token,
-                            hidden[:, index + o.logit_offset].contiguous(), context,
-                            None if base is None else base[:, index])
-                        scores[:, index].copy_(logits)
+                        step_base = None if base is None else base[:, index]
+                        if self._recurrent_supports_out and step_base is not None:
+                            state, _ = self.recurrent.step(state, markov_token,
+                                hidden[:, index + o.logit_offset].contiguous(), context,
+                                step_base, out=scores[:, index])
+                        else:
+                            state, logits = self.recurrent.step(state, markov_token,
+                                hidden[:, index + o.logit_offset].contiguous(), context,
+                                step_base)
+                            scores[:, index].copy_(logits)
                         self.full_proposal.run_step(index, scores, drafts, pending=markov_token,
                             seeds=seed, offsets=base_offset, probabilities=probabilities, valid=valid,
                             tokens=drafts, tile_masses=draft_tile_masses, token_limits=limits,

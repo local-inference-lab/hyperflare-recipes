@@ -150,3 +150,59 @@ def test_verification_history_snapshot_survives_until_separate_commit(heads):
     assert torch.equal(output.cpu(), expected)
     assert torch.equal(previous.cpu(), snapshot)
     assert torch.equal(history.cpu(), updated)
+
+
+@pytest.mark.parametrize('decode', [False, True])
+@pytest.mark.parametrize('heads', [0, 2])
+@torch.no_grad()
+def test_full_commit_matches_snapshot_and_commit_across_replay(decode, heads):
+    from ignition import runtime_patches
+    from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
+
+    runtime_patches.apply()
+    device = torch.device('cuda:0')
+    tokens, requests = (8, 8) if decode else (129, 1)
+    channels = 258
+    torch.manual_seed(342)
+    source = torch.randn(tokens, channels + 7, device=device, dtype=torch.bfloat16)[:, :channels]
+    backing = torch.randn(12, 3 * channels + 13, device=device, dtype=torch.bfloat16)
+    original = backing.clone()
+    history = backing[:, :3 * channels].view(12, 3, channels)
+    weight = torch.randn((4, channels) if heads else (channels, 1, 4), device=device, dtype=torch.float32)
+    dynamic = torch.randn(tokens, heads, 6, device=device, dtype=torch.bfloat16)[:, :, :4] if heads else None
+    operation = PreparedCausalConvolution(weight, history, dynamic_heads=heads)
+    m = SimpleNamespace(max_query_tokens=1 if decode else tokens,
+        lengths=torch.zeros(requests, device=device, dtype=torch.int32),
+        starts=torch.arange(requests, device=device, dtype=torch.int64),
+        state_rows=torch.ones(requests, device=device, dtype=torch.int64),
+        query_start_loc=torch.zeros(requests + 1, device=device, dtype=torch.int32),
+        requests=torch.zeros(tokens, device=device, dtype=torch.int64),
+        positions=torch.full((tokens,), -1, device=device, dtype=torch.int64))
+    operation(source, m, dynamic=dynamic, commit=True)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        output, snapshot = operation(source, m, dynamic=dynamic, commit=True)
+    graph.instantiate()
+    assert snapshot is None
+    assert _nodes(graph) == (1 if torch.cuda.get_device_capability(device) in ((12, 0), (12, 1)) else 2)
+    for length in (0, 1, 2, 3, 6, tokens - 1, tokens):
+        if decode:
+            # Holes between live requests; trailing padded tokens can still name a live request.
+            m.lengths.copy_(torch.tensor([int(i < length) for i in (5, 2, 7, 3, 6, 1, 4, 0)], device=device))
+        else:
+            m.lengths.fill_(length)
+            m.starts.fill_(0 if length % 2 else 17)
+        m.state_rows.copy_(torch.where(m.lengths > 0, 9 - torch.arange(requests, device=device), 9))
+        m.query_start_loc[1:].copy_(m.lengths.cumsum(0))
+        rows = torch.arange(tokens, device=device)
+        ids = (rows[:, None] >= m.query_start_loc[1:]).sum(1).clamp(max=requests - 1)
+        m.requests.copy_(ids)
+        m.positions.copy_(torch.where(rows < length, m.starts[ids] + rows - m.query_start_loc[ids], -1))
+        backing.copy_(original)
+        output.fill_(float('nan'))
+        graph.replay()
+        expected, _, updated = _reference(source, weight, original[:, :3 * channels].view_as(history),
+                                           m, dynamic, m.lengths)
+        assert torch.equal(output.cpu(), expected)
+        assert torch.equal(history.cpu(), updated)
+        assert torch.equal(backing[:, 3 * channels:], original[:, 3 * channels:])

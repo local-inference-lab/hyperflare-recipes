@@ -84,6 +84,74 @@ def _commit(Previous, X, Starts, QueryStarts, Slots, Counts, History,
         tl.store(History + slot * HS0 + lag * HS1 + channel, value, (channel < CHANNELS) & live)
 
 
+@triton.jit
+def _forward_commit(X, Weight, Dynamic, History, Requests, Positions, Starts, Slots, Counts, Y,
+                    TOKENS: tl.constexpr, SEQS: tl.constexpr, CHANNELS: tl.constexpr,
+                    XS: tl.constexpr, WS0: tl.constexpr, WS1: tl.constexpr,
+                    DS0: tl.constexpr, DS1: tl.constexpr, DS2: tl.constexpr,
+                    HS0: tl.constexpr, HS1: tl.constexpr, DYNAMIC: tl.constexpr,
+                    GROUP: tl.constexpr, SCALE: tl.constexpr, ROWS: tl.constexpr, BLOCK: tl.constexpr):
+    tile = tl.program_id(0)
+    row = tile * ROWS + tl.arange(0, ROWS)
+    c = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    if SEQS == 1:
+        # The first tile owns all three history-dependent outputs and the history write.
+        request = 0
+        begin = 0
+        owner = tile == 0
+        present = True
+    else:
+        # One packed token per live request. Padded tokens own no slot, even if Requests aliases one.
+        request = tl.load(Requests + tile).to(tl.int32)
+        present = (tl.load(Positions + tile) >= 0) & (request >= 0) & (request < SEQS)
+        owner = present
+        begin = tile
+    slot = tl.load(Slots + request, present, other=0).to(tl.int64)
+    count = tl.load(Counts + request, present, other=0)
+    start = tl.load(Starts + request, present, other=0)
+    pos = tl.load(Positions + row, row < TOKENS, other=-1)
+    rel = row - begin
+    live = (pos >= 0) & (rel < count) & present & (slot >= 0)
+    cols = c < CHANNELS
+    offset = row.to(tl.int64)[:, None] * XS + c[None, :]
+    current = tl.load(X + offset, live[:, None] & cols[None, :], other=0).to(tl.float32)
+    total = tl.full((ROWS, BLOCK), 0., tl.float32)
+    for tap in tl.static_range(4):
+        lag = tap if DYNAMIC else 3 - tap
+        if lag == 0:
+            value = current
+        else:
+            valid = live & (pos >= lag)
+            batch = rel >= lag
+            value = tl.load(X + offset - lag * XS, (valid & batch)[:, None] & cols[None, :], other=0)
+            prior = tl.load(History + slot * HS0 + (3 + rel - lag)[:, None] * HS1 + c[None, :],
+                            (valid & ~batch)[:, None] & cols[None, :], other=0)
+            value = tl.where(batch[:, None], value, prior).to(tl.float32)
+        if DYNAMIC:
+            base = tl.load(Weight + tap * WS0 + c * WS1, cols, other=0).to(tl.float32)
+            delta = tl.load(Dynamic + row.to(tl.int64)[:, None] * DS0 + (c // GROUP)[None, :] * DS1 + tap * DS2,
+                            live[:, None] & cols[None, :], other=0).to(tl.float32)
+            weight = base[None, :] + delta
+        else:
+            weight = tl.load(Weight + c * WS0 + tap * WS1, cols, other=0).to(tl.float32)[None, :]
+        product = value * weight
+        total = product if tap == 0 else total + product
+    tl.store(Y + row.to(tl.int64)[:, None] * CHANNELS + c[None, :],
+             tl.where(live[:, None], (total + current) * SCALE, 0.), (row < TOKENS)[:, None] & cols[None, :])
+    if owner & (count > 0) & (slot >= 0):
+        h = tl.arange(0, 4)
+        tail = count - 3 + h
+        mask = (h < 3)[:, None] & cols[None, :]
+        new = tl.load(X + (begin + tail).to(tl.int64)[:, None] * XS + c[None, :],
+                      mask & (tail >= 0)[:, None], other=0)
+        old = tl.load(History + slot * HS0 + (3 + tail)[:, None] * HS1 + c[None, :],
+                      mask & (tail < 0)[:, None], other=0)
+        updated = tl.where((start + tail >= 0)[:, None], tl.where((tail >= 0)[:, None], new, old), 0.)
+        # Finish every lane's old-history reads before reusing this request/channel slice.
+        tl.debug_barrier()
+        tl.store(History + slot * HS0 + h[:, None] * HS1 + c[None, :], updated, mask)
+
+
 class PreparedCausalConvolution:
     """Residual-scaled convolution and accepted-prefix raw-history commits.
 
@@ -98,7 +166,8 @@ class PreparedCausalConvolution:
     padded slot stride. Forward returns an independent history snapshot and
     leaves persistent history unchanged. Retain that snapshot and the raw input
     until ``commit`` consumes the accepted counts. Active destination slots must
-    be unique. Complete-forward warmup resolves both kernels before capture.
+    be unique. With ``commit=True`` forward commits all live inputs and returns
+    no snapshot. Verification uses a separate accepted-count commit.
     """
 
     def __init__(self, weight, history, *, dynamic_heads=0):
@@ -119,6 +188,11 @@ class PreparedCausalConvolution:
             weight = weight.view(self.channels, self.width)
         self.weight, self.history, self.dynamic_heads = weight, history, dynamic_heads
         self.scale = (self.width * (2 if dynamic_heads else 1) + 1) ** -.5
+        self.fuse_commit = (
+            self.width == 4
+            and weight.device.type == "cuda"
+            and torch.cuda.get_device_capability(weight.device) in ((12, 0), (12, 1))
+        )
         record_numeric_tensor(weight)
 
     def _source(self, source):
@@ -126,7 +200,7 @@ class PreparedCausalConvolution:
                 or source.device != self.history.device or source.stride(1) != 1 or source.stride(0) < self.channels):
             raise ValueError("causal convolution input requires BF16 token rows with contiguous channels")
 
-    def __call__(self, source, metadata, *, dynamic=None):
+    def __call__(self, source, metadata, *, dynamic=None, commit=False):
         self._source(source)
         if self.dynamic_heads:
             if (dynamic is None or dynamic.shape != (source.shape[0], self.dynamic_heads, self.width)
@@ -139,6 +213,15 @@ class PreparedCausalConvolution:
             ds = (0, 0, 0)
         tokens, requests = source.shape[0], metadata.state_rows.numel()
         output = torch.empty_like(source, memory_format=torch.contiguous_format)
+        if commit and self.fuse_commit and (requests == 1 or metadata.max_query_tokens == 1):
+            rows, block = (8, 64) if requests == 1 and tokens > 1 else (1, 128)
+            torch.library.wrap_triton(_forward_commit)[(triton.cdiv(tokens, rows), triton.cdiv(self.channels, block))](
+                source, self.weight, dynamic, self.history, metadata.requests, metadata.positions, metadata.starts,
+                metadata.state_rows, metadata.lengths, output, tokens, requests, self.channels, source.stride(0),
+                *self.weight.stride(), *ds, self.history.stride(0), self.history.stride(1), bool(self.dynamic_heads),
+                self.channels // self.dynamic_heads if self.dynamic_heads else 1, self.scale, rows, block,
+                enable_fp_fusion=False)
+            return output, None
         previous = torch.empty((requests, self.width - 1, self.channels), dtype=source.dtype, device=source.device)
         torch.library.wrap_triton(_forward)[(max(tokens, requests), triton.cdiv(self.channels, 128))](
             source, self.weight, dynamic, self.history, metadata.requests, metadata.positions,
@@ -147,6 +230,9 @@ class PreparedCausalConvolution:
             *ds, self.history.stride(0), self.history.stride(1), bool(self.dynamic_heads),
             self.channels // self.dynamic_heads if self.dynamic_heads else 1, self.scale, 128,
             enable_fp_fusion=False)
+        if commit:
+            self.commit(previous, source, metadata)
+            return output, None
         return output, previous
 
     def commit(self, previous, source, metadata, *, counts=None):
