@@ -178,7 +178,7 @@ def test_splitk_router_matches_prepared_router_and_masks_padding(tokens, valid_c
 
 
 @torch.no_grad()
-@pytest.mark.parametrize("tokens", [1, 4, 8, 32])
+@pytest.mark.parametrize("tokens", [1, 4, 8, 32, 64])
 @pytest.mark.parametrize("sources,streams,addend", [(1, 1, False), (2, 3, False), (5, 1, True), (7, 3, True)])
 def test_vec_residual_mix_via_prepared_residual_mix_matches_triton(monkeypatch, tokens, sources, streams, addend):
     _require_sm120_cuda()
@@ -586,3 +586,129 @@ def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch,
         assert dummy_layer.router is not None
         assert dummy_layer.router_projection is not None
         assert alloc_calls == 1
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("tokens", [1, 8, 64])
+@pytest.mark.parametrize("sources,addend,streams", [(1, False, 1), (2, True, 1), (5, True, 1), (4, False, 3)])
+def test_vec_residual_mix_fp32_matches_triton(tokens, sources, addend, streams):
+    """SM120 VecResidualMixKernel(output_fp32=True) matches Triton _mixture after session.tune() and in CUDA graphs."""
+    _require_sm120_cuda()
+    from hyperflare_recipes.recipes.inkling2.residual import PreparedResidualMix, _mixture
+    from ignition.preparation.scratch import ScratchArena
+
+    device = torch.device("cuda:0")
+    hidden = 2304
+    g = torch.Generator(device=device).manual_seed(404 + tokens + sources * 13 + streams)
+    srcs = tuple(torch.randn((tokens, hidden), generator=g, dtype=torch.bfloat16, device=device) for _ in range(sources))
+    add = torch.randn((tokens, hidden), generator=g, dtype=torch.bfloat16, device=device) if addend else None
+    queries = torch.randn((streams, hidden), generator=g, dtype=torch.float32, device=device) * (hidden ** -0.5)
+    norms = tuple(torch.randn((hidden,), generator=g, dtype=torch.bfloat16, device=device) for _ in range(streams))
+
+    arena = ScratchArena(device)
+    with _make_session(device, arena) as session:
+        rm = PreparedResidualMix(srcs[0], queries, norms, sources=sources, eps=1e-6,
+                                 session=session, name=f"res_fp32_{tokens}_{sources}_{streams}", addend=addend)
+        session.tune()
+        assert rm._vec_mix_fp32 is not None
+        got = rm.mix(srcs, addend=add)
+        if tokens == 8 and sources in (1, 4):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                got_g = rm.mix(srcs, addend=add)
+            graph.replay()
+            torch.cuda.synchronize()
+            for st in range(streams):
+                assert torch.equal(got_g[st], got[st])
+
+    refs = tuple(torch.empty((tokens, hidden), dtype=torch.float32, device=device) for _ in range(streams))
+    args = srcs + (srcs[0],) * (9 - sources) + (queries,) + refs + (refs[0],) * (3 - streams) + (srcs[0] if add is None else add,)
+    _mixture[(tokens, 1, 1)](*args, STRIDES=(hidden,) * sources, HIDDEN=hidden, SOURCES=sources, STREAMS=streams,
+                             ADD=addend, ADD_STRIDE=hidden, EPS=1e-6, BLOCK=4096, num_warps=8, enable_fp_fusion=False)
+    torch.cuda.synchronize()
+    for st in range(streams):
+        assert (got[st] - refs[st]).abs().max().item() < 5e-6
+
+
+@torch.no_grad()
+def test_vec_residual_mix_shares_persistent_weights_and_declaration_examples():
+    """Shared preparation examples deduplicate persistent FP32 norm weights and alias declaration buffers."""
+    _require_sm120_cuda()
+    from hyperflare_recipes.recipes.inkling2.residual import PreparedResidualMix
+    from ignition.preparation.examples import declaration_tensor
+    from ignition.preparation.scratch import ScratchArena
+
+    device = torch.device("cuda:0")
+    hidden = 2304
+    g = torch.Generator(device=device).manual_seed(777)
+    src_large = torch.randn((64, hidden), generator=g, dtype=torch.bfloat16, device=device)
+    src_small = torch.randn((8, hidden), generator=g, dtype=torch.bfloat16, device=device)
+    queries = torch.randn((3, hidden), generator=g, dtype=torch.float32, device=device) * (hidden ** -0.5)
+    norms = tuple(torch.randn((hidden,), generator=g, dtype=torch.bfloat16, device=device) for _ in range(3))
+
+    examples = {}
+    arena = ScratchArena(device)
+    with _make_session(device, arena) as session:
+        rm_large = PreparedResidualMix(src_large, queries, norms, sources=4, eps=1e-6,
+                                       session=session, name="res_share_64", addend=False, examples=examples)
+        ptr_blocks = examples[("inkling.vec_residual.blocks", torch.bfloat16, device)].untyped_storage().data_ptr()
+        ptr_bf16 = examples[("inkling.vec_residual.out_bf16", torch.bfloat16, device)].untyped_storage().data_ptr()
+        ptr_fp32 = examples[("inkling.vec_residual.out_fp32", torch.float32, device)].untyped_storage().data_ptr()
+        rm_small = PreparedResidualMix(src_small, queries, norms, sources=4, eps=1e-6,
+                                       session=session, name="res_share_8", addend=False, examples=examples)
+        session.tune()
+
+    assert rm_large._vec_mix is not None and rm_small._vec_mix is not None
+    assert rm_large._vec_mix.weight is rm_small._vec_mix.weight
+    assert rm_large._vec_mix_fp32 is not None and rm_small._vec_mix_fp32 is not None
+    assert rm_large.compiled is None and rm_small.compiled is None
+    assert ("inkling.residual.mixture0", torch.float32, device) not in examples
+    assert ("inkling.residual.output0", torch.bfloat16, device) not in examples
+    assert declaration_tensor(examples, "inkling.vec_residual.blocks", (3, 8, hidden), torch.bfloat16, device).untyped_storage().data_ptr() == ptr_blocks
+    assert declaration_tensor(examples, "inkling.vec_residual.out_bf16", (3, 8, hidden), torch.bfloat16, device).untyped_storage().data_ptr() == ptr_bf16
+    assert declaration_tensor(examples, "inkling.vec_residual.out_fp32", (3, 8, hidden), torch.float32, device).untyped_storage().data_ptr() == ptr_fp32
+
+
+@torch.no_grad()
+def test_vec_residual_mix_fallback_without_output_fp32_kernel(monkeypatch):
+    """When b12x VecResidualMixKernel lacks output_fp32, BF16 path compiles without that kwarg and mix() falls back to Triton."""
+    _require_sm120_cuda()
+    import b12x.norm.inkling2_residual as b12x_res
+    from hyperflare_recipes.components import inkling2_vec_residual as vr
+    from hyperflare_recipes.recipes.inkling2 import residual as res_mod
+    from ignition.preparation.scratch import ScratchArena
+
+    orig_cls = b12x_res.VecResidualMixKernel
+
+    class _LegacyVecResidualMixKernel(orig_cls):
+        def __init__(self, d, s, has_addend, normalize, eps, norm_eps):
+            super().__init__(d, s, has_addend, normalize, eps, norm_eps)
+
+    monkeypatch.setattr(b12x_res, "VecResidualMixKernel", _LegacyVecResidualMixKernel)
+    monkeypatch.setattr(vr, "_kernel_accepts_output_fp32", lambda: False)
+    monkeypatch.setattr(res_mod, "_kernel_accepts_output_fp32", lambda: False)
+
+    device = torch.device("cuda:0")
+    hidden = 2304
+    g = torch.Generator(device=device).manual_seed(808)
+    srcs = tuple(torch.randn((8, hidden), generator=g, dtype=torch.bfloat16, device=device) for _ in range(2))
+    queries = torch.randn((1, hidden), generator=g, dtype=torch.float32, device=device) * (hidden ** -0.5)
+    norms = (torch.randn((hidden,), generator=g, dtype=torch.bfloat16, device=device),)
+
+    examples = {}
+    arena = ScratchArena(device)
+    with _make_session(device, arena) as session:
+        rm = res_mod.PreparedResidualMix(srcs[0], queries, norms, sources=2, eps=1e-6,
+                                         session=session, name="legacy_compat", examples=examples)
+        with pytest.raises(ValueError, match="output_fp32"):
+            vr.PreparedVecResidualMix(srcs[0], queries, None, sources=2, eps=1e-6,
+                                      addend=False, session=session, name="legacy_fp32_fail", output_fp32=True)
+        session.tune()
+        bf16_out = rm(srcs)
+        fp32_out = rm.mix(srcs)
+
+    assert rm._vec_mix is not None
+    assert rm._vec_mix_fp32 is None
+    assert rm.compiled is not None
+    assert bf16_out[0].dtype == torch.bfloat16 and torch.isfinite(bf16_out[0]).all()
+    assert fp32_out[0].dtype == torch.float32 and torch.isfinite(fp32_out[0]).all()

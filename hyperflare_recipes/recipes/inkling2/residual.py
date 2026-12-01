@@ -9,6 +9,7 @@ import triton.language as tl
 
 from hyperflare_recipes.components.inkling2_vec_residual import (
     PreparedVecResidualMix,
+    _kernel_accepts_output_fp32,
     supports_vec_residual_mix,
 )
 from ignition.preparation.examples import declaration_tensor
@@ -93,14 +94,9 @@ class PreparedResidualMix:
             ADD_STRIDE=source.stride(0), EPS=eps, BLOCK=triton.next_power_of_2(self.hidden),
             STRIDES=(source.stride(0),) * sources, num_warps=8, enable_fp_fusion=False)
         declarations = {} if examples is None else examples
-        mixtures = tuple(declaration_tensor(declarations, f"inkling.residual.mixture{index}",
-            tuple(source.shape), torch.float32, source.device) for index in range(self.streams))
-        outputs = tuple(declaration_tensor(declarations, f"inkling.residual.output{index}",
-            tuple(source.shape), torch.bfloat16, source.device) for index in range(self.streams))
-        arguments = ((source,) * 9 + (queries,) + mixtures
-                     + (mixtures[0],) * (3 - self.streams) + (source,))
-        self.compiled = prepare_triton(_mixture, arguments, (self.tokens, 1, 1), **self.options).compiled
         self._vec_mix = None
+        self._vec_mix_fp32 = None
+        self.compiled = None
         self.fused_compiled = None
         if (
             supports_vec_residual_mix(self.tokens, self.hidden, self.sources, source.device)
@@ -111,9 +107,27 @@ class PreparedResidualMix:
         ):
             self._vec_mix = PreparedVecResidualMix(
                 source, queries, self.norms, sources=sources, eps=eps,
-                addend=addend, session=session, name=name,
+                addend=addend, session=session, name=name, examples=declarations,
             )
+            if _kernel_accepts_output_fp32():
+                self._vec_mix_fp32 = PreparedVecResidualMix(
+                    source, queries, None, sources=sources, eps=eps,
+                    addend=addend, session=session, name=name + ".fp32", output_fp32=True, examples=declarations,
+                )
+                return
+            mixtures = tuple(declaration_tensor(declarations, f"inkling.residual.mixture{index}",
+                tuple(source.shape), torch.float32, source.device) for index in range(self.streams))
+            arguments = ((source,) * 9 + (queries,) + mixtures
+                         + (mixtures[0],) * (3 - self.streams) + (source,))
+            self.compiled = prepare_triton(_mixture, arguments, (self.tokens, 1, 1), **self.options).compiled
             return
+        mixtures = tuple(declaration_tensor(declarations, f"inkling.residual.mixture{index}",
+            tuple(source.shape), torch.float32, source.device) for index in range(self.streams))
+        outputs = tuple(declaration_tensor(declarations, f"inkling.residual.output{index}",
+            tuple(source.shape), torch.bfloat16, source.device) for index in range(self.streams))
+        arguments = ((source,) * 9 + (queries,) + mixtures
+                     + (mixtures[0],) * (3 - self.streams) + (source,))
+        self.compiled = prepare_triton(_mixture, arguments, (self.tokens, 1, 1), **self.options).compiled
         norm_args = self.norms + (self.norms[0],) * (3 - self.streams)
         out_args = outputs + (outputs[0],) * (3 - self.streams)
         fused_args = (source,) * 9 + (queries,) + norm_args + out_args + (source,)
@@ -126,6 +140,8 @@ class PreparedResidualMix:
             raise ValueError('attention-residual source count differs from the prepared layer')
         if (addend is not None) != self.addend:
             raise ValueError('attention-residual addend differs from the prepared layer')
+        if self._vec_mix_fp32 is not None:
+            return self._vec_mix_fp32(sources, addend=addend)
         output = tuple(torch.empty((self.tokens, self.hidden), dtype=torch.float32,
             device=sources[0].device) for _ in range(self.streams))
         arguments = (sources + (sources[0],) * (9 - self.sources) + (self.queries,) + output
