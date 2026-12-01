@@ -16,9 +16,13 @@ and remain `[T, 4 * core_layers]` in memory. No `[T, H]` message tensor is
 materialized to DRAM: the fused gate kernels reconstruct `msg` in registers from
 `(n0, n1, p1)`.
 
-For decode/verify (`T <= 256`), `forget_gain` uses BF16 `F.linear` followed by a
-fused mix+RMSNorm Triton kernel (and a single fused Q/K/V launch on sliding loop
-layers). For prefill (`T > 256`), a 2D Tensor-Core tiled Triton kernel fuses
+For sliding-window Q/K/V decode/verify (`T <= 64`, power-of-two `rank >= 16`),
+fused Tensor-Core Split-K Triton kernels read each gate weight once across the
+batch, deterministically reduce FP32 partials, fuse `tanh` + cross-pass mixing,
+and apply deterministic RMSNorm in 4 launches. Single-stream gates use the same
+Tensor-Core Split-K path for `2 <= T <= 7`. Intermediate sizes (`T <= 256`) use
+BF16 `F.linear` followed by fused mix+RMSNorm. For prefill (`T > 256`), a 2D
+Tensor-Core tiled Triton kernel fuses
 `Z @ [ForgetT, GainT]`, `tanh`, cross-pass mixing, and sum-of-squares accumulation
 without materializing `[T, 2H]` forget/gain tensors to DRAM.
 
@@ -41,6 +45,9 @@ from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.triton import launch_triton, prepare_triton
 
 STREAMS = ("attn", "k", "v", "mlp")
+_DECODE_FUSE_MAX_TOKENS = 64
+_SINGLE_TC_MIN_TOKENS = 2
+_SINGLE_TC_MAX_TOKENS = 7
 _PREFILL_FUSE_MIN_TOKENS = 257
 
 
@@ -236,6 +243,196 @@ def _scale_rmsnorm(
     tl.store(Out + row * HIDDEN + cols, (x * inv * gamma).to(tl.bfloat16), valid)
 
 
+@triton.jit(do_not_specialize=("base_stream",))
+def _norm_cat_qkv_packed(
+    Hidden, N0, N1, Probs, Out3, base_stream,
+    NUM_STREAMS: tl.constexpr, T: tl.constexpr, HIDDEN: tl.constexpr, EPS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Normalize shared `Hidden` once and pack Q/K/V `[nh, nm]` inputs into BF16 `[3, T, 2*H]`."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    valid = cols < HIDDEN
+    h = tl.load(Hidden + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
+    h_inv = tl.rsqrt(tl.sum(h * h, 0) / HIDDEN + EPS)
+    nh = (h * h_inv).to(tl.bfloat16)
+
+    n0 = tl.load(N0 + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
+    n1 = tl.load(N1 + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
+    prob_base = Probs + row * NUM_STREAMS + base_stream
+    for s in tl.static_range(3):
+        p1 = tl.load(prob_base + s).to(tl.float32)
+        m = (1.0 - p1) * n0 + p1 * n1
+        m_inv = tl.rsqrt(tl.sum(m * m, 0) / HIDDEN + EPS)
+        nm = (m * m_inv).to(tl.bfloat16)
+        out_base = Out3 + (s * T + row) * (2 * HIDDEN)
+        tl.store(out_base + cols, nh, valid)
+        tl.store(out_base + HIDDEN + cols, nm, valid)
+
+
+@triton.jit
+def _down_qkv_splitk_tc(
+    Cat3, DownQ, DownK, DownV, ZPart,
+    T: tl.constexpr, K: tl.constexpr, R: tl.constexpr,
+    SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Single-weight-read Tensor-Core Split-K Q/K/V down-projection -> FP32 partials `[3, SPLIT_K, T, R]`."""
+    s = tl.program_id(0).to(tl.int64)
+    pid_r = tl.program_id(1)
+    sk = tl.program_id(2)
+
+    m_offs = tl.arange(0, BLOCK_M)
+    m_mask = m_offs < T
+    r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    r_mask = r_offs < R
+
+    w_ptr = DownQ if s == 0 else (DownK if s == 1 else DownV)
+    cat_base = Cat3 + s * (T * K)
+
+    k_per_split = tl.cdiv(K, SPLIT_K)
+    k_start = sk * k_per_split
+    k_end = tl.minimum(k_start + k_per_split, K)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BLOCK_K):
+        k_offs = k0 + tl.arange(0, BLOCK_K)
+        k_mask = k_offs < k_end
+        x = tl.load(cat_base + m_offs[:, None].to(tl.int64) * K + k_offs[None, :],
+                    mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+        w = tl.load(w_ptr + r_offs[:, None].to(tl.int64) * K + k_offs[None, :],
+                    mask=r_mask[:, None] & k_mask[None, :], other=0.0)
+        acc = tl.dot(x, tl.trans(w), acc=acc, out_dtype=tl.float32)
+
+    out_base = ZPart + (s * SPLIT_K + sk.to(tl.int64)) * (T * R)
+    tl.store(out_base + m_offs[:, None].to(tl.int64) * R + r_offs[None, :],
+             acc, mask=m_mask[:, None] & r_mask[None, :])
+
+
+@triton.jit(do_not_specialize=("base_stream",))
+def _fg_mix_qkv_reduce_tc(
+    Hidden, N0, N1, Probs, ZPart, FQ, FK, FV, GQ, GK, GV, Mixed3, base_stream,
+    NUM_STREAMS: tl.constexpr, T: tl.constexpr, HIDDEN: tl.constexpr, RANK: tl.constexpr,
+    SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    """Deterministic Split-K reduction + single-weight-read Tensor-Core forget/gain + cross-pass mix."""
+    s = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1)
+
+    m_offs = tl.arange(0, BLOCK_M)
+    m_mask = m_offs < T
+    r_offs = tl.arange(0, RANK)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    cmask = cols < HIDDEN
+
+    z_acc = tl.zeros((BLOCK_M, RANK), dtype=tl.float32)
+    z_base = ZPart + s * (SPLIT_K * T * RANK)
+    for sk in tl.static_range(SPLIT_K):
+        z_acc += tl.load(z_base + sk * (T * RANK) + m_offs[:, None].to(tl.int64) * RANK + r_offs[None, :],
+                         mask=m_mask[:, None], other=0.0)
+    z_bf = z_acc.to(tl.bfloat16)
+
+    wf_ptr = FQ if s == 0 else (FK if s == 1 else FV)
+    wg_ptr = GQ if s == 0 else (GK if s == 1 else GV)
+    wf = tl.load(wf_ptr + r_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :], mask=cmask[None, :], other=0.0)
+    wg = tl.load(wg_ptr + r_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :], mask=cmask[None, :], other=0.0)
+
+    f = tl.extra.cuda.libdevice.tanh(tl.dot(z_bf, wf, out_dtype=tl.float32))
+    g = tl.extra.cuda.libdevice.tanh(tl.dot(z_bf, wg, out_dtype=tl.float32))
+
+    p1 = tl.load(Probs + m_offs.to(tl.int64) * NUM_STREAMS + base_stream + s, mask=m_mask, other=0.0).to(tl.float32)[:, None]
+    mask2 = m_mask[:, None] & cmask[None, :]
+    h = tl.load(Hidden + m_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :], mask=mask2, other=0.0).to(tl.float32)
+    s0 = tl.load(N0 + m_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :], mask=mask2, other=0.0).to(tl.float32)
+    s1 = tl.load(N1 + m_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :], mask=mask2, other=0.0).to(tl.float32)
+    mixed = (1.0 - f) * h + g * ((1.0 - p1) * s0 + p1 * s1)
+    tl.store(Mixed3 + s * (T * HIDDEN) + m_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :],
+             mixed.to(tl.bfloat16), mask=mask2)
+
+
+@triton.jit
+def _down_single_splitk_tc(
+    Cat, Down, ZPart,
+    T: tl.constexpr, K: tl.constexpr, R: tl.constexpr,
+    SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """Single-weight-read Tensor-Core Split-K single-stream down-projection -> FP32 partials `[SPLIT_K, T, R]`."""
+    pid_r = tl.program_id(0)
+    sk = tl.program_id(1)
+    m_offs = tl.arange(0, BLOCK_M)
+    m_mask = m_offs < T
+    r_offs = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
+    r_mask = r_offs < R
+
+    k_per_split = tl.cdiv(K, SPLIT_K)
+    k_start = sk * k_per_split
+    k_end = tl.minimum(k_start + k_per_split, K)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
+    for k0 in range(k_start, k_end, BLOCK_K):
+        k_offs = k0 + tl.arange(0, BLOCK_K)
+        k_mask = k_offs < k_end
+        x = tl.load(Cat + m_offs[:, None].to(tl.int64) * K + k_offs[None, :],
+                    mask=m_mask[:, None] & k_mask[None, :], other=0.0)
+        w = tl.load(Down + r_offs[:, None].to(tl.int64) * K + k_offs[None, :],
+                    mask=r_mask[:, None] & k_mask[None, :], other=0.0)
+        acc = tl.dot(x, tl.trans(w), acc=acc, out_dtype=tl.float32)
+
+    out_base = ZPart + sk.to(tl.int64) * (T * R)
+    tl.store(out_base + m_offs[:, None].to(tl.int64) * R + r_offs[None, :],
+             acc, mask=m_mask[:, None] & r_mask[None, :])
+
+
+@triton.jit(do_not_specialize=("stream_idx",))
+def _fg_mix_single_reduce_tc(
+    Hidden, N0, N1, Probs, ZPart, ForgetT, GainT, MixedOut, stream_idx,
+    NUM_STREAMS: tl.constexpr, T: tl.constexpr, HIDDEN: tl.constexpr, RANK: tl.constexpr,
+    SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    """Deterministic Split-K reduction + single-weight-read Tensor-Core forget/gain + mix for one stream."""
+    pid_n = tl.program_id(0)
+    m_offs = tl.arange(0, BLOCK_M)
+    m_mask = m_offs < T
+    r_offs = tl.arange(0, RANK)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    cmask = cols < HIDDEN
+
+    z_acc = tl.zeros((BLOCK_M, RANK), dtype=tl.float32)
+    for sk in tl.static_range(SPLIT_K):
+        z_acc += tl.load(ZPart + sk * (T * RANK) + m_offs[:, None].to(tl.int64) * RANK + r_offs[None, :],
+                         mask=m_mask[:, None], other=0.0)
+    z_bf = z_acc.to(tl.bfloat16)
+
+    wf = tl.load(ForgetT + r_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :], mask=cmask[None, :], other=0.0)
+    wg = tl.load(GainT + r_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :], mask=cmask[None, :], other=0.0)
+
+    f = tl.extra.cuda.libdevice.tanh(tl.dot(z_bf, wf, out_dtype=tl.float32))
+    g = tl.extra.cuda.libdevice.tanh(tl.dot(z_bf, wg, out_dtype=tl.float32))
+
+    p1 = tl.load(Probs + m_offs.to(tl.int64) * NUM_STREAMS + stream_idx, mask=m_mask, other=0.0).to(tl.float32)[:, None]
+    mask2 = m_mask[:, None] & cmask[None, :]
+    h = tl.load(Hidden + m_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :], mask=mask2, other=0.0).to(tl.float32)
+    s0 = tl.load(N0 + m_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :], mask=mask2, other=0.0).to(tl.float32)
+    s1 = tl.load(N1 + m_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :], mask=mask2, other=0.0).to(tl.float32)
+    mixed = (1.0 - f) * h + g * ((1.0 - p1) * s0 + p1 * s1)
+    tl.store(MixedOut + m_offs[:, None].to(tl.int64) * HIDDEN + cols[None, :],
+             mixed.to(tl.bfloat16), mask=mask2)
+
+
+@triton.jit
+def _rmsnorm_rows_det(
+    Mixed, NormW, Out,
+    HIDDEN: tl.constexpr, EPS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    """Deterministic FP32 weighted RMSNorm per row (`enable_fp_fusion=False`)."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK)
+    valid = cols < HIDDEN
+    x = tl.load(Mixed + row * HIDDEN + cols, valid, other=0.0).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(x * x, 0) / HIDDEN + EPS)
+    w = tl.load(NormW + cols, valid, other=0.0).to(tl.float32)
+    tl.store(Out + row * HIDDEN + cols, (x * inv * w).to(tl.bfloat16), valid)
+
+
+
 @weight_container(("down", "forget_gain", "forget_t", "gain_t"))
 @dataclass(frozen=True)
 class GateWeights:
@@ -254,6 +451,22 @@ class LayerControllers:
     k: GateWeights
     v: GateWeights
     mlp: GateWeights
+
+
+
+def _validate_gate_weights(weights: GateWeights, *, hidden: int, device, expected_rank: int | None = None) -> int:
+    rank = weights.down.shape[0]
+    if expected_rank is not None and rank != expected_rank:
+        raise ValueError(f"loop message gate ranks must match across Q/K/V, got {rank} vs {expected_rank}")
+    if (weights.down.shape != (rank, 2 * hidden)
+            or weights.forget_gain.shape != (2 * hidden, rank)
+            or weights.forget_t.shape != (rank, hidden)
+            or weights.gain_t.shape != (rank, hidden)):
+        raise ValueError("loop message gate weights do not match hidden size and gate rank")
+    for tensor in (weights.down, weights.forget_gain, weights.forget_t, weights.gain_t):
+        if tensor.dtype != torch.bfloat16 or tensor.device != device or not tensor.is_contiguous():
+            raise ValueError("loop message gate weights must be contiguous BF16 tensors on the target device")
+    return rank
 
 
 class PreparedCrossPassRouter:
@@ -310,9 +523,7 @@ class PreparedMessageGate:
                  stream_idx: int, num_streams: int, tokens: int, hidden: int, eps: float,
                  examples=None):
         device = weights.down.device
-        rank = weights.down.shape[0]
-        if weights.down.shape != (rank, 2 * hidden) or weights.forget_gain.shape != (2 * hidden, rank):
-            raise ValueError("loop message gate weights do not match hidden size and gate rank")
+        rank = _validate_gate_weights(weights, hidden=hidden, device=device)
         if norm_weight.shape != (hidden,) or norm_weight.dtype != torch.bfloat16:
             raise ValueError("loop message gate requires a BF16 downstream RMSNorm weight")
         self.tokens, self.hidden, self.rank, self.eps = tokens, hidden, rank, eps
@@ -322,6 +533,10 @@ class PreparedMessageGate:
         self.forget_t, self.gain_t = weights.forget_t, weights.gain_t
         self.norm_weight = norm_weight
         self.use_tiled_fg = tokens >= _PREFILL_FUSE_MIN_TOKENS
+        self.use_single_tc = (
+            _SINGLE_TC_MIN_TOKENS <= tokens <= _SINGLE_TC_MAX_TOKENS
+            and rank >= 16 and (rank & (rank - 1)) == 0 and hidden >= 16
+        )
         if self.use_tiled_fg and (rank <= 0 or (rank & (rank - 1)) != 0):
             raise ValueError(f"fused prefill message gate requires a power-of-two rank, got {rank}")
         declarations = {} if examples is None else examples
@@ -347,6 +562,12 @@ class PreparedMessageGate:
             (tokens, 1, 1), **self._norm_cat_opts,
         ).compiled
 
+        self._tiled_compiled = None
+        self._scale_compiled = None
+        self._mix_norm_compiled = None
+        self._down_decode_compiled = None
+        self._fg_decode_compiled = None
+        self._norm_decode_compiled = None
         if self.use_tiled_fg:
             mixed_bf16 = example("mixed_bf16", (tokens, hidden), torch.bfloat16)
             row_ss = example("row_ss", (tokens,), torch.float32)
@@ -367,7 +588,39 @@ class PreparedMessageGate:
                 _scale_rmsnorm, (mixed_bf16, row_ss, norm_weight, out_bf16),
                 (tokens, 1, 1), **self._scale_opts,
             ).compiled
-            self._mix_norm_compiled = None
+        elif self.use_single_tc:
+            mixed_bf16 = example("mixed_bf16", (tokens, hidden), torch.bfloat16)
+            k_dim = 2 * hidden
+            sk = 18 if (k_dim % 18 == 0 and k_dim >= 18 * 64) else min(8, max(1, k_dim // 64))
+            bm = max(16, triton.next_power_of_2(tokens))
+            br = min(32, rank)
+            bk = min(64, max(16, triton.next_power_of_2(k_dim)))
+            bn = 64 if hidden >= 64 else 16
+            self._single_split_k = sk
+            z_part = example("z_part", (sk, tokens, rank), torch.float32)
+            self._down_decode_grid = (triton.cdiv(rank, br), sk, 1)
+            self._down_decode_opts = dict(
+                T=tokens, K=k_dim, R=rank, SPLIT_K=sk, BLOCK_M=bm, BLOCK_R=br, BLOCK_K=bk, num_warps=4,
+            )
+            self._down_decode_compiled = prepare_triton(
+                _down_single_splitk_tc, (cat_bf16, self.down_w, z_part),
+                self._down_decode_grid, **self._down_decode_opts,
+            ).compiled
+            self._fg_decode_grid = (triton.cdiv(hidden, bn), 1, 1)
+            self._fg_decode_opts = dict(
+                NUM_STREAMS=num_streams, T=tokens, HIDDEN=hidden, RANK=rank,
+                SPLIT_K=sk, BLOCK_M=bm, BLOCK_N=bn, num_warps=4,
+            )
+            self._fg_decode_compiled = prepare_triton(
+                _fg_mix_single_reduce_tc,
+                (fp32_h, bf16_n0, bf16_n1, probs, z_part, self.forget_t, self.gain_t, mixed_bf16, stream_idx),
+                self._fg_decode_grid, **self._fg_decode_opts,
+            ).compiled
+            self._norm_decode_opts = dict(HIDDEN=hidden, EPS=eps, BLOCK=block, num_warps=8, enable_fp_fusion=False)
+            self._norm_decode_compiled = prepare_triton(
+                _rmsnorm_rows_det, (mixed_bf16, norm_weight, out_bf16),
+                (tokens, 1, 1), **self._norm_decode_opts,
+            ).compiled
         else:
             fg_bf16 = example("fg_bf16", (tokens, 2 * hidden), torch.bfloat16)
             self._mix_norm_opts = dict(
@@ -379,8 +632,6 @@ class PreparedMessageGate:
                 (fp32_h, bf16_n0, bf16_n1, probs, fg_bf16, norm_weight, out_bf16),
                 (tokens, 1, 1), **self._mix_norm_opts,
             ).compiled
-            self._tiled_compiled = None
-            self._scale_compiled = None
 
     def compute_fg(self, cat_bf16: torch.Tensor) -> torch.Tensor:
         return F.linear(F.linear(cat_bf16, self.down_w), self.fg_w)
@@ -388,9 +639,9 @@ class PreparedMessageGate:
     def apply_with_cat(self, hidden: torch.Tensor, cat_bf16: torch.Tensor,
                        n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor) -> torch.Tensor:
         device = hidden.device
-        z = F.linear(cat_bf16, self.down_w)
         out = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
         if self.use_tiled_fg:
+            z = F.linear(cat_bf16, self.down_w)
             mixed = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
             row_ss = torch.zeros((self.tokens,), dtype=torch.float32, device=device)
             launch_triton(
@@ -404,6 +655,24 @@ class PreparedMessageGate:
                 (self.tokens, 1, 1), **self._scale_opts,
             )
             return out
+        if self.use_single_tc:
+            mixed = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
+            z_part = torch.empty((self._single_split_k, self.tokens, self.rank), dtype=torch.float32, device=device)
+            launch_triton(
+                _down_single_splitk_tc, self._down_decode_compiled,
+                (cat_bf16, self.down_w, z_part), self._down_decode_grid, **self._down_decode_opts,
+            )
+            launch_triton(
+                _fg_mix_single_reduce_tc, self._fg_decode_compiled,
+                (hidden, n0, n1, probs, z_part, self.forget_t, self.gain_t, mixed, self.stream_idx),
+                self._fg_decode_grid, **self._fg_decode_opts,
+            )
+            launch_triton(
+                _rmsnorm_rows_det, self._norm_decode_compiled,
+                (mixed, self.norm_weight, out), (self.tokens, 1, 1), **self._norm_decode_opts,
+            )
+            return out
+        z = F.linear(cat_bf16, self.down_w)
         fg = F.linear(z, self.fg_w)
         launch_triton(
             _gate_mix_rms_norm_from_cross_pass, self._mix_norm_compiled,
@@ -425,10 +694,27 @@ class PreparedSharedQKVNormCat:
     """Computes Q, K, and V `[nh, nm]` inputs and fused decode gate-mix in minimal Triton launches."""
 
     def __init__(self, norm_weight: torch.Tensor, *, base_stream: int, num_streams: int,
-                 tokens: int, hidden: int, eps: float, device, examples=None):
+                 tokens: int, hidden: int, eps: float, device, examples=None,
+                 gates: tuple[GateWeights, GateWeights, GateWeights] | None = None):
         self.tokens, self.hidden = tokens, hidden
+        self.base_stream = base_stream
         self.norm_weight = norm_weight
-        self.use_fused_mix = tokens < _PREFILL_FUSE_MIN_TOKENS
+        if gates is not None:
+            if len(gates) != 3:
+                raise ValueError(f"PreparedSharedQKVNormCat requires 3 GateWeights (Q, K, V), got {len(gates)}")
+            rank = _validate_gate_weights(gates[0], hidden=hidden, device=device)
+            _validate_gate_weights(gates[1], hidden=hidden, device=device, expected_rank=rank)
+            _validate_gate_weights(gates[2], hidden=hidden, device=device, expected_rank=rank)
+        else:
+            rank = 0
+        self.gates = gates
+        self.rank = rank
+        self.use_fused_decode = (
+            gates is not None
+            and 1 <= tokens <= _DECODE_FUSE_MAX_TOKENS
+            and rank >= 16 and (rank & (rank - 1)) == 0 and hidden >= 16
+        )
+        self.use_fused_mix = tokens < _PREFILL_FUSE_MIN_TOKENS and not self.use_fused_decode
         declarations = {} if examples is None else examples
 
         def example(role, shape, dtype=torch.bfloat16):
@@ -438,11 +724,66 @@ class PreparedSharedQKVNormCat:
         bf16_n0 = example("bf16_n0", (tokens, hidden), torch.bfloat16)
         bf16_n1 = example("bf16_n1", (tokens, hidden), torch.bfloat16)
         probs = example("probs", (tokens, num_streams), torch.float32)
+        block = triton.next_power_of_2(hidden)
+
+        self._compiled = None
+        self._mix_compiled = None
+        self._packed_cat_compiled = None
+        self._qkv_down_compiled = None
+        self._qkv_fg_compiled = None
+        self._qkv_norm_compiled = None
+
+        if self.use_fused_decode:
+            gq, gk, gv = gates
+            cat3 = example("cat3", (3, tokens, 2 * hidden), torch.bfloat16)
+            m3 = example("m3", (3, tokens, hidden), torch.bfloat16)
+            o3 = example("o3", (3, tokens, hidden), torch.bfloat16)
+            self._packed_cat_opts = dict(
+                NUM_STREAMS=num_streams, T=tokens, HIDDEN=hidden, EPS=eps,
+                BLOCK=block, num_warps=8, enable_fp_fusion=False,
+            )
+            self._packed_cat_compiled = prepare_triton(
+                _norm_cat_qkv_packed, (fp32_h, bf16_n0, bf16_n1, probs, cat3, base_stream),
+                (tokens, 1, 1), **self._packed_cat_opts,
+            ).compiled
+
+            k_dim = 2 * hidden
+            sk = 9 if (k_dim % 9 == 0 and k_dim >= 9 * 64) else min(8, max(1, k_dim // 64))
+            bm = max(16, triton.next_power_of_2(tokens))
+            br = min(32, rank)
+            bk = min(64, max(16, triton.next_power_of_2(k_dim)))
+            bn = 64 if hidden >= 64 else 16
+            self._qkv_split_k = sk
+            z3_part = example("z3_part", (3, sk, tokens, rank), torch.float32)
+            self._qkv_down_grid = (3, triton.cdiv(rank, br), sk)
+            self._qkv_down_opts = dict(
+                T=tokens, K=k_dim, R=rank, SPLIT_K=sk, BLOCK_M=bm, BLOCK_R=br, BLOCK_K=bk, num_warps=4,
+            )
+            self._qkv_down_compiled = prepare_triton(
+                _down_qkv_splitk_tc, (cat3, gq.down, gk.down, gv.down, z3_part),
+                self._qkv_down_grid, **self._qkv_down_opts,
+            ).compiled
+            self._qkv_fg_grid = (3, triton.cdiv(hidden, bn), 1)
+            self._qkv_fg_opts = dict(
+                NUM_STREAMS=num_streams, T=tokens, HIDDEN=hidden, RANK=rank,
+                SPLIT_K=sk, BLOCK_M=bm, BLOCK_N=bn, num_warps=4,
+            )
+            self._qkv_fg_compiled = prepare_triton(
+                _fg_mix_qkv_reduce_tc,
+                (fp32_h, bf16_n0, bf16_n1, probs, z3_part,
+                 gq.forget_t, gk.forget_t, gv.forget_t, gq.gain_t, gk.gain_t, gv.gain_t, m3, base_stream),
+                self._qkv_fg_grid, **self._qkv_fg_opts,
+            ).compiled
+            self._qkv_norm_opts = dict(HIDDEN=hidden, EPS=eps, BLOCK=block, num_warps=8, enable_fp_fusion=False)
+            self._qkv_norm_compiled = prepare_triton(
+                _rmsnorm_rows_det, (m3, norm_weight, o3),
+                (3 * tokens, 1, 1), **self._qkv_norm_opts,
+            ).compiled
+            return
+
         out_q = example("out_q", (tokens, 2 * hidden), torch.bfloat16)
         out_k = example("out_k", (tokens, 2 * hidden), torch.bfloat16)
         out_v = example("out_v", (tokens, 2 * hidden), torch.bfloat16)
-
-        block = triton.next_power_of_2(hidden)
         self._opts = dict(
             BASE_STREAM=base_stream, NUM_STREAMS=num_streams,
             HIDDEN=hidden, EPS=eps, BLOCK=block, num_warps=8, enable_fp_fusion=False,
@@ -452,7 +793,6 @@ class PreparedSharedQKVNormCat:
             (tokens, 1, 1), **self._opts,
         ).compiled
 
-        self._mix_compiled = None
         if self.use_fused_mix:
             fg_q = example("fg_q", (tokens, 2 * hidden), torch.bfloat16)
             fg_k = example("fg_k", (tokens, 2 * hidden), torch.bfloat16)
@@ -466,7 +806,39 @@ class PreparedSharedQKVNormCat:
                 (tokens, 1, 1), **self._opts,
             ).compiled
 
+    def forward_fused(self, hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor):
+        """Run fused 4-launch Q/K/V Tensor-Core Split-K message gate + RMSNorm."""
+        if not self.use_fused_decode:
+            raise RuntimeError("forward_fused requires use_fused_decode=True (gates provided, T <= 64, power-of-two rank >= 16)")
+        device = hidden.device
+        gq, gk, gv = self.gates
+        cat3 = torch.empty((3, self.tokens, 2 * self.hidden), dtype=torch.bfloat16, device=device)
+        launch_triton(
+            _norm_cat_qkv_packed, self._packed_cat_compiled,
+            (hidden, n0, n1, probs, cat3, self.base_stream), (self.tokens, 1, 1), **self._packed_cat_opts,
+        )
+        m3 = torch.empty((3, self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
+        z3_part = torch.empty((3, self._qkv_split_k, self.tokens, self.rank), dtype=torch.float32, device=device)
+        launch_triton(
+            _down_qkv_splitk_tc, self._qkv_down_compiled,
+            (cat3, gq.down, gk.down, gv.down, z3_part), self._qkv_down_grid, **self._qkv_down_opts,
+        )
+        launch_triton(
+            _fg_mix_qkv_reduce_tc, self._qkv_fg_compiled,
+            (hidden, n0, n1, probs, z3_part,
+             gq.forget_t, gk.forget_t, gv.forget_t, gq.gain_t, gk.gain_t, gv.gain_t, m3, self.base_stream),
+            self._qkv_fg_grid, **self._qkv_fg_opts,
+        )
+        o3 = torch.empty((3, self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
+        launch_triton(
+            _rmsnorm_rows_det, self._qkv_norm_compiled,
+            (m3, self.norm_weight, o3), (3 * self.tokens, 1, 1), **self._qkv_norm_opts,
+        )
+        return o3[0], o3[1], o3[2]
+
     def __call__(self, hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor):
+        if self.use_fused_decode:
+            raise RuntimeError("PreparedSharedQKVNormCat prepared for fused decode; call forward_fused() instead")
         device = hidden.device
         out_q = torch.empty((self.tokens, 2 * self.hidden), dtype=torch.bfloat16, device=device)
         out_k = torch.empty((self.tokens, 2 * self.hidden), dtype=torch.bfloat16, device=device)
@@ -479,6 +851,8 @@ class PreparedSharedQKVNormCat:
 
     def mix_qkv(self, hidden: torch.Tensor, n0: torch.Tensor, n1: torch.Tensor, probs: torch.Tensor,
                 fg_q: torch.Tensor, fg_k: torch.Tensor, fg_v: torch.Tensor):
+        if self.use_fused_decode or not self.use_fused_mix:
+            raise RuntimeError("mix_qkv is only prepared when use_fused_mix=True and use_fused_decode=False")
         device = hidden.device
         oq = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
         ok = torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16, device=device)
