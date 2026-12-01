@@ -31,14 +31,21 @@ class PreparedLoopLayer(PreparedLayer):
             norms = weights.input_norms if len(weights.input_norms) == 3 else weights.input_norms * 3
             base = 4 * core_offset
             ctrl = weights.controllers
-            self.gates = tuple(PreparedMessageGate(gate_w, norm_w, stream_idx=base + i,
-                num_streams=num_cross_pass_streams, tokens=tokens, hidden=text.hidden, eps=text.eps,
-                examples=examples) for i, (gate_w, norm_w) in enumerate(
-                zip((ctrl.q, ctrl.k, ctrl.v, ctrl.mlp), (*norms, weights.mlp_norm), strict=True)))
             if len(weights.input_norms) == 1:
                 self.shared_qkv_cat = PreparedSharedQKVNormCat(weights.input_norms[0],
                     base_stream=base, num_streams=num_cross_pass_streams, tokens=tokens,
-                    hidden=text.hidden, eps=text.eps, device=weights.router.device, examples=examples)
+                    hidden=text.hidden, eps=text.eps, device=weights.router.device, examples=examples,
+                    gates=(ctrl.q, ctrl.k, ctrl.v))
+            if self.shared_qkv_cat is not None and self.shared_qkv_cat.use_fused_decode:
+                mlp_gate = PreparedMessageGate(ctrl.mlp, weights.mlp_norm, stream_idx=base + 3,
+                    num_streams=num_cross_pass_streams, tokens=tokens, hidden=text.hidden, eps=text.eps,
+                    examples=examples)
+                self.gates = (None, None, None, mlp_gate)
+            else:
+                self.gates = tuple(PreparedMessageGate(gate_w, norm_w, stream_idx=base + i,
+                    num_streams=num_cross_pass_streams, tokens=tokens, hidden=text.hidden, eps=text.eps,
+                    examples=examples) for i, (gate_w, norm_w) in enumerate(
+                    zip((ctrl.q, ctrl.k, ctrl.v, ctrl.mlp), (*norms, weights.mlp_norm), strict=True)))
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
         del source, routes, mode, session, workspace, name, example
@@ -54,20 +61,23 @@ class PreparedLoopLayer(PreparedLayer):
             dests = self.input_mix.mix((*state.blocks, state.partial))
             if self.shared_qkv_cat is not None:
                 h = dests[0]
-                cat_q, cat_k, cat_v = self.shared_qkv_cat(h, n0, n1, probs)
-                if self.shared_qkv_cat.use_fused_mix:
-                    streams = self.shared_qkv_cat.mix_qkv(
-                        h, n0, n1, probs,
-                        self.gates[0].compute_fg(cat_q),
-                        self.gates[1].compute_fg(cat_k),
-                        self.gates[2].compute_fg(cat_v),
-                    )
+                if self.shared_qkv_cat.use_fused_decode:
+                    streams = self.shared_qkv_cat.forward_fused(h, n0, n1, probs)
                 else:
-                    streams = (
-                        self.gates[0].apply_with_cat(h, cat_q, n0, n1, probs),
-                        self.gates[1].apply_with_cat(h, cat_k, n0, n1, probs),
-                        self.gates[2].apply_with_cat(h, cat_v, n0, n1, probs),
-                    )
+                    cat_q, cat_k, cat_v = self.shared_qkv_cat(h, n0, n1, probs)
+                    if self.shared_qkv_cat.use_fused_mix:
+                        streams = self.shared_qkv_cat.mix_qkv(
+                            h, n0, n1, probs,
+                            self.gates[0].compute_fg(cat_q),
+                            self.gates[1].compute_fg(cat_k),
+                            self.gates[2].compute_fg(cat_v),
+                        )
+                    else:
+                        streams = (
+                            self.gates[0].apply_with_cat(h, cat_q, n0, n1, probs),
+                            self.gates[1].apply_with_cat(h, cat_k, n0, n1, probs),
+                            self.gates[2].apply_with_cat(h, cat_v, n0, n1, probs),
+                        )
             else:
                 streams = tuple(gate(dest, n0, n1, probs)
                                 for gate, dest in zip(self.gates[:3], dests, strict=True))
