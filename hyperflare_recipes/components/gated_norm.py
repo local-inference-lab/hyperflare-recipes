@@ -14,17 +14,19 @@ from b12x.gemm.blockscaled import mxfp8_scale_offset as _scale_offset
 
 @triton.jit
 def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS: tl.constexpr, HEADS: tl.constexpr,
-                    DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr, ROUND_NORMALIZED: tl.constexpr,
-                    BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
+                    DIM: tl.constexpr, PADDED_DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr,
+                    ROUND_NORMALIZED: tl.constexpr, BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
                     NORM_BEFORE_GATE: tl.constexpr = True, WEIGHT_PER_HEAD: tl.constexpr = False):
     # FP32 RMS normalization per head with configurable gate placement.
     # ROUND_NORMALIZED rounds the normalized values to BF16 before weighting, and BF16_WEIGHT also
     # rounds their product with a BF16 weight, as a module computing in its input dtype does.
     # Rows at or after the live count are written as zeros.
+    # PADDED_DIM >= DIM: the column range is padded to a power of 2 so the kernel
+    # works for non-power-of-2 dims (e.g. 1280); extra columns are masked out.
     row = tl.program_id(0)
     head = tl.program_id(1) * HEAD_BLOCK + tl.arange(0, HEAD_BLOCK)[:, None]
-    column = tl.arange(0, DIM)[None, :]
-    mask = head < HEADS
+    column = tl.arange(0, PADDED_DIM)[None, :]
+    mask = (head < HEADS) & (column < DIM)
     offset = row * (HEADS * DIM) + head * DIM + column
     hidden = tl.load(Hidden + offset, mask=mask, other=0.0).to(tl.float32)
     gate = tl.load(Gate + row.to(tl.int64) * gate_row_stride + head * DIM + column, mask=mask, other=0.0).to(tl.float32)
@@ -51,21 +53,21 @@ def _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS: tl.constexpr
 
 @triton.jit
 def _gated_rms_norm(Hidden, Gate, Weight, Output, Live, gate_row_stride, EPS: tl.constexpr, HEADS: tl.constexpr,
-                    DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr, ROUND_NORMALIZED: tl.constexpr,
-                    BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
+                    DIM: tl.constexpr, PADDED_DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr,
+                    ROUND_NORMALIZED: tl.constexpr, BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
                     NORM_BEFORE_GATE: tl.constexpr = True, WEIGHT_PER_HEAD: tl.constexpr = False):
     offset, mask, value = _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS, HEADS,
-        DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD)
+        DIM, PADDED_DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD)
     tl.store(Output + offset, value, mask=mask)
 
 
 @triton.jit
 def _gated_rms_norm_mxfp8(Hidden, Gate, Weight, Output, Live, gate_row_stride, Values, ScaleRows, ScaleMma,
-                         EPS: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr, HEAD_BLOCK: tl.constexpr,
-                         ROUND_NORMALIZED: tl.constexpr, BF16_WEIGHT: tl.constexpr, SILU_GATE: tl.constexpr,
-                         NORM_BEFORE_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr):
+                         EPS: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr, PADDED_DIM: tl.constexpr,
+                         HEAD_BLOCK: tl.constexpr, ROUND_NORMALIZED: tl.constexpr, BF16_WEIGHT: tl.constexpr,
+                         SILU_GATE: tl.constexpr, NORM_BEFORE_GATE: tl.constexpr, WEIGHT_PER_HEAD: tl.constexpr):
     offset, mask, value = _gated_values(Hidden, Gate, Weight, Live, gate_row_stride, EPS, HEADS,
-        DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD)
+        DIM, PADDED_DIM, HEAD_BLOCK, ROUND_NORMALIZED, BF16_WEIGHT, SILU_GATE, NORM_BEFORE_GATE, WEIGHT_PER_HEAD)
     if Output is not None:
         tl.store(Output + offset, value, mask=mask)
     groups: tl.constexpr = HEADS * DIM // 32
@@ -113,13 +115,14 @@ class PreparedGatedRMSNorm:
                 or any(t.dtype != torch.bfloat16 for t in (hidden, gate, *outputs))
                 or weight.dtype not in (torch.bfloat16, torch.float32)
                 or not all(t.is_contiguous() for t in (hidden, weight, *outputs)) or not gate_rows_contiguous
-                or live.shape != (1,) or dim & (dim - 1) or activation not in ("sigmoid", "silu")):
+                or live.shape != (1,) or activation not in ("sigmoid", "silu")):
             raise ValueError("gated RMS norm requires BF16 [rows,heads,dim] tensors with contiguous rows "
                              "and a [dim] or [heads,dim] weight")
         self.head_block = min(8, triton.next_power_of_2(heads))
         self.args = (hidden, gate, weight, output, live, gate.stride(0))
         self.grid = (rows, triton.cdiv(heads, self.head_block), 1)
-        self.options = {"EPS": float(eps), "HEADS": heads, "DIM": dim, "HEAD_BLOCK": self.head_block,
+        self.options = {"EPS": float(eps), "HEADS": heads, "DIM": dim, "PADDED_DIM": triton.next_power_of_2(dim),
+                        "HEAD_BLOCK": self.head_block,
                         "ROUND_NORMALIZED": bool(round_normalized),
                         "BF16_WEIGHT": weight.dtype == torch.bfloat16, "SILU_GATE": activation == "silu",
                         "NORM_BEFORE_GATE": bool(norm_before_gate), "WEIGHT_PER_HEAD": weight.ndim == 2,

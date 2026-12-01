@@ -33,12 +33,13 @@ def recipes() -> tuple[Recipe, ...]:
     from .kimi31.recipe import RECIPE as kimi31
     from .step5.recipe import RECIPE as step5
     from .nemotron_h.recipe import RECIPE as nemotron_h
+    from .nemotron_nano.recipe import RECIPE as nemotron_nano
     from .minimax_m3.recipe import RECIPE as minimax_m3
     from .muse_spark.recipe import RECIPE as muse_spark
     from .inkling2.recipe import RECIPE as inkling2
     from .inkling2.recipe import MINI_RECIPE as inkling2_mini
 
-    return qwen38, qwen38_dense, glm53, deepseek41, deepseek4, mimo_v2, kimi3, kimi31, step5, nemotron_h, minimax_m3, gemma4, muse_spark, inkling2_mini, inkling2
+    return qwen38, qwen38_dense, glm53, deepseek41, deepseek4, mimo_v2, kimi3, kimi31, step5, nemotron_h, nemotron_nano, minimax_m3, gemma4, muse_spark, inkling2_mini, inkling2
 
 
 def aliases() -> tuple[str, ...]:
