@@ -39,6 +39,7 @@ from ignition.progress import phase
 from .config import ModelConfig
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
+from .experts import default_prefill_a16_max_tokens
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
 from .recipe import Inkling2Parameters, RECIPE
@@ -64,6 +65,7 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     context: int = 1048576
     decoder_layers: int | None = None
+    prefill_a16_max_tokens: int | None = None
     benchmark_selection: object | None = None
 
     @property
@@ -124,6 +126,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(f"unsupported DSpark Markov head quantization: {self.markov_head_quantization!r}")
         if (self.draft_head_quantization is not None or self.markov_head_quantization is not None) and not self.drafting:
             raise ValueError("DSpark proposal head quantization requires drafting")
+        if self.prefill_a16_max_tokens is not None and (type(self.prefill_a16_max_tokens) is not int or self.prefill_a16_max_tokens < 0):
+            raise ValueError("Inkling 2 prefill W4A16 token cutoff must be a nonnegative integer")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.vision:
@@ -241,11 +245,14 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     text = (model.text if config.decoder_layers is None else model.text.prefix(config.decoder_layers)).cache_config
     if not text.global_layers:
         raise ValueError("a decoder-layer prefix must include a global-attention layer, whose K/V use pages")
+    prefill_a16_max_tokens = (default_prefill_a16_max_tokens(device)
+                              if config.prefill_a16_max_tokens is None else config.prefill_a16_max_tokens)
     with phase(progress, "Load weights"):
         weights = ModelWeights.load(manifest, device, shard=shard, layers=config.decoder_layers,
                                     progress=progress, drafting=config.drafting, vision=config.vision,
                                     draft_head_quantization=config.draft_head_quantization,
-                                    markov_head_quantization=config.markov_head_quantization)
+                                    markov_head_quantization=config.markov_head_quantization,
+                                    a16_max_tokens=prefill_a16_max_tokens)
         weights_bytes = torch.cuda.memory_allocated(device)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
@@ -358,7 +365,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         m = Metadata.allocate(capacity, rows, blocks, device)
                         storage = prefill_storage if mode == "prefill" else decode_storage
                         decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
-                            mode=mode, session=session, workspace=arena, name=name, sample=sample, **collectives)
+                            mode=mode, session=session, workspace=arena, name=name, sample=sample,
+                            prefill_a16_max_tokens=prefill_a16_max_tokens, **collectives)
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,

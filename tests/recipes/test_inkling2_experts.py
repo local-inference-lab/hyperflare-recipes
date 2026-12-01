@@ -9,7 +9,15 @@ import pytest
 import torch
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
-from hyperflare_recipes.recipes.inkling2.experts import _expert_scale_vectors, load_experts
+from hyperflare_recipes.recipes.inkling2.bootstrap import PreparationConfig
+from hyperflare_recipes.recipes.inkling2.decoder import expert_activation_mode
+from hyperflare_recipes.recipes.inkling2.experts import (
+    DEFAULT_PREFILL_A16_MAX_TOKENS,
+    SM121_PREFILL_A16_MAX_TOKENS,
+    _expert_scale_vectors,
+    default_prefill_a16_max_tokens,
+    load_experts,
+)
 
 
 def _sources(prefixes):
@@ -29,8 +37,28 @@ def test_expert_loading_declares_shared_a4_a16_owner_and_exact_tp_partition(rank
     assert options["intermediate_range"] == (rank * 576, (rank + 1) * 576)
     assert options["hidden_size"] == 4608 and options["intermediate_size"] == 2304
     assert options["activation_mode"] == "a4" and options["activation"] == "situ"
-    assert options["a16_max_tokens"] == 64
+    assert options["a16_max_tokens"] == DEFAULT_PREFILL_A16_MAX_TOKENS == 64
     assert [vector.tolist() for vector in options["scale_vectors"]] == [[.25] * 384] * 2 + [[2.] * 384] * 2
+
+
+@pytest.mark.parametrize("capability,expected", [
+    ((12, 1), SM121_PREFILL_A16_MAX_TOKENS),
+    ((12, 0), DEFAULT_PREFILL_A16_MAX_TOKENS),
+    ((10, 0), DEFAULT_PREFILL_A16_MAX_TOKENS),
+    ((10, 3), DEFAULT_PREFILL_A16_MAX_TOKENS),
+])
+def test_default_prefill_a16_max_tokens_gates_2048_to_sm121(monkeypatch, capability, expected):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    assert default_prefill_a16_max_tokens(torch.device("cuda:0")) == expected
+    prefixes = tuple(f"model.language_model.layers.0.mlp.experts.{expert}" for expert in range(384))
+    loader = SimpleNamespace(
+        device=torch.device("cuda:0"),
+        _sources=_sources(prefixes),
+        load_fp4_experts=lambda names, **options: (names, options),
+    )
+    _, options = load_experts(loader, 0, shard=TensorParallelShard(0, 4))
+    assert options["a16_max_tokens"] == expected
 
 
 @pytest.mark.parametrize("invalid", ("gate_weight", "gate_input", "shared_input", "zero", "nan", "dtype", "overflow"))
@@ -50,3 +78,28 @@ def test_expert_calibration_rejects_incompatible_static_scales(invalid):
         sources["expert0.down_proj.input_scale"] = torch.tensor({"zero": 0., "nan": float("nan"), "overflow": 1.e-40}[invalid])
     with pytest.raises(ValueError):
         _expert_scale_vectors(sources, prefixes)
+
+
+@pytest.mark.parametrize("mode,tokens,cutoff,expected", [
+    ("decode", 1, 2048, "a16"),
+    ("decode", 8, 64, "a16"),
+    ("verify", 128, 64, "a16"),
+    ("prefill", 128, 2048, "a16"),
+    ("prefill", 512, 2048, "a16"),
+    ("prefill", 1024, 2048, "a16"),
+    ("prefill", 2048, 2048, "a16"),
+    ("prefill", 3072, 2048, "a4"),
+    ("prefill", 8192, 2048, "a4"),
+    ("prefill", 128, 64, "a4"),
+    ("prefill", 128, 0, "a4"),
+])
+def test_expert_activation_mode_honors_prefill_a16_cutoff(mode, tokens, cutoff, expected):
+    assert expert_activation_mode(mode=mode, tokens=tokens, prefill_a16_max_tokens=cutoff) == expected
+
+
+@pytest.mark.parametrize("bad", (-1, True, 128.0, "2048"))
+def test_prefill_a16_cutoff_rejects_invalid_values(bad):
+    with pytest.raises(ValueError, match="prefill_a16_max_tokens"):
+        expert_activation_mode(mode="prefill", tokens=128, prefill_a16_max_tokens=bad)
+    with pytest.raises(ValueError, match="prefill W4A16 token cutoff"):
+        PreparationConfig(prefill_a16_max_tokens=bad)
