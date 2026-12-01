@@ -49,6 +49,20 @@ def _tensors_share_storage(first: torch.Tensor, second: torch.Tensor) -> bool:
         return True
     if first.numel() == 0 or second.numel() == 0:
         return False
+    if torch.compiler.is_compiling():
+        return False
+    from torch._subclasses.fake_tensor import FakeTensor
+
+    first_fake = isinstance(first, FakeTensor)
+    second_fake = isinstance(second, FakeTensor)
+    if first_fake or second_fake:
+        mode = first.fake_mode if first_fake else second.fake_mode
+        if mode is not None:
+            if not first_fake:
+                first = mode.from_tensor(first)
+            if not second_fake:
+                second = mode.from_tensor(second)
+        return first.untyped_storage() is second.untyped_storage()
     first_storage = first.untyped_storage()
     second_storage = second.untyped_storage()
     first_start = first_storage.data_ptr()

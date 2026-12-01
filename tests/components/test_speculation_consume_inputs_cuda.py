@@ -167,3 +167,100 @@ def test_consume_inputs_rejects_aliased_draft_and_target_probs():
             disjoint=False,
             consume_inputs=True,
         )
+
+
+@torch.no_grad()
+def test_consume_inputs_traced_fake_tensors_allow_disjoint_and_reject_alias():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from hyperflare_recipes.components.speculation import _tensors_share_storage
+
+    # 1. FakeTensorMode / ForwardTracer: data_ptr() is 0 for every FakeTensor,
+    #    so storage-identity comparison must accept disjoint FakeTensors and
+    #    still reject views of the same storage (including real+fake views).
+    p_real = torch.ones((1, 3, 64))
+    q_real = torch.ones((1, 2, 64))
+    mode = FakeTensorMode(allow_non_fake_inputs=True, static_shapes=True)
+    with mode:
+        q_fake = torch.empty((1, 2, 64))
+        p_fake = torch.empty((1, 3, 64))
+        assert not _tensors_share_storage(q_fake, p_fake)
+        assert _tensors_share_storage(p_fake[:, :-1], p_fake)
+        assert not _tensors_share_storage(q_real, p_fake)
+        assert not _tensors_share_storage(q_fake, p_real)
+        assert _tensors_share_storage(p_real[:, :-1], p_real)
+
+    # 2. Full-graph Dynamo tracing skips UntypedStorage.data_ptr() cleanly.
+    @torch.compile(fullgraph=True, backend="eager")
+    def check_under_dynamo(a, b):
+        assert not _tensors_share_storage(a, b)
+        return a.sum() + b.sum()
+
+    torch._dynamo.reset()
+    check_under_dynamo(q_real, p_real)
+
+    # 3. End-to-end compile_forward with intermediate FakeTensor draft/target
+    #    buffers produced inside the traced forward (matching ignition export).
+    batch, width, vocab = 2, 3, 64
+    device = torch.device("cuda:0")
+    state = DeviceRequestState.allocate(device, vocab_size=vocab, capacity=batch)
+    for row in range(batch):
+        state.admit(row, RequestAdmission(generation=1, seed=29 + row, max_new_tokens=8, eos_token_ids=()), [1])
+    q_src = torch.full((batch, width - 1, vocab), 1.0 / vocab, device=device, dtype=torch.float32)
+    p_src = torch.full((batch, width, vocab), 1.0 / vocab, device=device, dtype=torch.float32)
+    ids = torch.zeros((batch, width - 1), device=device, dtype=torch.int64)
+    slots = torch.arange(batch, device=device, dtype=torch.int32)
+    epochs = torch.ones((batch,), device=device, dtype=torch.int64)
+    live = torch.tensor([batch], device=device, dtype=torch.int32)
+    rng = SpeculativeRngState.allocate(device, capacity=batch)
+    op = PreparedStochasticVerification(
+        q_src.clone(), ids, p_src.clone(), state, slots, epochs, live, rng=rng,
+    )
+    op.prepare()
+    op.functional()
+    scratch = {
+        name: torch.empty(shape, device=device, dtype=dtype)
+        for name, (shape, dtype) in PreparedStochasticVerification.scratch_layout(
+            batch, width, vocab, consume_inputs=True
+        ).items()
+    }
+    q_valid = torch.ones((batch, width - 1), dtype=torch.bool, device=device)
+    p_valid = torch.ones((batch, width), dtype=torch.bool, device=device)
+
+    def disjoint_traced_forward():
+        q_inner = q_src.clone()
+        p_inner = p_src.clone()
+        res = op.run(
+            scratch,
+            q_inner,
+            p_inner,
+            p_valid,
+            drafts=ids,
+            draft_valid=q_valid,
+            disjoint=True,
+            consume_inputs=True,
+        )
+        return res.valid.clone()
+
+    torch._dynamo.reset()
+    compiled = compile_forward(disjoint_traced_forward)
+    valid_out = compiled()
+    torch.cuda.synchronize()
+    assert bool(valid_out.all().item())
+
+    def aliased_traced_forward():
+        p_inner = p_src.clone()
+        q_inner = p_inner[:, :-1]
+        return op.run(
+            scratch,
+            q_inner,
+            p_inner,
+            p_valid,
+            drafts=ids,
+            draft_valid=q_valid,
+            disjoint=False,
+            consume_inputs=True,
+        ).valid
+
+    torch._dynamo.reset()
+    with pytest.raises(ValueError, match="non-aliasing"):
+        compile_forward(aliased_traced_forward)
