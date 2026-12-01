@@ -7,6 +7,11 @@ import torch
 import triton
 import triton.language as tl
 
+from hyperflare_recipes.components.inkling2_vec_residual import (
+    PreparedVecResidualMix,
+    _kernel_accepts_output_fp32,
+    supports_vec_residual_mix,
+)
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.triton import launch_triton, prepare_triton
 
@@ -78,7 +83,6 @@ def _mixture_norm(Source0, Source1, Source2, Source3, Source4, Source5, Source6,
 
 class PreparedResidualMix:
     def __init__(self, source, queries, norms, *, sources, eps, session, name, addend=False, examples=None):
-        del session, name
         if not 1 <= sources <= 9 or not 1 <= len(norms) <= 3:
             raise ValueError('attention-residual mixtures require one to nine sources and one to three output streams')
         if queries.dtype != torch.float32 or queries.shape != (len(norms), source.shape[1]):
@@ -90,6 +94,33 @@ class PreparedResidualMix:
             ADD_STRIDE=source.stride(0), EPS=eps, BLOCK=triton.next_power_of_2(self.hidden),
             STRIDES=(source.stride(0),) * sources, num_warps=8, enable_fp_fusion=False)
         declarations = {} if examples is None else examples
+        self._vec_mix = None
+        self._vec_mix_fp32 = None
+        self.compiled = None
+        self.fused_compiled = None
+        if (
+            supports_vec_residual_mix(self.tokens, self.hidden, self.sources, source.device)
+            and source.dtype == torch.bfloat16
+            and source.is_contiguous()
+            and queries.is_contiguous()
+            and queries.data_ptr() % 16 == 0
+        ):
+            self._vec_mix = PreparedVecResidualMix(
+                source, queries, self.norms, sources=sources, eps=eps,
+                addend=addend, session=session, name=name, examples=declarations,
+            )
+            if _kernel_accepts_output_fp32():
+                self._vec_mix_fp32 = PreparedVecResidualMix(
+                    source, queries, None, sources=sources, eps=eps,
+                    addend=addend, session=session, name=name + ".fp32", output_fp32=True, examples=declarations,
+                )
+                return
+            mixtures = tuple(declaration_tensor(declarations, f"inkling.residual.mixture{index}",
+                tuple(source.shape), torch.float32, source.device) for index in range(self.streams))
+            arguments = ((source,) * 9 + (queries,) + mixtures
+                         + (mixtures[0],) * (3 - self.streams) + (source,))
+            self.compiled = prepare_triton(_mixture, arguments, (self.tokens, 1, 1), **self.options).compiled
+            return
         mixtures = tuple(declaration_tensor(declarations, f"inkling.residual.mixture{index}",
             tuple(source.shape), torch.float32, source.device) for index in range(self.streams))
         outputs = tuple(declaration_tensor(declarations, f"inkling.residual.output{index}",
@@ -109,6 +140,8 @@ class PreparedResidualMix:
             raise ValueError('attention-residual source count differs from the prepared layer')
         if (addend is not None) != self.addend:
             raise ValueError('attention-residual addend differs from the prepared layer')
+        if self._vec_mix_fp32 is not None:
+            return self._vec_mix_fp32(sources, addend=addend)
         output = tuple(torch.empty((self.tokens, self.hidden), dtype=torch.float32,
             device=sources[0].device) for _ in range(self.streams))
         arguments = (sources + (sources[0],) * (9 - self.sources) + (self.queries,) + output
@@ -122,6 +155,8 @@ class PreparedResidualMix:
             raise ValueError('attention-residual source count differs from the prepared layer')
         if (addend is not None) != self.addend:
             raise ValueError('attention-residual addend differs from the prepared layer')
+        if self._vec_mix is not None:
+            return self._vec_mix(sources, addend=addend)
         outputs = tuple(torch.empty((self.tokens, self.hidden), dtype=torch.bfloat16,
             device=sources[0].device) for _ in range(self.streams))
         norm_args = self.norms + (self.norms[0],) * (3 - self.streams)
