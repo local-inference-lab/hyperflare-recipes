@@ -296,7 +296,7 @@ class PreparedAttention(torch.nn.Module):
             **({"relative_bias_factors": None, "relative_bias_projection": None} if mode == "prefill"
                else {"relative_bias": None}))
 
-    def project(self, streams, metadata):
+    def project(self, streams, metadata, *, verify_batch=None):
         """Fused projections, convolved and clipped K/V and queries, sinks and gates of `streams`."""
         t, m = self.text, metadata
         inputs = streams if len(streams) == len(self.projections) else streams * len(self.projections)
@@ -306,28 +306,42 @@ class PreparedAttention(torch.nn.Module):
         heads, kv_heads, dim = self.heads, self.kv_heads, self.dim
         key_raw, value_raw = parts["key"], parts["value"]
         dynamic_shape = (tokens, kv_heads, t.convolution_width)
-        key, key_previous = self.key_convolution(key_raw, m,
-            dynamic=None if self.local else parts["key_lags"].reshape(dynamic_shape))
-        value, value_previous = self.value_convolution(value_raw, m,
-            dynamic=None if self.local else parts["value_lags"].reshape(dynamic_shape))
+        key_dynamic = None if self.local else parts["key_lags"].reshape(dynamic_shape)
+        value_dynamic = None if self.local else parts["value_lags"].reshape(dynamic_shape)
+        if verify_batch is not None:
+            if self.mode != "verify":
+                raise ValueError(f"verify_batch is only valid when mode == 'verify', got {self.mode!r}")
+            kv_raw_slab, kv_slot, local_k_fp8, local_v_fp8, local_idx = verify_batch
+            key = self.key_convolution.forward_save_raw(key_raw, m, kv_raw_slab, kv_slot, dynamic=key_dynamic)
+            value = self.value_convolution.forward_save_raw(value_raw, m, kv_raw_slab, kv_slot + 1, dynamic=value_dynamic)
+            key_previous = value_previous = None
+        else:
+            key, key_previous = self.key_convolution(key_raw, m, dynamic=key_dynamic)
+            value, value_previous = self.value_convolution(value_raw, m, dynamic=value_dynamic)
+            if self.mode != "verify":
+                self.key_convolution.commit(key_previous, key_raw, m)
+                self.value_convolution.commit(value_previous, value_raw, m)
         tau = None if self.local else log_scaling(m.positions, t.log_scaling_floor, t.log_scaling_alpha)
-        if self.mode != "verify":
-            self.key_convolution.commit(key_previous, key_raw, m)
-            self.value_convolution.commit(value_previous, value_raw, m)
         query = l2_clip(parts["query"].reshape(tokens, heads, dim), t.qk_clip, scale=self.weights.query_clip_scale,
                         tau=tau)
-        key = l2_clip(key.reshape(tokens, kv_heads, dim), t.qk_clip)
-        value = self.value_norm(value.view(-1, dim)).view(tokens, kv_heads, dim)
+        if verify_batch is not None and self.local and local_k_fp8 is not None:
+            key, value = _clip_k_norm_v_save_fp8_call(
+                key.reshape(tokens, kv_heads, dim), value.reshape(tokens, kv_heads, dim),
+                local_k_fp8, local_v_fp8, local_idx, float(t.qk_clip), float(t.eps),
+            )
+        else:
+            key = l2_clip(key.reshape(tokens, kv_heads, dim), t.qk_clip)
+            value = self.value_norm(value.view(-1, dim)).view(tokens, kv_heads, dim)
         relative = l2_clip(parts["relative"].reshape(tokens, heads, RELATIVE_RANK), t.relative_clip,
                            scale=self.weights.relative_clip_scale, tau=tau)
         return dict(query=query, key=key, value=value, relative=relative, sink=parts["sink"].to(dtype=torch.float32, memory_format=torch.contiguous_format),
                     gate=parts["gate"].reshape(tokens, heads, dim), key_raw=key_raw, value_raw=value_raw,
                     key_previous=key_previous, value_previous=value_previous)
 
-    def attend(self, streams, metadata):
+    def attend(self, streams, metadata, *, verify_batch=None):
         """The gated attention `[tokens, heads * dim]` and its partial output projection."""
         m = metadata
-        values = self.project(streams, m)
+        values = self.project(streams, m, verify_batch=verify_batch)
         if self.mode == "prefill":
             attended = self._prefill(values, m)
         elif self.mode == "verify":
@@ -498,3 +512,126 @@ def _retain_kv_kernel(
 def _page_slots(m):
     page = m.token_page_table.gather(1, (m.positions.clamp(min=0) // PAGE_TOKENS)[:, None]).squeeze(1)
     return torch.where((m.positions >= 0) & (page >= 0), page.long() * PAGE_TOKENS + m.positions % PAGE_TOKENS, -1)
+
+
+@triton.jit
+def _clip_k_norm_v_save_fp8(
+    KIn, VIn, KOut, VOut, KSlab, VSlab, local_idx,
+    TOTAL_ROWS: tl.constexpr, DIM: tl.constexpr, CLIP_THRESH: tl.constexpr, EPS: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Fused K L2-clip, unit-gain V RMSNorm, and FP8 ring staging into KSlab/VSlab[local_idx]."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_D)
+    mask = cols < DIM
+    off = row * DIM + cols
+    slab_off = tl.cast(local_idx, tl.int64) * (TOTAL_ROWS * DIM) + off
+
+    k = tl.load(KIn + off, mask=mask, other=0.0).to(tl.float32)
+    k_norm = tl.sqrt(tl.sum(k * k, axis=0))
+    k_scale = tl.minimum(CLIP_THRESH / (k_norm + 1e-6), 1.0)
+    k_bf = (k * k_scale).to(tl.bfloat16)
+    tl.store(KOut + off, k_bf, mask=mask)
+    k_fp8 = tl.minimum(tl.maximum(k_bf.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+    tl.store(KSlab + slab_off, k_fp8, mask=mask)
+
+    v = tl.load(VIn + off, mask=mask, other=0.0).to(tl.float32)
+    v_inv = tl.rsqrt(tl.sum(v * v, axis=0) / DIM + EPS)
+    v_bf = (v * v_inv).to(tl.bfloat16)
+    tl.store(VOut + off, v_bf, mask=mask)
+    v_fp8 = tl.minimum(tl.maximum(v_bf.to(tl.float32), -448.0), 448.0).to(tl.float8e4nv)
+    tl.store(VSlab + slab_off, v_fp8, mask=mask)
+
+
+def _clip_k_norm_v_save_fp8_call(k_in, v_in, k_slab, v_slab, local_idx, clip_thresh, eps):
+    k_in = k_in.contiguous()
+    v_in = v_in.contiguous()
+    if k_in.ndim != 3 or k_in.shape != v_in.shape or k_in.dtype != torch.bfloat16 or v_in.dtype != torch.bfloat16:
+        raise ValueError("fused K-clip/V-norm requires matching 3D BF16 key and value tensors")
+    tokens, kv_heads, dim = k_in.shape
+    row_elems = kv_heads * dim
+    if (k_slab.ndim != 3 or v_slab.shape != k_slab.shape or k_slab.shape[1:] != (tokens, row_elems)
+            or k_slab.dtype != KV_DTYPE or v_slab.dtype != KV_DTYPE
+            or k_slab.device != k_in.device or v_slab.device != k_in.device
+            or not k_slab.is_contiguous() or not v_slab.is_contiguous()):
+        raise ValueError("local FP8 slabs must be contiguous KV_DTYPE [n_local, tokens, kv_heads * dim]")
+    if not isinstance(local_idx, int) or isinstance(local_idx, bool) or not (0 <= local_idx < k_slab.shape[0]):
+        raise ValueError(f"local_idx must be an int in [0, {k_slab.shape[0]}), got {local_idx!r}")
+    total_rows = tokens * kv_heads
+    k_out = torch.empty_like(k_in)
+    v_out = torch.empty_like(v_in)
+    block_d = triton.next_power_of_2(dim)
+    warps = 2 if block_d <= 128 else 4
+    torch.library.wrap_triton(_clip_k_norm_v_save_fp8)[(total_rows,)](
+        k_in, v_in, k_out, v_out, k_slab, v_slab, local_idx,
+        total_rows, dim, clip_thresh, eps, block_d, num_warps=warps, enable_fp_fusion=False,
+    )
+    return k_out, v_out
+
+
+@triton.jit
+def _batched_retain_kv_fp8_kernel(
+    KeySlabFP8, ValSlabFP8, BackingFP8, KeyOffsets, ValOffsets,
+    StateRows, Starts, Counts, QueryStartLoc,
+    RING_LEN: tl.constexpr, RING_ROW_STRIDE: tl.constexpr,
+    ROW_ELEMS: tl.constexpr, MAX_TOKENS: tl.constexpr, BLOCK_E: tl.constexpr,
+):
+    """Batched commit of all local sliding-window FP8 K/V rings in one launch."""
+    layer = tl.program_id(0).to(tl.int64)
+    b = tl.program_id(1).to(tl.int64)
+    j = tl.program_id(2).to(tl.int64)
+    count = tl.load(Counts + b).to(tl.int64)
+    offset = tl.maximum(count - RING_LEN, 0)
+    k_idx = offset + j
+    if k_idx >= count:
+        return
+    srow = tl.load(StateRows + b).to(tl.int64)
+    if srow < 0:
+        return
+    start = tl.load(Starts + b).to(tl.int64)
+    pos = start + k_idx
+    if pos < 0:
+        return
+    qstart = tl.load(QueryStartLoc + b).to(tl.int64)
+    slot = pos % RING_LEN
+    tok_idx = tl.minimum(tl.maximum(qstart + k_idx, 0), MAX_TOKENS - 1)
+
+    k_off = tl.load(KeyOffsets + layer)
+    v_off = tl.load(ValOffsets + layer)
+    base = srow * RING_ROW_STRIDE + slot * ROW_ELEMS
+    slab_base = (layer * MAX_TOKENS + tok_idx) * ROW_ELEMS
+    for c0 in tl.static_range(0, ROW_ELEMS, BLOCK_E):
+        cols = c0 + tl.arange(0, BLOCK_E)
+        mask = cols < ROW_ELEMS
+        k_fp8 = tl.load(KeySlabFP8 + slab_base + cols, mask=mask)
+        v_fp8 = tl.load(ValSlabFP8 + slab_base + cols, mask=mask)
+        tl.store(BackingFP8 + base + k_off + cols, k_fp8, mask=mask)
+        tl.store(BackingFP8 + base + v_off + cols, v_fp8, mask=mask)
+
+
+def batched_retain_kv_fp8(
+    key_slab_fp8, val_slab_fp8, backing_fp8, key_offsets, val_offsets,
+    counts, metadata, *, ring_len, ring_row_stride, retain_w,
+):
+    if (key_slab_fp8.ndim != 3 or val_slab_fp8.shape != key_slab_fp8.shape
+            or key_slab_fp8.dtype != KV_DTYPE or val_slab_fp8.dtype != KV_DTYPE
+            or not key_slab_fp8.is_contiguous() or not val_slab_fp8.is_contiguous()):
+        raise ValueError("batched_retain_kv_fp8 requires matching contiguous KV_DTYPE [n_local, tokens, row_elems] slabs")
+    n_local, max_tokens, row_elems = key_slab_fp8.shape
+    if (backing_fp8.ndim != 2 or backing_fp8.dtype != KV_DTYPE or not backing_fp8.is_contiguous()
+            or backing_fp8.stride(0) != ring_row_stride or backing_fp8.device != key_slab_fp8.device):
+        raise ValueError("batched_retain_kv_fp8 requires contiguous 2D KV_DTYPE backing matching ring_row_stride")
+    if (key_offsets.shape != (n_local,) or val_offsets.shape != (n_local,)
+            or key_offsets.dtype != torch.int64 or val_offsets.dtype != torch.int64
+            or not key_offsets.is_contiguous() or not val_offsets.is_contiguous()):
+        raise ValueError("batched_retain_kv_fp8 offsets must be contiguous int64 [n_local]")
+    if (counts.shape != metadata.state_rows.shape or counts.device != key_slab_fp8.device
+            or counts.dtype not in (torch.int32, torch.int64) or not counts.is_contiguous()):
+        raise ValueError("batched_retain_kv_fp8 counts must match request rows")
+    block_e = min(1024, triton.next_power_of_2(row_elems))
+    torch.library.wrap_triton(_batched_retain_kv_fp8_kernel)[(n_local, counts.numel(), retain_w)](
+        key_slab_fp8, val_slab_fp8, backing_fp8, key_offsets, val_offsets,
+        metadata.state_rows, metadata.starts, counts, metadata.query_start_loc,
+        RING_LEN=ring_len, RING_ROW_STRIDE=ring_row_stride, ROW_ELEMS=row_elems,
+        MAX_TOKENS=max_tokens, BLOCK_E=block_e, num_warps=4,
+    )
