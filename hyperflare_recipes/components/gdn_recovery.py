@@ -28,11 +28,11 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
-from b12x.sequence.short_conv import (
-    speculative_decode_short_conv_kernel as _speculative_decode_short_conv_kernel,
-)
+from b12x.sequence.short_conv import speculative_decode_short_conv_kernel
 
 from ignition.preparation.triton import launch_triton, warmup_triton
+
+_speculative_decode_short_conv_kernel = speculative_decode_short_conv_kernel()
 
 # Verified tokens per round: the eight checkpoint columns of verification metadata.
 WINDOW = 8

@@ -248,3 +248,11 @@ def test_functional_gated_norm_uses_each_runtime_live_count(monkeypatch):
         output = norm(hidden, gate, live=torch.tensor([count], dtype=torch.int32))
         assert torch.equal(output[:count], hidden[:count])
         assert not output[count:].any()
+
+
+def test_gdn_recovery_convolved_prepare_binds_short_conv_jit_kernel():
+    import triton
+
+    assert isinstance(gdn_recovery._speculative_decode_short_conv_kernel, triton.runtime.JITFunction)
+    cache_key = gdn_recovery._prepare_convolved_inputs.fn.cache_key
+    assert isinstance(cache_key, str) and cache_key
