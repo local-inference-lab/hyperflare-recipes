@@ -211,6 +211,11 @@ def test_typed_settings_survive_publication_and_tensor_parallel_assembly(tmp_pat
     source = server()
     if ranges:
         source["sampling_defaults"]["ranges"] = ranges
+    try:
+        from helios.tests.signing import publisher
+        from tests.preparation.payload_fixture import manifest, rank_source, schema
+    except ImportError:
+        pytest.skip("requires a local NVIDIA/hyperflare-inference checkout with helios/")
     paths = []
     for rank in range(2):
         index = ModelIndex(version=4, ranks=[BundleIndex()])
@@ -221,11 +226,8 @@ def test_typed_settings_survive_publication_and_tensor_parallel_assembly(tmp_pat
         assert index.contract.frontend_workers == 4
         assert index.HasField("sampling_defaults") and index.sampling_defaults.HasField("seed")
         assert index.frontend.image.WhichOneof("profile") == "mimo"
-        from tests.preparation.payload_fixture import rank_source
         paths.append(rank_source(tmp_path / f"rank-{rank}", index=index))
     result = tmp_path / "model.safetensors"
-    from helios.tests.signing import publisher
-    from tests.preparation.payload_fixture import manifest, schema
     combine(result, paths, [], publisher=publisher())
     envelope = manifest(result)
     core = schema()('CoreBody').FromString(envelope.core_body)

@@ -1,0 +1,39 @@
+name: Python CPU tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v6
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build nasm protobuf-compiler libssl-dev liburing-dev
+      - name: Sync locked environment
+        env:
+          BUILD_NVEP: "0"
+          FLASHINFER_BUILD_NO_PIP: "1"
+        run: uv sync --locked --extra test
+      - name: Verify ignition CLI entrypoint exposes official recipes
+        run: .venv/bin/ignition export --help | grep -q "qwen3.8"
+      - name: Verify full test suite collects cleanly
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: .venv/bin/python -m pytest tests/ --collect-only -q
+      - name: Run CPU pytest suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: .venv/bin/python -m pytest tests/cli tests/bench tests/preparation/test_rebuild_manifest.py -q

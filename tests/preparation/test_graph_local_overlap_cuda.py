@@ -8,10 +8,24 @@ import os
 import pytest
 import torch
 import triton
+import triton.language as tl
 
-from tests.preparation import test_graph_local_scratch_cuda as serial
 from hyperflare_recipes.components.projection_overlap import _join
 from ignition.preparation.aot import aot_forward
+
+
+@triton.jit
+def _stage(source, offset, workspace, count: tl.constexpr, BLOCK: tl.constexpr):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(source + index, index < count, other=0) + tl.load(offset)
+    tl.store(workspace + index, value, index < count)
+
+
+@triton.jit
+def _finish(workspace, output, count: tl.constexpr, scale: tl.constexpr, BLOCK: tl.constexpr):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    value = tl.load(workspace + index, index < count, other=0)
+    tl.store(output + index, value * scale, index < count)
 
 
 pytestmark = pytest.mark.skipif(
@@ -40,8 +54,8 @@ def _start(
     _ASYNC_ADDRESSES.append((source.data_ptr(), output.data_ptr(), workspace.data_ptr()))
     with torch.cuda.stream(auxiliary):
         grid = (triton.cdiv(source.numel(), 256),)
-        serial._stage[grid](source, offset, workspace, source.numel(), 256)
-        serial._finish[grid](workspace, output, source.numel(), handle, 256)
+        _stage[grid](source, offset, workspace, source.numel(), 256)
+        _finish[grid](workspace, output, source.numel(), handle, 256)
 
 
 @_start.register_fake

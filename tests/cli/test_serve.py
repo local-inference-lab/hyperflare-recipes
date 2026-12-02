@@ -342,13 +342,13 @@ def test_mixed_prefill_opt_in_reaches_export(host, capsys, overlap):
     assert export("qwen3.8-flash", "--mixed-prefill", *options) == 0
     assert host["exports"] == 2
     assert host["plan"].concurrency == 32 and host["plan"].speculative_token_capacity == 128
-    assert host["plan"].mixed_prefill and len(host["plan"].mixed_shapes) == 123
+    assert host["plan"].mixed_prefill and len(host["plan"].mixed_shapes) == 197
     assert host["plan"].parameters.stream_overlap.enabled == overlap
     assert "mixed prefill on" in capsys.readouterr().err
     assert export("qwen3.8-flash", "--mixed-prefill", "--no-mtp", *options) == 0
     assert host["exports"] == 3 and host["plan"].speculation is None
     assert host["plan"].parameters.stream_overlap.enabled == overlap
-    assert len(host["plan"].mixed_shapes) == 50
+    assert len(host["plan"].mixed_shapes) == 80
     assert all(not enabled for enabled, _, _, _ in host["plan"].mixed_shapes)
 
 

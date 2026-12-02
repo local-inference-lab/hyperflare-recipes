@@ -406,11 +406,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         if speculation is not None:
             from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
-            speculation.sampling_buffers = GraphBufferPool(device, chunk_bytes=2 << 20)
             for batch, width, packed in sorted(config.speculative_round_shapes, key=lambda shape: (shape[2], shape[0]), reverse=True):
                 name = f"speculative{batch}x{width}-tokens{packed}"
                 forward = PreparedParallelDraftRound(speculation, batch, width, name,
-                                                     buffers=speculation.sampling_buffers.cursor(), target_token_capacity=packed)
+                                                     target_token_capacity=packed)
                 forward.prepare()
                 add(name, forward, "speculative", batch, width, forward_inputs, enabled=True, packed_tokens=packed)
         for capacity in reversed(PATCH_CAPACITIES):
@@ -604,7 +603,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     ]
     if speculation is not None:
         disposable.append(speculation.draft_scratch)
-        disposable.append(speculation.sampling_buffers.chunks)
     for forward in forwards.values():
         if isinstance(forward, PreparedScoredPrefill):
             forward = forward.forward

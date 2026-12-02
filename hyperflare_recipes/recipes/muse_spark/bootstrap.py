@@ -239,7 +239,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool, buffers=private)
                     forward = PreparedGeneration(decoder, batch, completion, frame, sequence,
                         runtime=collective, coordinator=coordinator, session=session,
-                        name=name + ".generation", workspace=arena, buffers=private,
+                        name=name + ".generation", workspace=arena,
                         context_factory=None if speculation is None else speculation.forwards.context)
                     add(name, forward, kind, rows, capacity if mode == "prefill" else 1, forward_inputs,
                         enabled=enabled)
@@ -250,7 +250,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     key=lambda shape: (shape[2], shape[0]), reverse=True):
                 name = f"speculative{batch}x{width}-tokens{packed}"
                 forward = PreparedParallelDraftRound(speculation, batch, width, name,
-                    buffers=private_buffers.cursor(), target_token_capacity=packed)
+                    target_token_capacity=packed)
                 forward.prepare()
                 add(name, forward, "speculative", batch, width, forward_inputs, enabled=True,
                     packed_tokens=packed)
@@ -262,13 +262,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 name = f"resume{capacity}" + suffix
                 forward = PreparedResume(mode_weights, requests, pool, inputs, completion, frame, sequence, rows=capacity,
                     runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
-                    session=session, name=name, buffers=private_buffers.cursor())
+                    session=session, name=name)
                 add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled=enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
                         runtime=collective, coordinator=coordinator, session=session, name=name, capacity=capacity,
-                        admission_buffers=admission, draft_state=enabled, buffers=private_buffers.cursor())
+                        admission_buffers=admission, draft_state=enabled)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
     with phase(progress, "Prepare and tune kernels") as stage, transient:
