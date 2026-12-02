@@ -93,6 +93,28 @@ class Qwen38Parameters(RecipeParameters):
         help="shard hyperconnection bottlenecks across TP ranks with BF16 gate-logit reduction",
         status_label=lambda v: "BF16 sharded hyperconnections" if v else None,
     )
+    row_shard_prefill: bool = param(
+        False,
+        flag="--row-shard-prefill",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="full-row all-reduce",
+        help="reduce eligible prefill branch outputs into one contiguous row shard per rank,"
+             " run row-local residual mixing on that shard, and gather normalized branch inputs back to full rows",
+        status_label=lambda v: "row-sharded prefill" if v else None,
+    )
+    # Recipe capability constraints (never CLI flags or manifest entries).
+    row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
+
+    def __post_init__(self):
+        if type(self.row_shard_prefill) is not bool:
+            raise TypeError("row_shard_prefill must be a boolean")
+
+    def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
+        sizes = super().filter_world_sizes(world_sizes, context)
+        if self.row_shard_prefill:
+            sizes = tuple(size for size in sizes if size in self.row_shard_prefill_world_sizes)
+        return sizes
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -113,6 +135,20 @@ class Qwen38Parameters(RecipeParameters):
                 )
         if self.shard_hyperconnections and context.world_size is not None and context.world_size < 2:
             raise UsageError("--shard-hyperconnections requires tensor parallelism")
+        if self.row_shard_prefill:
+            if context.world_size is not None:
+                if context.world_size < 2:
+                    raise UsageError("--row-shard-prefill requires tensor parallelism")
+                if context.world_size not in self.row_shard_prefill_world_sizes:
+                    supported = ", ".join(map(str, self.row_shard_prefill_world_sizes))
+                    raise UsageError(
+                        f"--row-shard-prefill is not supported at TP{context.world_size} for {context.alias};"
+                        f" supported tensor-parallel sizes: {supported}"
+                    )
+            if self.shard_hyperconnections:
+                raise UsageError("--row-shard-prefill cannot be combined with --shard-hyperconnections")
+            if any(gpu.capability == (10, 3) for gpu in context.gpus):
+                raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
         if (
             self.online_mxfp8.enabled
             or self.draft_quantization.draft_head_quantization is not None
