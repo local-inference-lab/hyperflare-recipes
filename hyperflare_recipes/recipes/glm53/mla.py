@@ -557,6 +557,8 @@ class PreparedGlmMLA:
         self.context_gather = None
         for key in ("q_a_layernorm", "kv_a_layernorm"):
             module.get_submodule(key).weight = torch.nn.Parameter(weights[f"{key}.weight"], requires_grad=False)
+        from hyperflare_recipes.components.weights import GroupedLinearWeights
+
         self.projections = {}
         # Slice large row-sharded MLA query/attention stages into <=1024-row chunks (largest
         # power-of-two divisor <= 1024, e.g. 1024 for 4096/3072/2048, 512 for 3584/2560) to cut
@@ -566,11 +568,30 @@ class PreparedGlmMLA:
         else:
             self.row_shard_slice = rows
         rs_s = self.row_shard_slice
-        for key, input, output in (
-            ("qkv_a_proj", source, scratch.projected_input),
-            ("q_b_proj", scratch.query_residual[:rs_s], scratch.query[:rs_s].view(rs_s, -1)),
-            ("o_proj", scratch.expanded[:rs_s].view(rs_s, -1), scratch.output[:rs_s]),
-        ):
+        qa_weight = active_weights["qkv_a_proj"]
+        self._split_qkv_a = (
+            isinstance(qa_weight, GroupedLinearWeights)
+            and len(qa_weight.parts) == 2
+            and tuple(qa_weight.widths) == (2048, 160)
+        )
+        if self._split_qkv_a:
+            qa_out = scratch.projected_input.view(-1)[:rows * 2048].view(rows, 2048)
+            kw_out = scratch.projected_input.view(-1)[rows * 2048:rows * 2208].view(rows, 160)
+            self.projections["q_kv_a_proj"] = prepare_projection(source, qa_weight.parts[0], qa_out,
+                session=session, name=f"{name}.q_kv_a_proj", workspace=workspace, activation_mode="auto")
+            self.projections["idx_kw_proj"] = prepare_projection(source, qa_weight.parts[1], kw_out,
+                session=session, name=f"{name}.idx_kw_proj", workspace=workspace, activation_mode="auto")
+            mla_projs = (
+                ("q_b_proj", scratch.query_residual[:rs_s], scratch.query[:rs_s].view(rs_s, -1)),
+                ("o_proj", scratch.expanded[:rs_s].view(rs_s, -1), scratch.output[:rs_s]),
+            )
+        else:
+            mla_projs = (
+                ("qkv_a_proj", source, scratch.projected_input),
+                ("q_b_proj", scratch.query_residual[:rs_s], scratch.query[:rs_s].view(rs_s, -1)),
+                ("o_proj", scratch.expanded[:rs_s].view(rs_s, -1), scratch.output[:rs_s]),
+            )
+        for key, input, output in mla_projs:
             self.projections[key] = prepare_projection(input, active_weights[key], output,
                 session=session, name=f"{name}.{key}", workspace=workspace, activation_mode="auto",
                 # Grouped packed qkv_a_proj writes into strided columns of projected_input; scratch.output is dead here.
@@ -758,7 +779,7 @@ class PreparedGlmMLA:
         for key, projection in self.projections.items():
             if key == "q_b_proj" and self.query_chain is not None:
                 continue
-            release = self.runtime_weights and key != "qkv_a_proj"
+            release = self.runtime_weights and key not in ("qkv_a_proj", "q_kv_a_proj", "idx_kw_proj")
             projection.functional(session=session, release_weight=release)
         if hasattr(self, "query_absorption"):
             self.query_absorption.functional(session=session, release_weight=self.runtime_weights)
@@ -801,9 +822,17 @@ class PreparedGlmMLA:
             context_ranks=self.context_ranks, remote=self.remote,
             gather_context=gather is not None and gather.uses_records)
         p = self.projections
-        projected = p["qkv_a_proj"](source)
-        s.projected_input.copy_(projected)
-        rms_norm(s.query_input, self.module.q_a_layernorm.weight, s.query_residual,
+        if self._split_qkv_a:
+            q_kv = p["q_kv_a_proj"](source)
+            idx_kw = p["idx_kw_proj"](source)
+            q_in, kv_in = q_kv[:, :1536], q_kv[:, 1536:2048]
+            idx_k_in, idx_w_in = idx_kw[:, :128], idx_kw[:, 128:160]
+        else:
+            projected = p["qkv_a_proj"](source)
+            s.projected_input.copy_(projected)
+            q_in, kv_in = s.query_input, s.latent_input
+            idx_k_in, idx_w_in = s.projected_input[:, 2048:2176], s.projected_input[:, 2176:2208]
+        rms_norm(q_in, self.module.q_a_layernorm.weight, s.query_residual,
             self.module.q_a_layernorm.variance_epsilon, round_before_weight=True)
         chain = self.query_chain
         chain_pending = None
@@ -815,11 +844,11 @@ class PreparedGlmMLA:
             if self.context is None:
                 absorbed_query = self.query_absorption(query.transpose(0, 1)).transpose(0, 1)
                 s.absorbed_query.copy_(absorbed_query)
-        rms_norm(s.latent_input, self.module.kv_a_layernorm.weight, s.latent,
+        rms_norm(kv_in, self.module.kv_a_layernorm.weight, s.latent,
             self.module.kv_a_layernorm.variance_epsilon, round_before_weight=True)
         self.writer(s.latent, metadata.token_slots)
         selection, index_scratch = self.indexer.forward(source, s.query_residual,
-            s.projected_input[:, 2048:2176], s.projected_input[:, 2176:2208], metadata, s.index)
+            idx_k_in, idx_w_in, metadata, s.index)
         physical, selected_lengths, page_table = selection
         s = replace(s, index=index_scratch, query=query)
         chain_result = chain.finish(chain_pending, physical) if chain is not None else None
@@ -847,8 +876,7 @@ class PreparedGlmMLA:
                 partial, lse = attention(gathered, physical[start:end], s.visible[start:end],
                     selected_lengths[start:end], cache=self.cache)
                 attended = combine(partial, lse)
-                expanded = expand(attended.transpose(0, 1)).transpose(0, 1)
-                s.expanded[start:end].copy_(expanded)
+                expand(attended.transpose(0, 1), output=s.expanded[start:end].transpose(0, 1))
         output = p["o_proj"](s.expanded.view(source.shape[0], -1))
         return output, replace(s, output=output)
 
@@ -857,25 +885,36 @@ class PreparedGlmMLA:
         """Project this rank's owned rows for MLA queries and narrow cache-write payloads [S, 768]."""
         rows = source_sh.shape[0]
         device = source_sh.device
-        projected = self.projections["qkv_a_proj"](source_sh)
+        if self._split_qkv_a:
+            q_kv = self.projections["q_kv_a_proj"](source_sh)
+            idx_kw = self.projections["idx_kw_proj"](source_sh)
+            q_in, kv_in = q_kv[:, :1536], q_kv[:, 1536:2048]
+            idx_k_in, idx_w_in = idx_kw[:, :128], idx_kw[:, 128:160]
+        else:
+            projected = self.projections["qkv_a_proj"](source_sh)
+            q_in, kv_in = projected[:, :1536], projected[:, 1536:2048]
+            idx_k_in, idx_w_in = projected[:, 2048:2176], projected[:, 2176:2208]
         query_res = torch.empty((rows, 1536), dtype=torch.bfloat16, device=device)
-        rms_norm(projected[:, :1536].contiguous(), self.module.q_a_layernorm.weight, query_res,
+        rms_norm(q_in, self.module.q_a_layernorm.weight, query_res,
             self.module.q_a_layernorm.variance_epsilon, round_before_weight=True)
         latent = torch.empty((rows, 512), dtype=torch.bfloat16, device=device)
-        rms_norm(projected[:, 1536:2048].contiguous(), self.module.kv_a_layernorm.weight, latent,
+        rms_norm(kv_in, self.module.kv_a_layernorm.weight, latent,
             self.module.kv_a_layernorm.variance_epsilon, round_before_weight=True)
         idx_query, norm_key, gate = self.indexer.project_shard(
-            source_sh, query_res, projected[:, 2048:2176].contiguous())
-        weight_in = projected[:, 2176:2208].contiguous()
+            source_sh, query_res, idx_k_in.contiguous())
+        weight_in = idx_w_in.contiguous()
         cache_payload = torch.cat((latent, norm_key, gate), dim=-1)
         return query_res, idx_query, weight_in, cache_payload
 
-    def _prepare_query_slice(self, query_res_s, *, weights=None):
+    def _prepare_query_slice(self, query_res_s, *, output=None, weights=None):
         rows = query_res_s.shape[0]
         qb_w = None if weights is None else weights.q_b_proj
         ab_w = None if weights is None else weights.absorb
         query = self.projections["q_b_proj"](query_res_s, weight=qb_w).view(rows, 64, 256)
-        return self.query_absorption(query.transpose(0, 1), weight=ab_w).transpose(0, 1).contiguous()
+        if output is None:
+            output = torch.empty((rows, 64, 512), dtype=torch.bfloat16, device=query_res_s.device)
+        self.query_absorption(query.transpose(0, 1), output=output.transpose(0, 1), weight=ab_w)
+        return output
 
     def prepare_query_shard(self, query_res_sh, *, weights=None):
         """Project and absorb 64-head queries on owned rows (independent of cache/context gathers)."""
@@ -886,7 +925,7 @@ class PreparedGlmMLA:
         absorbed = torch.empty((rows, 64, 512), dtype=torch.bfloat16, device=query_res_sh.device)
         for start in range(0, rows, step):
             end = start + step
-            absorbed[start:end].copy_(self._prepare_query_slice(query_res_sh[start:end], weights=weights))
+            self._prepare_query_slice(query_res_sh[start:end], output=absorbed[start:end], weights=weights)
         return absorbed
 
     def start_query_shard(self, query_res_sh, *, dependencies=(), weights=None):

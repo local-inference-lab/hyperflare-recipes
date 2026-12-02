@@ -498,14 +498,29 @@ class QuantizedProjection:
             self.weight = None
             self.parts = None
 
-    def __call__(self, source: torch.Tensor, *, encoded_bases=None, weight=None) -> torch.Tensor:
-        output, workspace = self.output, self.workspace
-        if output is None:
-            if self.workspace_nbytes is None:
-                raise RuntimeError("functional projection requires preparation before execution")
-            shape, stride, dtype = self.output_layout
-            output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-            workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
+    def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None, *,
+                 encoded_bases=None, weight=None) -> torch.Tensor:
+        if output is not None:
+            template = self.output
+            shape, stride, dtype = (self.output_layout if template is None else
+                (tuple(template.shape), template.stride(), template.dtype))
+            if (tuple(output.shape) != shape or output.stride() != stride
+                    or output.dtype != dtype or output.device != source.device):
+                raise ValueError("projection output must preserve the prepared shape, strides, dtype, and device")
+            if self.output is None:
+                if self.workspace_nbytes is None:
+                    raise RuntimeError("functional projection requires preparation before execution")
+                workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
+            else:
+                workspace = self.workspace
+        else:
+            output, workspace = self.output, self.workspace
+            if output is None:
+                if self.workspace_nbytes is None:
+                    raise RuntimeError("functional projection requires preparation before execution")
+                shape, stride, dtype = self.output_layout
+                output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+                workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
         if self.encoded is not None or self.encoded_layout is not None:
             from b12x import gemm
             from b12x.quantization import mxfp8

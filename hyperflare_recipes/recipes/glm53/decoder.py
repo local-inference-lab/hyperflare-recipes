@@ -707,7 +707,12 @@ class PreparedGlmLayer:
         zero_copy = self.attention.zero_copy_segment
         half = self.shard_tokens
         device = incoming[0].device
-        seg_proj = torch.empty((half * 2, 24768), dtype=torch.bfloat16, device=device) if zero_copy else None
+        # Keep seg_proj's storage slightly larger than short_conv's (half*2, 24576) convolved_qkv
+        # output (+1 row = +48 KiB) so TorchInductor's MemoryPlanner places all seg_proj buffers
+        # before convolved_qkv instead of interleaving them across recurrence_scratch and escalating pool0.
+        seg_cols = 24576 if self.attention._split_input_proj else 24768
+        seg_rows = half * 2 + (1 if self.attention._split_input_proj else 0)
+        seg_proj = torch.empty((seg_rows, seg_cols), dtype=torch.bfloat16, device=device) if zero_copy else None
         seg_raw_g = torch.empty((half * 2, 8192), dtype=torch.bfloat16, device=device) if zero_copy else None
 
         if self.mlp_quarters:
@@ -773,7 +778,7 @@ class PreparedGlmLayer:
         if p_w1a is not None:
             order_barrier(norm_b_sh, [channel_token])
         qkv_b, beta_b, fin_b = self.attention.project_input_shard(
-            norm_b_sh, out=seg_proj[half:] if zero_copy else None, weights=attn_weights)
+            norm_b_sh, out=seg_proj[half:half * 2] if zero_copy else None, weights=attn_weights)
         sinit_full = self.cr_sinit_gather.finish(p_sinit, qkv_b)
 
         halo_sh = self.attention.pack_conv_halo(qkv_b, metadata)
@@ -791,7 +796,7 @@ class PreparedGlmLayer:
             order_barrier(halo_full, [channel_token])
         summary, scan_sh = self.attention.summarize_segment(
             qkv_a, qkv_b, raw_g_a, raw_g_b, beta_a, beta_b, halo_full, metadata,
-            seg_projected=seg_proj, seg_raw_g=seg_raw_g, weights=attn_weights)
+            seg_projected=seg_proj[:half * 2] if zero_copy else None, seg_raw_g=seg_raw_g, weights=attn_weights)
 
         scan_deps = (halo_full, *p_w1b.buffers) if p_w1b is not None else (halo_full,)
         p_scan = self.cr_scan_gather.start(scan_sh, channel_token, dependencies=scan_deps)
@@ -996,11 +1001,14 @@ class PreparedGlmLayer:
                 g_deps = [ffn_shs[0], ffns[1], ffns[2], ffns[3]]
             elif idx == 1:
                 g_deps = [mlps[0], mlp_outs[0], ffn_shs[1]]
+            elif idx == 2:
+                # Start quarter 2 immediately once ffns[2] is gathered; reduce_0 is still
+                # completing behind ffns[3] on aux_stream and finishes during mlp_out_2.
+                g_deps = [mlps[1], mlp_outs[1], ffn_shs[2]]
             else:
-                # Wait for reduce_{idx-2} (already completed during mlp_out_{idx-1}) so mlp_out_{idx-2} frees early.
-                stream_event_wait([mlps[idx - 2]], [mlps[idx - 1], mlp_outs[idx - 2]],
-                                  self._ev_reduce_q[idx - 2].handle)
-                g_deps = [mlps[idx - 2], ffn_shs[idx]]
+                # reduce_0 finished during mlp_out_1 + mlp_out_2; join it here so mlp_outs[0] frees.
+                stream_event_wait([mlps[0]], [mlps[2], mlp_outs[0]], self._ev_reduce_q[0].handle)
+                g_deps = [mlps[0], ffn_shs[3]]
             stream_event_wait([ffns[idx]], g_deps, self._ev_gather_q[idx].handle)
             mlp_out_i = self.mlp(ffns[idx])
             mlp_outs.append(mlp_out_i)
@@ -1016,7 +1024,8 @@ class PreparedGlmLayer:
         if pending_next_w is not None:
             order_barrier(mlps[0], [channel_token])
 
-        stream_event_wait([mlps[2]], [mlps[3], mlp_outs[2]], self._ev_reduce_q[2].handle)
+        stream_event_wait([mlps[1]], [mlps[3], mlp_outs[1]], self._ev_reduce_q[1].handle)
+        stream_event_wait([mlps[2]], [mlps[1], mlp_outs[2]], self._ev_reduce_q[2].handle)
         if self.post is None:
             return (mlps[0], mlps[1], mlps[2], *carries), (self._ev_reduce_q[3], mlps[3], mlp_outs[3]), pending_next_w
         outs = [self.post(mlps[i], *carries[i]) for i in range(3)]
