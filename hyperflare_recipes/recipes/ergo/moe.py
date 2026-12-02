@@ -73,6 +73,20 @@ class PreparedDenseMLP(torch.nn.Module):
         return self.reduce(self.mlp(hidden))
 
 
+def _single_allreduce_fits(runtime, tensor: torch.Tensor) -> bool:
+    """Whether `tensor` fits in a single unchunked AllReduce on `runtime`."""
+    if runtime is None:
+        return False
+    if _roce(runtime):
+        return tensor.numel() * tensor.element_size() <= max(runtime.max_size, runtime.pipe_bytes)
+    from b12x.comm import pcie
+
+    if isinstance(runtime, pcie.DmaAllReduce):
+        return tensor.numel() * tensor.element_size() <= runtime.max_bytes and bool(runtime.should_allreduce(tensor))
+    accepts = runtime.for_stream().should_allreduce if runtime.algorithm == "oneshot" else runtime.should_allreduce
+    return bool(accepts(tensor))
+
+
 class PreparedMoE(torch.nn.Module):
     """Pure-TP Ergo MoE: sigmoid router, raw-route experts, route AllReduce, per-expert RMSNorm, and shared expert."""
 
@@ -129,27 +143,48 @@ class PreparedMoE(torch.nn.Module):
             num_valid_tokens=metadata.live_counts[:1],
         ).functional(session=session)
         route_width = top_k * hidden
-        route_reduce_op = PreparedChunkedAllReduce(
-            raw_routes_ex.view(tokens, route_width),
-            reduced_routes_ex.view(tokens, route_width),
-            runtime=route_runtime,
-            coordinator=coordinator,
-            session=session,
-            name=name + ".route_reduce",
+        combined_width = (top_k + 1) * hidden
+        combined_partial_ex = example("combined_partial", (tokens, combined_width))
+        combined_reduced_ex = example("combined_reduced", (tokens, combined_width))
+        self.fused_reduce = bool(
+            route_runtime is not None
+            and route_runtime is runtime
+            and _single_allreduce_fits(route_runtime, combined_partial_ex)
         )
-        bounds = tuple(route_reduce_op.bounds)
-        step = bounds[0][1] - bounds[0][0] if bounds else 0
-        self.pipelined = bool(
-            overlap
-            and isinstance(workspace, ScratchArena)
-            and workspace.overlap
-            and route_runtime is not None
-            and not _roce(route_runtime)
-            and len(route_reduce_op.parts) > 1
-            and not route_reduce_op.parts[0].single
-            and step > 0
-            and all(end - begin == step for begin, end in bounds)
-        )
+        if self.fused_reduce:
+            route_reduce_op = PreparedChunkedAllReduce(
+                combined_partial_ex,
+                combined_reduced_ex,
+                runtime=route_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".combined_reduce",
+            )
+            bounds = ()
+            step = 0
+            self.pipelined = False
+        else:
+            route_reduce_op = PreparedChunkedAllReduce(
+                raw_routes_ex.view(tokens, route_width),
+                reduced_routes_ex.view(tokens, route_width),
+                runtime=route_runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".route_reduce",
+            )
+            bounds = tuple(route_reduce_op.bounds)
+            step = bounds[0][1] - bounds[0][0] if bounds else 0
+            self.pipelined = bool(
+                overlap
+                and isinstance(workspace, ScratchArena)
+                and workspace.overlap
+                and route_runtime is not None
+                and not _roce(route_runtime)
+                and len(route_reduce_op.parts) > 1
+                and not route_reduce_op.parts[0].single
+                and step > 0
+                and all(end - begin == step for begin, end in bounds)
+            )
         self.pipeline_bounds = bounds
 
         shared_up_ex = example("shared_up", (tokens, local_shared))
@@ -253,14 +288,17 @@ class PreparedMoE(torch.nn.Module):
                 self.shared_overlap = None
                 self.shared_mlp = shared_mlp.functional(session=session)
 
-        self.shared_reduce = PreparedChunkedAllReduce(
-            shared_partial_ex,
-            shared_reduced_ex,
-            runtime=runtime,
-            coordinator=coordinator,
-            session=session,
-            name=name + ".shared_reduce",
-        ).functional(session=session)
+        if self.fused_reduce:
+            self.shared_reduce = None
+        else:
+            self.shared_reduce = PreparedChunkedAllReduce(
+                shared_partial_ex,
+                shared_reduced_ex,
+                runtime=runtime,
+                coordinator=coordinator,
+                session=session,
+                name=name + ".shared_reduce",
+            ).functional(session=session)
 
         self.tokens = tokens
         self.top_k = top_k
@@ -311,6 +349,17 @@ class PreparedMoE(torch.nn.Module):
             shared_partial = self.shared_overlap.finish(pending_shared, partial_routes)
         else:
             shared_partial = self.shared_mlp(hidden)
+        if self.fused_reduce:
+            route_rows = self.tokens * self.top_k
+            combined_partial = torch.cat(
+                (partial_routes.view(route_rows, self.hidden), shared_partial),
+                dim=0,
+            ).view(self.tokens, (self.top_k + 1) * self.hidden)
+            combined_reduced = self.route_reduce(combined_partial).view(route_rows + self.tokens, self.hidden)
+            reduced_routes = combined_reduced[:route_rows].view(self.tokens, self.top_k, self.hidden)
+            shared = combined_reduced[route_rows:]
+            routed = self.finalize.run(reduced_routes, routes.weights, routes.ids, metadata.live_counts[:1])
+            return routed, shared
         reduced_routes = self.route_reduce(partial_routes.view(self.tokens, self.top_k * self.hidden)).view(
             self.tokens, self.top_k, self.hidden
         )

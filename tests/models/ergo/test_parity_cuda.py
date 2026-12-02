@@ -606,6 +606,7 @@ def _tp2_dspark_worker(
     rendezvous: str,
     prompt_list: list[int],
     out_path: str,
+    quantize_draft: bool = False,
 ):
     from datetime import timedelta
     from pathlib import Path
@@ -613,6 +614,7 @@ def _tp2_dspark_worker(
     import torch.distributed as dist
 
     import hyperflare_recipes.recipes.ergo.bootstrap as ergo_bootstrap
+    from hyperflare_recipes.parameters import DraftQuantizationParameters, ExpertScaleCompressionParameters
     from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare_rank
     from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
     from ignition.parameters import SpeculationParameters
@@ -632,6 +634,15 @@ def _tp2_dspark_worker(
         timeout=timedelta(minutes=5),
     )
     try:
+        dq = DraftQuantizationParameters(
+            draft_body_quantization="mxfp8" if quantize_draft else None,
+            draft_head_quantization="mxfp8" if quantize_draft else None,
+            markov_head_quantization="fp8" if quantize_draft else None,
+            draft_head_choices=("mxfp8", "nvfp4"),
+            draft_body_choices=("mxfp8",),
+            draft_body_methods=(None,),
+            markov_head_choices=("fp8",),
+        )
         params = ErgoParameters(
             max_concurrency=2,
             max_concurrency_limit=2,
@@ -643,8 +654,12 @@ def _tp2_dspark_worker(
                 packed_verification=True,
                 graph_budget=16,
             ),
-            compiled_forwards=False,
+            compiled_forwards=quantize_draft,
             autotune_effort="off",
+            expert_scale_compression=ExpertScaleCompressionParameters(
+                encoding="csf" if quantize_draft else None
+            ),
+            draft_quantization=dq,
         )
         config = PreparationConfig(
             parameters=params,
@@ -680,22 +695,25 @@ def _tp2_dspark_worker(
     os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1",
     reason="requires FLARE_RUN_TP_CUDA_TESTS=1 and at least two assigned GPUs in CUDA_VISIBLE_DEVICES",
 )
-def test_ergo_dspark_tp2_parity(tmp_path):
+@pytest.mark.parametrize("quantize_draft", [False, True])
+def test_ergo_dspark_tp2_parity(tmp_path, quantize_draft):
     import torch.multiprocessing as mp
 
     _ensure_tests_on_pythonpath()
-    snapshot = tmp_path / "ergo-tp2-mxfp4"
+    snapshot = tmp_path / f"ergo-tp2-mxfp4-q{int(quantize_draft)}"
     _build_parity_checkpoint(snapshot, "mxfp4")
-    draft_snapshot = create_synthetic_dspark_checkpoint(tmp_path / "ergo-tp2-dspark", snapshot)
+    draft_snapshot = create_synthetic_dspark_checkpoint(
+        tmp_path / f"ergo-tp2-dspark-q{int(quantize_draft)}", snapshot
+    )
 
     torch.manual_seed(11)
     prompt = torch.randint(12, 1000, (128,), dtype=torch.int64)
 
-    rendezvous = f"file://{tmp_path / 'rendezvous-dspark'}"
-    out_path = str(tmp_path / "tp2-dspark.pt")
+    rendezvous = f"file://{tmp_path / f'rendezvous-dspark-q{int(quantize_draft)}'}"
+    out_path = str(tmp_path / f"tp2-dspark-q{int(quantize_draft)}.pt")
     mp.spawn(
         _tp2_dspark_worker,
-        args=(str(snapshot), str(draft_snapshot), rendezvous, prompt.tolist(), out_path),
+        args=(str(snapshot), str(draft_snapshot), rendezvous, prompt.tolist(), out_path, quantize_draft),
         nprocs=2,
         join=True,
     )
@@ -716,9 +734,10 @@ def test_ergo_dspark_tp2_parity(tmp_path):
         device="cuda",
     )
     ref_draft_logits = ref["base_logits"].float().cpu()
+    min_cos = 0.985 if quantize_draft else 0.99
     for pos in range(4):
         cos = torch.nn.functional.cosine_similarity(gathered_draft_logits[pos], ref_draft_logits[pos], dim=0).item()
-        assert cos > 0.99, f"TP2 DSpark draft pos {pos} cosine {cos}"
+        assert cos > min_cos, f"TP2 DSpark draft pos {pos} cosine {cos}"
 
 
 def _tp2_pipelined_worker(

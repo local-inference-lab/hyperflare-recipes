@@ -13,6 +13,7 @@ from ignition.parameters import PromptLogprobsParameters, RecipeParameters, Spec
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
+    DraftQuantizationParameters,
     ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
@@ -39,6 +40,12 @@ class ErgoParameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
+        draft_head_choices=("mxfp8", "nvfp4"),
+        draft_body_choices=("mxfp8",),
+        draft_body_methods=(None,),
+        markov_head_choices=("fp8",),
+    )
 
 
 def prepare(

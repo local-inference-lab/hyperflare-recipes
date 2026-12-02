@@ -104,6 +104,9 @@ class ModelWeights:
         core_storage=None,
         draft_snapshot=None,
         expert_scale_compression: str | None = None,
+        draft_body_quantization: str | None = None,
+        draft_head_quantization: str | None = None,
+        markov_head_quantization: str | None = None,
     ):
         before = allocated_tensor_bytes(device)
         loading = nullcontext if core_storage is None else core_storage.transient
@@ -137,7 +140,17 @@ class ModelWeights:
             from .dspark_weights import DraftWeights
 
             with loading():
-                draft = DraftWeights.load(draft_snapshot, config, device, shard, progress=progress)
+                draft = DraftWeights.load(
+                    draft_snapshot,
+                    config,
+                    device,
+                    shard,
+                    progress=progress,
+                    target_head=head,
+                    draft_body_quantization=draft_body_quantization,
+                    draft_head_quantization=draft_head_quantization,
+                    markov_head_quantization=markov_head_quantization,
+                )
         return cls(
             config=config,
             shard=shard,

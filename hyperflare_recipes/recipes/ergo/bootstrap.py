@@ -118,6 +118,18 @@ class PreparationConfig(BasePreparationConfig):
     def decode_samples(self) -> int:
         return max((b * w for b, w, _ in self.speculative_round_shapes), default=request_capacity(self.max_active))
 
+    @property
+    def draft_body_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_body_quantization if self.drafting else None
+
+    @property
+    def draft_head_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.draft_head_quantization if self.drafting else None
+
+    @property
+    def markov_head_quantization(self) -> str | None:
+        return self.parameters.draft_quantization.markov_head_quantization if self.drafting else None
+
     def __post_init__(self):
         if not isinstance(self.parameters, ErgoParameters):
             raise TypeError("Ergo PreparationConfig requires ErgoParameters")
@@ -186,6 +198,9 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         core_storage=core_storage,
         draft_snapshot=draft_snapshot,
         expert_scale_compression=config.expert_scale_compression,
+        draft_body_quantization=config.draft_body_quantization,
+        draft_head_quantization=config.draft_head_quantization,
+        markov_head_quantization=config.markov_head_quantization,
     )
     del manifest
     release_unused()
@@ -243,6 +258,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         collective = prefill_collective = vocabulary_collective = embedding_collective = None
         context_collective = draft_vocabulary_collective = None
         routed_width = weights.config.top_k * weights.config.hidden
+        decode_routed_width = (weights.config.top_k + 1) * weights.config.hidden
         local_vocab = weights.config.vocabulary_partition(shard)[2]
         decode_reduce_tokens = max(slots, config.decode_tokens)
         vocabulary_rows = max(slots, config.decode_samples)
@@ -260,7 +276,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 device,
                 max_tokens=decode_reduce_tokens,
                 pipe_tokens=tokens,
-                hidden_size=routed_width,
+                hidden_size=decode_routed_width,
                 gather_bytes=gather_bytes,
                 ring=config.roce_ring,
                 ring_open=config.roce_chain,
@@ -269,10 +285,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             if config.drafting:
                 context_collective = draft_vocabulary_collective = collective
         elif group is not None:
-            # Size decode and prefill reductions for the replicated [T, top_k * hidden] route tensor;
-            # narrower [T, hidden] attention, dense, shared, and draft reductions share the same serial channels.
+            # Size decode/verify reductions for the fused [T, (top_k + 1) * hidden] route+shared tensor
+            # (eliminating a separate shared_reduce barrier on every MoE layer); prefill DMA stays at
+            # [T, top_k * hidden] for chunked MoE || DMA pipelining.
             collective = create_all_reduce_runtime(
-                group, device, max_tokens=decode_reduce_tokens, hidden_size=routed_width, ipc=ipc
+                group, device, max_tokens=decode_reduce_tokens, hidden_size=decode_routed_width, ipc=ipc
             )
             prefill_collective = create_dma_all_reduce_runtime(
                 group, device, max_tokens=min(tokens, 1024), hidden_size=routed_width, ipc=ipc
@@ -306,6 +323,12 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         )
         if config.drafting:
             identity_payload["draft"] = weights.config.draft.text
+            if config.draft_body_quantization is not None:
+                identity_payload["draft_body_quantization"] = config.draft_body_quantization
+            if config.draft_head_quantization is not None:
+                identity_payload["draft_head_quantization"] = config.draft_head_quantization
+            if config.markov_head_quantization is not None:
+                identity_payload["markov_head_quantization"] = config.markov_head_quantization
         if config.expert_scale_compression is not None and weights.config.expert_quantization == "mxfp4":
             identity_payload["expert_scale_compression"] = config.expert_scale_compression
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
@@ -471,14 +494,30 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                         )
 
         if speculation is not None:
+            from functools import partial
             from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
 
             for batch_cap, width, packed in sorted(
                 config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True
             ):
                 name = f"speculative{batch_cap}x{width}-tokens{packed}"
+                round_forwards = speculation.forwards
+                if (
+                    batch_cap == 1
+                    and 1 < packed < width
+                    and getattr(speculation, "block_proposal_broadcast", False)
+                ):
+                    round_forwards = replace(
+                        round_forwards,
+                        draft=partial(round_forwards.draft, gather_rows=packed - 1),
+                    )
                 forward = PreparedParallelDraftRound(
-                    speculation, batch_cap, width, name, target_token_capacity=packed
+                    speculation,
+                    batch_cap,
+                    width,
+                    name,
+                    target_token_capacity=packed,
+                    forwards=round_forwards,
                 )
                 forward.prepare()
                 add(name, forward, "speculative", batch_cap, width, forward_inputs, enabled=True, packed=packed)
