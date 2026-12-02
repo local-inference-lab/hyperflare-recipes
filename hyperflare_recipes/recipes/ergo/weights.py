@@ -91,13 +91,29 @@ class ModelWeights:
     layers: tuple[LayerWeights, ...]
     allocated_bytes: int
     draft: object | None = None
+    scale_scratch: tuple[torch.Tensor, ...] | None = None
 
     @classmethod
-    def load(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
+    def load(
+        cls,
+        manifest,
+        device,
+        *,
+        shard,
+        progress=None,
+        core_storage=None,
+        draft_snapshot=None,
+        expert_scale_compression: str | None = None,
+    ):
         before = allocated_tensor_bytes(device)
         loading = nullcontext if core_storage is None else core_storage.transient
         with loading(), ErgoWeightLoader(
-            manifest, device, shard=shard, progress=progress, draft_snapshot=draft_snapshot
+            manifest,
+            device,
+            shard=shard,
+            progress=progress,
+            draft_snapshot=draft_snapshot,
+            expert_scale_compression=expert_scale_compression,
         ) as loader:
             config = loader.config
             h0, h1 = shard.partition(config.hidden)
@@ -115,6 +131,7 @@ class ModelWeights:
             loader._copy(head[: v1 - v0], head_src[v0:v1])
             loader._session.flush()
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
+            scale_scratch = loader.scale_scratch
         draft = None
         if draft_snapshot is not None:
             from .dspark_weights import DraftWeights
@@ -130,15 +147,30 @@ class ModelWeights:
             layers=layers,
             allocated_bytes=allocated_tensor_bytes(device) - before,
             draft=draft,
+            scale_scratch=scale_scratch,
         )
 
 
 class ErgoWeightLoader(DirectWeightLoader):
-    def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, draft_snapshot=None):
+    def __init__(
+        self,
+        manifest,
+        device,
+        *,
+        shard,
+        progress=None,
+        prefixes=None,
+        draft_snapshot=None,
+        expert_scale_compression: str | None = None,
+    ):
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError("Ergo expert scale compression must be None or 'csf'")
         super().__init__(manifest, device, progress=progress, prefixes=prefixes)
         self.config = ModelConfig.load(manifest.snapshot, draft_snapshot=draft_snapshot)
         self.shard = shard
         self.config.validate_shard(shard)
+        self.expert_scale_compression = expert_scale_compression
+        self.scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @cached_property
     def quantization(self):
@@ -294,6 +326,20 @@ class ErgoWeightLoader(DirectWeightLoader):
         self._sources.update(aliases)
         try:
             if fmt == "mxfp4":
+                compression = self.expert_scale_compression
+                scale_scratch = None
+                if compression == "csf":
+                    local = last - first
+                    if self.scale_scratch is None:
+                        def _scratch(rows: int, columns: int) -> torch.Tensor:
+                            return torch.empty(
+                                (count, (rows + 255) // 256 * 256, (columns + 7) // 8 * 8),
+                                dtype=torch.uint8,
+                                device=self.device,
+                            )
+
+                        self.scale_scratch = (_scratch(local, hidden // 32), _scratch(hidden, local // 32))
+                    scale_scratch = self.scale_scratch
                 return self.load_fp4_experts(
                     prefixes,
                     hidden_size=hidden,
@@ -303,6 +349,8 @@ class ErgoWeightLoader(DirectWeightLoader):
                     activation_mode="a8",
                     activation="relu2",
                     projection_names=("up_proj", "down_proj"),
+                    scale_compression=compression,
+                    scale_scratch=scale_scratch,
                 )
             if fmt == "mxfp8":
                 return self.load_mxfp8_experts(

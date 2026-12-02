@@ -251,13 +251,19 @@ def _build_parity_checkpoint(snapshot, quantization: str):
     save_file(tensors, str(snapshot / "model.safetensors"), metadata={"format": "pt"})
 
 
-@pytest.mark.parametrize("quantization", ["mxfp4", "mxfp8"])
-def test_ergo_single_rank_prefill_decode_and_window_wraparound_parity(monkeypatch, tmp_path, quantization):
+@pytest.mark.parametrize(
+    ("quantization", "scale_compression"),
+    [("mxfp4", None), ("mxfp4", "csf"), ("mxfp8", None)],
+)
+def test_ergo_single_rank_prefill_decode_and_window_wraparound_parity(
+    monkeypatch, tmp_path, quantization, scale_compression
+):
+    from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
     from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare
     from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
 
     _stub_frontend(monkeypatch)
-    snapshot = tmp_path / f"ergo-{quantization}"
+    snapshot = tmp_path / f"ergo-{quantization}-{scale_compression or 'native'}"
     _build_parity_checkpoint(snapshot, quantization)
 
     params = ErgoParameters(
@@ -266,6 +272,7 @@ def test_ergo_single_rank_prefill_decode_and_window_wraparound_parity(monkeypatc
         prefill_chunk=128,
         compiled_forwards=False,
         autotune_effort="off",
+        expert_scale_compression=ExpertScaleCompressionParameters(encoding=scale_compression),
     )
     config = PreparationConfig(
         parameters=params,
@@ -292,13 +299,21 @@ def test_ergo_single_rank_prefill_decode_and_window_wraparound_parity(monkeypatc
         prepared.close()
 
 
-def _tp2_worker(rank: int, snapshot_str: str, rendezvous: str, prompt_list: list[int], out_path: str):
+def _tp2_worker(
+    rank: int,
+    snapshot_str: str,
+    rendezvous: str,
+    prompt_list: list[int],
+    out_path: str,
+    scale_compression: str | None = None,
+):
     from datetime import timedelta
     from pathlib import Path
 
     import torch.distributed as dist
 
     import hyperflare_recipes.recipes.ergo.bootstrap as ergo_bootstrap
+    from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
     from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig, prepare_rank
     from hyperflare_recipes.recipes.ergo.recipe import ErgoParameters
 
@@ -323,6 +338,7 @@ def _tp2_worker(rank: int, snapshot_str: str, rendezvous: str, prompt_list: list
             prefill_chunk=128,
             compiled_forwards=False,
             autotune_effort="off",
+            expert_scale_compression=ExpertScaleCompressionParameters(encoding=scale_compression),
         )
         config = PreparationConfig(
             parameters=params,
@@ -360,22 +376,26 @@ def _ensure_tests_on_pythonpath():
     os.environ.get("FLARE_RUN_TP_CUDA_TESTS") != "1",
     reason="requires FLARE_RUN_TP_CUDA_TESTS=1 and at least two assigned GPUs in CUDA_VISIBLE_DEVICES",
 )
-@pytest.mark.parametrize("quantization", ["mxfp4", "mxfp8"])
-def test_ergo_tp2_prefill_decode_parity(tmp_path, quantization):
+@pytest.mark.parametrize(
+    ("quantization", "scale_compression"),
+    [("mxfp4", None), ("mxfp4", "csf"), ("mxfp8", None)],
+)
+def test_ergo_tp2_prefill_decode_parity(tmp_path, quantization, scale_compression):
     import torch.multiprocessing as mp
 
     _ensure_tests_on_pythonpath()
-    snapshot = tmp_path / f"ergo-tp2-{quantization}"
+    label = f"{quantization}-{scale_compression or 'native'}"
+    snapshot = tmp_path / f"ergo-tp2-{label}"
     _build_parity_checkpoint(snapshot, quantization)
 
     prompt = torch.randint(12, 1000, (136,), dtype=torch.int64)
     ref_logits = reference_forward(snapshot, prompt, device="cuda").cpu()
 
-    rendezvous = f"file://{tmp_path / f'rendezvous-{quantization}'}"
-    out_path = str(tmp_path / f"tp2-logits-{quantization}.pt")
+    rendezvous = f"file://{tmp_path / f'rendezvous-{label}'}"
+    out_path = str(tmp_path / f"tp2-logits-{label}.pt")
     mp.spawn(
         _tp2_worker,
-        args=(str(snapshot), rendezvous, prompt.tolist(), out_path),
+        args=(str(snapshot), rendezvous, prompt.tolist(), out_path, scale_compression),
         nprocs=2,
         join=True,
     )

@@ -12,9 +12,17 @@ from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, Sampl
 from ignition.parameters import PromptLogprobsParameters, RecipeParameters, SpeculationParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from hyperflare_recipes.parameters import NativeDenseActivationsParameters, StreamOverlapParameters
+from hyperflare_recipes.parameters import (
+    ExpertScaleCompressionParameters,
+    NativeDenseActivationsParameters,
+    StreamOverlapParameters,
+)
 
 DSPARK_WEIGHT_BYTES = 6_476_228_114
+# Measured lossless CSF (csf_32x2_v1 / compact 1-bit) scale savings on Ergo MXFP4 TP8:
+# 63 MoE layers x ~50.88 MB/layer/rank x 8 ranks = ~25.64 GB (~23.88 GiB) cluster-wide;
+# conservatively advertise 24 GB (~22.35 GiB) savings for capacity planning.
+ERGO_MXFP4_CSF_SAVED_BYTES = 24_000_000_000
 
 # Amazon-FMR/Ergo's Hugging Face model card and AWS Bedrock model card publish no
 # sampling parameters or ranges. Defaults follow Amazon-FMR/Ergo
@@ -30,6 +38,7 @@ class ErgoParameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
 
 
 def prepare(
@@ -125,6 +134,9 @@ RECIPE = Recipe(
             architecture="ErgoForCausalLM",
             stored_bytes=625_993_710_592,
             device_bytes=625_993_710_592 + DSPARK_WEIGHT_BYTES,
+            scale_compressed_device_bytes={
+                "csf": 625_993_710_592 - ERGO_MXFP4_CSF_SAVED_BYTES + DSPARK_WEIGHT_BYTES,
+            },
             expansion_bytes=4 << 30,
             draft_bytes=DSPARK_WEIGHT_BYTES,
         ),

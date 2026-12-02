@@ -87,6 +87,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.stream_overlap.enabled
 
     @property
+    def expert_scale_compression(self) -> str | None:
+        return self.parameters.expert_scale_compression.encoding
+
+    @property
     def drafting(self) -> bool:
         return self.parameters.speculation is not None and self.draft_checkpoint is not None
 
@@ -154,6 +158,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
         if self.drafting and (not self.speculative_widths or not set(self.speculative_widths) <= set(range(1, 10))):
             raise ValueError("Ergo verification widths must be in [1, 9]")
+        if self.expert_scale_compression not in (None, "csf"):
+            raise ValueError("Ergo expert scale compression must be None or 'csf'")
         _ = self.speculative_round_shapes
 
 
@@ -179,6 +185,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         progress=progress,
         core_storage=core_storage,
         draft_snapshot=draft_snapshot,
+        expert_scale_compression=config.expert_scale_compression,
     )
     del manifest
     release_unused()
@@ -299,6 +306,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         )
         if config.drafting:
             identity_payload["draft"] = weights.config.draft.text
+        if config.expert_scale_compression is not None and weights.config.expert_quantization == "mxfp4":
+            identity_payload["expert_scale_compression"] = config.expert_scale_compression
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,
@@ -633,6 +642,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         )
     )
     disposable = [arena.tensor]
+    if weights.scale_scratch is not None:
+        disposable.extend(weights.scale_scratch)
     for forward in forwards.values():
         if isinstance(forward, PreparedScoredPrefill):
             forward = forward.forward
