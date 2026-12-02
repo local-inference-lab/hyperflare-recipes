@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import torch
 
-from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
+from hyperflare_recipes.components.collectives import ConcurrentAllReduce, PreparedChunkedAllReduce, _roce
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import PreparedUngatedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.route_finalizer import PreparedPerExpertRouteFinalizer
 from ignition.preparation.examples import declaration_tensor
+from ignition.preparation.scratch import ScratchArena
 
 
 class PreparedDenseMLP(torch.nn.Module):
@@ -127,37 +128,29 @@ class PreparedMoE(torch.nn.Module):
             correction_bias=weights.router_bias,
             num_valid_tokens=metadata.live_counts[:1],
         ).functional(session=session)
-        self.experts = PreparedRoutedExperts(
-            source,
-            weights.experts,
-            routes_scratch.ids,
-            routes_scratch.weights,
-            raw_routes_ex,
-            session=session,
-            name=name + ".experts",
-            workspace=workspace,
-            router_plan=self.router.plan,
-        ).functional(session=session)
-
         route_width = top_k * hidden
-        self.route_reduce = PreparedChunkedAllReduce(
+        route_reduce_op = PreparedChunkedAllReduce(
             raw_routes_ex.view(tokens, route_width),
             reduced_routes_ex.view(tokens, route_width),
             runtime=route_runtime,
             coordinator=coordinator,
             session=session,
             name=name + ".route_reduce",
-        ).functional(session=session)
-        self.finalize = PreparedPerExpertRouteFinalizer(
-            reduced_routes_ex,
-            weights.expert_output_norm,
-            routes_scratch.weights,
-            routes_scratch.ids,
-            metadata.live_counts[:1],
-            routed_out_ex,
-            eps=config.eps,
-            num_experts=num_experts,
-        ).functional()
+        )
+        bounds = tuple(route_reduce_op.bounds)
+        step = bounds[0][1] - bounds[0][0] if bounds else 0
+        self.pipelined = bool(
+            overlap
+            and isinstance(workspace, ScratchArena)
+            and workspace.overlap
+            and route_runtime is not None
+            and not _roce(route_runtime)
+            and len(route_reduce_op.parts) > 1
+            and not route_reduce_op.parts[0].single
+            and step > 0
+            and all(end - begin == step for begin, end in bounds)
+        )
+        self.pipeline_bounds = bounds
 
         shared_up_ex = example("shared_up", (tokens, local_shared))
         shared_act_ex = example("shared_act", (tokens, local_shared))
@@ -175,17 +168,90 @@ class PreparedMoE(torch.nn.Module):
             name=name + ".shared",
             workspace=workspace,
         )
-        if overlap:
-            self.shared_overlap = ConcurrentSharedExpert(
-                shared_mlp,
-                parallel_plans=(self.router_proj.plan, self.experts.plan),
+
+        if self.pipelined:
+            chunk_source_ex = example("chunk_source", (step, hidden))
+            chunk_raw_routes_ex = example("chunk_raw_routes", (step, top_k, hidden))
+            chunk_reduced_routes_ex = example("chunk_reduced_routes", (step, top_k, hidden))
+            chunk_routed_out_ex = example("chunk_routed_out", (step, hidden))
+            # Reserve 4 SMs so cooperative routed-expert grids never deadlock
+            # with concurrent auxiliary-stream DMA AllReduce reduction CTAs.
+            self.experts = PreparedRoutedExperts(
+                chunk_source_ex,
+                weights.experts,
+                routes_scratch.ids[:step],
+                routes_scratch.weights[:step],
+                chunk_raw_routes_ex,
                 session=session,
+                name=name + ".experts",
                 workspace=workspace,
+                reserve_sms=4,
             ).functional(session=session)
-            self.shared_mlp = None
-        else:
+            parallel_plans = (
+                self.experts.plan,
+                shared_mlp.up_projection.plan,
+                shared_mlp.down_projection.plan,
+                shared_mlp.activation_plan,
+            )
+            self.concurrent_route_reduce = tuple(
+                ConcurrentAllReduce(
+                    part,
+                    workspace=workspace,
+                    session=session,
+                    parallel_plans=parallel_plans,
+                )
+                for part in route_reduce_op.parts
+            )
+            self.route_reduce = route_reduce_op.functional(session=session)
+            for cr in self.concurrent_route_reduce:
+                cr.functional(session=session)
+            self.finalize = PreparedPerExpertRouteFinalizer(
+                chunk_reduced_routes_ex,
+                weights.expert_output_norm,
+                routes_scratch.weights[:step],
+                routes_scratch.ids[:step],
+                metadata.live_counts[:1],
+                chunk_routed_out_ex,
+                eps=config.eps,
+                num_experts=num_experts,
+            ).functional()
             self.shared_overlap = None
             self.shared_mlp = shared_mlp.functional(session=session)
+        else:
+            self.experts = PreparedRoutedExperts(
+                source,
+                weights.experts,
+                routes_scratch.ids,
+                routes_scratch.weights,
+                raw_routes_ex,
+                session=session,
+                name=name + ".experts",
+                workspace=workspace,
+                router_plan=self.router.plan,
+            ).functional(session=session)
+            self.concurrent_route_reduce = None
+            self.route_reduce = route_reduce_op.functional(session=session)
+            self.finalize = PreparedPerExpertRouteFinalizer(
+                reduced_routes_ex,
+                weights.expert_output_norm,
+                routes_scratch.weights,
+                routes_scratch.ids,
+                metadata.live_counts[:1],
+                routed_out_ex,
+                eps=config.eps,
+                num_experts=num_experts,
+            ).functional()
+            if overlap:
+                self.shared_overlap = ConcurrentSharedExpert(
+                    shared_mlp,
+                    parallel_plans=(self.router_proj.plan, self.experts.plan),
+                    session=session,
+                    workspace=workspace,
+                ).functional(session=session)
+                self.shared_mlp = None
+            else:
+                self.shared_overlap = None
+                self.shared_mlp = shared_mlp.functional(session=session)
 
         self.shared_reduce = PreparedChunkedAllReduce(
             shared_partial_ex,
@@ -201,6 +267,42 @@ class PreparedMoE(torch.nn.Module):
         self.hidden = hidden
 
     def forward(self, hidden: torch.Tensor, metadata) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.pipelined:
+            router_logits = self.router_proj(hidden)
+            routes = self.router(router_logits, num_valid_tokens=metadata.live_counts[:1])
+            bounds = self.pipeline_bounds
+            step = bounds[0][1] - bounds[0][0]
+            route_width = self.top_k * self.hidden
+            lo0, hi0 = bounds[0]
+            partial_0 = self.experts(hidden[lo0:hi0], routes.ids[lo0:hi0], routes.weights[lo0:hi0])
+            pending = self.concurrent_route_reduce[0].start(partial_0.view(step, route_width))
+            # Hide shared expert MLP behind chunk 0's PCIe DMA AllReduce.
+            shared_partial = self.shared_mlp(hidden)
+            routed_chunks = []
+            for idx in range(1, len(bounds)):
+                lo, hi = bounds[idx]
+                partial_next = self.experts(hidden[lo:hi], routes.ids[lo:hi], routes.weights[lo:hi])
+                reduced_prev = self.concurrent_route_reduce[idx - 1].finish(pending, partial_next).view(
+                    step, self.top_k, self.hidden
+                )
+                pending = self.concurrent_route_reduce[idx].start(partial_next.view(step, route_width))
+                p_lo, p_hi = bounds[idx - 1]
+                valid_prev = (metadata.live_counts[:1] - p_lo).clamp(min=0)
+                routed_chunks.append(
+                    self.finalize.run(reduced_prev, routes.weights[p_lo:p_hi], routes.ids[p_lo:p_hi], valid_prev)
+                )
+            last_lo, last_hi = bounds[-1]
+            reduced_last = self.concurrent_route_reduce[-1].finish(pending, routed_chunks[-1]).view(
+                step, self.top_k, self.hidden
+            )
+            valid_last = (metadata.live_counts[:1] - last_lo).clamp(min=0)
+            routed_chunks.append(
+                self.finalize.run(reduced_last, routes.weights[last_lo:last_hi], routes.ids[last_lo:last_hi], valid_last)
+            )
+            routed = torch.cat(routed_chunks, dim=0)
+            shared = self.shared_reduce(shared_partial)
+            return routed, shared
+
         pending_shared = self.shared_overlap.start(hidden) if self.shared_overlap is not None else None
         router_logits = self.router_proj(hidden)
         routes = self.router(router_logits, num_valid_tokens=metadata.live_counts[:1])
