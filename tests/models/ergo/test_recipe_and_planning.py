@@ -300,3 +300,25 @@ def test_residual_coefficients_match_fp64_without_cancellation():
 
     with pytest.raises(ValueError, match="contiguous 1D"):
         residual_coefficients(torch.zeros((2, 2), dtype=torch.float32))
+
+
+def test_ergo_expert_parallel_parameter_and_shard_validation():
+    from hyperflare_recipes.parameters import ExpertParallelParameters
+    from hyperflare_recipes.recipes.ergo.bootstrap import PreparationConfig
+
+    cfg = _released_config("mxfp4")
+    for world in (2, 4, 8, 16):
+        cfg.validate_shard(TensorParallelShard(0, world), expert_parallel=True)
+
+    # num_experts not divisible by world_size must fail under expert_parallel.
+    bad_cfg = replace(cfg, text={**cfg.text, "num_experts": 10})
+    with pytest.raises(ValueError, match="divisible by world_size"):
+        bad_cfg.validate_shard(TensorParallelShard(0, 4), expert_parallel=True)
+
+    model = resolve("ergo")
+    ep_params = replace(model.recipe.parameters, expert_parallel=ExpertParallelParameters(enabled=True))
+    plan = planning.fit(model.recipe, model.checkpoint, _gpus(8, gib=96), parameters=ep_params)
+    prep = PreparationConfig(parameters=plan.parameters, devices=tuple(range(8)))
+    assert prep.expert_parallel is True
+    assert "expert_parallel" in plan.parameters.to_dict()
+    assert plan.parameters.to_dict()["expert_parallel"] is True
