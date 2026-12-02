@@ -14,6 +14,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
+    ExpertParallelParameters,
     ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
@@ -39,6 +40,7 @@ class ErgoParameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    expert_parallel: ExpertParallelParameters = ExpertParallelParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),

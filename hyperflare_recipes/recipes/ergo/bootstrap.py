@@ -91,6 +91,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.expert_scale_compression.encoding
 
     @property
+    def expert_parallel(self) -> bool:
+        return self.parameters.expert_parallel.enabled
+
+    @property
     def drafting(self) -> bool:
         return self.parameters.speculation is not None and self.draft_checkpoint is not None
 
@@ -198,6 +202,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         core_storage=core_storage,
         draft_snapshot=draft_snapshot,
         expert_scale_compression=config.expert_scale_compression,
+        expert_parallel=config.expert_parallel,
         draft_body_quantization=config.draft_body_quantization,
         draft_head_quantization=config.draft_head_quantization,
         markov_head_quantization=config.markov_head_quantization,
@@ -257,8 +262,11 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         ipc = None if core_storage is None else core_storage.peer_storage
         collective = prefill_collective = vocabulary_collective = embedding_collective = None
         context_collective = draft_vocabulary_collective = None
-        routed_width = weights.config.top_k * weights.config.hidden
-        decode_routed_width = (weights.config.top_k + 1) * weights.config.hidden
+        use_ep = weights.expert_parallel
+        routed_width = 2 * weights.config.hidden if use_ep else weights.config.top_k * weights.config.hidden
+        decode_routed_width = (
+            2 * weights.config.hidden if use_ep else (weights.config.top_k + 1) * weights.config.hidden
+        )
         local_vocab = weights.config.vocabulary_partition(shard)[2]
         decode_reduce_tokens = max(slots, config.decode_tokens)
         vocabulary_rows = max(slots, config.decode_samples)
@@ -291,8 +299,12 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             collective = create_all_reduce_runtime(
                 group, device, max_tokens=decode_reduce_tokens, hidden_size=decode_routed_width, ipc=ipc
             )
+            # Under EP, routed+shared is [T, 2*hidden] (128 MiB at T=4096), so 2048-token (64 MiB)
+            # chunks saturate PCIe Gen5 x16 DMA (both BF16 and compressed rings) while keeping 2-way
+            # chunked MoE || DMA pipelining and fitting [4096, hidden] attention AllReduce in 1 chunk.
+            prefill_dma_tokens = min(tokens, 2048) if use_ep else min(tokens, 1024)
             prefill_collective = create_dma_all_reduce_runtime(
-                group, device, max_tokens=min(tokens, 1024), hidden_size=routed_width, ipc=ipc
+                group, device, max_tokens=prefill_dma_tokens, hidden_size=routed_width, ipc=ipc
             )
             # PreparedAllGather transports FP32 target logits as two BF16 lanes per float.
             vocabulary_collective = create_all_gather_runtime(
@@ -331,6 +343,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
                 identity_payload["markov_head_quantization"] = config.markov_head_quantization
         if config.expert_scale_compression is not None and weights.config.expert_quantization == "mxfp4":
             identity_payload["expert_scale_compression"] = config.expert_scale_compression
+        if weights.expert_parallel:
+            identity_payload["expert_parallel"] = True
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers,

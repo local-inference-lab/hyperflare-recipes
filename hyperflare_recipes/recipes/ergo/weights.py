@@ -92,6 +92,7 @@ class ModelWeights:
     allocated_bytes: int
     draft: object | None = None
     scale_scratch: tuple[torch.Tensor, ...] | None = None
+    expert_parallel: bool = False
 
     @classmethod
     def load(
@@ -104,6 +105,7 @@ class ModelWeights:
         core_storage=None,
         draft_snapshot=None,
         expert_scale_compression: str | None = None,
+        expert_parallel: bool = False,
         draft_body_quantization: str | None = None,
         draft_head_quantization: str | None = None,
         markov_head_quantization: str | None = None,
@@ -117,6 +119,7 @@ class ModelWeights:
             progress=progress,
             draft_snapshot=draft_snapshot,
             expert_scale_compression=expert_scale_compression,
+            expert_parallel=expert_parallel,
         ) as loader:
             config = loader.config
             h0, h1 = shard.partition(config.hidden)
@@ -161,6 +164,7 @@ class ModelWeights:
             allocated_bytes=allocated_tensor_bytes(device) - before,
             draft=draft,
             scale_scratch=scale_scratch,
+            expert_parallel=bool(expert_parallel and shard.world_size > 1),
         )
 
 
@@ -175,13 +179,15 @@ class ErgoWeightLoader(DirectWeightLoader):
         prefixes=None,
         draft_snapshot=None,
         expert_scale_compression: str | None = None,
+        expert_parallel: bool = False,
     ):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Ergo expert scale compression must be None or 'csf'")
         super().__init__(manifest, device, progress=progress, prefixes=prefixes)
         self.config = ModelConfig.load(manifest.snapshot, draft_snapshot=draft_snapshot)
         self.shard = shard
-        self.config.validate_shard(shard)
+        self.expert_parallel = bool(expert_parallel and shard.world_size > 1)
+        self.config.validate_shard(shard, expert_parallel=self.expert_parallel)
         self.expert_scale_compression = expert_scale_compression
         self.scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None
 
@@ -294,9 +300,19 @@ class ErgoWeightLoader(DirectWeightLoader):
         del shared_down_raw
 
         shared_output_norm = self._load_fp32_vector(prefix + ".shared_expert_output_norm.scale", hidden)
-        expert_output_norm = self.load_tensor(prefix + ".expert_output_norm.scale")
-        if expert_output_norm.dtype != torch.float32 or expert_output_norm.shape != (num_experts, hidden):
-            raise ValueError(f"{prefix}.expert_output_norm.scale: expected FP32 [{num_experts}, {hidden}]")
+        if self.expert_parallel:
+            e0, e1 = self.shard.partition(num_experts)
+            expert_output_norm = self.load_tensor(
+                prefix + ".expert_output_norm.scale", extent=(slice(e0, e1), slice(None))
+            )
+            expected_experts = e1 - e0
+        else:
+            expert_output_norm = self.load_tensor(prefix + ".expert_output_norm.scale")
+            expected_experts = num_experts
+        if expert_output_norm.dtype != torch.float32 or expert_output_norm.shape != (expected_experts, hidden):
+            raise ValueError(
+                f"{prefix}.expert_output_norm.scale: expected FP32 [{expected_experts}, {hidden}]"
+            )
 
         experts = self._load_routed_experts(layer)
         return MoEFeedForwardWeights(
@@ -314,8 +330,13 @@ class ErgoWeightLoader(DirectWeightLoader):
         c = self.config
         hidden = c.hidden
         inter = c.moe_intermediate_size
-        count = c.num_experts
-        first, last = self.shard.partition(inter, alignment=64)
+        if self.expert_parallel:
+            e0, e1 = self.shard.partition(c.num_experts)
+            first, last = 0, inter
+        else:
+            e0, e1 = 0, c.num_experts
+            first, last = self.shard.partition(inter, alignment=64)
+        count = e1 - e0
         fmt = c.expert_quantization
         if fmt == "bf16":
             raise NotImplementedError(
@@ -329,9 +350,9 @@ class ErgoWeightLoader(DirectWeightLoader):
 
         # Expose stacked [E, out, in] checkpoint tensors through per-expert aliases so the shared
         # DirectWeightLoader expert preparation and provenance paths apply unchanged.
-        prefixes = tuple(f"{prefix}.experts.{i}" for i in range(count))
+        prefixes = tuple(f"{prefix}.experts.{i}" for i in range(e0, e1))
         aliases = {}
-        for i, expert_prefix in enumerate(prefixes):
+        for i, expert_prefix in zip(range(e0, e1), prefixes, strict=True):
             aliases[f"{expert_prefix}.up_proj.weight"] = up_src[i]
             aliases[f"{expert_prefix}.up_proj.weight_scale"] = up_scale_src[i]
             aliases[f"{expert_prefix}.down_proj.weight"] = down_src[i]
