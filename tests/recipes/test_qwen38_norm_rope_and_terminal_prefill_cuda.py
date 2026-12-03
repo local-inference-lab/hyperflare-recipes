@@ -378,6 +378,9 @@ def _tp2_terminal_prefill_worker(
             state_rows=nonterm_state.gdn.convolution_slots, query_start_loc=nonterm_state.gdn.query_start_loc,
         )
         if expect_cache_only:
+            assert nonterm_dec.layers[-1][1]._kv_only_proj is True
+            assert nonterm_dec.layers[-1][1]._index_k_only_proj is True
+            assert nonterm_dec.layers[-1][1]._kv_only_mrope is True
             bad_cfg = SimpleNamespace(target_layers=(0, num_layers - 1), attention=SimpleNamespace(window=256))
             with pytest.raises(ValueError, match="cache-only final layer"):
                 nonterm_dec.capture_context(capture_meta, bad_cfg, compact_prefill=True)
@@ -404,6 +407,9 @@ def _tp2_terminal_prefill_worker(
         assert term_dec.row_shard_dma is expect_row_shard
         assert term_dec.last_layer_cache_only is False
         assert getattr(term_dec.layers[-1][1], "cache_only", False) is False
+        assert getattr(term_dec.layers[-1][1], "_kv_only_proj", False) is False
+        assert getattr(term_dec.layers[-1][1], "_index_k_only_proj", False) is False
+        assert getattr(term_dec.layers[-1][1], "_kv_only_mrope", False) is False
         expect_single_row_tail = expect_cache_only
         expect_single_row_final = expect_single_row_tail or tokens >= 2048
         assert term_dec.last_layer_single_row_tail is expect_single_row_tail
@@ -845,6 +851,9 @@ def test_qwen38_nonterminal_cache_only_last_layer_tp1():
                 )
                 assert nonterm_dec.last_layer_cache_only is True
                 assert getattr(nonterm_dec.layers[-1][1], "cache_only", False) is True
+                assert nonterm_dec.layers[-1][1]._kv_only_proj is True
+                assert nonterm_dec.layers[-1][1]._index_k_only_proj is True
+                assert nonterm_dec.layers[-1][1]._kv_only_mrope is True
                 assert nonterm_dec.layers[-1][2] is None
                 assert nonterm_dec.layers[-1][3] is None
                 capture_meta = SimpleNamespace(
@@ -869,6 +878,9 @@ def test_qwen38_nonterminal_cache_only_last_layer_tp1():
                 )
                 assert term_dec.last_layer_cache_only is False
                 assert getattr(term_dec.layers[-1][1], "cache_only", False) is False
+                assert getattr(term_dec.layers[-1][1], "_kv_only_proj", False) is False
+                assert getattr(term_dec.layers[-1][1], "_index_k_only_proj", False) is False
+                assert getattr(term_dec.layers[-1][1], "_kv_only_mrope", False) is False
                 assert term_dec.last_layer_single_row_tail is True
                 assert term_dec._single_row_final_mixer is True
                 assert term_dec.final_mixer.tokens == 1
@@ -1218,3 +1230,334 @@ def test_qwen38_single_row_final_mixer_and_checkpoint_parity_tp1():
     assert torch.equal(sr_pool.rope_delta, snap_delta)
     assert torch.equal(sr_pool.region("target_residual"), snap_res)
     assert torch.equal(sr_pool.region("target_residual_position"), snap_rope)
+
+
+@pytest.mark.parametrize("q_heads,kv_heads", [(24, 2), (12, 1), (6, 1)])
+@pytest.mark.parametrize("tokens", [1, 7, 512, 2048])
+@pytest.mark.parametrize("zero_centered", [True, False])
+@pytest.mark.parametrize("scaling,capacity", [
+    ({}, 8192),
+    ({"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 262144}, 1048576),
+])
+def test_k_head_norm_mrope_bit_exact_vs_qk(q_heads, kv_heads, tokens, zero_centered, scaling, capacity):
+    """K-only RMSNorm + 3-axis MRoPE is bit-exact against qk_head_norm_mrope for contiguous and strided KV."""
+    _requires_cuda()
+    from hyperflare_recipes.components.head_norm_rope import k_head_norm_mrope, qk_head_norm_mrope
+    from hyperflare_recipes.recipes.qwen38.attention import RotaryTables
+
+    device = torch.device("cuda:0")
+    cfg = SimpleNamespace(
+        head_dim=256,
+        rope_parameters={
+            "partial_rotary_factor": 0.25,
+            "mrope_section": [11, 11, 10],
+            "rope_theta": 10000000,
+            **scaling,
+        },
+    )
+    rotary = RotaryTables.allocate(cfg, capacity, device)
+    gen = torch.Generator(device="cpu").manual_seed(2000 + tokens * 13 + q_heads + int(zero_centered))
+    q_w = (torch.randn((256,), generator=gen) * 0.25).bfloat16().to(device)
+    k_w = (torch.randn((256,), generator=gen) * 0.25).bfloat16().to(device)
+    q_width = q_heads * 512
+    kv_width = kv_heads * 256
+    qkv = (torch.randn((tokens, q_width + 2 * kv_width), generator=gen) * 1.5).bfloat16().to(device)
+    positions = torch.randint(0, capacity, (tokens, 3), generator=gen, dtype=torch.int64).to(device)
+    if tokens >= 4:
+        positions[-2:] = -1
+
+    _, k_ref = qk_head_norm_mrope(
+        qkv, q_w, k_w, positions, rotary.cos, rotary.sin,
+        q_heads=q_heads, kv_heads=kv_heads, eps=1e-6, zero_centered=zero_centered,
+    )
+    k_contig = k_head_norm_mrope(
+        qkv[:, q_width:].contiguous(), k_w, positions, rotary.cos, rotary.sin,
+        kv_heads=kv_heads, eps=1e-6, zero_centered=zero_centered,
+    )
+    k_strided = k_head_norm_mrope(
+        qkv[:, q_width:], k_w, positions, rotary.cos, rotary.sin,
+        kv_heads=kv_heads, eps=1e-6, zero_centered=zero_centered,
+    )
+    assert torch.equal(k_contig, k_ref)
+    assert torch.equal(k_strided, k_ref)
+
+
+def test_k_head_norm_mrope_compiled_cuda_graph():
+    """K-only RMSNorm + 3-axis MRoPE survives torch.compile and CUDA graph capture/replay."""
+    _requires_cuda()
+    from ignition.preparation.compilation import compile_forward
+    from hyperflare_recipes.components.head_norm_rope import k_head_norm_mrope
+    from hyperflare_recipes.recipes.qwen38.attention import RotaryTables
+
+    device = torch.device("cuda:0")
+    tokens, kv_heads = 512, 1
+    cfg = SimpleNamespace(
+        head_dim=256,
+        rope_parameters={"partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10], "rope_theta": 10000000},
+    )
+    rotary = RotaryTables.allocate(cfg, 4096, device)
+    k_w = (torch.randn((256,), dtype=torch.bfloat16, device=device) * 0.2).contiguous()
+    kv = torch.randn((tokens, kv_heads * 512), dtype=torch.bfloat16, device=device)
+    positions = torch.randint(0, 4096, (tokens, 3), dtype=torch.int64, device=device)
+    positions[-5:] = -1
+
+    def run():
+        return k_head_norm_mrope(kv, k_w, positions, rotary.cos, rotary.sin, kv_heads=kv_heads, eps=1e-6)
+
+    compiled = compile_forward(run)
+    stream = torch.cuda.Stream(device=device)
+    with torch.cuda.stream(stream):
+        compiled()
+    stream.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        gk = compiled()
+    stream.synchronize()
+
+    kv.normal_(std=1.2)
+    positions.random_(0, 4096)
+    positions[-3:] = -1
+    with torch.cuda.stream(stream):
+        graph.replay()
+    stream.synchronize()
+    graph.reset()
+    assert torch.equal(gk, run())
+
+
+def test_slice_linear_weight_rows_zero_copy_and_fallbacks():
+    """_slice_linear_weight_rows produces zero-copy aligned views and returns None on unsupported inputs."""
+    _requires_cuda()
+    from b12x.gemm import blockscaled
+    from b12x.quantization import mxfp8
+    from hyperflare_recipes.recipes.qwen38.attention import _slice_linear_weight_rows
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(77)
+
+    # BF16 tensor and Parameter zero-copy slicing.
+    bf16_w = torch.nn.Parameter(torch.randn((640, 2560), dtype=torch.bfloat16, device=device), requires_grad=False)
+    bf16_sub = _slice_linear_weight_rows(bf16_w, 512, 640)
+    assert bf16_sub is not None and bf16_sub.shape == (128, 2560) and bf16_sub.is_contiguous()
+    assert bf16_sub.untyped_storage().data_ptr() == bf16_w.untyped_storage().data_ptr()
+    assert torch.equal(bf16_sub, bf16_w[512:640])
+    assert _slice_linear_weight_rows(bf16_w.t(), 0, 128) is None
+    assert _slice_linear_weight_rows(bf16_w, 0, 768) is None
+
+    # MXFP8LinearWeight zero-copy slicing with and without scale_rows.
+    w_fp8 = (torch.randn((6656, 2560), dtype=torch.bfloat16, device=device) * 0.05).to(torch.float8_e4m3fn)
+    w_scale = torch.randint(120, 130, (6656, 2560 // 32), dtype=torch.uint8, device=device)
+    packed = blockscaled.pack_mxfp8_linear_weight(w_fp8, w_scale)
+
+    before = torch.cuda.memory_allocated(device)
+    sub = _slice_linear_weight_rows(packed, 6144, 6656)
+    after = torch.cuda.memory_allocated(device)
+    assert after == before
+    assert sub is not None and sub.out_features == 512 and sub.in_features == 2560
+    assert sub.weight.values.untyped_storage().data_ptr() == packed.weight.values.untyped_storage().data_ptr()
+    assert sub.weight.scale_mma.untyped_storage().data_ptr() == packed.weight.scale_mma.untyped_storage().data_ptr()
+    if packed.weight.scale_rows is not None:
+        assert sub.weight.scale_rows.untyped_storage().data_ptr() == packed.weight.scale_rows.untyped_storage().data_ptr()
+    _ = mxfp8.dense_scale_storage(sub.weight.scale_mma)
+
+    packed_no_rows = blockscaled.MXFP8LinearWeight(
+        weight=mxfp8.MXFP8Rows(values=packed.weight.values, scale_rows=None, scale_mma=packed.weight.scale_mma, values_tiled=None),
+        in_features=packed.in_features, padded_in_features=packed.padded_in_features, out_features=packed.out_features,
+    )
+    sub_no_rows = _slice_linear_weight_rows(packed_no_rows, 6144, 6656)
+    assert sub_no_rows is not None and sub_no_rows.weight.scale_rows is None
+    assert sub_no_rows.weight.scale_mma.untyped_storage().data_ptr() == packed.weight.scale_mma.untyped_storage().data_ptr()
+
+    # Unsupported layouts return None cleanly.
+    packed_tiled = blockscaled.MXFP8LinearWeight(
+        weight=mxfp8.MXFP8Rows(values=packed.weight.values, scale_rows=None, scale_mma=packed.weight.scale_mma, values_tiled=packed.weight.values),
+        in_features=packed.in_features, padded_in_features=packed.padded_in_features, out_features=packed.out_features,
+    )
+    assert _slice_linear_weight_rows(packed_tiled, 6144, 6656) is None
+    assert _slice_linear_weight_rows(packed, 6140, 6656) is None
+    assert _slice_linear_weight_rows(packed, 6144, 6650) is None
+    assert _slice_linear_weight_rows(packed, 6144, 6784) is None
+    assert _slice_linear_weight_rows(object(), 0, 128) is None
+
+
+def _run_attn_copy(attn, source, metadata, out):
+    out.copy_(attn(source, metadata))
+
+
+def _run_attn_cache_only(attn, source, metadata):
+    attn(source, metadata)
+
+
+@pytest.mark.parametrize("weight_kind,tokens", [("mxfp8", 512), ("bf16", 512), ("bf16", 8)])
+def test_cache_only_prefill_attention_kv_slice_and_aot_replay(weight_kind, tokens):
+    """PreparedAttention(cache_only=True) slices KV/index-K on prefill (>=512), preserves <=128 verify, and survives AOT replay."""
+    _requires_cuda()
+    from b12x.gemm import blockscaled
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
+    from ignition.preparation.aot import ForwardCache
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.recipes.qwen38.attention import (
+        PreparedAttention, QSAMetadata, QSAScratch, QSAState, RotaryTables,
+    )
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(3141 + tokens + (1 if weight_kind == "mxfp8" else 0))
+    world_size = 2
+    q_heads, kv_heads = 24 // world_size, max(1, 2 // world_size)
+    q_width, kv_width = q_heads * 512, kv_heads * 256
+    context, pages, slots = 1024, 16, 2
+
+    cfg = SimpleNamespace(
+        head_dim=256,
+        rms_norm_eps=1e-6,
+        rope_parameters={"partial_rotary_factor": 0.25, "mrope_section": [11, 11, 10], "rope_theta": 10000000},
+    )
+    module = torch.nn.Module()
+    module.config = cfg
+    module.q_norm = Qwen4ExpTextRMSNorm(256, eps=1e-6).to(device=device, dtype=torch.bfloat16).eval()
+    module.k_norm = Qwen4ExpTextRMSNorm(256, eps=1e-6).to(device=device, dtype=torch.bfloat16).eval()
+    module.q_norm.weight.data.normal_(std=0.2)
+    module.k_norm.weight.data.normal_(std=0.2)
+    module.indexer = torch.nn.Module()
+    module.indexer.q_layernorm = Qwen4ExpTextRMSNorm(128, eps=1e-6).to(device=device, dtype=torch.bfloat16).eval()
+    module.indexer.k_layernorm = Qwen4ExpTextRMSNorm(128, eps=1e-6).to(device=device, dtype=torch.bfloat16).eval()
+    module.indexer.q_layernorm.weight.data.normal_(std=0.2)
+    module.indexer.k_layernorm.weight.data.normal_(std=0.2)
+
+    def make_linear(out_f, in_f):
+        if weight_kind == "bf16":
+            return (torch.randn((out_f, in_f), dtype=torch.bfloat16, device=device) * 0.05).contiguous()
+        w_fp8 = (torch.randn((out_f, in_f), dtype=torch.bfloat16, device=device) * 0.05).to(torch.float8_e4m3fn)
+        w_scale = torch.randint(120, 130, (out_f, in_f // 32), dtype=torch.uint8, device=device)
+        return blockscaled.pack_mxfp8_linear_weight(w_fp8, w_scale)
+
+    weights = {
+        "qkv_proj": make_linear(q_width + 2 * kv_width, 2560),
+        "indexer.index_qk_proj": make_linear(640, 2560),
+        "o_proj": make_linear(2560, q_heads * 256),
+    }
+
+    rotary = RotaryTables.allocate(cfg, context, device)
+    source = torch.randn((tokens, 2560), dtype=torch.bfloat16, device=device)
+    scratch = QSAScratch.allocate(tokens, device, world_size=world_size)
+    metadata = QSAMetadata.allocate(tokens=tokens, batch=1, context=context, device=device)
+    ref_state = QSAState.allocate(pages=pages, slots=slots, device=device, draft_tokens=7, kv_heads=kv_heads)
+    opt_state = QSAState.allocate(pages=pages, slots=slots, device=device, draft_tokens=7, kv_heads=kv_heads)
+
+    expect_sliced = tokens >= 512
+    stream = torch.cuda.Stream(device=device)
+    graphs = {}
+    with tempfile.TemporaryDirectory() as tmpdir:
+        try:
+            with RecordedPreparationSession(
+                device=device,
+                checkpoint=f"test_cache_only_{weight_kind}_{tokens}",
+                workload_schema=f"test_cache_only_{weight_kind}_{tokens}",
+                numerical_policy="default",
+                autotune_effort="off",
+            ) as session:
+                arena = ScratchArena(device, overlap=False)
+                session.register_scratch(arena)
+                ref_attn = PreparedAttention(
+                    module, weights, source, scratch, ref_state, metadata, rotary,
+                    session=session, name="ref_attn", draft_tokens=7,
+                    workspace=arena, projection_workspace=arena, max_cache_pages=pages, cache_only=False,
+                )
+                opt_attn = PreparedAttention(
+                    module, weights, source, scratch, opt_state, metadata, rotary,
+                    session=session, name="opt_attn", draft_tokens=7,
+                    workspace=arena, projection_workspace=arena, max_cache_pages=pages, cache_only=True,
+                )
+                assert ref_attn._kv_only_proj is False and ref_attn._index_k_only_proj is False and ref_attn._kv_only_mrope is False
+                assert opt_attn._kv_only_proj is expect_sliced
+                assert opt_attn._index_k_only_proj is expect_sliced
+                assert opt_attn._kv_only_mrope is expect_sliced
+                ref_attn.functional(session=session)
+                opt_attn.functional(session=session)
+                session.tune(show_progress=False)
+                arena.release_preparation()
+
+                ref_out = torch.empty((tokens, 2560), dtype=torch.bfloat16, device=device)
+
+                fwd_cache = ForwardCache(
+                    namespace=f"test_cache_only_aot_{weight_kind}_{tokens}",
+                    device=device,
+                    root=os.path.join(tmpdir, "aot"),
+                    compile_workers=1,
+                )
+                compiled = fwd_cache.prepare_many(
+                    {
+                        "ref": partial(_run_attn_copy, ref_attn, source, metadata, ref_out),
+                        "opt": partial(_run_attn_cache_only, opt_attn, source, metadata),
+                    },
+                    {"ref": ("ref", weight_kind, tokens), "opt": ("opt", weight_kind, tokens)},
+                )
+                for key in ("ref", "opt"):
+                    with torch.cuda.stream(stream):
+                        g = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g, stream=stream):
+                            compiled[key]()
+                        stream.synchronize()
+                    graphs[key] = g
+
+                # Populate active prefix + trailing inactive rows.
+                live = tokens - 3 if tokens >= 8 else tokens
+                positions = torch.arange(live, dtype=torch.int64, device=device)
+                metadata.main_block_table[0, : (live + 63) // 64].copy_(torch.arange((live + 63) // 64, dtype=torch.int32, device=device))
+                metadata.compressed_block_table.copy_(metadata.main_block_table)
+                metadata.raw_state_slot_ids[0] = 0
+                metadata.request_ids[:live].fill_(0)
+                metadata.query_positions[:live].copy_(positions)
+                metadata.rope_positions[:live, 0].copy_(positions)
+                metadata.rope_positions[:live, 1].copy_(positions + 3)
+                metadata.rope_positions[:live, 2].copy_(positions + 7)
+                metadata.slot_mapping[:live].copy_(positions)
+                metadata.sequence_lengths[0] = live
+                metadata.query_start_loc[0] = 0
+                metadata.query_start_loc[1] = live
+                metadata.num_accepted_tokens[0] = 1
+                metadata.is_prefilling[0] = True
+
+                torch.cuda.synchronize(device)
+                allocs_before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                with torch.cuda.stream(stream):
+                    graphs["ref"].replay()
+                    graphs["opt"].replay()
+                stream.synchronize()
+                assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == allocs_before
+
+                for field in ("raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions"):
+                    assert torch.equal(getattr(opt_state, field), getattr(ref_state, field)), field
+                for field in ("main_k_cache", "main_v_cache", "compressed_k_cache", "raw_k_ring"):
+                    actual = getattr(opt_state, field)
+                    expected = getattr(ref_state, field)
+                    if weight_kind == "mxfp8" or not expect_sliced:
+                        assert torch.equal(actual, expected), (weight_kind, tokens, field)
+                    else:
+                        rel = ((actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-6)).item()
+                        assert rel < 2e-3, (field, rel)
+                        if actual.dtype == torch.float8_e4m3fn:
+                            # BF16 cuBLAS rounding on a boundary can shift at most 1 E4M3 ULP (<= 12.5% rel).
+                            frac_diff = (actual != expected).float().mean().item()
+                            assert frac_diff < 1e-3, (field, frac_diff)
+                            torch.testing.assert_close(actual.float(), expected.float(), rtol=0.15, atol=0.0625)
+                        else:
+                            torch.testing.assert_close(actual.float(), expected.float(), rtol=2e-2, atol=2e-2)
+                assert torch.count_nonzero(opt_state.compressed_k_cache) > 0
+
+                # Inactive replay (0 live rows) must leave all cache and ring buffers bit-for-bit untouched.
+                snap = {field: getattr(opt_state, field).clone() for field in opt_state.__dataclass_fields__}
+                metadata.request_ids.fill_(-1)
+                metadata.query_positions.fill_(-1)
+                metadata.rope_positions.fill_(-1)
+                metadata.slot_mapping.fill_(-1)
+                metadata.query_start_loc.zero_()
+                with torch.cuda.stream(stream):
+                    graphs["opt"].replay()
+                stream.synchronize()
+                for field, before_val in snap.items():
+                    assert torch.equal(getattr(opt_state, field), before_val), f"inactive mutation in {field}"
+        finally:
+            stream.synchronize()
+            for g in graphs.values():
+                g.reset()
