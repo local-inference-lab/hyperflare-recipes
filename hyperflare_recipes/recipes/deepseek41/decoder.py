@@ -1128,7 +1128,9 @@ class PreparedLayer:
             self.experts = PreparedRoutedExperts(ffn_experts_source, weights.experts.experts,
                 s.router.ids[:h], s.router.weights[:h], s.routed[:h], session=session, name=name + ".experts",
                 workspace=workspace, router_plan=self.router.plan, a_scales=ffn_experts_scales,
-                reserve_sms=4 if collectives._roce(runtime) else 2)
+                reserve_sms=4 if collectives._roce(runtime) else 2,
+                expert_map=getattr(weights.experts, "expert_map", None),
+                ep_size=getattr(weights.experts, "ep_size", 1))
             shared_scratch = s.shared.rows(h)
             self.shared = PreparedMLP(s.ffn_hc.normalized[:h], weights.experts.shared, shared_scratch.gate_up,
                 shared_scratch.intermediate, shared_scratch.output, session=session, name=name + ".shared",
@@ -1310,7 +1312,9 @@ class PreparedLayer:
                     runtime=runtime, coordinator=coordinator, session=session, name=name + ".ffn_meta")
             self.experts = PreparedRoutedExperts(ffn_experts_source, weights.experts.experts,
                 s.router.ids, s.router.weights, s.routed, session=session, name=name + ".experts",
-                workspace=workspace, router_plan=self.router.plan, a_scales=ffn_experts_scales)
+                workspace=workspace, router_plan=self.router.plan, a_scales=ffn_experts_scales,
+                expert_map=getattr(weights.experts, "expert_map", None),
+                ep_size=getattr(weights.experts, "ep_size", 1))
             self.shared = PreparedMLP(s.ffn_hc.normalized, weights.experts.shared, s.shared.gate_up,
                 s.shared.intermediate, s.shared.output, session=session, name=name + ".shared",
                 workspace=workspace, swiglu_limit=text["swiglu_limit"], round_silu=False, activation_mode="auto",
@@ -1365,7 +1369,9 @@ class PreparedLayer:
                 num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None)
             self.experts = PreparedRoutedExperts(ffn_hc_scratch.normalized, weights.experts.experts,
                 router_scratch.ids, router_scratch.weights, s.routed[:h], session=session, name=name + ".experts",
-                workspace=workspace, router_plan=self.router.plan)
+                workspace=workspace, router_plan=self.router.plan,
+                expert_map=getattr(weights.experts, "expert_map", None),
+                ep_size=getattr(weights.experts, "ep_size", 1))
             shared_scratch = s.shared.rows(h)
             self.shared = PreparedMLP(ffn_hc_scratch.normalized, weights.experts.shared, shared_scratch.gate_up,
                 shared_scratch.intermediate, shared_scratch.output, session=session, name=name + ".shared",
@@ -1432,7 +1438,9 @@ class PreparedLayer:
                 num_valid_tokens=metadata.live_counts[:1] if self.has_valid_tokens else None)
             self.experts = PreparedRoutedExperts(s.ffn_hc.normalized, weights.experts.experts, s.router.ids,
                 s.router.weights, s.routed, session=session, name=name + ".experts", workspace=workspace,
-                router_plan=self.router.plan)
+                router_plan=self.router.plan,
+                expert_map=getattr(weights.experts, "expert_map", None),
+                ep_size=getattr(weights.experts, "ep_size", 1))
             if self.split_mhc:
                 ffn_weights = _mhc_weights(weights, "ffn", "ffn_norm")
                 self.ffn_hc = SplitLaggedMHC(

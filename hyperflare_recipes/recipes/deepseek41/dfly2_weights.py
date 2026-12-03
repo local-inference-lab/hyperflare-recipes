@@ -14,10 +14,10 @@ from hyperflare_recipes.components.weights import (
     quantize_bf16_linear_as_mxfp8,
 )
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
-from ignition.preparation.persistent import allocated_tensor_bytes, persistent_cat, persistent_empty
+from ignition.preparation.persistent import allocated_tensor_bytes, persistent_cat, persistent_copy, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
 
-from .weights import ExpertWeights, LayerWeights
+from .weights import ExpertWeights, LayerWeights, expert_parallel_partition
 
 
 def _pack_wo_mxfp8(wo_a: torch.Tensor, wo_b: torch.Tensor, *, groups: int, rank: int, group_width: int, hidden: int):
@@ -135,6 +135,7 @@ class DFly2Weights:
         expert_scale_compression=None,
         draft_head_quantization=None,
         draft_body_quantization=None,
+        draft_ep_size=1,
     ):
         if draft_body_quantization not in (None, "mxfp8"):
             raise ValueError("DFly2 draft body quantization must be None or 'mxfp8'")
@@ -196,16 +197,24 @@ class DFly2Weights:
                 }
 
                 ffn = p + ".ffn"
+                routed_shard, owned_experts, expert_map_list = expert_parallel_partition(
+                    shard, draft_cfg.experts, draft_ep_size
+                )
+                routed_inter_range = routed_shard.partition(text["moe_intermediate_size"], alignment=32)
                 experts = loader.load_mxfp4_experts(
-                    [f"{ffn}.experts.{e}" for e in range(draft_cfg.experts)],
+                    [f"{ffn}.experts.{e}" for e in owned_experts],
                     hidden_size=hidden,
                     intermediate_size=text["moe_intermediate_size"],
-                    intermediate_range=inter_range,
+                    intermediate_range=routed_inter_range,
                     swiglu_limit=text["swiglu_limit"],
                     scale_name="scale",
                     projection_names=("w3", "w1", "w2"),
                     scale_compression=expert_scale_compression,
                     scale_scratch=scale_scratch,
+                )
+                expert_map = (
+                    None if expert_map_list is None
+                    else persistent_copy(torch.tensor(expert_map_list, dtype=torch.int32, device=device))
                 )
                 sw1 = _slice_padded_2d(loader, ffn + ".shared_experts.w1.weight", rows=inter_range, temporary=True)
                 sw3 = _slice_padded_2d(loader, ffn + ".shared_experts.w3.weight", rows=inter_range, temporary=True)
@@ -219,6 +228,8 @@ class DFly2Weights:
                     loader.load_tensor(ffn + ".gate.bias_vl")
                     if config.vision is not None and f"{ffn}.gate.bias_vl" in loader._sources
                     else None,
+                    expert_map=expert_map,
+                    ep_size=draft_ep_size,
                 )
                 residual = {
                     name: loader.load_tensor(f"{p}.{name}")

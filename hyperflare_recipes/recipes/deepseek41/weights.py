@@ -11,6 +11,7 @@ import torch
 from hyperflare_recipes.components.weights import MLPWeights
 from hyperflare_recipes.components.block_fp8_weights import BlockFP8WeightLoader
 from hyperflare_recipes.components.dense_epilogues import should_pack_unpadded_k64
+from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
 from hyperflare_recipes.components.markov_sampling import fp8_markov_head
 from ignition.preparation.persistent import persistent_copy, allocated_tensor_bytes
@@ -19,7 +20,36 @@ from .config import ModelConfig, row_shard_attention_encoder_layers
 from ignition.preparation.rebuild_manifest import weight_container
 
 
-@weight_container(('router', 'correction', 'experts', 'shared', 'vision_correction'))
+def expert_parallel_partition(
+    shard: TensorParallelShard,
+    total_experts: int,
+    ep_size: int,
+) -> tuple[TensorParallelShard, tuple[int, ...], list[int] | None]:
+    """Partition routed experts across an ``EP x TP`` 2D mesh inside ``shard``.
+
+    Ranks are grouped into contiguous TP subgroups (``ep_rank = rank // tp_size``,
+    ``tp_rank = rank % tp_size``) so TP shards of each expert stay on the same
+    PCIe switch when ranks are ordered by switch affinity. Experts are assigned
+    round-robin (``i % ep_size == ep_rank``) to break checkpoint index skew.
+    """
+    if type(ep_size) is not int or ep_size < 1:
+        raise ValueError(f"ep_size must be a positive integer; got {ep_size!r}")
+    if shard.world_size % ep_size != 0:
+        raise ValueError(f"ep_size {ep_size} must divide world_size {shard.world_size}")
+    if total_experts % ep_size != 0:
+        raise ValueError(f"ep_size {ep_size} must divide total_experts {total_experts}")
+    if ep_size == 1:
+        return shard, tuple(range(total_experts)), None
+    tp_size = shard.world_size // ep_size
+    ep_rank = shard.rank // tp_size
+    tp_rank = shard.rank % tp_size
+    routed_shard = TensorParallelShard(tp_rank, tp_size)
+    owned = tuple(i for i in range(total_experts) if i % ep_size == ep_rank)
+    expert_map = [i // ep_size if i % ep_size == ep_rank else -1 for i in range(total_experts)]
+    return routed_shard, owned, expert_map
+
+
+@weight_container(('router', 'correction', 'experts', 'shared', 'vision_correction', 'expert_map'))
 @dataclass(frozen=True)
 class ExpertWeights:
     router: torch.Tensor
@@ -27,6 +57,8 @@ class ExpertWeights:
     experts: object
     shared: MLPWeights
     vision_correction: torch.Tensor | None = None
+    expert_map: torch.Tensor | None = None
+    ep_size: int = 1
 
 
 @weight_container(('attention', 'experts', 'residual', 'engram'))
@@ -105,7 +137,8 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, dspark=False, confidence=False,
              expert_scale_compression=None, draft_head_quantization=None, markov_head_quantization=None,
              vocabulary_parallel_sampling=False, engram_full_projection=None,
-             row_shard_attention=False, tiered_packer=None):
+             row_shard_attention=False, tiered_packer=None,
+             encoder_ep_size=1, decoder_ep_size=1, draft_ep_size=1):
         config = ModelConfig.load(manifest.metadata_path)
         if row_shard_attention and shard.world_size > 1:
             config.require_planned_attention_schedule()
@@ -113,7 +146,10 @@ class ModelWeights:
         with DeepSeekWeightLoader(manifest, device, shard=shard, progress=progress, dspark=dspark,
                                  expert_scale_compression=expert_scale_compression,
                                  engram_full_projection=engram_full_projection,
-                                 tiered_packer=tiered_packer) as loader:
+                                 tiered_packer=tiered_packer,
+                                 encoder_ep_size=encoder_ep_size,
+                                 decoder_ep_size=decoder_ep_size,
+                                 draft_ep_size=draft_ep_size) as loader:
             embedding, norm = loader.load_tensors(("embed.weight", "norm.weight"))
             head = loader.load_padded_tensor("head.weight", rows=shard.padded_partition(129280, alignment=64))
             layers = tuple(loader.load_layer(i) for i in range(config.layers))
@@ -143,12 +179,16 @@ class ModelWeights:
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
-                 expert_scale_compression=None, engram_full_projection=None, tiered_packer=None):
+                 expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
+                 encoder_ep_size=1, decoder_ep_size=1, draft_ep_size=1):
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("DeepSeek V4.1 expert scale compression must be None or 'csf'")
         self.dspark = dspark
         self.expert_scale_compression = expert_scale_compression
         self.tiered_packer = tiered_packer
+        self.encoder_ep_size = encoder_ep_size
+        self.decoder_ep_size = decoder_ep_size
+        self.draft_ep_size = draft_ep_size
         self.engram_full_projection = (
             shard.world_size > 1 if engram_full_projection is None
             else bool(engram_full_projection) and shard.world_size > 1
@@ -215,31 +255,47 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             result["index_q"] = self.load_linear(attn + ".indexer.wq_b")
             result["index_weights"] = self.load_tensor(attn + ".indexer.weights_proj.weight")
         ffn = prefix + ".ffn"
-        interval = shard.partition(text["moe_intermediate_size"], alignment=32)
+        total_experts = self.config.draft.experts if draft else text["n_routed_experts"]
+        if draft:
+            ep_size = self.draft_ep_size
+        elif self.config.decoder_start is not None and layer < self.config.decoder_start:
+            ep_size = self.encoder_ep_size
+        else:
+            ep_size = self.decoder_ep_size
+        routed_shard, owned_experts, expert_map_list = expert_parallel_partition(shard, total_experts, ep_size)
+        routed_interval = routed_shard.partition(text["moe_intermediate_size"], alignment=32)
+        shared_interval = shard.partition(text["moe_intermediate_size"], alignment=32)
         if not draft and self.tiered_packer is not None:
+            if ep_size > 1:
+                raise ValueError("tiered_moe_offload cannot accompany expert parallelism (ep_size > 1)")
             experts = self.tiered_packer.load_or_ingest(
                 layer,
                 lambda: self.load_experts(
-                    [f"{ffn}.experts.{i}" for i in range(text["n_routed_experts"])],
-                    interval,
+                    [f"{ffn}.experts.{i}" for i in owned_experts],
+                    routed_interval,
                     scale_compression=None,
                 ),
                 device=self.device,
             )
         else:
             experts = self.load_experts(
-                [f"{ffn}.experts.{i}" for i in range(self.config.draft.experts if draft else text["n_routed_experts"])],
-                interval)
+                [f"{ffn}.experts.{i}" for i in owned_experts],
+                routed_interval)
+        expert_map = (
+            None if expert_map_list is None
+            else persistent_copy(torch.tensor(expert_map_list, dtype=torch.int32, device=self.device))
+        )
         shared_down = (
-            self.load_linear_group((ffn + ".shared_experts.w2",), column_range=interval, k_alignment=64)
-            if should_pack_unpadded_k64(interval[1] - interval[0], self.device)
-            else self.load_linear(ffn + ".shared_experts.w2", columns=interval)
+            self.load_linear_group((ffn + ".shared_experts.w2",), column_range=shared_interval, k_alignment=64)
+            if should_pack_unpadded_k64(shared_interval[1] - shared_interval[0], self.device)
+            else self.load_linear(ffn + ".shared_experts.w2", columns=shared_interval)
         )
         shared = MLPWeights(self.load_linear_group((ffn + ".shared_experts.w1", ffn + ".shared_experts.w3"),
-            row_ranges=(interval, interval)), shared_down)
+            row_ranges=(shared_interval, shared_interval)), shared_down)
         routed = ExpertWeights(self.load_tensor(ffn + ".gate.weight"),
             self.load_tensor(ffn + ".gate.bias"), experts, shared,
-            self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None)
+            self.load_tensor(ffn + ".gate.bias_vl") if self.config.vision is not None else None,
+            expert_map=expert_map, ep_size=ep_size)
         residual = {name: self.load_tensor(prefix + "." + name) for name in (
             "hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale",
             "attn_norm.weight", "ffn_norm.weight")}

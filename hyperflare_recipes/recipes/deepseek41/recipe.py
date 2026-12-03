@@ -50,6 +50,52 @@ def _resolve_dfly2_checkpoint(snapshot, plan):
     ))
 
 
+EP_SIZE_CHOICES = (1, 2, 4, 8)
+_BACKBONE_ROUTED_EXPERTS = 384
+_DRAFT_ROUTED_EXPERTS = 128
+_MOE_INTERMEDIATE_SIZE = 2304
+
+
+def validate_ep_sizes(
+    *,
+    world_size: int | None,
+    encoder_ep_size: int,
+    decoder_ep_size: int,
+    draft_ep_size: int,
+    has_speculation: bool,
+    error_type: type[Exception] = UsageError,
+) -> None:
+    """Validate stage-split expert-parallel shard sizes against DeepSeek V4.1 geometry."""
+    for flag, value in (
+        ("--encoder-ep-size", encoder_ep_size),
+        ("--decoder-ep-size", decoder_ep_size),
+        ("--draft-ep-size", draft_ep_size),
+    ):
+        if type(value) is not int or value not in EP_SIZE_CHOICES:
+            raise error_type(f"{flag} must be one of {EP_SIZE_CHOICES}; got {value!r}")
+    if draft_ep_size > 1 and not has_speculation:
+        raise error_type("--draft-ep-size > 1 requires enabled speculation")
+    if world_size is None:
+        return
+    checks = [
+        ("--encoder-ep-size", encoder_ep_size, _BACKBONE_ROUTED_EXPERTS),
+        ("--decoder-ep-size", decoder_ep_size, _BACKBONE_ROUTED_EXPERTS),
+    ]
+    if has_speculation:
+        checks.append(("--draft-ep-size", draft_ep_size, _DRAFT_ROUTED_EXPERTS))
+    for flag, ep_size, total_experts in checks:
+        if world_size % ep_size != 0:
+            raise error_type(f"{flag} {ep_size} must divide world size {world_size}")
+        if total_experts % ep_size != 0:
+            raise error_type(f"{flag} {ep_size} must divide {total_experts} routed experts")
+        tp_size = world_size // ep_size
+        if _MOE_INTERMEDIATE_SIZE % (tp_size * 32) != 0:
+            raise error_type(
+                f"{flag} {ep_size} at world size {world_size} yields TP{tp_size},"
+                f" which does not divide {_MOE_INTERMEDIATE_SIZE} with 32-element alignment"
+            )
+
+
 @dataclass(frozen=True)
 class DeepSeek41Parameters(RecipeParameters):
     """Preparation parameters for DeepSeek V4.1 Flash."""
@@ -107,15 +153,54 @@ class DeepSeek41Parameters(RecipeParameters):
              " replicated attention projections and KV gathers; requires --row-shard-prefill",
         status_label=lambda v: "row-sharded attention" if v else None,
     )
+    encoder_ep_size: int = param(
+        1,
+        flag="--encoder-ep-size",
+        group="advanced options",
+        choices=EP_SIZE_CHOICES,
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="1 (tensor-parallel only)",
+        help="expert-parallel shard factor for encoder routed experts (layers 0..19);"
+             " remaining ranks tensor-parallel shard each owned expert",
+        status_label=lambda v: f"encoder EP{v}" if v > 1 else None,
+    )
+    decoder_ep_size: int = param(
+        1,
+        flag="--decoder-ep-size",
+        group="advanced options",
+        choices=EP_SIZE_CHOICES,
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="1 (tensor-parallel only)",
+        help="expert-parallel shard factor for decoder routed experts (layers 20..39);"
+             " remaining ranks tensor-parallel shard each owned expert",
+        status_label=lambda v: f"decoder EP{v}" if v > 1 else None,
+    )
+    draft_ep_size: int = param(
+        1,
+        flag="--draft-ep-size",
+        group="advanced options",
+        choices=EP_SIZE_CHOICES,
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="1 (tensor-parallel only)",
+        help="expert-parallel shard factor for draft routed experts;"
+             " remaining ranks tensor-parallel shard each owned expert",
+        status_label=lambda v: f"draft EP{v}" if v > 1 else None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
-    vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6)
-    row_shard_prefill_world_sizes: tuple[int, ...] = (4,)
+    vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6, 8)
+    row_shard_prefill_world_sizes: tuple[int, ...] = (4, 8)
 
     def __post_init__(self):
         if type(self.row_shard_prefill) is not bool:
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
             raise TypeError("row_shard_attention must be a boolean")
+        for field_name in ("encoder_ep_size", "decoder_ep_size", "draft_ep_size"):
+            value = getattr(self, field_name)
+            if type(value) is not int:
+                raise TypeError(f"{field_name} must be an integer")
+            if value not in EP_SIZE_CHOICES:
+                raise ValueError(f"{field_name} must be one of {EP_SIZE_CHOICES}; got {value}")
         if self.vocabulary_parallel_sampling and (
             self.speculation is None or self.speculation.draft_tokens < 1
         ):
@@ -131,10 +216,31 @@ class DeepSeek41Parameters(RecipeParameters):
             sizes = tuple(size for size in sizes if size in self.vocabulary_parallel_world_sizes)
         if self.row_shard_prefill:
             sizes = tuple(size for size in sizes if size in self.row_shard_prefill_world_sizes)
+        active_eps = (
+            self.encoder_ep_size,
+            self.decoder_ep_size,
+            *((self.draft_ep_size,) if self.speculation is not None else ()),
+        )
+        if any(ep > 1 for ep in active_eps):
+            sizes = tuple(
+                size for size in sizes
+                if all(
+                    size % ep == 0 and _MOE_INTERMEDIATE_SIZE % ((size // ep) * 32) == 0
+                    for ep in active_eps
+                )
+            )
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        validate_ep_sizes(
+            world_size=context.world_size,
+            encoder_ep_size=self.encoder_ep_size,
+            decoder_ep_size=self.decoder_ep_size,
+            draft_ep_size=self.draft_ep_size,
+            has_speculation=self.speculation is not None,
+            error_type=UsageError,
+        )
         if self.speculation is not None and self.speculation.method == "dfly2":
             if self.speculation.draft_tokens < 1:
                 raise UsageError("DeepSeek V4.1 DFly2 requires positive draft depth")
@@ -170,6 +276,10 @@ class DeepSeek41Parameters(RecipeParameters):
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
             raise UsageError("--tiered-moe-offload cannot accompany --row-shard-prefill")
+        if self.tiered_moe_offload.enabled and (
+            self.encoder_ep_size > 1 or self.decoder_ep_size > 1 or self.draft_ep_size > 1
+        ):
+            raise UsageError("--tiered-moe-offload cannot accompany expert parallelism (--*-ep-size > 1)")
         if self.row_shard_prefill:
             if context.world_size is not None:
                 if context.world_size < 2:
@@ -271,10 +381,10 @@ RECIPE = Recipe(
     usage=usage,
     speculative_methods=MappingProxyType({
         "dspark": SpeculativeMethod(MappingProxyType({
-            world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)
+            world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6, 8)
         }), draft_bytes=7_932_874_632),
         "dfly2": SpeculativeMethod(MappingProxyType({
-            world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (2, 3, 4, 6)
+            world: RankCosts(2_847_232, 113_920, 8 << 30) for world in (2, 3, 4, 6, 8)
         }), draft_bytes=8_847_248_264, label="DFly2", mixed_prefill=False),
     }),
     # Recommended sampling, including top-p 1.0: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017#minimal-inference.
@@ -315,6 +425,6 @@ RECIPE = Recipe(
     ),
     max_images=4,
     image_bytes=32 << 20,
-    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
-    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (2, 3, 4, 6)}),
+    ranks=MappingProxyType({world: RankCosts(3_043_840, 113_920, 8 << 30) for world in (2, 3, 4, 6, 8)}),
+    plain_ranks=MappingProxyType({world: RankCosts(2_841_088, 113_920, 8 << 30) for world in (2, 3, 4, 6, 8)}),
 )

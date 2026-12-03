@@ -16,9 +16,12 @@ from ignition.preparation.tuning import benchmark_resource
 class ExpertBenchmarkInputs:
     """Deterministic activation and routing cases outside serving storage."""
 
-    def __init__(self, source, *, experts, top_k, allocate_router, router_plan=None, integrated_query=None, output_template=None, a_scales=None):
+    def __init__(self, source, *, experts, top_k, allocate_router, router_plan=None, integrated_query=None,
+                 output_template=None, a_scales=None, ep_size=1):
         from b12x.moe.fused_moe.workloads import make_tuning_routes
 
+        if type(ep_size) is not int or ep_size < 1:
+            raise ValueError(f"ep_size must be a positive integer; got {ep_size!r}")
         tokens, hidden = source.shape
         generator = torch.Generator(device="cpu").manual_seed(7919)
         fixture = torch.randn((tokens, hidden), generator=generator)
@@ -28,7 +31,13 @@ class ExpertBenchmarkInputs:
         self.a_scales_fixture = None if a_scales is None else torch.full_like(a_scales, 127)
         self.a_scales = None if a_scales is None else torch.empty_like(a_scales)
         self.output = torch.empty_like(source if output_template is None else output_template)
-        self.routes = make_tuning_routes(tokens, top_k, experts, device=source.device)
+        global_experts = experts * ep_size
+        raw_routes = make_tuning_routes(tokens, top_k, global_experts, device=source.device)
+        if ep_size > 1:
+            # Canonical interleaved rank-0 EP mask so every rank races identical 1/ep_size sparse routes.
+            self.routes = torch.where(raw_routes % ep_size == 0, raw_routes // ep_size, -1).to(torch.int32)
+        else:
+            self.routes = raw_routes
         self.router = allocate_router(tokens, source.device, experts=experts, top_k=top_k)
         self.route_weights = torch.softmax(torch.arange(top_k, dtype=torch.float32) / 8, -1)
         self.route_weights = self.route_weights.to(torch.bfloat16).float().to(source.device)
@@ -89,11 +98,12 @@ class ExpertBenchmarkInputs:
 
 def benchmark_call(state, *, source, experts, top_k, session, name, workspace,
                    allocate_router, router_plan, precision=None, integrated_query=None, output_template=None,
-                   a_scales=None):
+                   a_scales=None, ep_size=1):
     operands = benchmark_resource(session, ("moe_inputs", name),
         lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
-            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales))
+            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales,
+            ep_size=ep_size))
     scratch = planned_scratch(state.scratch.scratch_specs(), workspace)
     scale_kwargs = {"a_scales": operands.a_scales} if operands.a_scales is not None else {}
     binding = state.bind(a=operands.source, topk_ids=operands.router.ids,
@@ -119,14 +129,15 @@ def scale_expansion_call(state, *, ids, experts):
 
 def scale_expansion_benchmark_call(state, *, source, experts, top_k, session, name,
                                  allocate_router, router_plan, integrated_query=None, output_template=None,
-                                 a_scales=None):
+                                 a_scales=None, ep_size=1):
     from dataclasses import replace
     from b12x.preparation import capture_benchmark_call
 
     operands = benchmark_resource(session, ("moe_inputs", name),
         lambda: ExpertBenchmarkInputs(source, experts=experts.num_experts,
             top_k=top_k, allocate_router=allocate_router, router_plan=router_plan,
-            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales))
+            integrated_query=integrated_query, output_template=output_template, a_scales=a_scales,
+            ep_size=ep_size))
     call = scale_expansion_call(state, ids=operands.router.ids, experts=experts)
     producers = operands.producers
     return capture_benchmark_call(replace(call,

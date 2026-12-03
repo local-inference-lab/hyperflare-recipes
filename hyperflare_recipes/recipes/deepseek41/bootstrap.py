@@ -54,7 +54,7 @@ from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from hyperflare_recipes.components.paged_batch import BatchInputs, Metadata, PreparedBatch
-from .recipe import DeepSeek41Parameters, RECIPE
+from .recipe import DeepSeek41Parameters, RECIPE, validate_ep_sizes
 from .attention import HIERARCHICAL_INDEXER_QUERY_ROWS, INDEXER_QUERY_ROWS
 from .config import DFly2Config
 from .decoder import PreparedDecoder, Scratch, DraftScratch
@@ -199,6 +199,18 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.tiered_moe_offload
 
     @property
+    def encoder_ep_size(self) -> int:
+        return self.parameters.encoder_ep_size
+
+    @property
+    def decoder_ep_size(self) -> int:
+        return self.parameters.decoder_ep_size
+
+    @property
+    def draft_ep_size(self) -> int:
+        return self.parameters.draft_ep_size
+
+    @property
     def packed_verification(self) -> bool:
         return bool(self.parameters.speculation and self.parameters.speculation.packed_verification)
 
@@ -258,6 +270,10 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("row_shard_attention requires row_shard_prefill")
         if self.tiered_moe_offload.enabled and self.row_shard_prefill:
             raise ValueError("tiered_moe_offload cannot accompany row_shard_prefill")
+        if self.tiered_moe_offload.enabled and (
+            self.encoder_ep_size > 1 or self.decoder_ep_size > 1 or self.draft_ep_size > 1
+        ):
+            raise ValueError("tiered_moe_offload cannot accompany expert parallelism (ep_size > 1)")
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
         if self.sm103 is not None and (not isinstance(self.sm103, SM103Config)
                 or self.hosts is not None or self.kernel_cache is None):
@@ -277,12 +293,20 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
                 raise ValueError("reference SM103 Markov head quantization must be None or 'fp8'")
-        worlds = (1,) if self.sm103 is not None else ((2, 3, 4, 6) if self.tiered_moe_offload.enabled else (3, 4, 6))
+        worlds = (1,) if self.sm103 is not None else ((2, 3, 4, 6, 8) if self.tiered_moe_offload.enabled else (3, 4, 6, 8))
         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
                 or len(set(placements)) != len(self.devices)
                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
                 or any(type(d) is not int or d < 0 for d in self.devices)):
-            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, TP2 with --tiered-moe-offload, or explicit SM103 TP1 preparation")
+            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, six, or eight distinct GPUs, TP2 with --tiered-moe-offload, or explicit SM103 TP1 preparation")
+        validate_ep_sizes(
+            world_size=len(self.devices),
+            encoder_ep_size=self.encoder_ep_size,
+            decoder_ep_size=self.decoder_ep_size,
+            draft_ep_size=self.draft_ep_size,
+            has_speculation=self.dspark,
+            error_type=ValueError,
+        )
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -1312,7 +1336,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
                                     engram_full_projection=load_engram_full,
                                     row_shard_attention=config.row_shard_attention,
-                                    tiered_packer=tiered.packer)
+                                    tiered_packer=tiered.packer,
+                                    encoder_ep_size=config.encoder_ep_size,
+                                    decoder_ep_size=config.decoder_ep_size,
+                                    draft_ep_size=config.draft_ep_size)
         if config.is_dfly2:
             dfly_snapshot = Path(config.draft_checkpoint).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
@@ -1330,6 +1357,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 progress=progress, expert_scale_compression=config.expert_scale_compression,
                 draft_head_quantization=config.draft_head_quantization,
                 draft_body_quantization=config.draft_body_quantization,
+                draft_ep_size=config.draft_ep_size,
             )
             weights = replace(
                 weights,
@@ -1396,6 +1424,12 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         identity_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "deepseek41.graph-inputs.v1", **tiered.identity_fields()}
+        if config.encoder_ep_size > 1:
+            identity_payload["encoder_ep_size"] = config.encoder_ep_size
+        if config.decoder_ep_size > 1:
+            identity_payload["decoder_ep_size"] = config.decoder_ep_size
+        if config.draft_ep_size > 1:
+            identity_payload["draft_ep_size"] = config.draft_ep_size
         if dfly_identity is not None:
             identity_payload["speculative_method"] = "dfly2"
             identity_payload["dfly2"] = dfly_identity
@@ -1665,6 +1699,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "mla_compute_mode": config.mla_compute_mode,
         "row_shard_prefill": config.row_shard_prefill,
         "row_shard_attention": config.row_shard_attention,
+        "encoder_ep_size": config.encoder_ep_size,
+        "decoder_ep_size": config.decoder_ep_size,
+        "draft_ep_size": config.draft_ep_size,
         "speculative_method": config.speculative_method,
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
