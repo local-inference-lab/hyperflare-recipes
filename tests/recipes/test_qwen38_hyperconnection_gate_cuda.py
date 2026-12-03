@@ -528,3 +528,258 @@ def test_prepared_moe_parts_runtime_preserves_num_valid_tokens():
     assert seen["num_valid_tokens"] is valid
     expected = moe(src, num_valid_tokens=valid)
     assert torch.equal(PreparedSharedExpert.finish_runtime(projected, gate, routed), expected)
+
+
+def test_sm120_tiled_combine_down_guard_and_thresholds(monkeypatch):
+    """Tiled combine_down rejects SM103/SM121, tokens <= 4096, and mismatched following shapes."""
+    from hyperflare_recipes.components.hyperconnection_combine import supports_tiled_combine_down
+
+    device = torch.device("cuda:0")
+    down_336 = torch.empty((336, 10240), dtype=torch.bfloat16)
+    down_320 = torch.empty((320, 10240), dtype=torch.bfloat16)
+    for cap in ((10, 3), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        assert supports_tiled_combine_down(8192, 8192, 320, down_336, device, has_next_injection=True) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    assert supports_tiled_combine_down(4096, 4096, 320, down_336, device, has_next_injection=True) is False
+    assert supports_tiled_combine_down(4097, 4097, 320, down_336, device, has_next_injection=True) is True
+    assert supports_tiled_combine_down(8192, 1, 320, down_336, device, has_next_injection=True) is False
+    assert supports_tiled_combine_down(8192, 8192, 160, down_336, device, has_next_injection=True) is False
+    assert supports_tiled_combine_down(8192, 8192, 320, down_320, device, has_next_injection=True) is False
+    assert supports_tiled_combine_down(8192, 8192, 320, down_320, device, has_next_injection=False) is True
+    assert supports_tiled_combine_down(8192, 8192, 320, down_336, torch.device("cpu"), has_next_injection=True) is False
+
+
+@pytest.mark.parametrize("tokens", [4100, 8192])
+@pytest.mark.parametrize("fuse_mlp", [False, True])
+@pytest.mark.parametrize("has_next_inj", [True, False])
+def test_tiled_combine_down_silu_compiled_parity(tokens: int, fuse_mlp: bool, has_next_inj: bool):
+    _requires_cuda()
+    from b12x.norm.hyperconnection import reference
+    from ignition.preparation.aot import aot_forward
+    from hyperflare_recipes.components.hyperconnection_combine import (
+        launch_combine_norm,
+        launch_tiled_combine_down,
+        warmup_combine_norm,
+        warmup_tiled_combine_down,
+    )
+
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("requires SM120 fused tiled combine_norm + down kernel")
+
+    gen = torch.Generator(device=device).manual_seed(707 + tokens + int(fuse_mlp) * 10 + int(has_next_inj))
+    state = (torch.randn((tokens, 10240), generator=gen, device=device) * 0.2).bfloat16().contiguous()
+    routed = (torch.randn((tokens, 2560), generator=gen, device=device) * 0.2).bfloat16().contiguous()
+    shared = (torch.randn((tokens, 2560), generator=gen, device=device) * 0.2).bfloat16().contiguous()
+    sgate_full = (torch.randn((tokens, 4), generator=gen, device=device) * 0.5).bfloat16().contiguous()
+    sgate = sgate_full[:, :1]
+    inj_full = (torch.randn((tokens, 336), generator=gen, device=device) * 0.5).bfloat16().contiguous()
+    inj = inj_full[:, 320:324]
+    gain = (1.0 + torch.randn(10240, generator=gen, device=device) * 0.05).float().contiguous()
+    down_rows = 336 if has_next_inj else 320
+    down_w = (torch.randn((down_rows, 10240), generator=gen, device=device) * 0.01).bfloat16().contiguous()
+
+    blk = routed + shared * torch.sigmoid(sgate) if fuse_mlp else routed
+    c_tmp, n_tmp = torch.empty_like(state), torch.empty_like(state)
+    bn_tmp = torch.empty((tokens, 320), dtype=torch.bfloat16, device=device)
+
+    cn_grid, cn_opts = warmup_combine_norm(state, blk, inj, gain, c_tmp, n_tmp, eps=1e-6, fuse_mlp=False)
+    ref_comb, ref_norm = launch_combine_norm(state, blk, inj, gain, grid=cn_grid, options=cn_opts)
+    ref_down = torch.nn.functional.linear(ref_norm, down_w)
+    ref_bn = reference.scaled_silu(ref_down[:, :320].contiguous(), streams=4)
+    ref_inj = ref_down[:, 320:324].contiguous() if has_next_inj else None
+
+    spec = warmup_tiled_combine_down(
+        state, routed if fuse_mlp else blk, inj, gain, down_w, c_tmp, n_tmp, bn_tmp,
+        eps=1e-6, has_next_injection=has_next_inj, fuse_mlp=fuse_mlp,
+    )
+    assert spec[1]["CHECK_M"] is (tokens % 64 != 0)
+    out_comb = torch.empty_like(state)
+    out_norm = torch.empty_like(state)
+    out_bn = torch.empty((tokens, 320), dtype=torch.bfloat16, device=device)
+    out_inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device) if has_next_inj else None
+
+    def run():
+        c, n, bn, ni = launch_tiled_combine_down(
+            state, routed if fuse_mlp else blk, inj, gain, down_w, spec=spec,
+            shared_projected=shared if fuse_mlp else None,
+            shared_gate=sgate if fuse_mlp else None,
+        )
+        out_comb.copy_(c)
+        out_norm.copy_(n)
+        out_bn.copy_(bn)
+        if ni is not None:
+            out_inj.copy_(ni)
+
+    aot_forward(run)(run)
+    assert torch.equal(out_comb, ref_comb)
+    norm_rel = (out_norm.float() - ref_norm.float()).norm() / ref_norm.float().norm().clamp(min=1e-8)
+    bn_rel = (out_bn.float() - ref_bn.float()).norm() / ref_bn.float().norm().clamp(min=1e-8)
+    assert norm_rel < 1e-4, f"norm_rel={norm_rel}"
+    assert bn_rel < 2e-3, f"bn_rel={bn_rel}"
+    if has_next_inj:
+        inj_rel = (out_inj.float() - ref_inj.float()).norm() / ref_inj.float().norm().clamp(min=1e-8)
+        assert inj_rel < 2e-3, f"inj_rel={inj_rel}"
+
+    if fuse_mlp:
+        # Bit-exact BF16 rounding parity between FUSE_MLP=True and unfused FUSE_MLP=False.
+        spec_plain = warmup_tiled_combine_down(
+            state, blk, inj, gain, down_w, c_tmp, n_tmp, bn_tmp,
+            eps=1e-6, has_next_injection=has_next_inj, fuse_mlp=False,
+        )
+        p_comb, p_norm, p_bn, p_inj = launch_tiled_combine_down(
+            state, blk, inj, gain, down_w, spec=spec_plain,
+        )
+        assert torch.equal(out_comb, p_comb)
+        assert torch.equal(out_norm, p_norm)
+        assert torch.equal(out_bn, p_bn)
+        if has_next_inj:
+            assert torch.equal(out_inj, p_inj)
+
+
+@pytest.mark.parametrize("fuse_mlp", [False, True])
+@pytest.mark.parametrize("has_next_inj", [True, False])
+def test_prepared_hyperconnection_tiled_combine_mix_early_return_and_parity(fuse_mlp: bool, has_next_inj: bool):
+    _requires_cuda()
+    from ignition.preparation.aot import aot_forward
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.recipes.qwen38.hyperconnection import (
+        HyperconnectionScratch,
+        PreparedHyperconnection,
+    )
+
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("requires SM120 fused tiled combine_norm + down kernel")
+
+    rows = 4100
+    first_mod = _make_hc_module(device, has_injection=True, seed=8100 + int(fuse_mlp))
+    second_mod = _make_hc_module(device, has_injection=has_next_inj, seed=8200 + int(has_next_inj))
+    gen = torch.Generator(device="cpu").manual_seed(8300 + int(fuse_mlp) * 2 + int(has_next_inj))
+    residual = (torch.randn((rows, 10240), generator=gen) * 0.2).bfloat16().to(device).contiguous()
+    routed = (torch.randn((rows, 2560), generator=gen) * 0.2).bfloat16().to(device).contiguous()
+    shared = (torch.randn((rows, 2560), generator=gen) * 0.2).bfloat16().to(device).contiguous()
+    sgate = (torch.randn((rows, 1), generator=gen) * 0.5).bfloat16().to(device).contiguous()
+    packed_inj = (torch.randn((rows, 336), generator=gen) * 0.5).bfloat16().to(device).contiguous()
+    injection = packed_inj[:, 320:324]
+    block = routed + shared * torch.sigmoid(sgate) if fuse_mlp else routed
+
+    with torch.inference_mode(), RecordedPreparationSession(
+        device=device,
+        checkpoint=f"test-hc-tiled-mix-{int(fuse_mlp)}-{int(has_next_inj)}",
+        workload_schema="test-hc-tiled-mix",
+        numerical_policy="bf16",
+        autotune_effort="off",
+    ) as session:
+        scratch = HyperconnectionScratch.allocate(rows, device)
+        priming = torch.zeros_like(scratch.normalized)
+
+        # allow_combine_mix=False (default) keeps separate combine_norm + mix_runtime.
+        ref_first = PreparedHyperconnection(
+            first_mod, scratch, priming_state=priming, session=session, name="ref_first",
+            allow_triton_gate=True,
+        )
+        ref_second = PreparedHyperconnection(
+            second_mod, scratch, priming_state=priming, session=session, name="ref_second",
+            allow_triton_gate=True,
+        )
+        ref_first.prepare_combine_norm(
+            ref_second, priming_state=priming, session=session, name="ref_cn",
+            fuse_mlp=fuse_mlp, allow_triton_combine_norm=True,
+        )
+        assert not ref_first.has_combine_mix and not ref_first.has_combine_mix_mlp
+        assert (ref_first._triton_combine_norm_mlp if fuse_mlp else ref_first._triton_combine_norm) is not None
+
+        # allow_combine_mix=True selects tiled combine_down and returns early without combine_norm.
+        first = PreparedHyperconnection(
+            first_mod, scratch, priming_state=priming, session=session, name="first",
+            allow_triton_gate=True,
+        )
+        second = PreparedHyperconnection(
+            second_mod, scratch, priming_state=priming, session=session, name="second",
+            allow_triton_gate=True,
+        )
+        first.prepare_combine_norm(
+            second, priming_state=priming, session=session, name="cn",
+            fuse_mlp=fuse_mlp, allow_triton_combine_norm=True, allow_combine_mix=True,
+        )
+        assert "combine_norm" not in first.plans
+        assert first._triton_combine_norm is None
+        assert first._triton_combine_norm_mlp is None
+        assert first.has_combine_mix_mlp is fuse_mlp
+        assert first.has_combine_mix is (not fuse_mlp)
+
+        for hc_op in (ref_first, ref_second, first, second):
+            hc_op.functional(session=session)
+        session.tune(show_progress=False)
+
+        ref_c, ref_n = (
+            ref_first.combine_norm_mlp_runtime(residual, routed, shared, sgate, injection)
+            if fuse_mlp
+            else ref_first.combine_norm_runtime(residual, block, injection)
+        )
+        ref_mixed, ref_next_inj = ref_second.mix_runtime(ref_c, ref_n)
+
+        out_c = torch.empty_like(residual)
+        out_m = torch.empty((rows, 2560), dtype=torch.bfloat16, device=device)
+        out_i = torch.empty((rows, 4), dtype=torch.bfloat16, device=device) if has_next_inj else None
+
+        def run():
+            if fuse_mlp:
+                c, m, ni = first.combine_mix_mlp_runtime(residual, routed, shared, sgate, injection)
+            else:
+                c, m, ni = first.combine_mix_runtime(residual, block, injection)
+            out_c.copy_(c)
+            out_m.copy_(m)
+            if ni is not None:
+                out_i.copy_(ni)
+
+        aot_forward(run)(run)
+        assert torch.equal(out_c, ref_c)
+        torch.testing.assert_close(out_m, ref_mixed, rtol=2e-2, atol=2e-2)
+        if has_next_inj:
+            torch.testing.assert_close(out_i, ref_next_inj, rtol=2e-2, atol=2e-2)
+
+
+def test_tiled_combine_down_inactive_zeros_and_live_nan():
+    _requires_cuda()
+    from hyperflare_recipes.components.hyperconnection_combine import (
+        launch_tiled_combine_down,
+        warmup_tiled_combine_down,
+    )
+
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("requires SM120 fused tiled combine_norm + down kernel")
+
+    tokens = 4100
+    gen = torch.Generator(device=device).manual_seed(9393)
+    state = (torch.randn((tokens, 10240), generator=gen, device=device) * 0.2).bfloat16().contiguous()
+    routed = (torch.randn((tokens, 2560), generator=gen, device=device) * 0.2).bfloat16().contiguous()
+    shared = (torch.randn((tokens, 2560), generator=gen, device=device) * 0.2).bfloat16().contiguous()
+    sgate = (torch.randn((tokens, 1), generator=gen, device=device) * 0.5).bfloat16().contiguous()
+    inj = (torch.randn((tokens, 4), generator=gen, device=device) * 0.5).bfloat16().contiguous()
+    gain = (1.0 + torch.randn(10240, generator=gen, device=device) * 0.05).float().contiguous()
+    down_w = (torch.randn((336, 10240), generator=gen, device=device) * 0.01).bfloat16().contiguous()
+    state[4090:].zero_()
+    routed[4090:].zero_()
+    shared[4090:].zero_()
+    sgate[4090:].zero_()
+    routed[13, 77] = float("nan")
+
+    c_tmp, n_tmp = torch.empty_like(state), torch.empty_like(state)
+    bn_tmp = torch.empty((tokens, 320), dtype=torch.bfloat16, device=device)
+    spec = warmup_tiled_combine_down(
+        state, routed, inj, gain, down_w, c_tmp, n_tmp, bn_tmp,
+        eps=1e-6, has_next_injection=True, fuse_mlp=True,
+    )
+    comb, norm, bn, next_inj = launch_tiled_combine_down(
+        state, routed, inj, gain, down_w, spec=spec,
+        shared_projected=shared, shared_gate=sgate,
+    )
+    assert torch.all(comb[4090:] == 0) and torch.all(norm[4090:] == 0)
+    assert torch.all(bn[4090:] == 0) and torch.all(next_inj[4090:] == 0)
+    assert torch.isnan(comb[13, 77]).item()
+    assert torch.isnan(bn[13]).all() and torch.isnan(next_inj[13]).all()
+    assert torch.isfinite(comb[:13]).all() and torch.isfinite(comb[14:4090]).all()

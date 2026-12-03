@@ -15,8 +15,11 @@ from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 
 from hyperflare_recipes.components.hyperconnection_combine import (
     launch_combine_norm,
+    launch_tiled_combine_down,
+    supports_tiled_combine_down,
     supports_triton_combine_norm,
     warmup_combine_norm,
+    warmup_tiled_combine_down,
 )
 from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate, PreparedShardedHyperconnectionGate
 from hyperflare_recipes.components.linear import UnquantizedProjection
@@ -209,7 +212,8 @@ class PreparedHyperconnection:
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,
                              name: str, fuse_mlp: bool = False,
-                             allow_triton_combine_norm: bool = False) -> None:
+                             allow_triton_combine_norm: bool = False,
+                             allow_combine_mix: bool = False) -> None:
         if self.injection is None:
             raise ValueError("the final hyperconnection mixer has no residual injection")
         self.following = following
@@ -217,6 +221,34 @@ class PreparedHyperconnection:
         device = self.scratch.normalized.device
         self._triton_combine_norm = None
         self._triton_combine_norm_mlp = None
+        self._triton_tiled_combine_down = None
+        self._triton_tiled_combine_down_mlp = None
+        if allow_combine_mix and supports_tiled_combine_down(
+            self.tokens,
+            following.tokens,
+            following.lowrank,
+            following.down.weight,
+            device,
+            has_next_injection=following.injection is not None,
+        ):
+            spec = warmup_tiled_combine_down(
+                priming_state[:combine_tokens],
+                self.scratch.block_input[:combine_tokens],
+                self.scratch.injection_logits[:combine_tokens],
+                following.norm_gain,
+                following.down.weight,
+                self.scratch.gate_workspace[:combine_tokens],
+                following.scratch.normalized[:combine_tokens],
+                following.scratch.bottleneck[:combine_tokens],
+                eps=following.eps,
+                has_next_injection=following.injection is not None,
+                fuse_mlp=fuse_mlp,
+            )
+            if fuse_mlp:
+                self._triton_tiled_combine_down_mlp = spec
+            else:
+                self._triton_tiled_combine_down = spec
+            return
         if allow_triton_combine_norm and supports_triton_combine_norm(combine_tokens, device, fuse_mlp=fuse_mlp):
             spec = warmup_combine_norm(
                 priming_state[:combine_tokens],
@@ -298,3 +330,35 @@ class PreparedHyperconnection:
             grid=grid, options=options,
             shared_projected=shared_projected, shared_gate=shared_gate,
         )
+
+    @property
+    def has_combine_mix(self) -> bool:
+        return getattr(self, "_triton_tiled_combine_down", None) is not None
+
+    @property
+    def has_combine_mix_mlp(self) -> bool:
+        return getattr(self, "_triton_tiled_combine_down_mlp", None) is not None
+
+    def combine_mix_runtime(self, residual, block_output, injection):
+        combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
+            residual,
+            block_output,
+            injection,
+            self.following.norm_gain,
+            self.following.down.weight,
+            spec=self._triton_tiled_combine_down,
+        )
+        return combined, self.following.gate(bottleneck, normalized), next_injection
+
+    def combine_mix_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
+        combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
+            residual,
+            routed,
+            injection,
+            self.following.norm_gain,
+            self.following.down.weight,
+            spec=self._triton_tiled_combine_down_mlp,
+            shared_projected=shared_projected,
+            shared_gate=shared_gate,
+        )
+        return combined, self.following.gate(bottleneck, normalized), next_injection

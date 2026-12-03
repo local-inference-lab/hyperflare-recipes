@@ -304,13 +304,17 @@ def test_sharded_weights_reconstruct_lowrank_axis_and_scratch_preserves_injectio
 
 
 def test_combine_norm_and_tiled_combine_down_validate_shape_and_contiguity():
-    from hyperflare_recipes.components.hyperconnection_combine import launch_combine_norm
+    from hyperflare_recipes.components.hyperconnection_combine import (
+        launch_combine_norm,
+        launch_tiled_combine_down,
+    )
 
     tokens = 64
     state = torch.empty((tokens, 10240), dtype=torch.bfloat16, device="meta")
     block = torch.empty((tokens, 2560), dtype=torch.bfloat16, device="meta")
     inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device="meta")
     gain = torch.empty((10240,), dtype=torch.float32, device="meta")
+    down_w = torch.empty((324, 10240), dtype=torch.bfloat16, device="meta")
     shared_proj = torch.empty((tokens, 2560), dtype=torch.bfloat16, device="meta")
     shared_gate = torch.empty((tokens, 1), dtype=torch.bfloat16, device="meta")
 
@@ -351,4 +355,35 @@ def test_combine_norm_and_tiled_combine_down_validate_shape_and_contiguity():
         launch_combine_norm(
             state, block, inj, gain, grid=cn_grid, options=cn_fused_opts,
             shared_projected=shared_proj, shared_gate=noncontig_gate,
+        )
+
+    spec_plain = (cn_grid, {"FUSE_MLP": False}, (1, 1, 1), {}, 324, tokens)
+    spec_fused = (cn_grid, {"FUSE_MLP": True}, (1, 1, 1), {}, 324, tokens)
+
+    with pytest.raises(ValueError, match="state"):
+        launch_tiled_combine_down(state[: tokens - 1], block, inj, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="state"):
+        launch_tiled_combine_down(noncontig_state, block, inj, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="block_output"):
+        launch_tiled_combine_down(state, block[: tokens - 1], inj, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="block_output"):
+        launch_tiled_combine_down(state, noncontig_block, inj, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="injection logits"):
+        launch_tiled_combine_down(state, block, noncontig_inj, gain, down_w, spec=spec_plain)
+    with pytest.raises(ValueError, match="shared_projected and shared_gate"):
+        launch_tiled_combine_down(state, block, inj, gain, down_w, spec=spec_fused)
+    with pytest.raises(ValueError, match="shared_projected"):
+        launch_tiled_combine_down(
+            state, block, inj, gain, down_w, spec=spec_fused,
+            shared_projected=shared_proj[: tokens - 1], shared_gate=shared_gate,
+        )
+    with pytest.raises(ValueError, match="shared_projected"):
+        launch_tiled_combine_down(
+            state, block, inj, gain, down_w, spec=spec_fused,
+            shared_projected=noncontig_block, shared_gate=shared_gate,
+        )
+    with pytest.raises(ValueError, match="shared_gate"):
+        launch_tiled_combine_down(
+            state, block, inj, gain, down_w, spec=spec_fused,
+            shared_projected=shared_proj, shared_gate=shared_gate[: tokens - 1],
         )

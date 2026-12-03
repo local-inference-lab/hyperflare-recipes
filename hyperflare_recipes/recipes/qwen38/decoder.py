@@ -618,6 +618,7 @@ class PreparedDecoder:
             if self.sample else None
         )
         allow_triton_combine_norm = state.mode == "prefill" and not verification
+        allow_combine_mix = allow_triton_combine_norm and not self.pipelined_prefill
         for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
             if mlp_hc is None:
                 continue
@@ -628,7 +629,8 @@ class PreparedDecoder:
             )
             attn_hc.prepare_combine_norm(mlp_hc, priming_state=attn_priming,
                 session=session, name=f"{name}.layer{index}.attn_combine_norm",
-                allow_triton_combine_norm=allow_triton_combine_norm)
+                allow_triton_combine_norm=allow_triton_combine_norm,
+                allow_combine_mix=allow_combine_mix)
             if index != 0 and ((self.sample and not self._single_row_final_mixer) or index + 1 < len(self.layers)):
                 following = self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer
                 fuse_mlp = (
@@ -640,7 +642,8 @@ class PreparedDecoder:
                 )
                 mlp_hc.prepare_combine_norm(following, priming_state=layer_scratch.residual,
                     session=session, name=f"{name}.layer{index}.mlp_combine_norm",
-                    fuse_mlp=fuse_mlp, allow_triton_combine_norm=allow_triton_combine_norm)
+                    fuse_mlp=fuse_mlp, allow_triton_combine_norm=allow_triton_combine_norm,
+                    allow_combine_mix=allow_combine_mix)
         if self.pipelined_prefill:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[index]
@@ -974,13 +977,20 @@ class PreparedDecoder:
         capture = None if self.context_capture is None else self.context_capture.begin(runtime.capture_metadata)
         if self.pipelined_prefill:
             residual, normalized = self._run_pipelined(runtime, residual, capture)
+            prefetched_mix = None
         else:
             normalized = None
+            prefetched_mix = None
             for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
                 if index == 1:
                     residual.add_(self.ple(residual, runtime.ple, getattr(runtime, "ple_partitions", None)))
                     normalized = None
-                mixed, injection = attn_hc.mix_runtime(residual, normalized)
+                    prefetched_mix = None
+                if prefetched_mix is not None:
+                    mixed, injection = prefetched_mix
+                    prefetched_mix = None
+                else:
+                    mixed, injection = attn_hc.mix_runtime(residual, normalized)
                 if mlp_hc is None:
                     attention(mixed, runtime.qsa)
                     normalized = None
@@ -999,13 +1009,26 @@ class PreparedDecoder:
                     injection = torch.index_select(injection, 0, last_idx)
                 if self.reductions:
                     block = self.reductions[index][0](block)
-                residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
-                mixed, injection = mlp_hc.mix_runtime(residual, normalized)
+                if attn_hc.has_combine_mix:
+                    residual, mixed, injection = attn_hc.combine_mix_runtime(residual, block, injection)
+                    normalized = None
+                else:
+                    residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
+                    mixed, injection = mlp_hc.mix_runtime(residual, normalized)
                 moe_valid = None if is_single_row_tail else runtime.gdn.num_tokens
                 mlp_uses_combine_only = (
                     index == 0 or ((not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers))
                 )
                 if (not self.reductions
+                        and not mlp_uses_combine_only
+                        and mlp_hc.has_combine_mix_mlp):
+                    routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+                    residual, next_mixed, next_inj = mlp_hc.combine_mix_mlp_runtime(
+                        residual, routed, shared_projected, shared_gate, injection
+                    )
+                    normalized = None
+                    prefetched_mix = (next_mixed, next_inj)
+                elif (not self.reductions
                         and not mlp_uses_combine_only
                         and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None):
                     routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
@@ -1024,6 +1047,10 @@ class PreparedDecoder:
                     if mlp_uses_combine_only:
                         residual = mlp_hc.combine_runtime(residual, block, injection)
                         normalized = None
+                    elif mlp_hc.has_combine_mix:
+                        residual, next_mixed, next_inj = mlp_hc.combine_mix_runtime(residual, block, injection)
+                        normalized = None
+                        prefetched_mix = (next_mixed, next_inj)
                     else:
                         residual, normalized = mlp_hc.combine_norm_runtime(residual, block, injection)
                 if self.layer_outputs is not None:
@@ -1042,6 +1069,8 @@ class PreparedDecoder:
                 last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(0, self.tokens - 1).to(torch.int64)
                 last_res = torch.index_select(residual, 0, last_idx)
             hidden, _ = self.final_mixer.mix_runtime(last_res, None)
+        elif prefetched_mix is not None:
+            hidden, _ = prefetched_mix
         else:
             hidden, _ = self.final_mixer.mix_runtime(residual, normalized)
         if self.scoring is not None:
