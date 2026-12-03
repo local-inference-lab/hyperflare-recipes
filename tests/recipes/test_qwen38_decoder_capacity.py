@@ -196,3 +196,114 @@ def test_qwen38_moe_forwards_reserve_sms(monkeypatch, reserve_sms):
         reserve_sms=reserve_sms,
     )
     assert captured["reserve_sms"] == reserve_sms
+
+
+def test_qwen38_moe_shard_source_geometry_and_validation(monkeypatch):
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.qwen38 import moe as qmoe
+
+    captured = {}
+
+    class _StubRouterProj:
+        def __init__(self, inp, weight, out, **kwargs):
+            self.plan = object()
+            captured["router_proj_rows"] = (inp.shape[0], out.shape[0])
+
+    class _StubRouter:
+        def __init__(self, logits, scratch, **kwargs):
+            self.plan = object()
+            captured["router_rows"] = (logits.shape[0], scratch.ids.shape[0])
+
+    class _StubShared:
+        def __init__(self, src, weights, **kwargs):
+            self.plan = object()
+            captured["shared_rows"] = src.shape[0]
+            captured["gate_source_rows"] = None if kwargs.get("gate_source") is None else kwargs["gate_source"].shape[0]
+
+    class _StubExperts:
+        def __init__(self, src, *args, **kwargs):
+            self.plan = object()
+            captured["experts_rows"] = src.shape[0]
+
+    monkeypatch.setattr(qmoe, "UnquantizedProjection", _StubRouterProj)
+    monkeypatch.setattr(qmoe, "PreparedRouter", _StubRouter)
+    monkeypatch.setattr(qmoe, "PreparedSharedExpert", _StubShared)
+    monkeypatch.setattr(qmoe, "PreparedRoutedExperts", _StubExperts)
+
+    source = torch.empty((2048, 2560), dtype=torch.bfloat16, device="meta")
+    shard_source = torch.empty((1024, 2560), dtype=torch.bfloat16, device="meta")
+    scratch = qmoe.QwenMoeScratch.allocate(2048, "meta", intermediate=320)
+    weights = SimpleNamespace(
+        router=torch.empty((512, 2560), dtype=torch.bfloat16, device="meta"),
+        experts=SimpleNamespace(num_experts=512, hidden_size=2560, intermediate_size=320),
+        shared=SimpleNamespace(),
+        experts_a4_prefill=False,
+    )
+    qmoe.PreparedQwenMoe(
+        source, weights, session=None, name="test.moe", scratch=scratch, prefill=True,
+        shard_source=shard_source,
+    )
+    assert captured == {
+        "router_proj_rows": (1024, 1024),
+        "router_rows": (1024, 1024),
+        "shared_rows": 2048,
+        "gate_source_rows": 1024,
+        "experts_rows": 2048,
+    }
+
+    with pytest.raises(ValueError, match="num_valid_tokens"):
+        qmoe.PreparedQwenMoe(
+            source, weights, session=None, name="test.moe", scratch=scratch, prefill=True,
+            shard_source=shard_source, num_valid_tokens=torch.empty((1,), dtype=torch.int32, device="meta"),
+        )
+    with pytest.raises(ValueError, match="shard source"):
+        qmoe.PreparedQwenMoe(
+            source, weights, session=None, name="test.moe", scratch=scratch, prefill=True,
+            shard_source=torch.empty((4096, 2560), dtype=torch.bfloat16, device="meta"),
+        )
+
+
+def test_row_shard_functional_rejects_unfitted_post_init_residual_output(monkeypatch):
+    from types import SimpleNamespace
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.recipes.qwen38.decoder import PreparedDecoder
+
+    class _Noop:
+        def functional(self, **kwargs):
+            return self
+
+    decoder = object.__new__(PreparedDecoder)
+    decoder._functional_requested = False
+    decoder.state = _Noop()
+    decoder.embedding = _Noop()
+    decoder.embedding_injection = None
+    decoder.layers = []
+    decoder.reductions = ()
+    decoder.pipelined_reductions = ()
+    decoder._tail_reductions = ()
+    decoder.ple = _Noop()
+    decoder.final_mixer = None
+    decoder.row_shard_dma = True
+    decoder.residual_output = torch.empty((4096, 10240), dtype=torch.bfloat16, device="meta")
+    decoder.final_res_gather_a = None
+    decoder.final_res_gather_b = None
+    decoder._single_row_residual = True
+    decoder.shard_tokens = 1024
+    decoder.half_tokens = 2048
+    decoder._runtime = object()
+    decoder._coordinator = None
+    decoder._name = "test_dec"
+    decoder.scratch = SimpleNamespace(residual=torch.empty((4096, 10240), dtype=torch.bfloat16, device="meta"))
+
+    fits_calls = []
+    monkeypatch.setattr(
+        collectives.PreparedChunkedGatherShards,
+        "fits",
+        staticmethod(lambda rt, src, dst: fits_calls.append((rt, tuple(src.shape), tuple(dst.shape))) or False),
+    )
+
+    with pytest.raises(ValueError, match="PreparedChunkedGatherShards does not fit"):
+        decoder.functional(session=None)
+    assert fits_calls == [(decoder._runtime, (1024, 10240), (2048, 10240))]
+    assert decoder._single_row_residual is True
+    assert decoder.final_res_gather_a is None and decoder.final_res_gather_b is None

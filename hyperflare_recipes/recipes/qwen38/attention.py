@@ -473,7 +473,7 @@ class PreparedAttention:
         paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
             v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
             k_scale=self.constants["k_descale"], v_scale=self.constants["v_descale"])
-        attended = torch.empty((self.tokens, self.q_heads, 256), dtype=source.dtype, device=source.device)
+        attended = torch.empty((self.tokens, self.q_heads, 256), dtype=torch.bfloat16, device=source.device)
         selected = torch.empty((self.tokens, 2051), dtype=torch.int32, device=source.device)
         bindings = {**self.constants, "main_block_table": metadata.main_block_table,
             "compressed_block_table": metadata.compressed_block_table,
@@ -486,11 +486,14 @@ class PreparedAttention:
         common_constants, send = self.sharded.select_row_runtime(source, bindings, dynamic, self.workspace_bytes)
         return RowGatherStage(gate, query, metadata, bindings, dynamic, common_constants, send)
 
-    def post_gather_runtime(self, stage: RowGatherStage, *, gather_dependencies=()) -> torch.Tensor:
-        """Complete row-split group gather, sparse attention, gating, and output projection."""
-        self.sharded.finish_row_runtime(
-            stage.bindings, stage.dynamic, stage.common_constants, stage.send,
-            self.workspace_bytes, gather_dependencies=gather_dependencies,
+    def gather_row_runtime(self, stage: RowGatherStage, *, gather_dependencies=()) -> torch.Tensor:
+        """Complete only the cross-rank row-split group-ID gather."""
+        return self.sharded.gather_row_runtime(stage.send, gather_dependencies=gather_dependencies)
+
+    def attend_project_runtime(self, stage: RowGatherStage, gathered: torch.Tensor) -> torch.Tensor:
+        """Expand gathered group IDs, run sparse attention, output gate, and output projection."""
+        self.sharded.attend_row_runtime(
+            stage.bindings, stage.dynamic, stage.common_constants, gathered, self.workspace_bytes,
         )
         attended = stage.bindings["output"]
         if self.sparse is not None:
@@ -501,6 +504,11 @@ class PreparedAttention:
         output = self.projections["o_proj"](gated)
         output.masked_fill_((stage.metadata.request_ids < 0)[:, None], 0)
         return output
+
+    def post_gather_runtime(self, stage: RowGatherStage, *, gather_dependencies=()) -> torch.Tensor:
+        """Complete row-split group gather, sparse attention, gating, and output projection."""
+        gathered = self.gather_row_runtime(stage, gather_dependencies=gather_dependencies)
+        return self.attend_project_runtime(stage, gathered)
 
     def __call__(self, source: torch.Tensor, metadata) -> torch.Tensor | None:
         if not self.cache_only and self.sharded is not None and self.sharded.mode == "row":
