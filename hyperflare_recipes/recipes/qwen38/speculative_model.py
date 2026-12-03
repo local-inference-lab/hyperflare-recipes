@@ -71,11 +71,12 @@ class SpeculativePreparation:
     def buffers(self):
         return {"draft_page_tables": self.draft_tables}
 
-    def mtp(self, metadata, name, *, cache_only=False):
+    def mtp(self, metadata, name, *, cache_only=False, allow_triton_gate=False):
         module = PreparedMTP(self.mtp_weights, self.mtp_scratch.rows(metadata.tokens, metadata.rows),
             metadata.token_ids, metadata.hidden, self.cache[48], metadata.qsa, self.rotary,
             self.workspaces, output_indices=metadata.output_indices, session=self.session,
-            name=name, draft_tokens=7, max_cache_pages=self.max_cache_pages, cache_only=cache_only, **self.collectives)
+            name=name, draft_tokens=7, max_cache_pages=self.max_cache_pages, cache_only=cache_only,
+            allow_triton_gate=allow_triton_gate, **self.collectives)
         self.mtp_modules.append(module)
         return module
 
@@ -110,7 +111,7 @@ class PreparedPrefillAbsorption:
         self.owner, self.decoder = owner, decoder
         tokens, device = decoder.state.tokens, owner.pool.backing.device
         self.metadata = owner.draft_metadata(tokens, 1)
-        self.mtp = owner.mtp(self.metadata, f"{name}.mtp_absorb", cache_only=True)
+        self.mtp = owner.mtp(self.metadata, f"{name}.mtp_absorb", cache_only=True, allow_triton_gate=True)
         self.target_residual = (owner.prefill_residual[:tokens]
                                 if residual_output is None else residual_output)
         decoder.residual_output = self.target_residual

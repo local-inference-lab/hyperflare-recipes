@@ -215,3 +215,98 @@ def test_feedback_rejects_overlapping_residual_bytes(offset):
             scratch.residual[offset:offset + 7], None,
             SimpleNamespace(request_ids=torch.zeros(7, dtype=torch.int32)), None, None,
             output_indices=torch.zeros(1, dtype=torch.int64), session=None, name="overlap")
+
+
+def test_prepared_mtp_triton_gate_defaults_false_and_prefill_absorption_opts_in(monkeypatch):
+    from hyperflare_recipes.recipes.qwen38 import speculative_model
+
+    hc_calls = []
+
+    class _Stub:
+        def __init__(self, *args, **kwargs):
+            pass
+
+    class _HC:
+        def __init__(self, *args, **kwargs):
+            hc_calls.append((kwargs["name"], kwargs.get("allow_triton_gate")))
+
+    for name, value in (
+        ("PreparedEmbedding", _Stub),
+        ("PreparedMTPFeedback", _Stub),
+        ("PreparedHyperconnection", _HC),
+        ("PreparedAttention", _Stub),
+    ):
+        monkeypatch.setattr(mtp, name, value)
+
+    scratch = mtp.MTPScratch.allocate(64, 8, "cpu")
+    ids = torch.zeros(64, dtype=torch.int64)
+    target = torch.zeros((64, 10240), dtype=torch.bfloat16)
+    selected = torch.zeros(8, dtype=torch.int64)
+    metadata = SimpleNamespace(request_ids=torch.zeros(64, dtype=torch.int64))
+    layer = SimpleNamespace(attn_hyper_connection=object(), mlp_hyper_connection=object(), self_attn=object())
+    weights = SimpleNamespace(
+        module=SimpleNamespace(layers=[layer], hyper_connection_mixer=object()),
+        attention={}, moe=object(), embedding=SimpleNamespace(device=torch.device("cpu")),
+        lm_head=object(), draft_head=None,
+    )
+
+    # Default cache_only=True (verification absorption) must not enable Triton gate.
+    mtp.PreparedMTP(
+        weights, scratch.rows(64, 1), ids, target, object(), metadata, object(),
+        ScratchArena("cpu"), output_indices=selected[:1], session=None, name="verify_absorb",
+        cache_only=True,
+    )
+    # Explicit allow_triton_gate=True (prefill absorption) forwards True to attn_hc.
+    mtp.PreparedMTP(
+        weights, scratch.rows(64, 1), ids, target, object(), metadata, object(),
+        ScratchArena("cpu"), output_indices=selected[:1], session=None, name="prefill_absorb",
+        cache_only=True, allow_triton_gate=True,
+    )
+    assert hc_calls == [
+        ("verify_absorb.attn_hc", False),
+        ("prefill_absorb.attn_hc", True),
+    ]
+
+    # SpeculativePreparation.mtp forwards allow_triton_gate (default False).
+    mtp_kwargs = []
+    monkeypatch.setattr(speculative_model, "PreparedMTP", lambda *args, **kwargs: mtp_kwargs.append(kwargs) or object())
+    owner = object.__new__(speculative_model.SpeculativePreparation)
+    owner.mtp_weights = weights
+    owner.mtp_scratch = scratch
+    owner.cache = {48: object()}
+    owner.rotary = object()
+    owner.workspaces = ScratchArena("cpu")
+    owner.session = None
+    owner.max_cache_pages = 1
+    owner.collectives = {}
+    owner.mtp_modules = []
+    owner.pool = SimpleNamespace(backing=torch.zeros((1,), dtype=torch.bfloat16))
+    owner.prefill_residual = torch.zeros((64, 10240), dtype=torch.bfloat16)
+    owner.verification_residual = torch.zeros((64, 10240), dtype=torch.bfloat16)
+    owner.verification_width = 8
+    owner.context = 1024
+    owner.inputs = SimpleNamespace(query_lengths=torch.zeros(8, dtype=torch.int32))
+    owner.requests = SimpleNamespace(vocab_size=32)
+    owner.candidates = object()
+    owner.previous_accepted = object()
+    owner.scratch = SimpleNamespace(rows=lambda tokens, rows: SimpleNamespace())
+    owner.weights = SimpleNamespace(shard=SimpleNamespace(world_size=1))
+    owner.table = owner.completion = owner.frame = owner.sequence = owner.gdn_records = owner.raw_backup = None
+    owner.decoders = []
+    owner.draft_metadata = lambda tokens, rows: SimpleNamespace(
+        tokens=tokens, rows=rows, token_ids=ids[:tokens], hidden=target[:tokens],
+        qsa=metadata, output_indices=selected[:rows],
+    )
+
+    prefill_decoder = SimpleNamespace(state=SimpleNamespace(tokens=64))
+    speculative_model.PreparedPrefillAbsorption(owner, prefill_decoder, "prefill64")
+    monkeypatch.setattr(speculative_model, "PreparedVerificationState", lambda *args, **kwargs: object())
+    speculative_model.PreparedSpeculativeRound(owner, batch=8, width=8, name="round_b8_w8", decoder_factory=lambda *a, **kw: object())
+
+    by_name = {kw["name"]: kw for kw in mtp_kwargs}
+    assert by_name["prefill64.mtp_absorb"]["cache_only"] is True
+    assert by_name["prefill64.mtp_absorb"]["allow_triton_gate"] is True
+    assert by_name["round_b8_w8.absorb"]["cache_only"] is True
+    assert by_name["round_b8_w8.absorb"]["allow_triton_gate"] is False
+    assert by_name["round_b8_w8.draft"]["cache_only"] is False
+    assert by_name["round_b8_w8.draft"]["allow_triton_gate"] is False

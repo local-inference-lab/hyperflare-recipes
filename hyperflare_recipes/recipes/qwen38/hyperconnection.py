@@ -137,6 +137,7 @@ class PreparedHyperconnection:
         name: str,
         runtime=None,
         coordinator=None,
+        allow_triton_gate: bool = False,
     ) -> None:
         if module.hc_count != 4 or module.hidden_size != 2560:
             raise ValueError("Qwen hyperconnection requires four streams of width 2560")
@@ -198,7 +199,7 @@ class PreparedHyperconnection:
         else:
             self.gate = PreparedHyperconnectionGate(scratch.bottleneck, module.input_mix_weight_up.weight,
                 scratch.normalized, scratch.block_input, scratch.gate_workspace,
-                session=session, name=f"{name}.gate")
+                session=session, name=f"{name}.gate", allow_triton_gate=allow_triton_gate)
 
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,

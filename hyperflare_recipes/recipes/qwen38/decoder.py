@@ -477,13 +477,14 @@ class PreparedDecoder:
         )
         self.layers, self.reductions, self.pipelined_reductions = [], [], []
         self._tail_reductions = ()
+        allow_triton_gate = state.mode == "prefill" and not verification
         for index, (module, layer_weights) in enumerate(zip(language.layers, weights.layers, strict=True)):
             prefix = f"{name}.layer{index}"
             is_cache_only = self.last_layer_cache_only and index == last_index
             is_single_row_tail = self.last_layer_single_row_tail and index == last_index
             attn_hc = PreparedHyperconnection(module.attn_hyper_connection, layer_scratch.hyperconnection,
                 priming_state=layer_scratch.residual, session=session, name=f"{prefix}.attn_hc",
-                runtime=runtime, coordinator=coordinator)
+                runtime=runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate)
             if is_cache_only:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
@@ -502,7 +503,7 @@ class PreparedDecoder:
             mlp_hc_runtime = tail_runtime if is_single_row_tail else runtime
             mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, mlp_hc_scratch.hyperconnection,
                 priming_state=mlp_hc_scratch.residual, session=session, name=f"{prefix}.mlp_hc",
-                runtime=mlp_hc_runtime, coordinator=coordinator)
+                runtime=mlp_hc_runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate)
             if index % 4 == 3:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
@@ -612,7 +613,8 @@ class PreparedDecoder:
             PreparedHyperconnection(language.hyper_connection_mixer,
                 replace(final_hc_scratch.hyperconnection, block_input=final_hc_scratch.hidden),
                 priming_state=final_hc_scratch.residual,
-                session=session, name=f"{name}.final_mixer", runtime=final_mixer_runtime, coordinator=coordinator)
+                session=session, name=f"{name}.final_mixer", runtime=final_mixer_runtime, coordinator=coordinator,
+                allow_triton_gate=allow_triton_gate)
             if self.sample else None
         )
         for index, (attn_hc, _, mlp_hc, _) in enumerate(self.layers):
