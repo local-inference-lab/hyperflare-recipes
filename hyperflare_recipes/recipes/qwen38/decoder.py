@@ -228,6 +228,7 @@ class DecoderScratch:
 # overlapping copy-engine all-reduce latency requires chunks of at least 4096
 # tokens.
 _PIPELINED_PREFILL_MIN_TOKENS = 4096
+_SINGLE_ROW_FINAL_MIXER_MIN_TOKENS = 2048
 
 
 def _is_dma_runtime(runtime) -> bool:
@@ -407,7 +408,46 @@ class PreparedDecoder:
             and row_sharded_qsa_fits
             and runtime.should_allreduce(scratch.hidden[:half])
         )
+        self.tokens = scratch.residual.shape[0]
         self.half_tokens = half if self.pipelined_prefill else 0
+        from .decoder_state import PreparedDecoderState
+
+        last_index = len(language.layers) - 1
+        is_single_prefill_state = (
+            isinstance(state, PreparedDecoderState)
+            and state.mode == "prefill"
+            and state.rows == 1
+            and not verification
+        )
+        # On unscored single-sequence terminal prefill without classic MTP residual retention,
+        # layer_outputs, or final-layer context taps, only the final live row enters post-attention
+        # MLP/MoE and final_mixer; all other rows' final-layer KV and selector caches are written
+        # before slicing to that single row.
+        self.last_layer_single_row_tail = bool(
+            self.sample
+            and scoring is None
+            and is_single_prefill_state
+            and self.tokens > 1
+            and not getattr(state, "maintain_draft_state", False)
+            and residual_output is None
+            and layer_outputs is None
+            and last_index >= 1
+            and last_index % 4 == 3
+        )
+        # When full final-layer residual must be preserved (maintain_draft_state=True), single-row
+        # final_mixer only wins once tokens >= 2048 (below 2048, weight-bound final_mixer loses to
+        # fused combine_norm + full final_mixer).
+        self._single_row_final_mixer = bool(
+            self.last_layer_single_row_tail
+            or (
+                self.sample
+                and scoring is None
+                and is_single_prefill_state
+                and self.tokens >= _SINGLE_ROW_FINAL_MIXER_MIN_TOKENS
+            )
+        )
+        tail_scratch = scratch.rows(1, 1) if self._single_row_final_mixer else None
+        tail_runtime = barrier_runtime if barrier_runtime is not None else runtime
         if self.pipelined_prefill:
             layer_scratch = scratch.rows(half, state.rows)
             layer_gdn_meta = DeltaMetadata.allocate(state.rows, scratch.hidden.device)
@@ -423,7 +463,6 @@ class PreparedDecoder:
         source = layer_scratch.hyperconnection.block_input
         self.embedding = PreparedEmbedding(language.embed_tokens.weight, state.ple.token_ids,
             scratch.embedding, num_rows=state.gdn.num_tokens, session=session, name=f"{name}.embedding")
-        last_index = len(language.layers) - 1
         # A non-terminal chunk without classic MTP draft-residual retention never consumes the final
         # layer's residual stream. When the final layer is QSA and not a DFlash2 feature tap, only
         # its KV and selector-cache writes persist; sparse attention, o_proj, MLP, and final-layer
@@ -437,9 +476,11 @@ class PreparedDecoder:
             and last_index % 4 == 3
         )
         self.layers, self.reductions, self.pipelined_reductions = [], [], []
+        self._tail_reductions = ()
         for index, (module, layer_weights) in enumerate(zip(language.layers, weights.layers, strict=True)):
             prefix = f"{name}.layer{index}"
             is_cache_only = self.last_layer_cache_only and index == last_index
+            is_single_row_tail = self.last_layer_single_row_tail and index == last_index
             attn_hc = PreparedHyperconnection(module.attn_hyper_connection, layer_scratch.hyperconnection,
                 priming_state=layer_scratch.residual, session=session, name=f"{prefix}.attn_hc",
                 runtime=runtime, coordinator=coordinator)
@@ -457,9 +498,11 @@ class PreparedDecoder:
                 if progress is not None:
                     progress(f"prepared {name} layer {index + 1}/48")
                 continue
-            mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, layer_scratch.hyperconnection,
-                priming_state=layer_scratch.residual, session=session, name=f"{prefix}.mlp_hc",
-                runtime=runtime, coordinator=coordinator)
+            mlp_hc_scratch = tail_scratch if is_single_row_tail else layer_scratch
+            mlp_hc_runtime = tail_runtime if is_single_row_tail else runtime
+            mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, mlp_hc_scratch.hyperconnection,
+                priming_state=mlp_hc_scratch.residual, session=session, name=f"{prefix}.mlp_hc",
+                runtime=mlp_hc_runtime, coordinator=coordinator)
             if index % 4 == 3:
                 attention = PreparedAttention(module.self_attn, layer_weights.attention, source,
                     layer_scratch.qsa, qsa_states[index], layer_qsa_meta, rotary, session=session, name=f"{prefix}.qsa",
@@ -474,17 +517,49 @@ class PreparedDecoder:
                     workspace=workspaces, projection_workspace=workspaces,
                     records=None if gdn_records is None else gdn_records[index], in_place=gdn_in_place,
                     partitions=getattr(state, "gdn_partitions", None))
-            # Pipelined DMA prefill overlaps cooperative routed experts on the main
-            # stream with auxiliary-stream DMA flag kernels; reserving two SMs keeps
-            # the cooperative grid below the device SM count so concurrent flag
-            # publishers can dispatch without deadlocking the hardware scheduler.
-            moe = PreparedQwenMoe(source, layer_weights.moe, session=session, name=f"{prefix}.moe",
-                scratch=layer_scratch.moe, workspace=workspaces,
-                projection_workspace=workspaces, prefill=state.mode == "prefill",
-                num_valid_tokens=None if self.pipelined_prefill else state.gdn.num_tokens,
-                reserve_sms=2 if self.pipelined_prefill else 0)
+            if is_single_row_tail:
+                moe = PreparedQwenMoe(tail_scratch.hyperconnection.block_input, layer_weights.moe,
+                    session=session, name=f"{prefix}.moe", scratch=tail_scratch.moe,
+                    workspace=workspaces, projection_workspace=workspaces, prefill=False,
+                    num_valid_tokens=None)
+            else:
+                # Pipelined DMA prefill overlaps cooperative routed experts on the main
+                # stream with auxiliary-stream DMA flag kernels; reserving two SMs keeps
+                # the cooperative grid below the device SM count so concurrent flag
+                # publishers can dispatch without deadlocking the hardware scheduler.
+                moe = PreparedQwenMoe(source, layer_weights.moe, session=session, name=f"{prefix}.moe",
+                    scratch=layer_scratch.moe, workspace=workspaces,
+                    projection_workspace=workspaces, prefill=state.mode == "prefill",
+                    num_valid_tokens=None if self.pipelined_prefill else state.gdn.num_tokens,
+                    reserve_sms=2 if self.pipelined_prefill else 0)
             self.layers.append((attn_hc, attention, mlp_hc, moe))
-            if self.pipelined_prefill:
+            if is_single_row_tail:
+                if self.pipelined_prefill:
+                    from hyperflare_recipes.components.collectives import PreparedAllReduce
+
+                    self.pipelined_reductions.append((None, None, None, None))
+                    self._tail_reductions = (
+                        PreparedAllReduce(tail_scratch.qsa.output, tail_scratch.hidden,
+                            runtime=tail_runtime, session=session, coordinator=coordinator,
+                            name=f"{prefix}.attention_reduce"),
+                        PreparedAllReduce(moe.output, tail_scratch.hidden,
+                            runtime=tail_runtime, session=session, coordinator=coordinator,
+                            name=f"{prefix}.moe_reduce",
+                            has_addend=not getattr(moe.experts, "reduces_into_shared", False)),
+                    )
+                elif runtime is not None:
+                    from hyperflare_recipes.components.collectives import PreparedAllReduce
+
+                    self.reductions.append((
+                        PreparedAllReduce(tail_scratch.qsa.output, tail_scratch.hidden,
+                            runtime=tail_runtime, session=session, coordinator=coordinator,
+                            name=f"{prefix}.attention_reduce"),
+                        PreparedAllReduce(moe.output, tail_scratch.hidden,
+                            runtime=tail_runtime, session=session, coordinator=coordinator,
+                            name=f"{prefix}.moe_reduce",
+                            has_addend=not getattr(moe.experts, "reduces_into_shared", False)),
+                    ))
+            elif self.pipelined_prefill:
                 from hyperflare_recipes.components.collectives import ConcurrentAllReduce, PreparedAllReduce
 
                 att_reduce_0 = PreparedAllReduce(attention.scratch.output, layer_scratch.hidden,
@@ -527,25 +602,37 @@ class PreparedDecoder:
             partitions=getattr(state, "ple_partitions", None),
             runtime=runtime if barrier_runtime is None else barrier_runtime, coordinator=coordinator,
             lookahead_inputs=lookahead_inputs if state.mode == "prefill" else None)
+        if self._single_row_final_mixer:
+            final_hc_scratch = tail_scratch
+            final_mixer_runtime = tail_runtime
+        else:
+            final_hc_scratch = scratch
+            final_mixer_runtime = runtime
         self.final_mixer = (
             PreparedHyperconnection(language.hyper_connection_mixer,
-                replace(scratch.hyperconnection, block_input=scratch.hidden), priming_state=scratch.residual,
-                session=session, name=f"{name}.final_mixer", runtime=runtime, coordinator=coordinator)
+                replace(final_hc_scratch.hyperconnection, block_input=final_hc_scratch.hidden),
+                priming_state=final_hc_scratch.residual,
+                session=session, name=f"{name}.final_mixer", runtime=final_mixer_runtime, coordinator=coordinator)
             if self.sample else None
         )
         for index, (attn_hc, _, mlp_hc, _) in enumerate(self.layers):
             if mlp_hc is None:
                 continue
-            attn_hc.prepare_combine_norm(mlp_hc, priming_state=layer_scratch.residual,
+            attn_priming = (
+                tail_scratch.residual
+                if self.last_layer_single_row_tail and index == last_index
+                else layer_scratch.residual
+            )
+            attn_hc.prepare_combine_norm(mlp_hc, priming_state=attn_priming,
                 session=session, name=f"{name}.layer{index}.attn_combine_norm")
-            if index != 0 and (self.sample or index + 1 < len(self.layers)):
+            if index != 0 and ((self.sample and not self._single_row_final_mixer) or index + 1 < len(self.layers)):
                 following = self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer
                 mlp_hc.prepare_combine_norm(following, priming_state=layer_scratch.residual,
                     session=session, name=f"{name}.layer{index}.mlp_combine_norm")
         if self.pipelined_prefill:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[index]
-                if mlp_hc is not None:
+                if mlp_hc is not None and cr_att_1 is not None:
                     attn_cn = attn_hc.plans["combine_norm"]
                     workspaces.register_parallel(cr_att_1.reduce.plan, attn_cn)
                     workspaces.register_parallel(cr_mlp_0.reduce.plan, attn_cn)
@@ -559,7 +646,10 @@ class PreparedDecoder:
                     for plan in _hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3):
                         workspaces.register_parallel(prev_cr_mlp_1.reduce.plan, plan)
         if self.sample:
-            state.prepare_hidden(scratch.hidden, scratch.sample_hidden)
+            if self._single_row_final_mixer:
+                state.prepare_hidden(scratch.hidden[:1], scratch.sample_hidden, single_row=True)
+            else:
+                state.prepare_hidden(scratch.hidden, scratch.sample_hidden)
         else:
             state.prepare_rope_delta()
         state.prepare_residual(scratch.residual)
@@ -608,6 +698,8 @@ class PreparedDecoder:
             raise RuntimeError("context capture must be configured before functional conversion")
         if self.last_layer_cache_only and (len(self.layers) - 1) in draft_config.target_layers:
             raise ValueError("cannot capture context from a cache-only final layer")
+        if self.last_layer_single_row_tail and (len(self.layers) - 1) in draft_config.target_layers:
+            raise ValueError("cannot capture context from a single-row final layer")
         self.context_layers = draft_config.target_layers
         self.context_capture = PreparedContextCapture(metadata,
             2560 * len(self.context_layers), draft_config.attention.window,
@@ -662,6 +754,8 @@ class PreparedDecoder:
             for reduction in group:
                 if reduction is not None:
                     reduction.functional(session=session)
+        for reduction in self._tail_reductions:
+            reduction.functional(session=session)
         self.ple.functional(session=session)
         if self.final_mixer is not None:
             self.final_mixer.functional(session=session)
@@ -711,6 +805,52 @@ class PreparedDecoder:
                 mixed_b, _ = attn_hc.mix_runtime(res_b, norm_b)
                 attention(mixed_b, qsa_b)
                 return residual, None
+            if self.last_layer_single_row_tail and index == last_layer:
+                if pending_prev is not None:
+                    prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_a, prev_mlp_a, prev_inj_a, prev_res_b, prev_inj_b = pending_prev
+                    res_a, norm_a = prev_mlp_hc.combine_norm_runtime(prev_res_a, prev_mlp_a, prev_inj_a)
+                mixed_a, attn_inj_a = attn_hc.mix_runtime(res_a, norm_a)
+                if has_row_gather:
+                    stage_a = attention.pre_gather_runtime(mixed_a, qsa_a)
+                    if pending_prev is not None:
+                        prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, stage_a.send)
+                        gather_deps_a = (prev_mlp_b,)
+                    else:
+                        gather_deps_a = ()
+                    out_a = attention.post_gather_runtime(stage_a, gather_dependencies=gather_deps_a)
+                else:
+                    out_a = attention(mixed_a, qsa_a)
+                    if pending_prev is not None:
+                        prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
+                if pending_prev is not None:
+                    res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
+                    if (index - 1) in self.context_layers:
+                        self._capture_context_layer(capture, index - 1, res_a, res_b)
+                    pending_prev = None
+                mixed_b, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
+                if has_row_gather:
+                    stage_b = attention.pre_gather_runtime(mixed_b, qsa_b)
+                    out_b = attention.post_gather_runtime(stage_b, gather_dependencies=(out_a,))
+                else:
+                    out_b = attention(mixed_b, qsa_b)
+                last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(0, self.tokens - 1).to(torch.int64)
+                in_a = (last_idx < h)[:, None]
+                idx_a = last_idx.clamp(max=h - 1)
+                idx_b = (last_idx - h).clamp(min=0)
+                last_res = torch.where(in_a, torch.index_select(res_a, 0, idx_a), torch.index_select(res_b, 0, idx_b))
+                last_block = torch.where(in_a, torch.index_select(out_a, 0, idx_a), torch.index_select(out_b, 0, idx_b))
+                last_inj = torch.where(in_a, torch.index_select(attn_inj_a, 0, idx_a), torch.index_select(attn_inj_b, 0, idx_b))
+                last_block = self._tail_reductions[0](last_block)
+                last_res, last_norm = attn_hc.combine_norm_runtime(last_res, last_block, last_inj)
+                last_mixed, last_mlp_inj = mlp_hc.mix_runtime(last_res, last_norm)
+                if (getattr(self._tail_reductions[1], "fused_addend", False)
+                        and not getattr(moe.experts, "reduces_into_shared", False)):
+                    routed, shared = moe(last_mixed, num_valid_tokens=None, combine_output=False)
+                    last_block = self._tail_reductions[1](routed, addend=shared)
+                else:
+                    last_block = self._tail_reductions[1](moe(last_mixed, num_valid_tokens=None))
+                last_res = mlp_hc.combine_runtime(last_res, last_block, last_mlp_inj)
+                return last_res, None
             if pending_prev is not None:
                 prev_cr_mlp_1, prev_mlp_hc, prev_p_mlp_b, prev_res_a, prev_mlp_a, prev_inj_a, prev_res_b, prev_inj_b = pending_prev
                 res_a, norm_a = prev_mlp_hc.combine_norm_runtime(prev_res_a, prev_mlp_a, prev_inj_a)
@@ -786,7 +926,7 @@ class PreparedDecoder:
             elif index < last_layer:
                 pending_prev = (cr_mlp_1, mlp_hc, p_mlp_b, res_a, mlp_a, mlp_inj_a, res_b, mlp_inj_b)
             else:
-                if self.sample:
+                if self.sample and not self._single_row_final_mixer:
                     res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
                     mlp_b = cr_mlp_1.finish(p_mlp_b, res_a)
                     res_b, norm_b = mlp_hc.combine_norm_runtime(res_b, mlp_b, mlp_inj_b)
@@ -838,19 +978,26 @@ class PreparedDecoder:
                                       partitions=getattr(runtime, "gdn_partitions", None))
                 else:
                     block = attention(mixed, runtime.qsa)
+                is_single_row_tail = self.last_layer_single_row_tail and index + 1 == len(self.layers)
+                if is_single_row_tail:
+                    last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(0, self.tokens - 1).to(torch.int64)
+                    residual = torch.index_select(residual, 0, last_idx)
+                    block = torch.index_select(block, 0, last_idx)
+                    injection = torch.index_select(injection, 0, last_idx)
                 if self.reductions:
                     block = self.reductions[index][0](block)
                 residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
                 mixed, injection = mlp_hc.mix_runtime(residual, normalized)
+                moe_valid = None if is_single_row_tail else runtime.gdn.num_tokens
                 if (self.reductions and getattr(self.reductions[index][1], "fused_addend", False)
                         and not getattr(moe.experts, "reduces_into_shared", False)):
-                    routed, shared = moe(mixed, num_valid_tokens=runtime.gdn.num_tokens, combine_output=False)
+                    routed, shared = moe(mixed, num_valid_tokens=moe_valid, combine_output=False)
                     block = self.reductions[index][1](routed, addend=shared)
                 else:
-                    block = moe(mixed, num_valid_tokens=runtime.gdn.num_tokens)
+                    block = moe(mixed, num_valid_tokens=moe_valid)
                     if self.reductions:
                         block = self.reductions[index][1](block)
-                if index == 0 or (not self.sample and index + 1 == len(self.layers)):
+                if index == 0 or ((not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers)):
                     residual = mlp_hc.combine_runtime(residual, block, injection)
                     normalized = None
                 else:
@@ -864,7 +1011,15 @@ class PreparedDecoder:
             if self.completion_recorder is not None:
                 self.completion_recorder()
             return None, None, DecoderAuxiliary(residual, None if capture is None else capture[0]), records
-        hidden, _ = self.final_mixer.mix_runtime(residual, normalized)
+        if self._single_row_final_mixer:
+            if self.last_layer_single_row_tail:
+                last_res = residual
+            else:
+                last_idx = (runtime.gdn.query_start_loc[1:2] - 1).clamp(0, self.tokens - 1).to(torch.int64)
+                last_res = torch.index_select(residual, 0, last_idx)
+            hidden, _ = self.final_mixer.mix_runtime(last_res, None)
+        else:
+            hidden, _ = self.final_mixer.mix_runtime(residual, normalized)
         if self.scoring is not None:
             self.scoring(hidden)
         sample = self.state.finish_runtime(runtime, hidden, residual)

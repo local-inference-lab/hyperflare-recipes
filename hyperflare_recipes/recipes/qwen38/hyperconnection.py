@@ -206,14 +206,16 @@ class PreparedHyperconnection:
         if self.injection is None:
             raise ValueError("the final hyperconnection mixer has no residual injection")
         self.following = following
-        caps = hc.Caps(device=self.scratch.normalized.device, max_tokens=self.tokens,
+        combine_tokens = min(self.tokens, following.tokens)
+        caps = hc.Caps(device=self.scratch.normalized.device, max_tokens=combine_tokens,
                        hidden_size=2560, streams=4, lowrank=self.lowrank)
         plan = hc.plan(caps, invocation=FrozenMapping({"operation": "combine_norm",
             "eps": following.eps, "zero_centered": False, "weight_dtype": "float32",
             "output_mode": "provided"}))
-        arguments = (priming_state, self.scratch.block_input, self.scratch.injection_logits,
-                     following.norm_gain, self.scratch.gate_workspace,
-                     following.scratch.normalized[:self.tokens])
+        arguments = (priming_state[:combine_tokens], self.scratch.block_input[:combine_tokens],
+                     self.scratch.injection_logits[:combine_tokens],
+                     following.norm_gain, self.scratch.gate_workspace[:combine_tokens],
+                     following.scratch.normalized[:combine_tokens])
         kwargs = {"eps": following.eps}
         declare(session, (plan.request(name=name,
             prepare_call=lambda state: PreparedCall(run=lambda: state.launch(*arguments, **kwargs)),

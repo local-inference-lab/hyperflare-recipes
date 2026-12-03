@@ -398,6 +398,14 @@ def _tp2_terminal_prefill_worker(
         assert term_dec.pipelined_prefill is (tokens >= 4096)
         assert term_dec.last_layer_cache_only is False
         assert getattr(term_dec.layers[-1][1], "cache_only", False) is False
+        expect_single_row_tail = expect_cache_only
+        expect_single_row_final = expect_single_row_tail or tokens >= 2048
+        assert term_dec.last_layer_single_row_tail is expect_single_row_tail
+        assert term_dec._single_row_final_mixer is expect_single_row_final
+        assert term_dec.final_mixer.tokens == (1 if expect_single_row_final else tokens)
+        if expect_single_row_tail:
+            assert term_dec.layers[-1][2].tokens == 1
+        assert ("combine_norm" not in term_dec.layers[-1][2].plans) is expect_single_row_final
         term_dec.functional(session=session)
         term_dec.release_outputs()
         term_fwd = PreparedDecoderForward(term_dec)
@@ -770,12 +778,18 @@ def test_qwen38_nonterminal_cache_only_last_layer_tp1():
                 session.register_scratch(arena)
 
                 ref_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=1)
-                ref_state = PreparedDecoderState(ref_in, ref_req, ref_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=False)
+                # Keep maintain_draft_state=True on ref_state so ref_dec executes the full 512-row
+                # final layer and full 512-row final_mixer as the reference for both nonterm_dec
+                # (last_layer_cache_only) and term_dec (last_layer_single_row_tail).
+                ref_state = PreparedDecoderState(ref_in, ref_req, ref_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=True)
                 ref_dec = PreparedDecoder(
                     weights, ref_scratch, ref_state, ref_cache, rotary, table, arena,
                     ref_comp, frame, sequence, session=session, name="ref_tp1",
                     max_cache_pages=num_pages, sample=True,
                 )
+                assert ref_dec.last_layer_single_row_tail is False
+                assert ref_dec._single_row_final_mixer is False
+                assert ref_dec.final_mixer.tokens == tokens
                 ref_dec.capture_context(
                     SimpleNamespace(
                         positions=ref_state.qsa.query_positions, starts=ref_state.token_state.positions,
@@ -821,9 +835,31 @@ def test_qwen38_nonterminal_cache_only_last_layer_tp1():
                 )
                 assert term_dec.last_layer_cache_only is False
                 assert getattr(term_dec.layers[-1][1], "cache_only", False) is False
+                assert term_dec.last_layer_single_row_tail is True
+                assert term_dec._single_row_final_mixer is True
+                assert term_dec.final_mixer.tokens == 1
+                assert term_dec.layers[-1][2].tokens == 1
+                assert "combine_norm" not in term_dec.layers[-1][2].plans
+                with pytest.raises(ValueError, match="single-row final layer"):
+                    term_dec.capture_context(capture_meta, bad_cfg, compact_prefill=True)
                 term_dec.functional(session=session)
                 term_dec.release_outputs()
                 term_fwd = PreparedDecoderForward(term_dec)
+
+                # Decode-1 graphs (tokens=1, tail_scratch=None) must construct cleanly with single-row tail disabled.
+                decode1_scratch = DecoderScratch.allocate(1, device, sample_rows=1, world_size=1)
+                decode1_state = PreparedDecoderState(split_in, split_req, split_pool, tokens=1, rows=1, mode="decode", maintain_draft_state=False)
+                decode1_dec = PreparedDecoder(
+                    weights, decode1_scratch, decode1_state, split_cache, rotary, table, arena,
+                    split_comp, frame, sequence, session=session, name="decode1_sanity_tp1",
+                    max_cache_pages=num_pages, sample=True,
+                )
+                assert decode1_dec.last_layer_single_row_tail is False
+                assert decode1_dec._single_row_final_mixer is False
+                assert decode1_dec.final_mixer.tokens == 1
+                assert "combine_norm" in decode1_dec.layers[-1][2].plans
+                decode1_dec.functional(session=session)
+                decode1_dec.release_outputs()
 
                 session.tune(show_progress=False)
                 arena.release_preparation()
@@ -998,8 +1034,153 @@ def test_qwen38_nonterminal_cache_only_last_layer_tp1():
                     / ref_pool.last_hidden[1].float().norm().clamp_min(1e-6)
                 ).item()
                 assert hidden_rel <= max(2e-3, 2.5 * hidden_rep) and hidden_rel < 0.15
+
+                # Inactive replay on single-row terminal prefill must preserve all persistent state bit-for-bit.
+                snap_term_backing = split_pool.backing.clone()
+                snap_term_hidden = split_pool.last_hidden.clone()
+                snap_term_delta = split_pool.rope_delta.clone()
+                stage_chunk(split_in, consumed=tokens + chunk1_len, live_len=0, sample_enabled=True, token_values=tok1, rope_offset=0)
+                with torch.cuda.stream(stream):
+                    graphs["term"].replay()
+                stream.synchronize()
+                assert torch.equal(split_pool.backing, snap_term_backing)
+                assert torch.equal(split_pool.last_hidden, snap_term_hidden)
+                assert torch.equal(split_pool.rope_delta, snap_term_delta)
         finally:
             stream.synchronize()
             for g in graphs.values():
                 g.reset()
             table.close()
+
+
+def test_qwen38_single_row_final_mixer_and_checkpoint_parity_tp1():
+    """Single-row final_mixer and single_row hidden/residual checkpoints match full-chunk execution."""
+    _requires_cuda()
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch
+    from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs, PreparedDecoderState
+    from hyperflare_recipes.recipes.qwen38.hyperconnection import PreparedHyperconnection
+    from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState
+    from hyperflare_recipes.recipes.qwen38.state import HybridStatePool
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from tests.recipes.test_qwen38_pipelined_prefill_cuda import _make_mini_model_weights
+
+    device = torch.device("cuda:0")
+    tokens, context, slots = 512, 4096, 4
+    live_len = 273
+
+    # Multi-row decode state rejects single_row=True checkpoints.
+    bad_pool = HybridStatePool.allocate(slots + 1, device, speculative_tokens=7, world_size=1)
+    bad_req = DeviceRequestState.allocate(device, capacity=slots)
+    bad_in = DecoderInputs.allocate(device, context=context, tokens=tokens, capacity=slots)
+    decode_state = PreparedDecoderState(bad_in, bad_req, bad_pool, tokens=2, rows=2, mode="decode", maintain_draft_state=True)
+    with pytest.raises(ValueError, match="single-row"):
+        decode_state.prepare_hidden(torch.empty((1, 2560), dtype=torch.bfloat16, device=device),
+                                    torch.empty((2, 2560), dtype=torch.bfloat16, device=device), single_row=True)
+    with pytest.raises(ValueError, match="single-row"):
+        decode_state.prepare_residual(torch.empty((1, 10240), dtype=torch.bfloat16, device=device), single_row=True)
+
+    # Compare 1-row final_mixer + single_row checkpoints against full 512-row mixer + checkpoints.
+    shard = TensorParallelShard(0, 1)
+    weights = _make_mini_model_weights(device, shard, num_layers=2)
+    mixer_mod = weights.tree.model.language_model.hyper_connection_mixer
+    full_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=1)
+    single_scratch = full_scratch.rows(1, 1)
+
+    with RecordedPreparationSession(
+        device=device,
+        checkpoint="test_qwen38_single_row_final_mixer",
+        workload_schema="test_qwen38_single_row_final_mixer",
+        numerical_policy="default",
+        autotune_effort="off",
+    ) as session:
+        arena = ScratchArena(device, overlap=False)
+        session.register_scratch(arena)
+        full_mixer = PreparedHyperconnection(
+            mixer_mod,
+            full_scratch.hyperconnection.__class__(
+                **{k: getattr(full_scratch.hyperconnection, k) for k in full_scratch.hyperconnection.__dataclass_fields__}
+            ),
+            priming_state=full_scratch.residual,
+            session=session,
+            name="full_final_mixer",
+        )
+        single_mixer = PreparedHyperconnection(
+            mixer_mod,
+            single_scratch.hyperconnection.__class__(
+                **{k: getattr(single_scratch.hyperconnection, k) for k in single_scratch.hyperconnection.__dataclass_fields__}
+            ),
+            priming_state=single_scratch.residual,
+            session=session,
+            name="single_final_mixer",
+        )
+        full_mixer.functional(session=session)
+        single_mixer.functional(session=session)
+        session.tune(show_progress=False)
+        arena.release_preparation()
+
+        gen = torch.Generator(device="cpu").manual_seed(4242)
+        residual = (torch.randn((tokens, 10240), generator=gen) * 0.5).bfloat16().to(device)
+        full_hidden, _ = full_mixer.mix_runtime(residual, None)
+        last_idx = torch.tensor([live_len - 1], dtype=torch.int64, device=device)
+        single_hidden, _ = single_mixer.mix_runtime(torch.index_select(residual, 0, last_idx), None)
+        torch.testing.assert_close(single_hidden[0], full_hidden[live_len - 1], rtol=2e-2, atol=2e-2)
+
+    def make_state():
+        pool = HybridStatePool.allocate(slots + 1, device, speculative_tokens=7, world_size=1)
+        req = DeviceRequestState.allocate(device, capacity=slots)
+        inp = DecoderInputs.allocate(device, context=context, tokens=tokens, capacity=slots)
+        req.status[0] = 1
+        req.generation[0] = 5
+        inp.request_state_rows[0, 0] = 1
+        inp.row_slot_ids.fill_(-1)
+        inp.row_slot_ids[0] = 0
+        inp.row_generations[0] = 5
+        inp.live_rows[0] = 1
+        inp.query_lengths[0] = live_len
+        base_pos = torch.arange(0, live_len, dtype=torch.int64, device=device)
+        inp.prefill_positions[:live_len, 0].copy_(base_pos + 7)
+        inp.prefill_positions[:live_len, 1].copy_(base_pos + 11)
+        inp.prefill_positions[:live_len, 2].copy_(base_pos + 15)
+        inp.page_tables.fill_(-1)
+        pages = (live_len + 63) // 64
+        inp.page_tables[0, :pages] = torch.arange(pages, dtype=torch.int32, device=device)
+        return pool, req, inp
+
+    ref_pool, ref_req, ref_in = make_state()
+    sr_pool, sr_req, sr_in = make_state()
+    ref_state = PreparedDecoderState(ref_in, ref_req, ref_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=True)
+    sr_state = PreparedDecoderState(sr_in, sr_req, sr_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=True)
+    ref_state.prepare_hidden(full_scratch.hidden, full_scratch.sample_hidden, single_row=False)
+    ref_state.prepare_residual(full_scratch.residual, single_row=False)
+    sr_state.prepare_hidden(full_scratch.hidden[:1], full_scratch.sample_hidden, single_row=True)
+    sr_state.prepare_residual(full_scratch.residual[:1], single_row=True)
+    ref_state.functional()
+    sr_state.functional()
+
+    ref_rt = ref_state.begin_runtime()
+    sr_rt = sr_state.begin_runtime()
+    ref_sample = ref_state.finish_runtime(ref_rt, full_hidden, residual)
+    sr_sample = sr_state.finish_runtime(sr_rt, full_hidden[live_len - 1:live_len].contiguous(),
+                                        residual[live_len - 1:live_len].contiguous())
+    assert torch.equal(sr_sample, ref_sample)
+    assert torch.equal(sr_pool.last_hidden, ref_pool.last_hidden)
+    assert torch.equal(sr_pool.rope_delta, ref_pool.rope_delta)
+    assert torch.equal(sr_pool.region("target_residual"), ref_pool.region("target_residual"))
+    assert torch.equal(sr_pool.region("target_residual_position"), ref_pool.region("target_residual_position"))
+
+    # Inactive replay (live_len=0) must leave saved checkpoints untouched and zero sample output.
+    snap_hidden = sr_pool.last_hidden.clone()
+    snap_delta = sr_pool.rope_delta.clone()
+    snap_res = sr_pool.region("target_residual").clone()
+    snap_rope = sr_pool.region("target_residual_position").clone()
+    sr_in.live_rows[0] = 0
+    sr_in.query_lengths[0] = 0
+    sr_rt_empty = sr_state.begin_runtime()
+    sr_empty_sample = sr_state.finish_runtime(sr_rt_empty, full_hidden[:1].contiguous(), residual[:1].contiguous())
+    assert not sr_empty_sample.any()
+    assert torch.equal(sr_pool.last_hidden, snap_hidden)
+    assert torch.equal(sr_pool.rope_delta, snap_delta)
+    assert torch.equal(sr_pool.region("target_residual"), snap_res)
+    assert torch.equal(sr_pool.region("target_residual_position"), snap_rope)
