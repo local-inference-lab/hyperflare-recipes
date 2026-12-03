@@ -446,10 +446,15 @@ class PreparedDecoder:
                     workspace=workspaces, projection_workspace=workspaces,
                     records=None if gdn_records is None else gdn_records[index], in_place=gdn_in_place,
                     partitions=getattr(state, "gdn_partitions", None))
+            # Pipelined DMA prefill overlaps cooperative routed experts on the main
+            # stream with auxiliary-stream DMA flag kernels; reserving two SMs keeps
+            # the cooperative grid below the device SM count so concurrent flag
+            # publishers can dispatch without deadlocking the hardware scheduler.
             moe = PreparedQwenMoe(source, layer_weights.moe, session=session, name=f"{prefix}.moe",
                 scratch=layer_scratch.moe, workspace=workspaces,
                 projection_workspace=workspaces, prefill=state.mode == "prefill",
-                num_valid_tokens=None if self.pipelined_prefill else state.gdn.num_tokens)
+                num_valid_tokens=None if self.pipelined_prefill else state.gdn.num_tokens,
+                reserve_sms=2 if self.pipelined_prefill else 0)
             self.layers.append((attn_hc, attention, mlp_hc, moe))
             if self.pipelined_prefill:
                 from hyperflare_recipes.components.collectives import ConcurrentAllReduce, PreparedAllReduce

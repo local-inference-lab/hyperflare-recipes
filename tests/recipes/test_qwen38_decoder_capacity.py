@@ -160,3 +160,39 @@ def test_rank_scratch_keeps_residuals_replicated_and_projects_local_heads(world)
     assert view.logits.shape == (2, 248320)
     assert view.local_logits.shape == (2, 248320 // world)
     assert view.moe.shared.intermediate.shape == (7, 640 // world)
+
+
+@pytest.mark.parametrize("reserve_sms", [0, 2])
+def test_qwen38_moe_forwards_reserve_sms(monkeypatch, reserve_sms):
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.qwen38 import moe as qmoe
+
+    captured = {}
+
+    class _StubOp:
+        def __init__(self, *args, **kwargs):
+            self.plan = object()
+
+    class _StubExperts(_StubOp):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            captured["reserve_sms"] = kwargs.get("reserve_sms")
+
+    monkeypatch.setattr(qmoe, "UnquantizedProjection", _StubOp)
+    monkeypatch.setattr(qmoe, "PreparedRouter", _StubOp)
+    monkeypatch.setattr(qmoe, "PreparedSharedExpert", _StubOp)
+    monkeypatch.setattr(qmoe, "PreparedRoutedExperts", _StubExperts)
+
+    source = torch.empty((2048, 2560), dtype=torch.bfloat16, device="meta")
+    scratch = qmoe.QwenMoeScratch.allocate(2048, "meta", intermediate=320)
+    weights = SimpleNamespace(
+        router=torch.empty((512, 2560), dtype=torch.bfloat16, device="meta"),
+        experts=SimpleNamespace(num_experts=512, hidden_size=2560, intermediate_size=320),
+        shared=SimpleNamespace(),
+        experts_a4_prefill=False,
+    )
+    qmoe.PreparedQwenMoe(
+        source, weights, session=None, name="test.moe", scratch=scratch, prefill=True,
+        reserve_sms=reserve_sms,
+    )
+    assert captured["reserve_sms"] == reserve_sms

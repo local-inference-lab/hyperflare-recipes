@@ -478,6 +478,7 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, port: int, tokens: int,
             qsa_gather_runtime=qsa_gather_rt, qsa_shard_mode="row", coordinator=coordinator,
         )
         assert ref_decoder.pipelined_prefill is False
+        assert all(layer[3].experts.plan.query.reserve_sms == 0 for layer in ref_decoder.layers)
         s = ref_decoder.state
         ref_decoder.capture_context(
             SimpleNamespace(
@@ -505,6 +506,7 @@ def _tp2_pipelined_prefill_worker(rank: int, world: int, port: int, tokens: int,
             qsa_gather_runtime=qsa_gather_rt, qsa_shard_mode="row", coordinator=coordinator,
         )
         assert pipe_decoder.pipelined_prefill is True
+        assert all(layer[3].experts.plan.query.reserve_sms == 2 for layer in pipe_decoder.layers)
         s = pipe_decoder.state
         pipe_decoder.capture_context(
             SimpleNamespace(
