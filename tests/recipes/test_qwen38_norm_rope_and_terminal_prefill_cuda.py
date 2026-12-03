@@ -212,7 +212,16 @@ def _run_decoder_forward_with_capture(decoder, out_draft):
     out_draft.copy_(aux.draft_features)
 
 
-def _tp2_terminal_prefill_worker(rank: int, world: int, port: int, tokens: int, cache_dir: str, error_queue):
+def _tp2_terminal_prefill_worker(
+    rank: int,
+    world: int,
+    port: int,
+    tokens: int,
+    cache_dir: str,
+    error_queue,
+    num_layers: int = 5,
+    maintain_draft_state: bool = True,
+):
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
     os.environ.setdefault("TRITON_CACHE_DIR", os.path.expanduser("~/.triton/cache"))
@@ -245,7 +254,7 @@ def _tp2_terminal_prefill_worker(rank: int, world: int, port: int, tokens: int, 
     try:
         coordinator = CollectivePreparation(group)
         shard = TensorParallelShard(rank, world)
-        weights = _make_mini_model_weights(device, shard, num_layers=5)
+        weights = _make_mini_model_weights(device, shard, num_layers=num_layers)
         context = 16384
         num_pages = 256
         slots = 4
@@ -289,14 +298,16 @@ def _tp2_terminal_prefill_worker(rank: int, world: int, port: int, tokens: int, 
 
         ref_pool, ref_req, ref_in, ref_cache, ref_comp = build_env()
         split_pool, split_req, split_in, split_cache, split_comp = build_env()
-        draft_cfg = SimpleNamespace(target_layers=(0, 1, 2, 3, 4), attention=SimpleNamespace(window=256))
-        ref_draft_out = torch.empty((256, 5 * 2560), dtype=torch.bfloat16, device=device)
-        split_draft_out = torch.empty((256, 5 * 2560), dtype=torch.bfloat16, device=device)
+        expect_cache_only = (not maintain_draft_state) and ((num_layers - 1) % 4 == 3)
+        tap_layers = tuple(range(num_layers - 1)) if expect_cache_only else tuple(range(num_layers))
+        draft_cfg = SimpleNamespace(target_layers=tap_layers, attention=SimpleNamespace(window=256))
+        ref_draft_out = torch.empty((256, len(tap_layers) * 2560), dtype=torch.bfloat16, device=device)
+        split_draft_out = torch.empty((256, len(tap_layers) * 2560), dtype=torch.bfloat16, device=device)
 
         session = RecordedPreparationSession(
             device=device,
-            checkpoint=f"test_qwen38_terminal_{tokens}",
-            workload_schema=f"test_qwen38_terminal_{tokens}",
+            checkpoint=f"test_qwen38_terminal_{tokens}_{num_layers}_{int(maintain_draft_state)}",
+            workload_schema=f"test_qwen38_terminal_{tokens}_{num_layers}_{int(maintain_draft_state)}",
             numerical_policy="default",
             coordinator=coordinator,
             autotune_effort="off",
@@ -327,7 +338,7 @@ def _tp2_terminal_prefill_worker(rank: int, world: int, port: int, tokens: int, 
             )
 
         ref_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=world)
-        ref_state = PreparedDecoderState(ref_in, ref_req, ref_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=True)
+        ref_state = PreparedDecoderState(ref_in, ref_req, ref_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=maintain_draft_state)
         ref_dec = PreparedDecoder(
             weights, ref_scratch, ref_state, ref_cache, rotary, table, arena,
             ref_comp, frame, sequence, session=session, name=f"ref_term_{tokens}",
@@ -346,7 +357,7 @@ def _tp2_terminal_prefill_worker(rank: int, world: int, port: int, tokens: int, 
         ref_dec.release_outputs()
 
         split_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=world)
-        nonterm_state = PreparedDecoderState(split_in, split_req, split_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=True)
+        nonterm_state = PreparedDecoderState(split_in, split_req, split_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=maintain_draft_state)
         nonterm_dec = PreparedDecoder(
             weights, split_scratch, nonterm_state, split_cache, rotary, table, arena,
             split_comp, frame, sequence, session=session, name=f"nonterm_{tokens}",
@@ -357,19 +368,24 @@ def _tp2_terminal_prefill_worker(rank: int, world: int, port: int, tokens: int, 
         assert nonterm_dec.sampler is None
         assert nonterm_dec.completion_recorder is not None
         assert nonterm_dec.pipelined_prefill is (tokens >= 4096)
-        nonterm_dec.capture_context(
-            SimpleNamespace(
-                positions=nonterm_state.qsa.query_positions, starts=nonterm_state.token_state.positions,
-                lengths=nonterm_state.inputs.query_lengths[:1], requests=nonterm_state.qsa.request_ids,
-                state_rows=nonterm_state.gdn.convolution_slots, query_start_loc=nonterm_state.gdn.query_start_loc,
-            ),
-            draft_cfg,
-            compact_prefill=True,
+        assert nonterm_dec.last_layer_cache_only is expect_cache_only
+        assert getattr(nonterm_dec.layers[-1][1], "cache_only", False) is expect_cache_only
+        assert (nonterm_dec.layers[-1][2] is None) is expect_cache_only
+        assert (nonterm_dec.layers[-1][3] is None) is expect_cache_only
+        capture_meta = SimpleNamespace(
+            positions=nonterm_state.qsa.query_positions, starts=nonterm_state.token_state.positions,
+            lengths=nonterm_state.inputs.query_lengths[:1], requests=nonterm_state.qsa.request_ids,
+            state_rows=nonterm_state.gdn.convolution_slots, query_start_loc=nonterm_state.gdn.query_start_loc,
         )
+        if expect_cache_only:
+            bad_cfg = SimpleNamespace(target_layers=(0, num_layers - 1), attention=SimpleNamespace(window=256))
+            with pytest.raises(ValueError, match="cache-only final layer"):
+                nonterm_dec.capture_context(capture_meta, bad_cfg, compact_prefill=True)
+        nonterm_dec.capture_context(capture_meta, draft_cfg, compact_prefill=True)
         nonterm_dec.functional(session=session)
         nonterm_dec.release_outputs()
 
-        term_state = PreparedDecoderState(split_in, split_req, split_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=True)
+        term_state = PreparedDecoderState(split_in, split_req, split_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=maintain_draft_state)
         term_dec = PreparedDecoder(
             weights, split_scratch, term_state, split_cache, rotary, table, arena,
             split_comp, frame, sequence, session=session, name=f"term_{tokens}",
@@ -380,6 +396,8 @@ def _tp2_terminal_prefill_worker(rank: int, world: int, port: int, tokens: int, 
         assert term_dec.sampler is not None
         assert term_dec.completion_recorder is None
         assert term_dec.pipelined_prefill is (tokens >= 4096)
+        assert term_dec.last_layer_cache_only is False
+        assert getattr(term_dec.layers[-1][1], "cache_only", False) is False
         term_dec.functional(session=session)
         term_dec.release_outputs()
         term_fwd = PreparedDecoderForward(term_dec)
@@ -489,6 +507,9 @@ def _tp2_terminal_prefill_worker(rank: int, world: int, port: int, tokens: int, 
             stream.synchronize()
             ref_chunk0_residual_repeat = ref_pool.region("target_residual")[1].clone()
             ref_chunk0_draft_repeat = ref_draft_out.clone()
+            ref_chunk0_mk_repeat = final_ref_cache[3].main_k_cache.clone()
+            ref_chunk0_mv_repeat = final_ref_cache[3].main_v_cache.clone()
+            ref_chunk0_ck_repeat = final_ref_cache[3].compressed_k_cache.clone()
             chunk1_len = tokens // 2 + 17
             sequence.fill_(12)
             stage_chunk(ref_in, consumed=tokens, live_len=chunk1_len, sample_enabled=True, token_values=tok1, rope_offset=20)
@@ -526,22 +547,23 @@ def _tp2_terminal_prefill_worker(rank: int, world: int, port: int, tokens: int, 
             assert int(split_req.pending_token[0].item()) == -1
             assert torch.equal(split_req.rng_counter, ref_req.rng_counter)
             assert torch.equal(split_pool.last_hidden[1], poisoned_hidden), "non-terminal prefill mutated last_hidden"
-            # Verify MTP target_residual/target_residual_position and DFlash2 context capture on sample=False.
-            assert torch.equal(
-                split_pool.region("target_residual_position")[1],
-                ref_pool.region("target_residual_position")[1],
-            ), "chunk 0 target_residual_position diverged"
-            res0_repeat = (
-                (ref_chunk0_residual_repeat.float() - ref_pool.region("target_residual")[1].float()).norm()
-                / ref_pool.region("target_residual")[1].float().norm().clamp_min(1e-6)
-            ).item()
-            res0_rel = (
-                (split_pool.region("target_residual")[1].float() - ref_pool.region("target_residual")[1].float()).norm()
-                / ref_pool.region("target_residual")[1].float().norm().clamp_min(1e-6)
-            ).item()
-            assert res0_rel <= max(2e-3, 2.5 * res0_repeat) and res0_rel < 0.15, (
-                f"chunk 0 target_residual diverged: rel_l2={res0_rel:.6f} (repeat={res0_repeat:.6f})"
-            )
+            # Verify MTP target_residual/target_residual_position (when maintained) and DFlash2 context capture on sample=False.
+            if maintain_draft_state:
+                assert torch.equal(
+                    split_pool.region("target_residual_position")[1],
+                    ref_pool.region("target_residual_position")[1],
+                ), "chunk 0 target_residual_position diverged"
+                res0_repeat = (
+                    (ref_chunk0_residual_repeat.float() - ref_pool.region("target_residual")[1].float()).norm()
+                    / ref_pool.region("target_residual")[1].float().norm().clamp_min(1e-6)
+                ).item()
+                res0_rel = (
+                    (split_pool.region("target_residual")[1].float() - ref_pool.region("target_residual")[1].float()).norm()
+                    / ref_pool.region("target_residual")[1].float().norm().clamp_min(1e-6)
+                ).item()
+                assert res0_rel <= max(2e-3, 2.5 * res0_repeat) and res0_rel < 0.15, (
+                    f"chunk 0 target_residual diverged: rel_l2={res0_rel:.6f} (repeat={res0_repeat:.6f})"
+                )
             draft0_repeat = (
                 (ref_chunk0_draft_repeat.float() - ref_draft_out.float()).norm()
                 / ref_draft_out.float().norm().clamp_min(1e-6)
@@ -559,6 +581,23 @@ def _tp2_terminal_prefill_worker(rank: int, world: int, port: int, tokens: int, 
                 final_split_cache[3].raw_interval_start_positions,
                 final_ref_cache[3].raw_interval_start_positions,
             )
+            if expect_cache_only:
+                for label, actual, ref, repeat_ref in (
+                    ("main_k_cache", final_split_cache[3].main_k_cache, final_ref_cache[3].main_k_cache, ref_chunk0_mk_repeat),
+                    ("main_v_cache", final_split_cache[3].main_v_cache, final_ref_cache[3].main_v_cache, ref_chunk0_mv_repeat),
+                    ("compressed_k_cache", final_split_cache[3].compressed_k_cache, final_ref_cache[3].compressed_k_cache, ref_chunk0_ck_repeat),
+                ):
+                    rep = (
+                        (repeat_ref.float() - ref.float()).norm()
+                        / ref.float().norm().clamp_min(1e-6)
+                    ).item()
+                    rel = (
+                        (actual.float() - ref.float()).norm()
+                        / ref.float().norm().clamp_min(1e-6)
+                    ).item()
+                    assert rel <= max(2e-3, 2.5 * rep) and rel < 0.15, (
+                        f"cache-only final layer {label} diverged: rel_l2={rel:.6f} (repeat={rep:.6f})"
+                    )
 
             # Inactive replay on non-terminal graph must preserve all persistent state bit-for-bit.
             snap_backing = split_pool.backing.clone()
@@ -640,8 +679,327 @@ def test_qwen38_nonterminal_and_terminal_prefill_tp2(tokens):
         errors = ctx.Queue()
         mp.spawn(
             _tp2_terminal_prefill_worker,
-            args=(2, port, tokens, tmpdir, errors),
+            args=(2, port, tokens, tmpdir, errors, 5, True),
             nprocs=2,
             join=True,
         )
         assert errors.empty(), errors.get()
+
+
+@pytest.mark.parametrize("tokens", [512, 4096])
+def test_qwen38_nonterminal_cache_only_last_layer_tp2(tokens):
+    """Non-terminal prefill without MTP residual retention uses cache-only QSA on the final layer on TP2."""
+    _requires_tp2()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ctx = mp.get_context("spawn")
+        errors = ctx.Queue()
+        mp.spawn(
+            _tp2_terminal_prefill_worker,
+            args=(2, port, tokens, tmpdir, errors, 4, False),
+            nprocs=2,
+            join=True,
+        )
+        assert errors.empty(), errors.get()
+
+
+def test_qwen38_nonterminal_cache_only_last_layer_tp1():
+    """Non-terminal prefill without MTP residual retention uses cache-only QSA and compact slice-before-mean on TP1."""
+    _requires_cuda()
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.attention import QSAState, RotaryTables
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch, PreparedDecoder, PreparedDecoderForward
+    from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs, PreparedDecoderState
+    from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState
+    from hyperflare_recipes.recipes.qwen38.state import HybridStatePool
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.readiness import ReadinessTimings
+    from ignition.preparation.aot import ForwardCache
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from tests.recipes.test_qwen38_pipelined_prefill_cuda import (
+        _make_mini_model_weights,
+        _make_synthetic_ple_table,
+    )
+
+    device = torch.device("cuda:0")
+    tokens = 512
+    num_layers = 4
+    context = 16384
+    num_pages = 256
+    slots = 4
+    shard = TensorParallelShard(0, 1)
+    weights = _make_mini_model_weights(device, shard, num_layers=num_layers)
+    table = _make_synthetic_ple_table(device, tokens=tokens)
+    frame = torch.zeros(1, dtype=torch.int32, device=device)
+    sequence = torch.zeros(1, dtype=torch.int64, device=device)
+    table.sequence = sequence
+    table.timings = ReadinessTimings.allocate(frame, 1)
+    rotary = RotaryTables.allocate(weights.tree.config.text_config, context, device)
+
+    def build_env():
+        pool = HybridStatePool.allocate(slots + 1, device, speculative_tokens=7, world_size=1)
+        requests = DeviceRequestState.allocate(device, capacity=slots)
+        inputs = DecoderInputs.allocate(device, context=context, tokens=tokens, capacity=slots)
+        cache = {3: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=7, kv_heads=2)}
+        completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + 1), device=device)
+        return pool, requests, inputs, cache, completion
+
+    ref_pool, ref_req, ref_in, ref_cache, ref_comp = build_env()
+    split_pool, split_req, split_in, split_cache, split_comp = build_env()
+    tap_layers = (0, 1, 2)
+    draft_cfg = SimpleNamespace(target_layers=tap_layers, attention=SimpleNamespace(window=256))
+    ref_draft_out = torch.empty((256, len(tap_layers) * 2560), dtype=torch.bfloat16, device=device)
+    split_draft_out = torch.empty((256, len(tap_layers) * 2560), dtype=torch.bfloat16, device=device)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        session = RecordedPreparationSession(
+            device=device,
+            checkpoint=f"test_qwen38_cache_only_tp1_{tokens}",
+            workload_schema=f"test_qwen38_cache_only_tp1_{tokens}",
+            numerical_policy="default",
+            autotune_effort="off",
+        )
+        graphs = {}
+        stream = torch.cuda.Stream(device=device)
+        try:
+            with session:
+                arena = ScratchArena(device, overlap=True)
+                session.register_scratch(arena)
+
+                ref_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=1)
+                ref_state = PreparedDecoderState(ref_in, ref_req, ref_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=False)
+                ref_dec = PreparedDecoder(
+                    weights, ref_scratch, ref_state, ref_cache, rotary, table, arena,
+                    ref_comp, frame, sequence, session=session, name="ref_tp1",
+                    max_cache_pages=num_pages, sample=True,
+                )
+                ref_dec.capture_context(
+                    SimpleNamespace(
+                        positions=ref_state.qsa.query_positions, starts=ref_state.token_state.positions,
+                        lengths=ref_state.inputs.query_lengths[:1], requests=ref_state.qsa.request_ids,
+                        state_rows=ref_state.gdn.convolution_slots, query_start_loc=ref_state.gdn.query_start_loc,
+                    ),
+                    draft_cfg,
+                    compact_prefill=True,
+                )
+                ref_dec.functional(session=session)
+                ref_dec.release_outputs()
+
+                split_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=1)
+                nonterm_state = PreparedDecoderState(split_in, split_req, split_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=False)
+                nonterm_dec = PreparedDecoder(
+                    weights, split_scratch, nonterm_state, split_cache, rotary, table, arena,
+                    split_comp, frame, sequence, session=session, name="nonterm_tp1",
+                    max_cache_pages=num_pages, sample=False,
+                )
+                assert nonterm_dec.last_layer_cache_only is True
+                assert getattr(nonterm_dec.layers[-1][1], "cache_only", False) is True
+                assert nonterm_dec.layers[-1][2] is None
+                assert nonterm_dec.layers[-1][3] is None
+                capture_meta = SimpleNamespace(
+                    positions=nonterm_state.qsa.query_positions, starts=nonterm_state.token_state.positions,
+                    lengths=nonterm_state.inputs.query_lengths[:1], requests=nonterm_state.qsa.request_ids,
+                    state_rows=nonterm_state.gdn.convolution_slots, query_start_loc=nonterm_state.gdn.query_start_loc,
+                )
+                bad_cfg = SimpleNamespace(target_layers=(0, num_layers - 1), attention=SimpleNamespace(window=256))
+                with pytest.raises(ValueError, match="cache-only final layer"):
+                    nonterm_dec.capture_context(capture_meta, bad_cfg, compact_prefill=True)
+                nonterm_dec.capture_context(capture_meta, draft_cfg, compact_prefill=True)
+                nonterm_dec.functional(session=session)
+                with pytest.raises(RuntimeError, match="before functional conversion"):
+                    nonterm_dec.capture_context(capture_meta, draft_cfg, compact_prefill=True)
+                nonterm_dec.release_outputs()
+
+                term_state = PreparedDecoderState(split_in, split_req, split_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=False)
+                term_dec = PreparedDecoder(
+                    weights, split_scratch, term_state, split_cache, rotary, table, arena,
+                    split_comp, frame, sequence, session=session, name="term_tp1",
+                    max_cache_pages=num_pages, sample=True,
+                )
+                assert term_dec.last_layer_cache_only is False
+                assert getattr(term_dec.layers[-1][1], "cache_only", False) is False
+                term_dec.functional(session=session)
+                term_dec.release_outputs()
+                term_fwd = PreparedDecoderForward(term_dec)
+
+                session.tune(show_progress=False)
+                arena.release_preparation()
+
+                final_ref_cache = {3: ref_cache[3].resize_pages_for_preparation(num_pages)}
+                final_split_cache = {3: split_cache[3].resize_pages_for_preparation(num_pages)}
+                ref_dec.layers[3][1].rebind_pages_for_preparation(final_ref_cache[3])
+                nonterm_dec.layers[3][1].rebind_pages_for_preparation(final_split_cache[3])
+                term_dec.layers[3][1].rebind_pages_for_preparation(final_split_cache[3])
+
+                fwd_cache = ForwardCache(
+                    namespace=f"test_qwen38_cache_only_tp1_{tokens}",
+                    device=device,
+                    root=os.path.join(tmpdir, "aot"),
+                    compile_workers=1,
+                )
+                compiled = fwd_cache.prepare_many(
+                    {
+                        "ref": partial(_run_decoder_forward_with_capture, ref_dec, ref_draft_out),
+                        "nonterm": partial(_run_decoder_forward_with_capture, nonterm_dec, split_draft_out),
+                        "term": partial(_run_decoder_forward, term_fwd),
+                    },
+                    {"ref": ("ref", tokens), "nonterm": ("nonterm", tokens), "term": ("term", tokens)},
+                )
+                for key in ("ref", "nonterm", "term"):
+                    with torch.cuda.stream(stream):
+                        g = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g, stream=stream):
+                            compiled[key]()
+                        stream.synchronize()
+                    graphs[key] = g
+
+                def init_env(req, pool, qsa_st, comp):
+                    pool.backing.zero_()
+                    qsa_st.main_k_cache.zero_()
+                    qsa_st.main_v_cache.zero_()
+                    qsa_st.compressed_k_cache.zero_()
+                    qsa_st.raw_k_ring.zero_()
+                    qsa_st.raw_logical_positions.fill_(-1)
+                    qsa_st.raw_rope_positions.fill_(-1)
+                    qsa_st.raw_interval_start_positions.fill_(-1)
+                    comp.records.zero_()
+                    req.generation.zero_()
+                    req.status.zero_()
+                    req.error_code.zero_()
+                    req.consumed_tokens.zero_()
+                    req.generated_tokens.zero_()
+                    req.pending_token.fill_(-1)
+                    req.ple_history.fill_(248044)
+                    req.rng_counter.zero_()
+                    req.seed.fill_(12345)
+                    req.parameters.zero_()
+                    req.parameters[0].copy_(torch.tensor([1.0, 1.0, 0.0, 1.0, 0.0, 0.0], device=device))
+                    req.top_k.fill_(1)
+                    req.max_new_tokens.fill_(16)
+                    req.eos_count.zero_()
+                    req.histogram.zero_()
+                    req.grammar_enabled.zero_()
+                    req.status[0] = 1
+                    req.generation[0] = 7
+
+                def stage_chunk(inp, *, consumed, live_len, sample_enabled, token_values, rope_offset):
+                    inp.request_state_rows.zero_()
+                    inp.request_state_rows[0, 0] = 1
+                    inp.row_slot_ids.fill_(-1)
+                    inp.row_slot_ids[0] = 0
+                    inp.row_generations.zero_()
+                    inp.row_generations[0] = 7
+                    inp.live_rows[0] = 1 if live_len > 0 else 0
+                    inp.query_lengths.zero_()
+                    inp.query_lengths[0] = live_len
+                    inp.sample_enabled.zero_()
+                    inp.sample_enabled[0] = int(sample_enabled)
+                    inp.token_ids.fill_(248044)
+                    inp.prefill_positions.zero_()
+                    inp.page_tables.fill_(-1)
+                    if live_len > 0:
+                        inp.token_ids[:live_len].copy_(token_values[:live_len])
+                        base_pos = torch.arange(consumed, consumed + live_len, dtype=torch.int64, device=device)
+                        inp.prefill_positions[:live_len, 0].copy_(base_pos + rope_offset)
+                        inp.prefill_positions[:live_len, 1].copy_(base_pos + rope_offset + 5)
+                        inp.prefill_positions[:live_len, 2].copy_(base_pos + rope_offset + 9)
+                        pages = (consumed + live_len + 63) // 64
+                        inp.page_tables[0, :pages] = torch.arange(pages, dtype=torch.int32, device=device)
+
+                gen = torch.Generator(device="cpu").manual_seed(9101)
+                tok0 = torch.randint(10, 50000, (tokens,), generator=gen, dtype=torch.int64).to(device)
+                tok1 = torch.randint(10, 50000, (tokens,), generator=gen, dtype=torch.int64).to(device)
+                chunk1_len = tokens // 2 + 17
+
+                init_env(ref_req, ref_pool, final_ref_cache[3], ref_comp)
+                sequence.fill_(11)
+                stage_chunk(ref_in, consumed=0, live_len=tokens, sample_enabled=False, token_values=tok0, rope_offset=13)
+                with torch.cuda.stream(stream):
+                    graphs["ref"].replay()
+                stream.synchronize()
+                ref_chunk0_draft_repeat = ref_draft_out.clone()
+                ref_chunk0_mk_repeat = final_ref_cache[3].main_k_cache.clone()
+                ref_chunk0_mv_repeat = final_ref_cache[3].main_v_cache.clone()
+                ref_chunk0_ck_repeat = final_ref_cache[3].compressed_k_cache.clone()
+                sequence.fill_(12)
+                stage_chunk(ref_in, consumed=tokens, live_len=chunk1_len, sample_enabled=True, token_values=tok1, rope_offset=20)
+                with torch.cuda.stream(stream):
+                    graphs["ref"].replay()
+                stream.synchronize()
+                ref_hidden_repeat = ref_pool.last_hidden[1].clone()
+
+                init_env(ref_req, ref_pool, final_ref_cache[3], ref_comp)
+                init_env(split_req, split_pool, final_split_cache[3], split_comp)
+                split_pool.last_hidden[1].fill_(3.25)
+                poisoned_hidden = split_pool.last_hidden[1].clone()
+
+                sequence.fill_(11)
+                stage_chunk(ref_in, consumed=0, live_len=tokens, sample_enabled=False, token_values=tok0, rope_offset=13)
+                stage_chunk(split_in, consumed=0, live_len=tokens, sample_enabled=False, token_values=tok0, rope_offset=13)
+                with torch.cuda.stream(stream):
+                    graphs["ref"].replay()
+                    graphs["nonterm"].replay()
+                stream.synchronize()
+
+                assert torch.equal(split_comp.records, ref_comp.records)
+                assert torch.equal(split_pool.rope_delta, ref_pool.rope_delta)
+                assert torch.equal(split_pool.last_hidden[1], poisoned_hidden)
+                draft_rep = (
+                    (ref_chunk0_draft_repeat.float() - ref_draft_out.float()).norm()
+                    / ref_draft_out.float().norm().clamp_min(1e-6)
+                ).item()
+                draft_rel = (
+                    (split_draft_out.float() - ref_draft_out.float()).norm()
+                    / ref_draft_out.float().norm().clamp_min(1e-6)
+                ).item()
+                assert draft_rel <= max(2e-3, 2.5 * draft_rep) and draft_rel < 0.15
+                for actual, ref, repeat_ref in (
+                    (final_split_cache[3].main_k_cache, final_ref_cache[3].main_k_cache, ref_chunk0_mk_repeat),
+                    (final_split_cache[3].main_v_cache, final_ref_cache[3].main_v_cache, ref_chunk0_mv_repeat),
+                    (final_split_cache[3].compressed_k_cache, final_ref_cache[3].compressed_k_cache, ref_chunk0_ck_repeat),
+                ):
+                    rep = ((repeat_ref.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)).item()
+                    rel = ((actual.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)).item()
+                    assert rel <= max(2e-3, 2.5 * rep) and rel < 0.15
+
+                snap_backing = split_pool.backing.clone()
+                snap_mk = final_split_cache[3].main_k_cache.clone()
+                snap_mv = final_split_cache[3].main_v_cache.clone()
+                snap_ck = final_split_cache[3].compressed_k_cache.clone()
+                stage_chunk(split_in, consumed=tokens, live_len=0, sample_enabled=False, token_values=tok1, rope_offset=0)
+                with torch.cuda.stream(stream):
+                    graphs["nonterm"].replay()
+                stream.synchronize()
+                assert torch.equal(split_pool.backing, snap_backing)
+                assert torch.equal(final_split_cache[3].main_k_cache, snap_mk)
+                assert torch.equal(final_split_cache[3].main_v_cache, snap_mv)
+                assert torch.equal(final_split_cache[3].compressed_k_cache, snap_ck)
+
+                sequence.fill_(12)
+                stage_chunk(ref_in, consumed=tokens, live_len=chunk1_len, sample_enabled=True, token_values=tok1, rope_offset=20)
+                stage_chunk(split_in, consumed=tokens, live_len=chunk1_len, sample_enabled=True, token_values=tok1, rope_offset=20)
+                with torch.cuda.stream(stream):
+                    graphs["ref"].replay()
+                    graphs["term"].replay()
+                stream.synchronize()
+
+                assert torch.equal(split_pool.rope_delta, ref_pool.rope_delta)
+                assert torch.equal(split_req.consumed_tokens, ref_req.consumed_tokens)
+                assert torch.equal(split_req.pending_token, ref_req.pending_token)
+                hidden_rep = (
+                    (ref_hidden_repeat.float() - ref_pool.last_hidden[1].float()).norm()
+                    / ref_pool.last_hidden[1].float().norm().clamp_min(1e-6)
+                ).item()
+                hidden_rel = (
+                    (split_pool.last_hidden[1].float() - ref_pool.last_hidden[1].float()).norm()
+                    / ref_pool.last_hidden[1].float().norm().clamp_min(1e-6)
+                ).item()
+                assert hidden_rel <= max(2e-3, 2.5 * hidden_rep) and hidden_rel < 0.15
+        finally:
+            stream.synchronize()
+            for g in graphs.values():
+                g.reset()
+            table.close()
