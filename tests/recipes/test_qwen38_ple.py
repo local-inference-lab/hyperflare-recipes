@@ -682,3 +682,301 @@ def test_qwen38_ple_lookahead_cuda_graph_matches_next_chunk_hashes(cuda_componen
             assert torch.equal(published_la, expected_ids)
         finally:
             graph.reset()
+
+
+def test_fused_ple_sm120_and_prefill_gating(monkeypatch):
+    """Fused PLE Triton kernels opt in only on SM120 prefill with sequences <= 512."""
+    from hyperflare_recipes.recipes.qwen38.ple import _supports_fused_ple_triton
+
+    device = torch.device("cuda:0")
+    for cap in ((10, 3), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True) is True
+    assert _supports_fused_ple_triton("prefill", device, 512, allow_fused_triton=True) is True
+    assert _supports_fused_ple_triton("prefill", device, 513, allow_fused_triton=True) is False
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=False) is False
+    assert _supports_fused_ple_triton("decode", device, 1, allow_fused_triton=True) is False
+    assert _supports_fused_ple_triton("prefill", torch.device("cpu"), 1, allow_fused_triton=True) is False
+
+
+@CUDA
+@torch.no_grad()
+@pytest.mark.parametrize("tokens,sequences", ((1, 1), (32, 3), (128, 16), (256, 1), (2048, 1)))
+def test_fused_ple_triton_kernels_compiled_parity(tokens, sequences):
+    import math
+    import triton
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
+    from hyperflare_recipes.recipes.qwen38.ple import (
+        _PLE_KERNEL_CONFIG,
+        _ple_combine_output_5x512,
+        _ple_gate_norm_5x512,
+    )
+    from ignition.preparation.triton import warmup_triton
+
+    device = torch.device("cuda", 0)
+    gen = torch.Generator(device=device).manual_seed(1701 + tokens * 13 + sequences)
+    key_raw = torch.randn((tokens, 10240), generator=gen, dtype=torch.bfloat16, device=device) * 0.2
+    value = torch.randn((tokens, 2560), generator=gen, dtype=torch.bfloat16, device=device) * 0.2
+    source = torch.randn((tokens, 10240), generator=gen, dtype=torch.bfloat16, device=device) * 0.2
+    convolved = torch.randn((tokens, 10240), generator=gen, dtype=torch.bfloat16, device=device) * 0.2
+    norm_key = Qwen4ExpTextRMSNorm(10240, group_size=2560, eps=1e-6).to(device)
+    norm_query = Qwen4ExpTextRMSNorm(10240, group_size=2560, eps=1e-6).to(device)
+    norm_conv = Qwen4ExpTextRMSNorm(10240, group_size=2560, eps=1e-6).to(device)
+    next_norm_mod = Qwen4ExpTextRMSNorm(10240, group_size=2560, eps=1e-6).to(device)
+    for mod in (norm_key, norm_query, norm_conv, next_norm_mod):
+        mod.weight.normal_(0.0, 0.1, generator=gen)
+    w_key = (1.0 + norm_key.weight.float()).contiguous()
+    w_query = (1.0 + norm_query.weight.float()).contiguous()
+    w_conv = (1.0 + norm_conv.weight.float()).contiguous()
+    w_next = (1.0 + next_norm_mod.weight.float()).contiguous()
+
+    # Exercise active tokens, trailing padded tokens, and an inactive sequence slot.
+    active_tokens = max(1, tokens - (3 if tokens > 4 else 0))
+    starts = torch.linspace(0, active_tokens, sequences + 1, dtype=torch.int32, device=device)
+    slots = torch.arange(sequences, dtype=torch.int64, device=device)
+    if sequences > 1:
+        slots[-1] = -1
+    num_seqs = torch.tensor([sequences], dtype=torch.int32, device=device)
+    num_tokens = torch.tensor([active_tokens], dtype=torch.int32, device=device)
+
+    grid = (tokens * 4, 1, 1)
+    gate_opts = {
+        "EPS_K": 1e-6,
+        "EPS_Q": 1e-6,
+        "EPS_C": 1e-6,
+        "MAX_SEQS": sequences,
+        "SEQ_BLOCK": triton.next_power_of_2(sequences),
+        "EVICT_IO": tokens >= 2048,
+        "enable_fp_fusion": False,
+    }
+    sig_tmp = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
+    norm_tmp = torch.empty_like(source)
+    out_tmp = torch.empty_like(source)
+    next_tmp = torch.empty_like(source)
+    warmup_triton(
+        _ple_gate_norm_5x512.fn,
+        (key_raw, value, source, w_key, w_query, w_conv, starts, slots, num_seqs, num_tokens, sig_tmp, norm_tmp),
+        grid,
+        num_warps=_PLE_KERNEL_CONFIG.num_warps,
+        num_stages=_PLE_KERNEL_CONFIG.num_stages,
+        **gate_opts,
+    )
+    for add_res, emit_norm in ((False, False), (True, False), (True, True)):
+        warmup_triton(
+            _ple_combine_output_5x512.fn,
+            (source, convolved, value, sig_tmp, w_next, out_tmp, next_tmp),
+            grid,
+            num_warps=_PLE_KERNEL_CONFIG.num_warps,
+            num_stages=_PLE_KERNEL_CONFIG.num_stages,
+            ADD_RESIDUAL=add_res,
+            EMIT_NORM=emit_norm,
+            NORM_EPS=1e-6 if emit_norm else 0.0,
+            EVICT_IO=tokens >= 2048,
+            enable_fp_fusion=False,
+        )
+
+    def run_fused(k_in, v_in, s_in, c_in, st, sl, ns, nt):
+        sig = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
+        norm = torch.empty_like(s_in)
+        torch.library.wrap_triton(_ple_gate_norm_5x512)[grid](
+            k_in, v_in, s_in, w_key, w_query, w_conv, st, sl, ns, nt, sig, norm, **gate_opts,
+        )
+        ple_only = torch.empty_like(s_in)
+        dummy = torch.empty((1,), dtype=torch.bfloat16, device=device)
+        torch.library.wrap_triton(_ple_combine_output_5x512)[grid](
+            s_in, c_in, v_in, sig, w_conv, ple_only, dummy,
+            ADD_RESIDUAL=False, EMIT_NORM=False, NORM_EPS=0.0,
+            EVICT_IO=tokens >= 2048, enable_fp_fusion=False,
+        )
+        res_out = torch.empty_like(s_in)
+        next_norm = torch.empty_like(s_in)
+        torch.library.wrap_triton(_ple_combine_output_5x512)[grid](
+            s_in, c_in, v_in, sig, w_next, res_out, next_norm,
+            ADD_RESIDUAL=True, EMIT_NORM=True, NORM_EPS=1e-6,
+            EVICT_IO=tokens >= 2048, enable_fp_fusion=False,
+        )
+        return norm, ple_only, res_out, next_norm
+
+    compiled = torch.compile(run_fused, fullgraph=True)
+
+    for ns_val, nt_val in ((sequences, active_tokens), (0, 0)):
+        num_seqs.fill_(ns_val)
+        num_tokens.fill_(nt_val)
+        norm_got, ple_got, res_got, next_got = compiled(
+            key_raw, value, source, convolved, starts, slots, num_seqs, num_tokens,
+        )
+        key = norm_key(key_raw).view(tokens, 4, 2560)
+        query = norm_query(source).view(tokens, 4, 2560)
+        gate = (key * query).sum(dim=-1, keepdim=True) / math.sqrt(2560)
+        gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
+        gated = (torch.sigmoid(gate) * value.unsqueeze(1)).flatten(1)
+        norm_ref = norm_conv(gated)
+        token_rows = torch.arange(tokens, dtype=torch.int32, device=device).view(-1, 1)
+        seq_rows = torch.arange(sequences, dtype=torch.int32, device=device).view(1, -1)
+        live = (
+            (token_rows >= starts[:-1].view(1, -1))
+            & (token_rows < starts[1:].view(1, -1))
+            & (seq_rows < num_seqs)
+            & (slots.view(1, -1) >= 0)
+            & (token_rows < num_tokens)
+        ).any(dim=1, keepdim=True)
+        gated_ref = gated.masked_fill(~live, 0)
+        norm_ref = norm_ref.masked_fill(~live, 0)
+        ple_ref = gated_ref + convolved
+        res_ref = source + ple_ref
+        next_ref = next_norm_mod(res_ref)
+
+        for label, got, ref in (
+            ("norm", norm_got, norm_ref),
+            ("ple", ple_got, ple_ref),
+            ("res", res_got, res_ref),
+            ("next", next_got, next_ref),
+        ):
+            diff = (got.float() - ref.float()).norm()
+            denom = ref.float().norm().clamp_min(1e-12)
+            assert (diff / denom).item() < 2e-3, f"{label} rel_l2={(diff / denom).item()}"
+            torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2)
+        if nt_val == 0:
+            assert torch.count_nonzero(norm_got) == 0
+
+
+@CUDA
+@torch.no_grad()
+def test_fused_ple_live_nan_and_shared_gains():
+    """Fused PLE kernels propagate live NaN, keep inactive tokens masked, and reuse gain copies."""
+    from types import SimpleNamespace
+    import triton
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
+    from hyperflare_recipes.recipes.qwen38.ple import (
+        _PLE_KERNEL_CONFIG,
+        _ple_combine_output_5x512,
+        _ple_gate_norm_5x512,
+        _ple_norm_gains,
+    )
+    from ignition.preparation.triton import warmup_triton
+
+    device = torch.device("cuda", 0)
+    norm_key = Qwen4ExpTextRMSNorm(10240, group_size=2560, eps=1e-6).to(device)
+    norm_query = Qwen4ExpTextRMSNorm(10240, group_size=2560, eps=1e-6).to(device)
+    norm_conv = Qwen4ExpTextRMSNorm(10240, group_size=2560, eps=1e-6).to(device)
+    fake_module = SimpleNamespace(norm_key=norm_key, norm_query=norm_query, norm_conv=norm_conv)
+    gains_a = _ple_norm_gains(fake_module)
+    gains_b = _ple_norm_gains(fake_module)
+    assert all(a is b for a, b in zip(gains_a, gains_b, strict=True))
+    w_key, w_query, w_conv = gains_a
+
+    tokens, sequences = 4, 2
+    key_raw = torch.full((tokens, 10240), 0.1, dtype=torch.bfloat16, device=device)
+    value = torch.full((tokens, 2560), 0.2, dtype=torch.bfloat16, device=device)
+    source = torch.full((tokens, 10240), 0.1, dtype=torch.bfloat16, device=device)
+    convolved = torch.full((tokens, 10240), 0.3, dtype=torch.bfloat16, device=device)
+    # Token 0: live with NaN in key (produces NaN gate -> NaN sig_gate).
+    # Token 1: live with NaN in value (finite sig_gate, NaN gated value).
+    # Token 2: live finite baseline.
+    # Token 3: inactive with NaN in both key and value (must stay masked without NaN leakage).
+    key_raw[0, 0] = float("nan")
+    value[1, 0] = float("nan")
+    key_raw[3, 0] = float("nan")
+    value[3, 0] = float("nan")
+
+    starts = torch.tensor([0, 3, 4], dtype=torch.int32, device=device)
+    slots = torch.tensor([0, -1], dtype=torch.int64, device=device)
+    num_seqs = torch.tensor([2], dtype=torch.int32, device=device)
+    num_tokens = torch.tensor([3], dtype=torch.int32, device=device)
+
+    grid = (tokens * 4, 1, 1)
+    gate_opts = {
+        "EPS_K": 1e-6,
+        "EPS_Q": 1e-6,
+        "EPS_C": 1e-6,
+        "MAX_SEQS": sequences,
+        "SEQ_BLOCK": triton.next_power_of_2(sequences),
+        "EVICT_IO": False,
+        "enable_fp_fusion": False,
+    }
+    sig = torch.empty((tokens, 4), dtype=torch.bfloat16, device=device)
+    norm = torch.empty_like(source)
+    ple_out = torch.empty_like(source)
+    res_out = torch.empty_like(source)
+    next_norm = torch.empty_like(source)
+    dummy = torch.empty((1,), dtype=torch.bfloat16, device=device)
+    warmup_triton(
+        _ple_gate_norm_5x512.fn,
+        (key_raw, value, source, w_key, w_query, w_conv, starts, slots, num_seqs, num_tokens, sig, norm),
+        grid,
+        num_warps=_PLE_KERNEL_CONFIG.num_warps,
+        num_stages=_PLE_KERNEL_CONFIG.num_stages,
+        **gate_opts,
+    )
+    for add_res, emit_norm in ((False, False), (True, True)):
+        warmup_triton(
+            _ple_combine_output_5x512.fn,
+            (source, convolved, value, sig, w_conv, res_out, next_norm),
+            grid,
+            num_warps=_PLE_KERNEL_CONFIG.num_warps,
+            num_stages=_PLE_KERNEL_CONFIG.num_stages,
+            ADD_RESIDUAL=add_res,
+            EMIT_NORM=emit_norm,
+            NORM_EPS=1e-6 if emit_norm else 0.0,
+            EVICT_IO=False,
+            enable_fp_fusion=False,
+        )
+
+    _ple_gate_norm_5x512[grid](
+        key_raw, value, source, w_key, w_query, w_conv, starts, slots, num_seqs, num_tokens, sig, norm, **gate_opts,
+    )
+    _ple_combine_output_5x512[grid](
+        source, convolved, value, sig, w_conv, ple_out, dummy,
+        ADD_RESIDUAL=False, EMIT_NORM=False, NORM_EPS=0.0, EVICT_IO=False, enable_fp_fusion=False,
+    )
+    _ple_combine_output_5x512[grid](
+        source, convolved, value, sig, w_conv, res_out, next_norm,
+        ADD_RESIDUAL=True, EMIT_NORM=True, NORM_EPS=1e-6, EVICT_IO=False, enable_fp_fusion=False,
+    )
+
+    assert torch.isnan(sig[0, 0])
+    assert torch.isnan(norm[0, :2560]).all()
+    assert torch.isnan(ple_out[0, :2560]).all()
+    assert torch.isnan(res_out[0, :2560]).all()
+    assert torch.isnan(next_norm[0, :2560]).all()
+
+    assert torch.isfinite(sig[1]).all()
+    assert torch.isnan(norm[1]).all()
+    assert torch.isnan(ple_out[1, 0])
+    assert torch.isnan(res_out[1, 0])
+    assert torch.isnan(next_norm[1, :2560]).all()
+
+    assert torch.isfinite(sig[2]).all()
+    assert torch.isfinite(norm[2]).all()
+    assert torch.isfinite(ple_out[2]).all()
+
+    assert torch.equal(sig[3], torch.full((4,), -1.0, dtype=torch.bfloat16, device=device))
+    assert torch.count_nonzero(norm[3]) == 0
+    assert torch.equal(ple_out[3], convolved[3])
+    assert torch.equal(res_out[3], source[3] + convolved[3])
+    assert torch.isfinite(next_norm[3]).all()
+
+
+def test_ple_norm_gains_refreshes_on_device_change():
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.qwen38.ple import _ple_norm_gains
+
+    module = SimpleNamespace(
+        norm_key=SimpleNamespace(weight=torch.ones(2560, dtype=torch.bfloat16)),
+        norm_query=SimpleNamespace(weight=torch.full((2560,), 2.0, dtype=torch.bfloat16)),
+        norm_conv=SimpleNamespace(weight=torch.full((2560,), 3.0, dtype=torch.bfloat16)),
+    )
+    first = _ple_norm_gains(module)
+    assert _ple_norm_gains(module) is first
+    assert all(t.device == torch.device("cpu") and t.dtype == torch.float32 for t in first)
+    assert torch.all(first[0] == 2.0) and torch.all(first[1] == 3.0) and torch.all(first[2] == 4.0)
+
+    module.norm_key.weight = torch.empty(2560, dtype=torch.bfloat16, device="meta")
+    module.norm_query.weight = torch.empty(2560, dtype=torch.bfloat16, device="meta")
+    module.norm_conv.weight = torch.empty(2560, dtype=torch.bfloat16, device="meta")
+    rebuilt = _ple_norm_gains(module)
+    assert rebuilt is not first
+    assert all(t.device == torch.device("meta") and t.dtype == torch.float32 for t in rebuilt)
+    assert _ple_norm_gains(module) is rebuilt
