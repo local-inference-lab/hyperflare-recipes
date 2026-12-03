@@ -255,3 +255,276 @@ def test_prepared_hyperconnection_mix_runtime_compiled_parity(rows: int, has_inj
         torch.testing.assert_close(out_buf, expected_mixed, rtol=2e-2, atol=2e-2)
         if has_injection:
             torch.testing.assert_close(inj_buf, expected_inj, rtol=2e-2, atol=2e-2)
+
+
+def test_sm120_combine_norm_guard_and_thresholds(monkeypatch):
+    """SM120 combine_norm rejects SM103/SM121 and enforces the 64/1024 token thresholds."""
+    from hyperflare_recipes.components.hyperconnection_combine import supports_triton_combine_norm
+
+    device = torch.device("cuda:0")
+    for cap in ((10, 3), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        assert supports_triton_combine_norm(4096, device, fuse_mlp=False) is False
+        assert supports_triton_combine_norm(4096, device, fuse_mlp=True) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    assert supports_triton_combine_norm(63, device, fuse_mlp=True) is False
+    assert supports_triton_combine_norm(64, device, fuse_mlp=True) is True
+    assert supports_triton_combine_norm(1023, device, fuse_mlp=False) is False
+    assert supports_triton_combine_norm(1024, device, fuse_mlp=False) is True
+    assert supports_triton_combine_norm(4096, torch.device("cpu"), fuse_mlp=True) is False
+
+
+@pytest.mark.parametrize("rows", [64, 512, 1024, 2048, 4096])
+@pytest.mark.parametrize("fuse_mlp", [False, True])
+def test_triton_combine_norm_compiled_parity(rows: int, fuse_mlp: bool):
+    _requires_cuda()
+    from b12x.norm.hyperconnection import reference
+    from ignition.preparation.aot import aot_forward
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.recipes.qwen38.hyperconnection import (
+        HyperconnectionScratch,
+        PreparedHyperconnection,
+    )
+
+    device = torch.device("cuda:0")
+    first_mod = _make_hc_module(device, has_injection=True, seed=5000 + rows)
+    second_mod = _make_hc_module(device, has_injection=True, seed=6000 + rows)
+    gen = torch.Generator(device="cpu").manual_seed(7000 + rows + int(fuse_mlp))
+    residual = (torch.randn((rows, 10240), generator=gen) * 0.25).bfloat16().to(device).contiguous()
+    routed = (torch.randn((rows, 2560), generator=gen) * 0.25).bfloat16().to(device).contiguous()
+    shared = (torch.randn((rows, 2560), generator=gen) * 0.25).bfloat16().to(device).contiguous()
+    sgate = (torch.randn((rows, 1), generator=gen) * 0.5).bfloat16().to(device).contiguous()
+    packed_inj = (torch.randn((rows, 336), generator=gen) * 0.5).bfloat16().to(device).contiguous()
+    injection = packed_inj[:, 320:324]
+
+    block = routed + shared * torch.sigmoid(sgate) if fuse_mlp else routed
+    expected_comb = reference.combine(residual, block, injection, streams=4)
+    expected_norm = reference.grouped_rmsnorm(expected_comb, second_mod.hc_norm.weight, streams=4, eps=1e-6)
+
+    with torch.inference_mode(), RecordedPreparationSession(
+        device=device,
+        checkpoint=f"test-hc-cn-{rows}-{int(fuse_mlp)}",
+        workload_schema="test-hc-cn",
+        numerical_policy="bf16",
+        autotune_effort="off",
+    ) as session:
+        scratch = HyperconnectionScratch.allocate(rows, device)
+        priming = torch.zeros_like(scratch.normalized)
+
+        # Default allow_triton_combine_norm=False must stay on b12x regardless of row count.
+        first_default = PreparedHyperconnection(
+            first_mod, scratch, priming_state=priming, session=session, name="first_default",
+        )
+        second_default = PreparedHyperconnection(
+            second_mod, scratch, priming_state=priming, session=session, name="second_default",
+        )
+        first_default.prepare_combine_norm(
+            second_default, priming_state=priming, session=session, name="cn_default",
+            fuse_mlp=fuse_mlp,
+        )
+        assert "combine_norm" in first_default.plans
+        assert first_default._triton_combine_norm is None
+        assert first_default._triton_combine_norm_mlp is None
+
+        first = PreparedHyperconnection(
+            first_mod, scratch, priming_state=priming, session=session, name="first",
+            allow_triton_gate=True,
+        )
+        second = PreparedHyperconnection(
+            second_mod, scratch, priming_state=priming, session=session, name="second",
+            allow_triton_gate=True,
+        )
+        first.prepare_combine_norm(
+            second, priming_state=priming, session=session, name="cn",
+            fuse_mlp=fuse_mlp, allow_triton_combine_norm=True,
+        )
+        first.functional(session=session)
+        second.functional(session=session)
+        session.tune(show_progress=False)
+
+        expect_triton = (
+            torch.cuda.get_device_capability(device) == (12, 0)
+            and rows >= (64 if fuse_mlp else 1024)
+        )
+        if expect_triton:
+            assert "combine_norm" not in first.plans
+            if fuse_mlp:
+                assert first._triton_combine_norm_mlp is not None
+                assert first._triton_combine_norm is None
+            else:
+                assert first._triton_combine_norm is not None
+                assert first._triton_combine_norm_mlp is None
+        else:
+            assert "combine_norm" in first.plans
+
+        out_comb = torch.empty_like(residual)
+        out_norm = torch.empty_like(residual)
+
+        def run():
+            if fuse_mlp and first._triton_combine_norm_mlp is not None:
+                c, n = first.combine_norm_mlp_runtime(residual, routed, shared, sgate, injection)
+            else:
+                c, n = first.combine_norm_runtime(residual, block, injection)
+            out_comb.copy_(c)
+            out_norm.copy_(n)
+
+        aot_forward(run)(run)
+        torch.testing.assert_close(out_comb, expected_comb, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(out_norm, expected_norm, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("rows", [512, 2048])
+def test_combine_norm_exact_bf16_rounding_compiled(rows: int):
+    """FUSE_MLP=True matches unfused routed + shared * sigmoid(gate) bit-for-bit under aot_forward."""
+    _requires_cuda()
+    from ignition.preparation.aot import aot_forward
+    from hyperflare_recipes.components.hyperconnection_combine import (
+        launch_combine_norm,
+        warmup_combine_norm,
+    )
+
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("requires SM120 Triton combine_norm kernel")
+
+    gen = torch.Generator(device=device).manual_seed(9000 + rows)
+    state = (torch.randn((rows, 10240), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    gain = (1.0 + torch.randn(10240, generator=gen, dtype=torch.float32, device=device) * 0.05).contiguous()
+    routed = (torch.randn((rows, 2560), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    shared = (torch.randn((rows, 2560), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    sgate = (torch.randn((rows, 1), generator=gen, dtype=torch.bfloat16, device=device) * 0.5).contiguous()
+    inj = (torch.randn((rows, 336), generator=gen, dtype=torch.bfloat16, device=device) * 0.5)[:, 320:324]
+    blk = routed + shared * torch.sigmoid(sgate)
+
+    c_tmp, n_tmp = torch.empty_like(state), torch.empty_like(state)
+    g_plain, o_plain = warmup_combine_norm(state, blk, inj, gain, c_tmp, n_tmp, eps=1e-6, fuse_mlp=False)
+    g_fused, o_fused = warmup_combine_norm(state, routed, inj, gain, c_tmp, n_tmp, eps=1e-6, fuse_mlp=True)
+    out_p = [torch.empty_like(state), torch.empty_like(state)]
+    out_f = [torch.empty_like(state), torch.empty_like(state)]
+
+    def run():
+        cp, np_ = launch_combine_norm(state, blk, inj, gain, grid=g_plain, options=o_plain)
+        cf, nf = launch_combine_norm(
+            state, routed, inj, gain, grid=g_fused, options=o_fused,
+            shared_projected=shared, shared_gate=sgate,
+        )
+        out_p[0].copy_(cp)
+        out_p[1].copy_(np_)
+        out_f[0].copy_(cf)
+        out_f[1].copy_(nf)
+
+    aot_forward(run)(run)
+    assert torch.equal(out_f[0], out_p[0])
+    assert torch.equal(out_f[1], out_p[1])
+
+
+def test_triton_combine_norm_inactive_zeros_and_live_nan():
+    _requires_cuda()
+    from hyperflare_recipes.components.hyperconnection_combine import (
+        launch_combine_norm,
+        warmup_combine_norm,
+    )
+
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("requires SM120 Triton combine_norm kernel")
+
+    rows = 128
+    gen = torch.Generator(device=device).manual_seed(9191)
+    state = (torch.randn((rows, 10240), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    gain = (1.0 + torch.randn(10240, generator=gen, dtype=torch.float32, device=device) * 0.05).contiguous()
+    routed = (torch.randn((rows, 2560), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    shared = (torch.randn((rows, 2560), generator=gen, dtype=torch.bfloat16, device=device) * 0.25).contiguous()
+    sgate = (torch.randn((rows, 1), generator=gen, dtype=torch.bfloat16, device=device) * 0.5).contiguous()
+    inj = (torch.randn((rows, 4), generator=gen, dtype=torch.bfloat16, device=device) * 0.5).contiguous()
+    state[100:].zero_()
+    routed[100:].zero_()
+    shared[100:].zero_()
+    sgate[100:].zero_()
+    routed[7, 42] = float("nan")
+    shared[9, 513] = float("nan")
+
+    c_tmp, n_tmp = torch.empty_like(state), torch.empty_like(state)
+    grid, options = warmup_combine_norm(state, routed, inj, gain, c_tmp, n_tmp, eps=1e-6, fuse_mlp=True)
+    comb, norm = launch_combine_norm(
+        state, routed, inj, gain, grid=grid, options=options,
+        shared_projected=shared, shared_gate=sgate,
+    )
+    assert torch.all(comb[100:] == 0) and torch.all(norm[100:] == 0)
+    assert torch.isnan(comb[7, 42]).item() and torch.isnan(norm[7, :2560]).all()
+    assert torch.isnan(comb[9, 513]).item() and torch.isnan(norm[9, :2560]).all()
+    assert torch.isfinite(comb[:7]).all() and torch.isfinite(comb[10:100]).all()
+
+
+def test_combine_norm_single_row_following_stays_on_b12x():
+    """Single-row following mixer (last_layer_single_row_tail) keeps b12x combine_norm."""
+    _requires_cuda()
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.recipes.qwen38.hyperconnection import (
+        HyperconnectionScratch,
+        PreparedHyperconnection,
+    )
+
+    device = torch.device("cuda:0")
+    first_mod = _make_hc_module(device, has_injection=True, seed=9201)
+    second_mod = _make_hc_module(device, has_injection=True, seed=9202)
+    with torch.inference_mode(), RecordedPreparationSession(
+        device=device,
+        checkpoint="test-hc-cn-tail1",
+        workload_schema="test-hc-cn-tail1",
+        numerical_policy="bf16",
+        autotune_effort="off",
+    ) as session:
+        full_scratch = HyperconnectionScratch.allocate(2048, device)
+        tail_scratch = full_scratch.rows(1)
+        full_priming = torch.zeros_like(full_scratch.normalized)
+        tail_priming = full_priming[:1]
+        first = PreparedHyperconnection(
+            first_mod, full_scratch, priming_state=full_priming, session=session, name="first",
+            allow_triton_gate=True,
+        )
+        following = PreparedHyperconnection(
+            second_mod, tail_scratch, priming_state=tail_priming, session=session, name="following",
+            allow_triton_gate=True,
+        )
+        first.prepare_combine_norm(
+            following, priming_state=tail_priming, session=session, name="cn_tail1",
+            allow_triton_combine_norm=True,
+        )
+        assert "combine_norm" in first.plans
+        assert first._triton_combine_norm is None
+        assert first._triton_combine_norm_mlp is None
+
+
+def test_prepared_moe_parts_runtime_preserves_num_valid_tokens():
+    """PreparedQwenMoe.parts_runtime forwards num_valid_tokens and matches finish_runtime."""
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.qwen38.moe import PreparedQwenMoe, PreparedSharedExpert
+
+    seen = {}
+    class FakeExperts:
+        reduces_into_shared = False
+
+        def __call__(self, src, ids, weights):
+            return src * 2.0
+
+    moe = PreparedQwenMoe.__new__(PreparedQwenMoe)
+    moe.concurrent_shared = None
+    moe.experts = FakeExperts()
+    moe.shared = SimpleNamespace(
+        project_runtime=lambda src: (src * 3.0, torch.full((src.shape[0], 1), 0.5, dtype=src.dtype)),
+        finish_runtime=PreparedSharedExpert.finish_runtime,
+    )
+    moe.router_projection = lambda src: src
+    def fake_routing(logits, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(ids=torch.zeros((logits.shape[0], 1), dtype=torch.int32),
+                               weights=torch.ones((logits.shape[0], 1), dtype=torch.float32))
+    moe.routing = fake_routing
+
+    src = torch.randn((4, 8), dtype=torch.bfloat16)
+    valid = torch.tensor([2], dtype=torch.int32)
+    routed, projected, gate = moe.parts_runtime(src, num_valid_tokens=valid)
+    assert seen["num_valid_tokens"] is valid
+    expected = moe(src, num_valid_tokens=valid)
+    assert torch.equal(PreparedSharedExpert.finish_runtime(projected, gate, routed), expected)

@@ -617,7 +617,8 @@ class PreparedDecoder:
                 allow_triton_gate=allow_triton_gate)
             if self.sample else None
         )
-        for index, (attn_hc, _, mlp_hc, _) in enumerate(self.layers):
+        allow_triton_combine_norm = state.mode == "prefill" and not verification
+        for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
             if mlp_hc is None:
                 continue
             attn_priming = (
@@ -626,18 +627,28 @@ class PreparedDecoder:
                 else layer_scratch.residual
             )
             attn_hc.prepare_combine_norm(mlp_hc, priming_state=attn_priming,
-                session=session, name=f"{name}.layer{index}.attn_combine_norm")
+                session=session, name=f"{name}.layer{index}.attn_combine_norm",
+                allow_triton_combine_norm=allow_triton_combine_norm)
             if index != 0 and ((self.sample and not self._single_row_final_mixer) or index + 1 < len(self.layers)):
                 following = self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer
+                fuse_mlp = (
+                    allow_triton_combine_norm
+                    and not self.pipelined_prefill
+                    and not self.reductions
+                    and moe is not None
+                    and not getattr(getattr(moe, "experts", None), "reduces_into_shared", False)
+                )
                 mlp_hc.prepare_combine_norm(following, priming_state=layer_scratch.residual,
-                    session=session, name=f"{name}.layer{index}.mlp_combine_norm")
+                    session=session, name=f"{name}.layer{index}.mlp_combine_norm",
+                    fuse_mlp=fuse_mlp, allow_triton_combine_norm=allow_triton_combine_norm)
         if self.pipelined_prefill:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[index]
                 if mlp_hc is not None and cr_att_1 is not None:
-                    attn_cn = attn_hc.plans["combine_norm"]
-                    workspaces.register_parallel(cr_att_1.reduce.plan, attn_cn)
-                    workspaces.register_parallel(cr_mlp_0.reduce.plan, attn_cn)
+                    attn_cn = attn_hc.plans.get("combine_norm")
+                    if attn_cn is not None:
+                        workspaces.register_parallel(cr_att_1.reduce.plan, attn_cn)
+                        workspaces.register_parallel(cr_mlp_0.reduce.plan, attn_cn)
                     if index > 0 and "combine_norm" in mlp_hc.plans:
                         workspaces.register_parallel(cr_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
                 if index >= 2:
@@ -991,19 +1002,30 @@ class PreparedDecoder:
                 residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
                 mixed, injection = mlp_hc.mix_runtime(residual, normalized)
                 moe_valid = None if is_single_row_tail else runtime.gdn.num_tokens
-                if (self.reductions and getattr(self.reductions[index][1], "fused_addend", False)
-                        and not getattr(moe.experts, "reduces_into_shared", False)):
-                    routed, shared = moe(mixed, num_valid_tokens=moe_valid, combine_output=False)
-                    block = self.reductions[index][1](routed, addend=shared)
+                mlp_uses_combine_only = (
+                    index == 0 or ((not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers))
+                )
+                if (not self.reductions
+                        and not mlp_uses_combine_only
+                        and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None):
+                    routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+                    residual, normalized = mlp_hc.combine_norm_mlp_runtime(
+                        residual, routed, shared_projected, shared_gate, injection
+                    )
                 else:
-                    block = moe(mixed, num_valid_tokens=moe_valid)
-                    if self.reductions:
-                        block = self.reductions[index][1](block)
-                if index == 0 or ((not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers)):
-                    residual = mlp_hc.combine_runtime(residual, block, injection)
-                    normalized = None
-                else:
-                    residual, normalized = mlp_hc.combine_norm_runtime(residual, block, injection)
+                    if (self.reductions and getattr(self.reductions[index][1], "fused_addend", False)
+                            and not getattr(moe.experts, "reduces_into_shared", False)):
+                        routed, shared = moe(mixed, num_valid_tokens=moe_valid, combine_output=False)
+                        block = self.reductions[index][1](routed, addend=shared)
+                    else:
+                        block = moe(mixed, num_valid_tokens=moe_valid)
+                        if self.reductions:
+                            block = self.reductions[index][1](block)
+                    if mlp_uses_combine_only:
+                        residual = mlp_hc.combine_runtime(residual, block, injection)
+                        normalized = None
+                    else:
+                        residual, normalized = mlp_hc.combine_norm_runtime(residual, block, injection)
                 if self.layer_outputs is not None:
                     self.layer_outputs[index].copy_(residual)
                 if index in self.context_layers:
