@@ -254,6 +254,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         release_page_cache(manifest.shard_paths)
     del manifest
     release_unused()
+    torch.cuda.empty_cache()
     transient = contextlib.ExitStack()
     transient.enter_context(core_storage.transient())
     geometry = RankGeometry.of(text, world)
