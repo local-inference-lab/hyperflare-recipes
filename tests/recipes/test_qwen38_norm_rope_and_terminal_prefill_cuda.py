@@ -1232,6 +1232,71 @@ def test_qwen38_single_row_final_mixer_and_checkpoint_parity_tp1():
     assert torch.equal(sr_pool.region("target_residual_position"), snap_rope)
 
 
+def test_qwen4_35b_single_row_hidden_and_residual_checkpoints_match_full_prefill():
+    """Single-row hidden/residual checkpoints match full-chunk prefill at Qwen4-35B geometry (2048/8192)."""
+    _requires_cuda()
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch
+    from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs, PreparedDecoderState
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
+    from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState
+    from hyperflare_recipes.recipes.qwen38.state import HybridStatePool
+
+    device = torch.device("cuda:0")
+    g = QWEN4_35B_GEOMETRY
+    tokens, live_len, context, slots = 128, 73, 256, 4
+    full_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=1, geometry=g)
+
+    def make_state():
+        pool = HybridStatePool.allocate(slots + 1, device, speculative_tokens=7, world_size=1, geometry=g)
+        req = DeviceRequestState.allocate(device, capacity=slots)
+        inp = DecoderInputs.allocate(device, context=context, tokens=tokens, capacity=slots)
+        req.status[0] = 1
+        req.generation[0] = 3
+        inp.request_state_rows[0, 0] = 1
+        inp.row_slot_ids.fill_(-1)
+        inp.row_slot_ids[0] = 0
+        inp.row_generations[0] = 3
+        inp.live_rows[0] = 1
+        inp.query_lengths[0] = live_len
+        base_pos = torch.arange(0, live_len, dtype=torch.int64, device=device)
+        inp.prefill_positions[:live_len, 0].copy_(base_pos + 5)
+        inp.prefill_positions[:live_len, 1].copy_(base_pos + 9)
+        inp.prefill_positions[:live_len, 2].copy_(base_pos + 13)
+        inp.page_tables.fill_(-1)
+        pages = (live_len + 63) // 64
+        inp.page_tables[0, :pages] = torch.arange(pages, dtype=torch.int32, device=device)
+        return pool, req, inp
+
+    ref_pool, ref_req, ref_in = make_state()
+    sr_pool, sr_req, sr_in = make_state()
+    ref_state = PreparedDecoderState(ref_in, ref_req, ref_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=True)
+    sr_state = PreparedDecoderState(sr_in, sr_req, sr_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=True)
+    ref_state.prepare_hidden(full_scratch.hidden, full_scratch.sample_hidden, single_row=False)
+    ref_state.prepare_residual(full_scratch.residual, single_row=False)
+    sr_state.prepare_hidden(full_scratch.hidden[:1], full_scratch.sample_hidden, single_row=True)
+    sr_state.prepare_residual(full_scratch.residual[:1], single_row=True)
+    ref_state.functional()
+    sr_state.functional()
+
+    gen = torch.Generator(device="cpu").manual_seed(4350)
+    full_hidden = (torch.randn((tokens, g.hidden_size), generator=gen) * 0.5).bfloat16().to(device)
+    residual = (torch.randn((tokens, g.residual_width), generator=gen) * 0.5).bfloat16().to(device)
+    ref_rt = ref_state.begin_runtime()
+    sr_rt = sr_state.begin_runtime()
+    ref_sample = ref_state.finish_runtime(ref_rt, full_hidden, residual)
+    sr_sample = sr_state.finish_runtime(
+        sr_rt,
+        full_hidden[live_len - 1:live_len].contiguous(),
+        residual[live_len - 1:live_len].contiguous(),
+    )
+    assert ref_sample.shape == (1, g.hidden_size)
+    assert torch.equal(sr_sample, ref_sample)
+    assert torch.equal(sr_pool.last_hidden, ref_pool.last_hidden)
+    assert torch.equal(sr_pool.rope_delta, ref_pool.rope_delta)
+    assert torch.equal(sr_pool.region("target_residual"), ref_pool.region("target_residual"))
+    assert torch.equal(sr_pool.region("target_residual_position"), ref_pool.region("target_residual_position"))
+
+
 @pytest.mark.parametrize("q_heads,kv_heads", [(24, 2), (12, 1), (6, 1)])
 @pytest.mark.parametrize("tokens", [1, 7, 512, 2048])
 @pytest.mark.parametrize("zero_centered", [True, False])

@@ -125,6 +125,22 @@ def _is_dma_runtime(runtime):
     return isinstance(runtime, pcie.DmaAllReduce)
 
 
+def _is_roce_overlap_runtime(runtime):
+    return (
+        runtime is not None
+        and collectives._roce(runtime)
+        and row_shard_surfaces(runtime)
+    )
+
+
+def _min_roce_overlap_tokens(device):
+    # On SM121 (GB10, 273 GB/s unified memory), splitting <= 8192 chunks into two half-chunks
+    # doubles W4A8 MoE weight reads per token; require >= 16384 tokens so each half is >= 8192.
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1):
+        return 16384
+    return 1024
+
+
 def _runtime_accepts(runtime, tensor):
     if runtime is None:
         return True
@@ -1112,7 +1128,7 @@ class PreparedLayer:
             self.experts = PreparedRoutedExperts(ffn_experts_source, weights.experts.experts,
                 s.router.ids[:h], s.router.weights[:h], s.routed[:h], session=session, name=name + ".experts",
                 workspace=workspace, router_plan=self.router.plan, a_scales=ffn_experts_scales,
-                reserve_sms=2)
+                reserve_sms=4 if collectives._roce(runtime) else 2)
             shared_scratch = s.shared.rows(h)
             self.shared = PreparedMLP(s.ffn_hc.normalized[:h], weights.experts.shared, shared_scratch.gate_up,
                 shared_scratch.intermediate, shared_scratch.output, session=session, name=name + ".shared",
@@ -2643,24 +2659,29 @@ class PreparedDecoder:
             return scratch.attention.output.shape[0]
 
         can_overlap = isinstance(workspace, ScratchArena) and workspace.overlap and mode == "prefill"
-        layer_pipelined = [
-            can_overlap and _is_dma_runtime(_layer_runtime(i)) and _layer_tokens(i) >= 1024 and _layer_tokens(i) % 2 == 0
-            for i in range(len(weights.layers))
-        ]
         encoder_tokens = scratch.attention.output.shape[0]
         world = weights.shard.world_size
+        roce_overlap = _is_roce_overlap_runtime(runtime)
         self.row_shard_dma = (
             bool(row_shard_prefill)
             and mode == "prefill"
             and scoring is None
             and can_overlap
-            and _is_dma_runtime(runtime)
+            and (_is_dma_runtime(runtime) or roce_overlap)
             and row_shard_surfaces(runtime)
             and world > 1
             and decoder_start is not None
             and encoder_tokens >= 1024
+            and (not roce_overlap or encoder_tokens >= _min_roce_overlap_tokens(scratch.residual.device))
             and encoder_tokens % (2 * world) == 0
             and (encoder_tokens // (2 * world)) % 128 == 0
+            and (
+                not roce_overlap
+                or all(
+                    layer.engram is None or "projection_full" in layer.engram
+                    for layer in weights.layers[:decoder_start]
+                )
+            )
             and PreparedReduceScatter.fits(
                 runtime, scratch.attention.output[:encoder_tokens // 2],
                 scratch.attention_output[:encoder_tokens // (2 * world)])
@@ -2668,6 +2689,16 @@ class PreparedDecoder:
                 runtime, scratch.attention_hc.normalized[:encoder_tokens // (2 * world)],
                 scratch.attention_hc.normalized[:encoder_tokens // 2])
         )
+        layer_pipelined = [
+            can_overlap
+            and (
+                _is_dma_runtime(_layer_runtime(i))
+                or (self.row_shard_dma and i < decoder_start and _is_roce_overlap_runtime(_layer_runtime(i)))
+            )
+            and _layer_tokens(i) >= 1024
+            and _layer_tokens(i) % 2 == 0
+            for i in range(len(weights.layers))
+        ]
         self.half_tokens = encoder_tokens // 2
         roce_shard_tokens = encoder_tokens // world if world > 1 else 0
         self.row_shard_roce = (
@@ -2851,7 +2882,10 @@ class PreparedDecoder:
                            and layer_pipelined[index + 1] and not next_has_boundary)
             overlap_engram = (
                 can_overlap
-                and (_is_dma_runtime(layer_runtime) or (layer_row_shard_roce and row_shard_surfaces(layer_runtime)))
+                and (
+                    _is_dma_runtime(layer_runtime)
+                    or ((layer_row_shard_dma or layer_row_shard_roce) and row_shard_surfaces(layer_runtime))
+                )
                 and layer.engram is not None and weights.shard.world_size > 1
                 and (index >= 1 if (layer_row_shard_dma or layer_row_shard_roce) else index >= 8)
                 and ((self.packing is None and not self.encoder_only) or index < decoder_start)

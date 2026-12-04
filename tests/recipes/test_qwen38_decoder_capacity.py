@@ -307,3 +307,106 @@ def test_row_shard_functional_rejects_unfitted_post_init_residual_output(monkeyp
     assert fits_calls == [(decoder._runtime, (1024, 10240), (2048, 10240))]
     assert decoder._single_row_residual is True
     assert decoder.final_res_gather_a is None and decoder.final_res_gather_b is None
+
+
+@pytest.mark.parametrize(
+    "hidden_size,num_experts,top_k,intermediate,expected_packed_cols",
+    [(2560, 512, 10, 320, 2624), (2048, 256, 8, 256, 2112)],
+)
+def test_qwen_geometry_ffn_shard_packing_and_moe_shard_source(
+    monkeypatch, hidden_size, num_experts, top_k, intermediate, expected_packed_cols,
+):
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.qwen38 import moe as qmoe
+    from hyperflare_recipes.recipes.qwen38.decoder import PreparedDecoder
+
+    class _StubOp:
+        def __init__(self, *args, **kwargs):
+            self.plan = object()
+
+    monkeypatch.setattr(qmoe, "UnquantizedProjection", _StubOp)
+    monkeypatch.setattr(qmoe, "PreparedRouter", _StubOp)
+    monkeypatch.setattr(qmoe, "PreparedSharedExpert", _StubOp)
+    monkeypatch.setattr(qmoe, "PreparedRoutedExperts", _StubOp)
+
+    source = torch.empty((16, hidden_size), dtype=torch.bfloat16, device="meta")
+    shard_source = torch.empty((8, hidden_size), dtype=torch.bfloat16, device="meta")
+    scratch = qmoe.QwenMoeScratch.allocate(
+        16, "meta", intermediate=intermediate, hidden_size=hidden_size, num_experts=num_experts, top_k=top_k,
+    )
+    weights = SimpleNamespace(
+        router=torch.empty((num_experts, hidden_size), dtype=torch.bfloat16, device="meta"),
+        experts=SimpleNamespace(num_experts=num_experts, hidden_size=hidden_size, intermediate_size=intermediate),
+        shared=SimpleNamespace(),
+        experts_a4_prefill=False,
+    )
+    prepared = qmoe.PreparedQwenMoe(
+        source, weights, session=None, name="test.moe", scratch=scratch, prefill=True,
+        shard_source=shard_source,
+    )
+    assert (prepared.hidden_size, prepared.top_k) == (hidden_size, top_k)
+
+    # Verify _prepare_ffn_shard and _run_ffn_gathered round-trip exact payloads for both geometries.
+    mixed_shard = torch.randn((4, hidden_size), dtype=torch.bfloat16)
+    expected_ids = torch.randint(0, num_experts, (4, top_k), dtype=torch.int32)
+    expected_weights = torch.randn((4, top_k), dtype=torch.float32)
+    expected_gate = torch.randn((4, 1), dtype=torch.bfloat16)
+    unpacked = {}
+
+    class _StubMoe:
+        def __init__(self):
+            self.hidden_size = hidden_size
+            self.top_k = top_k
+
+        def route_shard_runtime(self, x):
+            assert x is mixed_shard
+            return expected_ids, expected_weights, expected_gate
+
+        def run_gathered_runtime(self, mixed_full, route_ids, route_weights, gate_full):
+            unpacked["mixed"] = mixed_full
+            unpacked["ids"] = route_ids
+            unpacked["weights"] = route_weights
+            unpacked["gate"] = gate_full
+            return mixed_full
+
+    stub_moe = _StubMoe()
+    packed = PreparedDecoder._prepare_ffn_shard(stub_moe, mixed_shard)
+    assert packed.shape == (4, expected_packed_cols)
+    assert packed.shape[1] % 32 == 0
+    PreparedDecoder._run_ffn_gathered(stub_moe, packed)
+    assert torch.equal(unpacked["mixed"], mixed_shard)
+    assert torch.equal(unpacked["ids"], expected_ids)
+    assert torch.equal(unpacked["weights"], expected_weights)
+    assert torch.equal(unpacked["gate"], expected_gate)
+
+
+def test_prepared_gdn_finish_sequence_runtime_uses_geometry_widths_when_partitioned():
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.gated_delta import PreparedGDN
+
+    gdn = object.__new__(PreparedGDN)
+    gdn._has_partitions = True
+    gdn.conv_dim, gdn.v_dim, gdn.qkvz_dim, gdn.ba_dim = 8192, 4096, 12288, 64
+    seen = {}
+
+    class _Seq:
+        def _functional_sequence(self, part_projected, part_z, part_a, part_b, *, records=None, metadata=None):
+            seen["shapes"] = (
+                tuple(part_projected.shape), tuple(part_z.shape),
+                tuple(part_a.shape), tuple(part_b.shape),
+            )
+            return torch.zeros((part_projected.shape[0], 4096), dtype=torch.bfloat16), None
+
+    part = SimpleNamespace(mode="prefill", metadata=object(), gather=lambda x: x)
+    gdn.partitions = SimpleNamespace(parts=(part,), combine=lambda outs: outs[0])
+    gdn.sequences_by_role = (_Seq(),)
+    gdn.projections = {"out_proj": lambda gated: gated}
+
+    projected = torch.zeros((4, 8192), dtype=torch.bfloat16)
+    z = torch.zeros((4, 4096), dtype=torch.bfloat16)
+    a = torch.zeros((4, 32), dtype=torch.bfloat16)
+    b = torch.zeros((4, 32), dtype=torch.bfloat16)
+    ba = torch.cat((b, a), dim=-1)
+    out = gdn.finish_sequence_runtime(projected, z, a, b, ba=ba)
+    assert out.shape == (4, 4096)
+    assert seen["shapes"] == ((4, 8192), (4, 4096), (4, 32), (4, 32))

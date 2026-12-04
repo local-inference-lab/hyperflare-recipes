@@ -271,6 +271,8 @@ def test_sm120_combine_norm_guard_and_thresholds(monkeypatch):
     assert supports_triton_combine_norm(64, device, fuse_mlp=True) is True
     assert supports_triton_combine_norm(1023, device, fuse_mlp=False) is False
     assert supports_triton_combine_norm(1024, device, fuse_mlp=False) is True
+    assert supports_triton_combine_norm(4096, device, hidden=2048, fuse_mlp=False) is False
+    assert supports_triton_combine_norm(4096, device, hidden=2048, fuse_mlp=True) is False
     assert supports_triton_combine_norm(4096, torch.device("cpu"), fuse_mlp=True) is False
 
 
