@@ -51,7 +51,10 @@ def mtp_quantization(configuration, names):
 class DraftWeightLoader(DirectWeightLoader):
     @cached_property
     def quantization(self):
-        configuration = json.loads((self.manifest.snapshot / "hf_quant_config.json").read_text())
+        quant_path = self.manifest.snapshot / "hf_quant_config.json"
+        if not quant_path.is_file():
+            return {}
+        configuration = json.loads(quant_path.read_text())
         return mtp_quantization(configuration, self.manifest.tensors)
 
 

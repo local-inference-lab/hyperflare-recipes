@@ -4,6 +4,7 @@
 """Inkling 2 checkpoint declarations and preparation entry points."""
 
 from dataclasses import dataclass, replace
+import json
 from pathlib import Path
 from types import MappingProxyType
 
@@ -100,7 +101,36 @@ def usage(prepared):
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
+def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    """Size an Inkling-2 EXL3 MCG checkpoint accurately for TP2/TP4 planning."""
+    config_path = metadata / "config.json"
+    if not config_path.is_file():
+        return None
+    raw = json.loads(config_path.read_text())
+    quant = raw.get("quantization_config")
+    if not isinstance(quant, dict) or quant.get("quant_method") != "exl3":
+        return None
+    index_path = metadata / "model.safetensors.index.json"
+    if index_path.is_file():
+        index = json.loads(index_path.read_text())
+        files = set(index.get("weight_map", {}).values())
+        stored = sum((metadata / name).stat().st_size for name in files if (metadata / name).is_file())
+    else:
+        stored = replacement.stored_bytes
+    mtp_path = metadata / "mtp.safetensors"
+    draft_bytes = mtp_path.stat().st_size if mtp_path.is_file() else 0
+    # Replicated dense weights (vision tower, routers, norms, sconv) + persistent alignment overhead.
+    return replace(
+        replacement,
+        stored_bytes=stored + draft_bytes,
+        device_bytes=stored + (4 << 30) + draft_bytes,
+        expansion_bytes=0,
+        draft_bytes=draft_bytes,
+    )
+
+
 RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prepare=prepare, usage=usage,
+    inspect_replacement=_inspect_exl3_replacement,
     sampling_defaults=SAMPLING_DEFAULTS,
     checkpoints=(Checkpoint(alias="inkling-2-small-nvfp4", repository="/data/models/Inkling-2-Small-NVFP4",
         revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=344_366_116_864,
@@ -112,8 +142,14 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
                                           packed_verification=True, graph_budget=64),
         vision=VisionParameters(separable_encoder=True),
     ),
-    ranks=MappingProxyType({4: RankCosts(31_293_440, 655_360, 5 << 30)}),
-    plain_ranks=MappingProxyType({4: RankCosts(26_935_296, 524_288, 5 << 30)}))
+    ranks=MappingProxyType({
+        2: RankCosts(59_899_904, 1_310_720, 7 << 30),
+        4: RankCosts(31_293_440, 655_360, 5 << 30),
+    }),
+    plain_ranks=MappingProxyType({
+        2: RankCosts(51_249_152, 1_048_576, 7 << 30),
+        4: RankCosts(26_935_296, 524_288, 5 << 30),
+    }))
 
 
 # Mini benchmark defaults: temperature 1, top_p 1, no top-k
