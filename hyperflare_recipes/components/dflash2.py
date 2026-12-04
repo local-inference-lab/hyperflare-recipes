@@ -336,14 +336,43 @@ class DraftAttention:
 
 
 class PreparedDraft:
+    logit_slice = None
+    logit_pre_sliced = False
+    selector_pre_sliced = False
+
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime, embedding_runtime,
                  coordinator, session, name, workspace, embedding, head,
                  output_multiplier, final_logit_softcapping, examples=None,
                  convolution_runtime=None, templates=None, attention_factory=DraftAttention,
-                 shortlist_only=False, shortlist_runtime=None):
-        self.logit_shape = scratch.logit_shape
+                 shortlist_only=False, shortlist_runtime=None,
+                 logit_slice: tuple[int, int] | None = None):
+        rows = metadata.starts.numel()
+        if rows <= 0 or scratch.tokens != rows * scratch.block_size:
+            raise ValueError("DFlash2 draft requires complete proposal blocks for every batch row")
+        if logit_slice is not None:
+            if metadata.sample_indices.numel() != scratch.tokens:
+                raise ValueError("draft logit_slice requires sample indices covering every block position")
+            if (not isinstance(logit_slice, tuple) or len(logit_slice) != 2
+                    or type(logit_slice[0]) is not int or type(logit_slice[1]) is not int):
+                raise ValueError("draft logit_slice must be an integer (start, stop) pair")
+            start, stop = logit_slice
+            if not 0 <= start < stop <= scratch.block_size:
+                raise ValueError(
+                    f"draft logit_slice {(start, stop)} must satisfy 0 <= start < stop <= {scratch.block_size}"
+                )
+            self.logit_slice = (start, stop)
+            self.logit_pre_sliced = True
+            self.selector_pre_sliced = True
+            output_positions = stop - start
+        else:
+            self.logit_slice = None
+            self.logit_pre_sliced = False
+            self.selector_pre_sliced = False
+            output_positions = scratch.block_size
+        head_rows = rows * output_positions
+        self.logit_shape = (head_rows, scratch.vocabulary_size)
         self.logit_dtype, self.local_logit_dtype = torch.float32, torch.bfloat16
-        self.local_logit_shape = (scratch.tokens, scratch.local_vocabulary_size)
+        self.local_logit_shape = (head_rows, scratch.local_vocabulary_size)
         c = weights.config.draft
         s = (_draft_templates(weights.config.draft, weights.shard, scratch, embedding.device, examples=examples)
              if templates is None else templates)
@@ -374,10 +403,13 @@ class PreparedDraft:
         self.top_k = c.text["dflash_config"]["selector_top_k"]
         self.world_size = weights.shard.world_size
         self.shortlist_output = bool(shortlist_only)
+        head_hidden = s.hidden[:head_rows]
+        head_local_logits = s.local_logits[:head_rows]
+        head_gathered_logits = s.gathered_logits[:head_rows]
         if self.shortlist_output:
             if self.world_size > 1 and shortlist_runtime is None:
                 raise ValueError("distributed DFlash2 shortlist selection requires shortlist_runtime")
-            self.head = PreparedVocabularyProjection(s.hidden, head, s.local_logits, s.local_logits,
+            self.head = PreparedVocabularyProjection(head_hidden, head, head_local_logits, head_local_logits,
                 runtime=None, coordinator=coordinator, session=session, name=name + ".head",
                 activation_mode="a16", workspace=workspace, gather=False).functional(session=session)
             self.vocab_offset = persistent_copy(torch.tensor(
@@ -385,22 +417,22 @@ class PreparedDraft:
             if self.world_size > 1:
                 self.shortlist_cols = ((self.top_k * 4 + 63) // 64) * 64
                 send = declaration_tensor(examples, "dflash.draft.shortlist_send",
-                    (scratch.tokens, self.shortlist_cols), torch.bfloat16, embedding.device)
+                    (head_rows, self.shortlist_cols), torch.bfloat16, embedding.device)
                 gathered = declaration_tensor(examples, "dflash.draft.shortlist_gathered",
-                    (scratch.tokens, self.shortlist_cols * self.world_size), torch.bfloat16, embedding.device)
+                    (head_rows, self.shortlist_cols * self.world_size), torch.bfloat16, embedding.device)
                 self.shortlist_gather = PreparedAllGather(send, gathered, runtime=shortlist_runtime,
                     coordinator=coordinator, session=session, name=name + ".shortlist_gather").functional(session=session)
             else:
                 self.shortlist_cols = 0
                 self.shortlist_gather = None
         else:
-            self.head = PreparedVocabularyProjection(s.hidden, head, s.local_logits, s.gathered_logits,
+            self.head = PreparedVocabularyProjection(head_hidden, head, head_local_logits, head_gathered_logits,
                 runtime=vocabulary_runtime, coordinator=coordinator, session=session, name=name + ".head",
                 activation_mode="a16", workspace=workspace).functional(session=session)
             self.vocab_offset = None
             self.shortlist_cols = 0
             self.shortlist_gather = None
-        self.selector = PreparedCandidateSelector(s.hidden.view(-1, scratch.block_size, s.hidden.shape[-1]),
+        self.selector = PreparedCandidateSelector(head_hidden.view(rows, output_positions, s.hidden.shape[-1]),
             weights.draft.selector, top_k=self.top_k, session=session,
             name=name + ".selector").functional(session=session)
         self.block_size = scratch.block_size
@@ -408,6 +440,10 @@ class PreparedDraft:
         self.vocabulary_size = scratch.vocabulary_size
         self.multiplier = output_multiplier
         self.softcap = final_logit_softcapping
+
+    @property
+    def _output_positions(self) -> int:
+        return self.block_size if self.logit_slice is None else self.logit_slice[1] - self.logit_slice[0]
 
     def release_outputs(self):
         return self
@@ -452,7 +488,8 @@ class PreparedDraft:
             all_ids = g_words[:, :, self.top_k:2 * self.top_k].reshape(local_logits.shape[0], self.world_size * self.top_k)
             unary, best = all_vals.topk(self.top_k, dim=-1, sorted=False)
             ids = all_ids.gather(-1, best)
-        return unary.view(-1, self.block_size, self.top_k), ids.long().view(-1, self.block_size, self.top_k)
+        positions = self._output_positions
+        return unary.view(-1, positions, self.top_k), ids.long().view(-1, positions, self.top_k)
 
     def forward(self, metadata):
         m = metadata
@@ -466,16 +503,21 @@ class PreparedDraft:
             mlp_input, mlp_coefficients = mlp_conv.prepare(normalized)
             mlp_output = reduce(mlp(mlp_input))
             embedding = embedding + mlp_conv.finish(mlp_output, mlp_coefficients)
-        hidden = self.norm(embedding[m.sample_indices])
+        sample_indices = m.sample_indices
+        if self.logit_slice is not None:
+            start, stop = self.logit_slice
+            sample_indices = sample_indices.view(-1, self.block_size)[:, start:stop].reshape(-1)
+        hidden = self.norm(embedding[sample_indices])
+        positions = self._output_positions
         if self.shortlist_output:
             local_logits = self.head(hidden)
             shortlist = self._shortlist_from_local_logits(local_logits)
-            selector_features = self.selector.prepare_features(hidden.view(-1, self.block_size, self.hidden_size))
+            selector_features = self.selector.prepare_features(hidden.view(-1, positions, self.hidden_size))
             return hidden, shortlist, selector_features
         logits = self.head(hidden)
         unary = logits[:, :self.vocabulary_size].float() * self.multiplier
         logits = unary if self.softcap is None else (unary / self.softcap).tanh() * self.softcap
-        selector_features = self.selector.prepare_features(hidden.view(-1, self.block_size, self.hidden_size))
+        selector_features = self.selector.prepare_features(hidden.view(-1, positions, self.hidden_size))
         return hidden, logits, selector_features
 
     def __call__(self, metadata):

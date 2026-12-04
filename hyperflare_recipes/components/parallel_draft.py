@@ -191,10 +191,16 @@ class PreparedParallelDraftRound:
                                                   session=o.session, name=name + ".markov")
         self.shortlisted_selector = (self.selector if self.markov is None
             and callable(getattr(self.selector, "prepare_shortlists", None)) else None)
-        if (getattr(self.draft, "logit_pre_sliced", False)
-                and (self.selector is not None or self.shortlisted_selector is not None
-                     or getattr(self.draft, "shortlist_output", False))):
-            raise ValueError("pre-sliced draft logits cannot be combined with proposal selectors or shortlists")
+        pre_sliced = bool(getattr(self.draft, "logit_pre_sliced", False))
+        selector_pre_sliced = bool(getattr(self.draft, "selector_pre_sliced", False))
+        if selector_pre_sliced and not pre_sliced:
+            raise ValueError("pre-sliced selector features require pre-sliced draft logits")
+        if pre_sliced and (
+            ((self.selector is not None or self.shortlisted_selector is not None) and not selector_pre_sliced)
+            or (getattr(self.draft, "shortlist_output", False)
+                and (self.shortlisted_selector is None or not selector_pre_sliced))
+        ):
+            raise ValueError("pre-sliced draft logits cannot be combined with unsliced proposal selectors or shortlists")
         self.before = torch.zeros(b, dtype=torch.int64, device=device)
         self.active = torch.zeros(b, dtype=torch.bool, device=device)
         self.candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
@@ -264,6 +270,7 @@ class PreparedParallelDraftRound:
         direct_shortlist = (self.shortlisted_selector is not None
                             and self.shortlisted_selector.top_k <= DRAFT_CANDIDATES
                             and callable(getattr(self.shortlisted_selector, "score_shortlist", None)))
+        pre_sliced = bool(getattr(self.draft, "logit_pre_sliced", False))
         if self.draft is not None and (proposals or fuse_markov):
             if getattr(self.draft, "shortlist_output", False):
                 if not direct_shortlist or fuse_markov:
@@ -273,7 +280,8 @@ class PreparedParallelDraftRound:
                                                    device=self.owner.requests.histogram.device)
             if self.shortlisted_selector is not None:
                 device = self.owner.requests.histogram.device
-                shortlist_example = torch.empty((b, self.draft_inputs.shape[1], self.shortlisted_selector.top_k),
+                shortlist_positions = w - 1 if pre_sliced else self.draft_inputs.shape[1]
+                shortlist_example = torch.empty((b, shortlist_positions, self.shortlisted_selector.top_k),
                                                 dtype=torch.int64, device=device)
                 if direct_shortlist:
                     shortlist_scores_example = torch.empty(
@@ -282,14 +290,15 @@ class PreparedParallelDraftRound:
         for index, proposal in enumerate(proposals):
             bias = (None if self.markov is None else torch.empty((b, o.requests.vocab_size),
                 dtype=torch.float32, device=self.owner.requests.histogram.device))
+            step_index = index if pre_sliced else index + o.logit_offset
             if direct_shortlist:
                 proposal.bind_shortlist_scores(shortlist_scores_example,
-                                               shortlist_example[:, index + o.logit_offset])
+                                               shortlist_example[:, step_index])
             elif self.shortlisted_selector is not None and self.shortlisted_selector.top_k <= DRAFT_CANDIDATES:
-                proposal.bind_shortlist(shortlist_example[:, index + o.logit_offset])
+                proposal.bind_shortlist(shortlist_example[:, step_index])
             elif (self.draft is not None and self.selector is None
                     and (self.markov is None or bias is not None)):
-                if getattr(self.draft, "logit_pre_sliced", False):
+                if pre_sliced:
                     proposal.bind_logits(draft_logits_example.view(b, w - 1, -1)[:, index], bias)
                 else:
                     block = self.draft_inputs.shape[1]
@@ -699,16 +708,18 @@ class PreparedParallelDraftRound:
                 markov_token = sampled
             elif self.proposal_block is not None:
                 block_state = self.proposal_block.begin(device)
-            pre_sliced = getattr(self.draft, "logit_pre_sliced", False)
+            pre_sliced = bool(getattr(self.draft, "logit_pre_sliced", False))
+            selector_pre_sliced = bool(getattr(self.draft, "selector_pre_sliced", False))
             for i, sampler in enumerate(proposals):
                 position = i + o.logit_offset
+                step_position = i if selector_pre_sliced else position
                 bias = self.markov(markov_token) if self.markov is not None else None
                 shortlist_scores = None
                 source_logits = None if draft_logits is None else draft_logits[:, i if pre_sliced else position]
                 if getattr(sampler, "has_shortlist_scores", False):
                     proposal_logits = None
                     shortlist_scores = self.shortlisted_selector.score_shortlist(
-                        markov_token, position, selector_features, unary, shortlist_ids)
+                        markov_token, step_position, selector_features, unary, shortlist_ids)
                 elif sampler.has_source_logits:
                     proposal_logits = torch.empty((b, 1, o.requests.vocab_size), dtype=torch.float32, device=device)
                 else:
@@ -717,9 +728,9 @@ class PreparedParallelDraftRound:
                         proposal_logits = proposal_logits + bias
                     if self.shortlisted_selector is not None:
                         proposal_logits = self.shortlisted_selector.apply_shortlist(
-                            proposal_logits, markov_token, position, selector_features, unary, shortlist_ids)
+                            proposal_logits, markov_token, step_position, selector_features, unary, shortlist_ids)
                     elif self.selector is not None:
-                        proposal_logits = self.selector.apply(proposal_logits, markov_token, position, selector_features)
+                        proposal_logits = self.selector.apply(proposal_logits, markov_token, step_position, selector_features)
                     proposal_logits = proposal_logits.contiguous().view(b, 1, -1)
                 scratch = {name: torch.empty(shape, dtype=dtype, device=device)
                            for name, (shape, dtype) in sampler.layout.items()}
@@ -728,7 +739,7 @@ class PreparedParallelDraftRound:
                     scratch["support_probabilities"] = block_state["support_probabilities"][i]
                 proposal_probabilities = sampler.run(scratch, proposal_logits,
                     source_logits=source_logits if sampler.has_source_logits else None,
-                    shortlist_ids=None if shortlist_ids is None else shortlist_ids[:, position],
+                    shortlist_ids=None if shortlist_ids is None else shortlist_ids[:, step_position],
                     candidates=drafts, seed=seed, offset=base_offset + 4 * i, sampled=sampled,
                     **({"shortlist_scores": shortlist_scores} if shortlist_scores is not None else {}),
                     **({"source_bias": bias} if sampler.has_source_logits and bias is not None else {}))
