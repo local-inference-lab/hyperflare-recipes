@@ -50,6 +50,14 @@ _TARGET_PAGE_LAYERS = 12
 # the CUDA context. They serve every speculation setting.
 _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
 _MOE_DECODE_A16_INTERMEDIATE_WIDTH = 640
+# Target vocabulary head [248320, 2560]: BF16 stores 2 bytes/element; MXFP8 stores 1-byte E4M3 values
+# plus both row-major and MMA-swizzled 1-byte UE8M0 scales per 32-element block (per-rank rows are
+# 128-aligned across TP1/TP2/TP4 and 2560 // 32 = 80 is 4-aligned).
+_TARGET_HEAD_BF16_BYTES = TEXT_GEOMETRY["vocab_size"] * TEXT_GEOMETRY["hidden_size"] * 2
+_TARGET_HEAD_MXFP8_BYTES = TEXT_GEOMETRY["vocab_size"] * (
+    TEXT_GEOMETRY["hidden_size"] + 2 * (TEXT_GEOMETRY["hidden_size"] // 32)
+)
+_TARGET_HEAD_MXFP8_SAVINGS = _TARGET_HEAD_BF16_BYTES - _TARGET_HEAD_MXFP8_BYTES
 
 
 def _costs(state_row_bytes, page_layer_bytes, graph_bytes, *, speculating):
@@ -93,6 +101,17 @@ class Qwen38Parameters(RecipeParameters):
         help="shard hyperconnection bottlenecks across TP ranks with BF16 gate-logit reduction",
         status_label=lambda v: "BF16 sharded hyperconnections" if v else None,
     )
+    target_head_quantization: str | None = param(
+        None,
+        flag="--target-head-quantization",
+        group="advanced options",
+        choices=("mxfp8",),
+        manifest_key="target_head_quantization",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help="store the target vocabulary head as MXFP8 while loading instead of BF16",
+        status_label=lambda v: f"target head {v.upper()}" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -118,6 +137,12 @@ class Qwen38Parameters(RecipeParameters):
             or self.draft_quantization.draft_head_quantization is not None
         ) and (self.speculation is None or self.speculation.method != "dflash2"):
             raise UsageError("Flash Next online MXFP8 and draft head conversion require --speculative-method dflash2")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if self.target_head_quantization == "mxfp8" and context.world_size is not None:
+            return max(0, weights_bytes - _TARGET_HEAD_MXFP8_SAVINGS // context.world_size)
+        return weights_bytes
 
     def to_dict(self, context: ParameterContext | None = None) -> dict:
         result = super().to_dict(context)
