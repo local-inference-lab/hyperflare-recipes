@@ -9,8 +9,15 @@ import inspect
 
 import torch
 
+from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.collectives import PreparedAllReduce
-from .draft_sampling import DRAFT_CANDIDATES, PreparedDraftDistribution, PreparedDraftBlockBroadcast
+from .draft_sampling import (
+    DRAFT_CANDIDATES,
+    PreparedDraftBlockBroadcast,
+    PreparedDraftDistribution,
+    can_fused_selector_draft_walk,
+    fused_selector_draft_walk,
+)
 from .paged_batch import Metadata, prepare_batch, row_rotary_offsets
 from .speculation import (
     DRAFT_RNG_DOMAIN,
@@ -710,46 +717,83 @@ class PreparedParallelDraftRound:
                 block_state = self.proposal_block.begin(device)
             pre_sliced = bool(getattr(self.draft, "logit_pre_sliced", False))
             selector_pre_sliced = bool(getattr(self.draft, "selector_pre_sliced", False))
-            for i, sampler in enumerate(proposals):
-                position = i + o.logit_offset
-                step_position = i if selector_pre_sliced else position
-                bias = self.markov(markov_token) if self.markov is not None else None
-                shortlist_scores = None
-                source_logits = None if draft_logits is None else draft_logits[:, i if pre_sliced else position]
-                if getattr(sampler, "has_shortlist_scores", False):
-                    proposal_logits = None
-                    shortlist_scores = self.shortlisted_selector.score_shortlist(
-                        markov_token, step_position, selector_features, unary, shortlist_ids)
-                elif sampler.has_source_logits:
-                    proposal_logits = torch.empty((b, 1, o.requests.vocab_size), dtype=torch.float32, device=device)
-                else:
-                    proposal_logits = source_logits.float()
-                    if bias is not None:
-                        proposal_logits = proposal_logits + bias
-                    if self.shortlisted_selector is not None:
-                        proposal_logits = self.shortlisted_selector.apply_shortlist(
-                            proposal_logits, markov_token, step_position, selector_features, unary, shortlist_ids)
-                    elif self.selector is not None:
-                        proposal_logits = self.selector.apply(proposal_logits, markov_token, step_position, selector_features)
-                    proposal_logits = proposal_logits.contiguous().view(b, 1, -1)
-                scratch = {name: torch.empty(shape, dtype=dtype, device=device)
-                           for name, (shape, dtype) in sampler.layout.items()}
-                if block_state is not None:
-                    scratch["support_ids"] = block_state["support_ids"][i]
-                    scratch["support_probabilities"] = block_state["support_probabilities"][i]
-                proposal_probabilities = sampler.run(scratch, proposal_logits,
-                    source_logits=source_logits if sampler.has_source_logits else None,
-                    shortlist_ids=None if shortlist_ids is None else shortlist_ids[:, step_position],
-                    candidates=drafts, seed=seed, offset=base_offset + 4 * i, sampled=sampled,
-                    **({"shortlist_scores": shortlist_scores} if shortlist_scores is not None else {}),
-                    **({"source_bias": bias} if sampler.has_source_logits and bias is not None else {}))
-                drafts[:, i].copy_(sampled)
-                if block_state is None:
-                    probabilities[:, i].copy_(proposal_probabilities[:, 0])
-                    valid[:, i].copy_(scratch["valid"][:, 0] & active & (i < limits - 1))
-                else:
-                    self.proposal_block.retain(block_state, i, scratch, sampled)
-                markov_token = sampled.clone()
+            fused_walk = (
+                block_state is not None
+                and bool(proposals)
+                and self.markov is None
+                and type(self.shortlisted_selector) is PreparedCandidateSelector
+                and unary is not None
+                and shortlist_ids is not None
+                and selector_features is not None
+                and all(getattr(sampler, "has_shortlist_scores", False) for sampler in proposals)
+            )
+            if fused_walk:
+                step_features = (
+                    selector_features if selector_pre_sliced
+                    else selector_features[:, o.logit_offset:o.logit_offset + w - 1]
+                )
+                step_unary = (
+                    unary if selector_pre_sliced
+                    else unary[:, o.logit_offset:o.logit_offset + w - 1]
+                )
+                step_ids = (
+                    shortlist_ids if selector_pre_sliced
+                    else shortlist_ids[:, o.logit_offset:o.logit_offset + w - 1]
+                )
+                fused_walk = can_fused_selector_draft_walk(
+                    self.shortlisted_selector.weights,
+                    step_features, step_unary, step_ids, markov_token,
+                    o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b],
+                    o.inputs.live_rows, seed, base_offset, block_state,
+                )
+            if fused_walk:
+                fused_selector_draft_walk(
+                    self.shortlisted_selector.weights,
+                    step_features, step_unary, step_ids, markov_token,
+                    o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b],
+                    o.inputs.live_rows, seed, base_offset, block_state,
+                )
+            else:
+                for i, sampler in enumerate(proposals):
+                    position = i + o.logit_offset
+                    step_position = i if selector_pre_sliced else position
+                    bias = self.markov(markov_token) if self.markov is not None else None
+                    shortlist_scores = None
+                    source_logits = None if draft_logits is None else draft_logits[:, i if pre_sliced else position]
+                    if getattr(sampler, "has_shortlist_scores", False):
+                        proposal_logits = None
+                        shortlist_scores = self.shortlisted_selector.score_shortlist(
+                            markov_token, step_position, selector_features, unary, shortlist_ids)
+                    elif sampler.has_source_logits:
+                        proposal_logits = torch.empty((b, 1, o.requests.vocab_size), dtype=torch.float32, device=device)
+                    else:
+                        proposal_logits = source_logits.float()
+                        if bias is not None:
+                            proposal_logits = proposal_logits + bias
+                        if self.shortlisted_selector is not None:
+                            proposal_logits = self.shortlisted_selector.apply_shortlist(
+                                proposal_logits, markov_token, step_position, selector_features, unary, shortlist_ids)
+                        elif self.selector is not None:
+                            proposal_logits = self.selector.apply(proposal_logits, markov_token, step_position, selector_features)
+                        proposal_logits = proposal_logits.contiguous().view(b, 1, -1)
+                    scratch = {name: torch.empty(shape, dtype=dtype, device=device)
+                               for name, (shape, dtype) in sampler.layout.items()}
+                    if block_state is not None:
+                        scratch["support_ids"] = block_state["support_ids"][i]
+                        scratch["support_probabilities"] = block_state["support_probabilities"][i]
+                    proposal_probabilities = sampler.run(scratch, proposal_logits,
+                        source_logits=source_logits if sampler.has_source_logits else None,
+                        shortlist_ids=None if shortlist_ids is None else shortlist_ids[:, step_position],
+                        candidates=drafts, seed=seed, offset=base_offset + 4 * i, sampled=sampled,
+                        **({"shortlist_scores": shortlist_scores} if shortlist_scores is not None else {}),
+                        **({"source_bias": bias} if sampler.has_source_logits and bias is not None else {}))
+                    drafts[:, i].copy_(sampled)
+                    if block_state is None:
+                        probabilities[:, i].copy_(proposal_probabilities[:, 0])
+                        valid[:, i].copy_(scratch["valid"][:, 0] & active & (i < limits - 1))
+                    else:
+                        self.proposal_block.retain(block_state, i, scratch, sampled)
+                    markov_token = sampled.clone()
             if self.proposal_block is not None:
                 if self.full_proposal is not None:
                     drafts, valid, sampled = self.proposal_block.finish(drafts, valid, active, limits)
