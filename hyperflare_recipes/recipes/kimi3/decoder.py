@@ -19,6 +19,7 @@ from hyperflare_recipes.components.collectives import (
     PreparedGatherShards,
     PreparedReduceScatter,
     PreparedRowToColAllToAll,
+    _collective_reserve_sms,
     row_shard_surfaces,
 )
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
@@ -488,12 +489,19 @@ class PreparedLatentMoE:
                     renormalize=True, routed_scaling_factor=c["routed_scaling_factor"], session=session,
                     name=name + ".route",
                     num_valid_tokens=None if self.pipelined else num_valid_tokens).functional(session=session)
-        # Split MoE overlaps the cooperative persistent W4A16 kernel with auxiliary-stream
-        # collectives; reserving 4 SMs keeps the cooperative grid below the full SM count so
-        # concurrent collective CTAs can always be scheduled without barrier deadlock.
+        # Pipelined and split MoE overlap the cooperative persistent W4A16 kernel with
+        # auxiliary-stream collectives; reserving SMs keeps the cooperative grid below
+        # the active SM count so concurrent collective CTAs can always be scheduled.
+        moe_reserve_sms = 0
+        if self.pipelined:
+            moe_reserve_sms = max(
+                4 if self.split_moe else 0,
+                _collective_reserve_sms(rs_runtime),
+                _collective_reserve_sms(prefill_route_runtime),
+            )
         self.experts = PreparedRoutedExperts(latent_full, weights["experts"], routes.ids, routes.weights,
             expert_output_full, workspace=workspace, session=session, name=name + ".experts",
-            reserve_sms=4 if self.split_moe else 0).functional(session=session)
+            reserve_sms=moe_reserve_sms).functional(session=session)
         shared_parallel = ()
         if self.route_gather is not None or (self.prefill_route_gather is not None and not self.pipelined):
             shared_parallel = ((self.experts.plan, self.up.plan) if self.dual_down_router is not None

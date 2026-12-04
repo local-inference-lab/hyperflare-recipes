@@ -227,6 +227,11 @@ class PreparedRoutedExperts:
                  a_scales=None, reserve_sms: int = 0):
         from b12x.moe.fused_moe import materialize_scale_templates
 
+        if isinstance(reserve_sms, bool) or not isinstance(reserve_sms, int) or reserve_sms < 0:
+            raise ValueError("reserve_sms must be a non-negative integer")
+        if isinstance(workspace, ScratchArena):
+            reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
+
         materialize_scale_templates(experts)
         # b12x owns the final weight/scale planes after repacking. Classify those
         # exact tensors, not opaque execution scratch or the discarded source.
@@ -322,6 +327,8 @@ class PreparedRoutedExperts:
             scale_expansion=self.scale_plan, invocation=invocation, routing=routing,
             activation_mode=activation_mode,
         )
+        if isinstance(workspace, ScratchArena):
+            workspace.register_cooperative_plan(self.plan, reserve_sms=reserve_sms)
         route_input_templates = dict(self.route_inputs)
         scale_input_kwargs = {"a_scales": a_scales} if self.prequantized_input else {}
 
