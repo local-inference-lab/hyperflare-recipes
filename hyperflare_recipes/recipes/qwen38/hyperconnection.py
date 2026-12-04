@@ -28,13 +28,13 @@ from ignition.preparation.tuning import declare, register_finalizer
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 
 
-def hyperconnection_extents(shard, sharded: bool):
+def hyperconnection_extents(shard, sharded: bool, *, full_lowrank: int = 320):
     """Partition the lowrank axis while retaining normalization and injection weights."""
     if not sharded:
         return {}
     if shard.world_size < 2:
         raise ValueError("hyperconnection sharding requires tensor parallelism")
-    lowrank = slice(*shard.partition(320, alignment=16))
+    lowrank = slice(*shard.partition(full_lowrank, alignment=16))
     return {"input_mix_weight_down.weight": lowrank,
             "input_mix_weight_up.weight": (slice(None), lowrank)}
 
@@ -85,20 +85,27 @@ class HyperconnectionScratch:
 
     @classmethod
     def allocate(cls, tokens: int, device: torch.device, *, projected=None,
-                 block_input=None, lowrank: int = 320) -> HyperconnectionScratch:
+                 block_input=None, lowrank: int = 320, hidden_size: int = 2560,
+                 full_lowrank: int | None = None) -> HyperconnectionScratch:
         if tokens <= 0:
             raise ValueError("hyperconnection token capacity must be positive")
-        if lowrank not in (80, 160, 320):
-            raise ValueError("Qwen hyperconnection lowrank must be 320, 160 or 80")
+        if hidden_size not in (2048, 2560):
+            raise ValueError("Qwen hyperconnection hidden_size must be 2048 or 2560")
+        if full_lowrank is None:
+            full_lowrank = 320 if hidden_size == 2560 else 256
+        valid_lowranks = tuple(full_lowrank // ws for ws in (4, 2, 1))
+        if lowrank not in valid_lowranks:
+            raise ValueError(f"Qwen hyperconnection lowrank must be in {valid_lowranks}")
+        residual_width = 4 * hidden_size
         def zeros(width):
             return torch.zeros((tokens, width), device=device, dtype=torch.bfloat16)
-        normalized = zeros(10240)
+        normalized = zeros(residual_width)
         projected = zeros((lowrank + 4 + 15) // 16 * 16) if projected is None else projected
-        bottleneck, gate_workspace = zeros(lowrank), zeros(10240)
-        block_input = zeros(2560) if block_input is None else block_input
+        bottleneck, gate_workspace = zeros(lowrank), zeros(residual_width)
+        block_input = zeros(hidden_size) if block_input is None else block_input
         return cls(normalized, projected[:, :lowrank], bottleneck, gate_workspace,
                    projected[:, lowrank:lowrank + 4], block_input, projected,
-                   zeros(10240) if lowrank < 320 else None)
+                   zeros(residual_width) if lowrank < full_lowrank else None)
 
     def rows(self, tokens: int) -> HyperconnectionScratch:
         if not 0 < tokens <= self.normalized.shape[0]:
@@ -147,26 +154,29 @@ class PreparedHyperconnection:
         coordinator=None,
         allow_triton_gate: bool = False,
     ) -> None:
-        if module.hc_count != 4 or module.hidden_size != 2560:
-            raise ValueError("Qwen hyperconnection requires four streams of width 2560")
+        if module.hc_count != 4 or module.hidden_size not in (2048, 2560):
+            raise ValueError("Qwen hyperconnection requires four streams of width 2048 or 2560")
+        self.hidden_size = module.hidden_size
+        self.residual_width = 4 * self.hidden_size
+        self.full_lowrank = 320 if self.hidden_size == 2560 else 256
         self.scratch = scratch
         self.eps = module.hc_norm.eps
         self.norm_gain = normalization_gain(module)
         device = scratch.normalized.device
         if self.norm_gain.device != device or device.type != "cuda":
             raise ValueError("hyperconnection weights and scratch must share a CUDA device")
-        if tuple(self.norm_gain.shape) != (10240,):
-            raise ValueError("hyperconnection norm weight must have 10240 elements")
+        if tuple(self.norm_gain.shape) != (self.residual_width,):
+            raise ValueError(f"hyperconnection norm weight must have {self.residual_width} elements")
         self.tokens = scratch.normalized.shape[0]
         self.lowrank = module.input_mix_weight_down.weight.shape[0]
         if scratch.bottleneck.shape[1] != self.lowrank:
             raise ValueError("hyperconnection weights and scratch have different lowrank widths")
-        sharded = self.lowrank < 320
-        if sharded and (runtime is None or self.lowrank * runtime.world_size != 320):
+        sharded = self.lowrank < self.full_lowrank
+        if sharded and (runtime is None or self.lowrank * runtime.world_size != self.full_lowrank):
             raise ValueError("sharded hyperconnections require a matching TP collective")
         if sharded != (scratch.gate_logits is not None):
             raise ValueError("sharded hyperconnections require separate reduced-logit storage")
-        caps = hc.Caps(device=device, max_tokens=self.tokens, hidden_size=2560, streams=4, lowrank=self.lowrank)
+        caps = hc.Caps(device=device, max_tokens=self.tokens, hidden_size=self.hidden_size, streams=4, lowrank=self.lowrank)
         self.plans = {}
         self.bindings = {}
         priming_arguments = scratch.priming_arguments(priming_state, self.norm_gain)
@@ -223,13 +233,17 @@ class PreparedHyperconnection:
         self._triton_combine_norm_mlp = None
         self._triton_tiled_combine_down = None
         self._triton_tiled_combine_down_mlp = None
-        if allow_combine_mix and supports_tiled_combine_down(
-            self.tokens,
-            following.tokens,
-            following.lowrank,
-            following.down.weight,
-            device,
-            has_next_injection=following.injection is not None,
+        if (
+            allow_combine_mix
+            and self.hidden_size == 2560
+            and supports_tiled_combine_down(
+                self.tokens,
+                following.tokens,
+                following.lowrank,
+                following.down.weight,
+                device,
+                has_next_injection=following.injection is not None,
+            )
         ):
             spec = warmup_tiled_combine_down(
                 priming_state[:combine_tokens],
@@ -249,7 +263,9 @@ class PreparedHyperconnection:
             else:
                 self._triton_tiled_combine_down = spec
             return
-        if allow_triton_combine_norm and supports_triton_combine_norm(combine_tokens, device, fuse_mlp=fuse_mlp):
+        if allow_triton_combine_norm and supports_triton_combine_norm(
+            combine_tokens, device, hidden=self.hidden_size, fuse_mlp=fuse_mlp
+        ):
             spec = warmup_combine_norm(
                 priming_state[:combine_tokens],
                 self.scratch.block_input[:combine_tokens],
@@ -266,7 +282,7 @@ class PreparedHyperconnection:
                 self._triton_combine_norm = spec
             return
         caps = hc.Caps(device=device, max_tokens=combine_tokens,
-                       hidden_size=2560, streams=4, lowrank=self.lowrank)
+                       hidden_size=self.hidden_size, streams=4, lowrank=self.lowrank)
         plan = hc.plan(caps, invocation=FrozenMapping({"operation": "combine_norm",
             "eps": following.eps, "zero_centered": False, "weight_dtype": "float32",
             "output_mode": "provided"}))
@@ -294,7 +310,7 @@ class PreparedHyperconnection:
 
     def mix_runtime(self, residual, normalized=None):
         if normalized is None:
-            normalized = torch.empty((self.tokens, 10240), dtype=torch.bfloat16, device=residual.device)
+            normalized = torch.empty((self.tokens, self.residual_width), dtype=torch.bfloat16, device=residual.device)
             torch.ops.b12x.hyperconnection_grouped_rmsnorm(
                 residual, self.norm_gain, normalized, float(self.eps),
                 self.plans["grouped_rmsnorm"].handle, False)

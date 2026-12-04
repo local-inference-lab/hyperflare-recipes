@@ -6,24 +6,24 @@ from types import SimpleNamespace
 import pytest
 import torch
 from b12x.moe import fused_moe
-from b12x.moe.fused_moe import _binding_ops
 
-from hyperflare_recipes.components import moe
+from hyperflare_recipes.components import collectives, moe
 from hyperflare_recipes.recipes.deepseek41 import decoder
 
 
 @pytest.mark.parametrize(
-    ("mode", "pipelined_ffn", "row_shard_dma", "expected_reserve"),
+    ("mode", "pipelined_ffn", "row_shard_dma", "is_roce", "expected_reserve"),
     [
-        pytest.param("prefill", True, True, 2, id="row-sharded-dma-prefill"),
-        pytest.param("prefill", True, False, 0, id="pipelined-prefill"),
-        pytest.param("prefill", False, False, 0, id="ordinary-prefill"),
-        pytest.param("decode", False, False, 0, id="decode"),
-        pytest.param("verify", False, False, 0, id="verify"),
-        pytest.param("draft", False, False, 0, id="draft"),
+        pytest.param("prefill", True, True, False, 2, id="row-sharded-dma-prefill"),
+        pytest.param("prefill", True, True, True, 4, id="row-sharded-roce-prefill"),
+        pytest.param("prefill", True, False, False, 0, id="pipelined-prefill"),
+        pytest.param("prefill", False, False, False, 0, id="ordinary-prefill"),
+        pytest.param("decode", False, False, False, 0, id="decode"),
+        pytest.param("verify", False, False, False, 0, id="verify"),
+        pytest.param("draft", False, False, False, 0, id="draft"),
     ],
 )
-def test_layer_declares_moe_sm_reservation(monkeypatch, mode, pipelined_ffn, row_shard_dma, expected_reserve):
+def test_layer_declares_moe_sm_reservation(monkeypatch, mode, pipelined_ffn, row_shard_dma, is_roce, expected_reserve):
     capacities = []
 
     class Component:
@@ -55,20 +55,20 @@ def test_layer_declares_moe_sm_reservation(monkeypatch, mode, pipelined_ffn, row
         "UnquantizedProjection", "PreparedRouter", "PreparedMLP",
     ):
         monkeypatch.setattr(decoder, name, Component)
+    runtime = object() if is_roce else None
+    monkeypatch.setattr(collectives, "_roce", lambda rt: rt is not None and is_roce)
     monkeypatch.setattr(decoder, "_mhc_weights", lambda *args: None)
     monkeypatch.setattr(decoder, "register_finalizer", lambda *args, **kwargs: None)
     monkeypatch.setattr(moe, "declare", lambda *args: None)
     monkeypatch.setattr(moe, "register_finalizer", lambda *args, **kwargs: None)
-    monkeypatch.setattr(_binding_ops, "materialize_scale_templates", lambda experts: None)
+    monkeypatch.setattr(fused_moe, "materialize_scale_templates", lambda experts: None)
     monkeypatch.setattr(fused_moe, "plan_execution", plan_execution)
 
-    expert_planes = SimpleNamespace(
+    routed_experts = SimpleNamespace(
         w1_fp4=None, w2_fp4=None, w1_blockscale=None, w2_blockscale=None,
         w1_alphas=None, w2_alphas=None, a1_gscale=None, a2_gscale=None,
         representation=None, nvfp4_csf=None,
-    )
-    routed_experts = SimpleNamespace(
-        _impl=expert_planes, plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="token")),
+        plan=SimpleNamespace(activation=SimpleNamespace(outer_scale="token")),
         num_experts=384, has_csf_blocks=False,
     )
     weights = SimpleNamespace(engram=None, attention=None, experts=SimpleNamespace(
@@ -91,7 +91,7 @@ def test_layer_declares_moe_sm_reservation(monkeypatch, mode, pipelined_ffn, row
     )
     decoder.PreparedLayer(
         3, weights, None, scratch, metadata, SimpleNamespace(config=SimpleNamespace(text=text)), None,
-        shard=SimpleNamespace(world_size=4), mode=mode, runtime=None, coordinator=None, session=object(),
+        shard=SimpleNamespace(world_size=4), mode=mode, runtime=runtime, coordinator=None, session=object(),
         name="layer", workspace=SimpleNamespace(overlap=False), carry=False, defer_post=True,
         pipelined_ffn=pipelined_ffn, pipelined_attn="full" if row_shard_dma else None,
         row_shard_dma=row_shard_dma, shard_rows=shard_rows,

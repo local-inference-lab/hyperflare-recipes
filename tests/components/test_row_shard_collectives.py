@@ -423,30 +423,54 @@ def test_roce_row_shard_calls_dependencies_contract(prepared):
                                    coordinator=SimpleNamespace(hosts=()), name="roce.rs")
     gather = PreparedGatherShards(shard, gathered, runtime=runtime, session=object(),
                                   coordinator=SimpleNamespace(hosts=()), name="roce.gs")
+    chunked_rt = _runtime(world=2, pipe_bytes=2 * 2 * 16)
     chunked = PreparedChunkedGatherShards(
         torch.zeros(5, 8, dtype=torch.bfloat16), torch.zeros(10, 8, dtype=torch.bfloat16),
-        runtime=_runtime(world=2, pipe_bytes=2 * 2 * 16), session=object(),
+        runtime=chunked_rt, session=object(),
         coordinator=SimpleNamespace(hosts=()), name="roce.chunked",
     )
 
     assert reduce(source, dependencies=(dep,)) is shard
-    assert runtime.calls == [("reduce_scatter", (8, 8), (2, 8))]
-    reduce_fx = PreparedReduceScatter(source, shard, runtime=runtime, session=object(),
-                                      coordinator=SimpleNamespace(hosts=()), name="roce.rs.fx").functional(
-        session=object()
-    )
+    assert gather(shard, dependencies=(dep,)) is gathered
+    assert chunked(torch.zeros(5, 8, dtype=torch.bfloat16), dependencies=(dep,)).shape == (10, 8)
+    assert runtime.calls == [("reduce_scatter", (8, 8), (2, 8)), ("gather_shards", (2, 8), (8, 8))]
+    assert len(chunked_rt.calls) == 3
 
-    def traced_reduce(x, ordering):
-        return reduce_fx(x, dependencies=(ordering,))
+    reduce_fx = PreparedReduceScatter(
+        source, shard, runtime=runtime, session=object(),
+        coordinator=SimpleNamespace(hosts=()), name="roce.rs.fx",
+    ).functional(session=object())
+    gather_fx = PreparedGatherShards(
+        shard, gathered, runtime=runtime, session=object(),
+        coordinator=SimpleNamespace(hosts=()), name="roce.gs.fx",
+    ).functional(session=object())
+    chunked_fx = PreparedChunkedGatherShards(
+        torch.zeros(5, 8, dtype=torch.bfloat16), torch.zeros(10, 8, dtype=torch.bfloat16),
+        runtime=chunked_rt, session=object(),
+        coordinator=SimpleNamespace(hosts=()), name="roce.chunked.fx",
+    ).functional(session=object())
 
-    graph = make_fx(traced_reduce, tracing_mode="fake")(source, dep).graph
-    targets = [node.target for node in graph.nodes if node.op == "call_function"]
+    def traced(x, s, c_in, ordering):
+        r = reduce_fx(x, dependencies=(ordering,))
+        g = gather_fx(s, dependencies=(ordering,))
+        c = chunked_fx(c_in)
+        return r, g, c
+
+    graph = make_fx(traced, tracing_mode="fake")(
+        source, shard, torch.zeros(5, 8, dtype=torch.bfloat16), dep,
+    ).graph
+    ops = [node for node in graph.nodes if node.op == "call_function"]
+    targets = [node.target for node in ops]
     assert torch.ops.flare.roce_reduce_scatter_dep.default in targets
-
-    with pytest.raises(ValueError, match="does not accept graph-ordering dependencies"):
-        gather(shard, dependencies=(dep,))
-    with pytest.raises(ValueError, match="does not accept graph-ordering dependencies"):
-        chunked(torch.zeros(5, 8, dtype=torch.bfloat16), dependencies=(dep,))
+    assert torch.ops.flare.roce_gather_shards_dep.default in targets
+    chunk_gathers = [
+        node for node in ops
+        if node.target in (torch.ops.flare.roce_gather_shards.default, torch.ops.flare.roce_gather_shards_dep.default)
+    ]
+    assert len(chunk_gathers) == 4  # 1 standalone gather_fx + 3 chunked_fx parts
+    assert chunk_gathers[1].target is torch.ops.flare.roce_gather_shards.default
+    assert chunk_gathers[2].target is torch.ops.flare.roce_gather_shards_dep.default
+    assert chunk_gathers[3].target is torch.ops.flare.roce_gather_shards_dep.default
 
 
 @pytest.mark.parametrize(
@@ -475,36 +499,28 @@ def test_concurrent_row_shard_validation_and_scratch_checks(
     arena = ScratchArena("cpu", overlap=True)
     arena._auxiliary_stream = SimpleNamespace(cuda_stream=17)
 
-    # Single-rank operations are rejected.
+    # Single-rank operations are rejected; RoCE row-shard operations are accepted.
     single_op = op(src, src.clone(), runtime=None, session=None, coordinator=None, name="single")
-    expected_msg = (
-        "requires a prepared PCIe DMA or RoCE row-shard channel"
-        if is_gather
-        else "requires a prepared PCIe DMA channel"
-    )
+    expected_msg = "requires a prepared PCIe DMA or RoCE row-shard channel"
     with pytest.raises(ValueError, match=expected_msg):
         wrapper(single_op, workspace=arena, session=object(), parallel_plans=(local_plan,))
 
     roce_op = op(src, dst.clone(), runtime=_runtime(), session=object(),
                  coordinator=SimpleNamespace(hosts=()), name="roce")
-    if is_gather:
-        roce_op.plan = SimpleNamespace(memory_requirements=lambda: SimpleNamespace(scratch_nbytes=0))
-        roce_send = src.clone()
-        roce_concurrent = wrapper(roce_op, workspace=arena, session=object(),
-                                  parallel_plans=(local_plan,), send_buffer=roce_send)
-        assert roce_concurrent.stream_handle == 17
-        assert roce_op.concurrent_input is roce_send
-        assert arena._parallel_plans == [(roce_op.plan, local_plan)]
-        roce_concurrent.validate_scratch()
-        arena._parallel_plans.clear()
-        finalizers.clear()
-        monkeypatch.setattr(collectives, "row_shard_surfaces", lambda rt: False)
-        with pytest.raises(ValueError, match=expected_msg):
-            wrapper(roce_op, workspace=arena, session=object(), parallel_plans=(local_plan,))
-        monkeypatch.setattr(collectives, "row_shard_surfaces", lambda rt: True)
-    else:
-        with pytest.raises(ValueError, match=expected_msg):
-            wrapper(roce_op, workspace=arena, session=object(), parallel_plans=(local_plan,))
+    roce_op.plan = SimpleNamespace(memory_requirements=lambda: SimpleNamespace(scratch_nbytes=0))
+    roce_send = src.clone()
+    roce_concurrent = wrapper(roce_op, workspace=arena, session=object(),
+                              parallel_plans=(local_plan,), send_buffer=roce_send)
+    assert roce_concurrent.stream_handle == 17
+    assert roce_op.concurrent_input is roce_send
+    assert arena._parallel_plans == [(roce_op.plan, local_plan)]
+    roce_concurrent.validate_scratch()
+    arena._parallel_plans.clear()
+    finalizers.clear()
+    monkeypatch.setattr(collectives, "row_shard_surfaces", lambda rt: False)
+    with pytest.raises(ValueError, match=expected_msg):
+        wrapper(roce_op, workspace=arena, session=object(), parallel_plans=(local_plan,))
+    monkeypatch.setattr(collectives, "row_shard_surfaces", lambda rt: True)
 
     # Non-arena workspace, overlap=False, and empty parallel_plans are rejected.
     dma_op = op(src, dst.clone(), runtime=_FakeDmaAllReduce(), session=object(),
@@ -1016,3 +1032,179 @@ def test_concurrent_all_to_all_torch_compile_fullgraph():
         assert len(captured_ops) == 1
         for op_name in expected_ops:
             assert any(op_name in name for name in captured_ops[0]), captured_ops[0]
+
+
+def test_roce_concurrent_row_shard_collectives_register_parallel_and_dispatch(monkeypatch, prepared):
+    from ignition.preparation.scratch import ScratchArena
+
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.components.collectives import (
+        ConcurrentGatherShards,
+        ConcurrentReduceScatter,
+        PreparedGatherShards,
+        PreparedReduceScatter,
+    )
+
+    _, plan = prepared
+    plan.memory_requirements = lambda: SimpleNamespace(scratch_nbytes=0)
+    runtime = _runtime()
+    source = torch.zeros(8, 5120, dtype=torch.bfloat16)
+    shard = torch.zeros(2, 5120, dtype=torch.bfloat16)
+    gather_output = torch.zeros(8, 5120, dtype=torch.bfloat16)
+    session = object()
+    monkeypatch.setattr(collectives, "register_finalizer", lambda sess, fn: None)
+    reduce = PreparedReduceScatter(
+        source, shard, runtime=runtime, session=session,
+        coordinator=SimpleNamespace(hosts=()), name="layer.roce_crs",
+    )
+    gather = PreparedGatherShards(
+        shard, gather_output, runtime=runtime, session=session,
+        coordinator=SimpleNamespace(hosts=()), name="layer.roce_cgs",
+    )
+
+    arena = ScratchArena("cpu", overlap=True)
+    arena._auxiliary_stream = SimpleNamespace(cuda_stream=42)
+    compute_plan = object()
+
+    crs = ConcurrentReduceScatter(reduce, workspace=arena, session=session, parallel_plans=(compute_plan,))
+    cgs = ConcurrentGatherShards(gather, workspace=arena, session=session, parallel_plans=(compute_plan,))
+    crs.validate_scratch()
+    cgs.validate_scratch()
+    assert arena._parallel_plans == [(plan, compute_plan), (plan, compute_plan)]
+    collectives._dma_reduce_scatter_exec(reduce, source, shard)
+    collectives._gather_shards_exec(gather, shard, gather_output)
+    assert runtime.calls == [("reduce_scatter", (8, 5120), (2, 5120)), ("gather_shards", (2, 5120), (8, 5120))]
+
+
+def test_roce_overlap_runtime_gating(monkeypatch):
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.recipes.deepseek41 import decoder
+
+    _surfaces(monkeypatch, abi=11, roce=True)
+    rt_switched = _runtime()
+    rt_switched.ring = False
+    rt_switched.ring_rs_ag = False
+    rt_ring = _runtime()
+    rt_ring.ring = True
+    rt_ring.ring_rs_ag = True
+    rt_plain = _runtime()
+    rt_no_surfaces = SimpleNamespace(world_size=4)
+    rt_non_roce = SimpleNamespace(
+        world_size=4,
+        should_reduce_scatter=lambda t: True,
+        should_gather_shards=lambda t: True,
+    )
+    monkeypatch.setattr(
+        collectives,
+        "_roce",
+        lambda rt: rt in (rt_switched, rt_ring, rt_plain, rt_no_surfaces),
+    )
+
+    assert decoder._is_roce_overlap_runtime(rt_switched) is True
+    assert decoder._is_roce_overlap_runtime(rt_ring) is True
+    assert decoder._is_roce_overlap_runtime(rt_plain) is True
+    assert decoder._is_roce_overlap_runtime(rt_no_surfaces) is False
+    assert decoder._is_roce_overlap_runtime(rt_non_roce) is False
+    assert decoder._is_roce_overlap_runtime(None) is False
+
+    _surfaces(monkeypatch, abi=10, roce=True)
+    assert decoder._is_roce_overlap_runtime(rt_switched) is False
+    assert decoder._is_roce_overlap_runtime(rt_ring) is False
+
+
+def test_prepared_gather_shards_caches_roce_flag(monkeypatch, prepared, prepared_dma):
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.components.collectives import PreparedGatherShards
+
+    source = torch.zeros(2, 8, dtype=torch.bfloat16)
+    output = torch.zeros(8, 8, dtype=torch.bfloat16)
+
+    single = PreparedGatherShards(
+        source, torch.zeros_like(source), runtime=None, session=None, coordinator=None, name="single.gs",
+    )
+    assert single.single is True
+    assert single.pcie is False
+    assert single.roce is False
+
+    roce_runtime = _runtime()
+    dma_runtime = _FakeDmaAllReduce()
+    monkeypatch.setattr(collectives, "_roce", lambda rt: rt is roce_runtime)
+
+    roce_gather = PreparedGatherShards(
+        source, output, runtime=roce_runtime, session=object(),
+        coordinator=SimpleNamespace(hosts=()), name="roce.gs.flag",
+    )
+    assert roce_gather.single is False
+    assert roce_gather.pcie is False
+    assert roce_gather.roce is True
+
+    dma_gather = PreparedGatherShards(
+        source, output, runtime=dma_runtime, session=object(),
+        coordinator=SimpleNamespace(hosts=()), name="dma.gs.flag",
+    )
+    assert dma_gather.single is False
+    assert dma_gather.pcie is True
+    assert dma_gather.roce is False
+
+
+def test_chunked_roce_gather_chains_dependencies_without_inspecting_runtime(monkeypatch, prepared):
+    from ignition.preparation.forward_metadata import _Unavailable
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.components.collectives import PreparedChunkedGatherShards
+
+    chunked_rt = _runtime(world=2, pipe_bytes=2 * 2 * 16)
+    chunked = PreparedChunkedGatherShards(
+        torch.zeros(5, 8, dtype=torch.bfloat16), torch.zeros(10, 8, dtype=torch.bfloat16),
+        runtime=chunked_rt, session=object(),
+        coordinator=SimpleNamespace(hosts=()), name="roce.chunked.aot_guard",
+    ).functional(session=object())
+    assert len(chunked.parts) == 3
+    assert all(part.roce is True and part.pcie is False for part in chunked.parts)
+
+    # Compile workers replace RDMA runtimes with _Unavailable placeholders; traced forwards
+    # test cached flags without calling _roce() or inspecting part.runtime.
+    for part in chunked.parts:
+        part.runtime = _Unavailable("b12x.comm.roce.AllReduce")
+    monkeypatch.setattr(
+        collectives,
+        "_roce",
+        lambda rt: (_ for _ in ()).throw(AssertionError("_roce must not be called in traced forward")),
+    )
+
+    source = torch.zeros(5, 8, dtype=torch.bfloat16)
+    graph = make_fx(chunked, tracing_mode="fake")(source).graph
+    chunk_gathers = [
+        node for node in graph.nodes
+        if node.op == "call_function"
+        and node.target in (
+            torch.ops.flare.roce_gather_shards.default,
+            torch.ops.flare.roce_gather_shards_dep.default,
+        )
+    ]
+    assert [node.target for node in chunk_gathers] == [
+        torch.ops.flare.roce_gather_shards.default,
+        torch.ops.flare.roce_gather_shards_dep.default,
+        torch.ops.flare.roce_gather_shards_dep.default,
+    ]
+    for chained in chunk_gathers[1:]:
+        assert len(chained.args[2]) == 1 and chained.args[2][0].target == torch.ops.aten.empty_strided.default
+
+    # Verify TorchDynamo fullgraph compilation emits no type guards on part.runtime.
+    captured_ops = []
+
+    def backend(gm, example_inputs):
+        captured_ops.append([str(n.target) for n in gm.graph.nodes if n.op == "call_function"])
+        return gm.forward
+
+    compiled = torch.compile(lambda x: chunked(x), fullgraph=True, backend=backend)
+    meta_source = torch.empty((5, 8), dtype=torch.bfloat16, device="meta")
+    compiled(meta_source)
+    assert len(captured_ops) == 1
+    assert any("flare.roce_gather_shards_dep" in op for op in captured_ops[0]), captured_ops[0]
+
+    for part in chunked.parts:
+        part.runtime = object()
+    compiled(meta_source)
+    assert len(captured_ops) == 1

@@ -19,6 +19,7 @@ from ignition.preparation.persistent import allocated_tensor_bytes
 from .checkpoint_schema import TEXT_PREFIX
 from ignition.preparation.scratch import ScratchArena
 
+from .geometry import QWEN38_GEOMETRY, QwenGeometry
 from .hyperconnection import packed_down_projection, hyperconnection_extents
 from .model import create_model_tree
 from .moe import QwenMoeWeights
@@ -70,6 +71,7 @@ class ModelWeights:
     vision: VisionWeights
     allocated_bytes: int
     shard: TensorParallelShard = TensorParallelShard(0, 1)
+    geometry: QwenGeometry = QWEN38_GEOMETRY
 
     @classmethod
     def load(cls, manifest: CheckpointManifest, device: torch.device,
@@ -90,6 +92,7 @@ class ModelWeights:
         # Additional layouts, state, graph memory, and cache pages are planned separately.
         if free_bytes < stored // shard.world_size + (8 << 30):
             raise MemoryError(f"model weight loading requires at least {stored // shard.world_size + (8 << 30)} free CUDA bytes; found {free_bytes}")
+        g = manifest.geometry
         tree = create_model_tree(manifest)
         before = allocated_tensor_bytes(device)
         layers = []
@@ -104,7 +107,7 @@ class ModelWeights:
                 names = ("hc_norm", "input_mix_weight_down", "input_mix_weight_up")
                 if tree.get_submodule(prefix).block_inject_weight is not None:
                     names += ("block_inject_weight",)
-                extents = hyperconnection_extents(shard, shard_hyperconnections)
+                extents = hyperconnection_extents(shard, shard_hyperconnections, full_lowrank=g.hc_lowrank)
                 packed = tree.get_submodule(prefix).block_inject_weight is not None
                 for temporary in (False, True):
                     selected = tuple(name for name in names
@@ -115,9 +118,9 @@ class ModelWeights:
                 packed_down_projection(tree.get_submodule(prefix))
 
             parameters((f"{TEXT_PREFIX}.embed_tokens.weight", "lm_head.weight"),
-                       (None, slice(*shard.partition(248320))))
+                       (None, slice(*shard.partition(g.vocab_size))))
             hyperconnection(f"{TEXT_PREFIX}.hyper_connection_mixer")
-            for layer in range(48):
+            for layer in range(g.num_hidden_layers):
                 prefix = f"{TEXT_PREFIX}.layers.{layer}"
                 hyperconnection(f"{prefix}.attn_hyper_connection")
                 hyperconnection(f"{prefix}.mlp_hyper_connection")
@@ -133,10 +136,10 @@ class ModelWeights:
                 if layer % 4 == 3:
                     parameters(tuple(f"{attention_prefix}.{name}" for name in names))
                 else:
-                    heads = slice(*shard.partition(48))
+                    heads = slice(*shard.partition(g.linear_num_value_heads))
                     parameters(tuple(f"{attention_prefix}.{name}" for name in ("A_log", "dt_bias", "norm.weight")),
                                (heads, heads, None))
-                    channels = shard.fused_partitions((2048, 2048, 6144))
+                    channels = shard.fused_partitions((g.gdn_k_dim, g.gdn_k_dim, g.gdn_v_dim))
                     from ignition.preparation.persistent import persistent_cat
 
                     convolution = persistent_cat(loader.load_tensors((f"{attention_prefix}.conv1d.weight",) * 3,
@@ -160,7 +163,7 @@ class ModelWeights:
             vision = VisionWeights.load(tree.model.visual, loader)
         torch.cuda.synchronize(device)
         return cls(tree, tuple(layers), vision,
-                   allocated_tensor_bytes(device) - before, shard)
+                   allocated_tensor_bytes(device) - before, shard, g)
 
 
 @dataclass(frozen=True)
@@ -181,7 +184,8 @@ class DecoderScratch:
 
     @classmethod
     def allocate(cls, tokens: int, device, *, sample_rows: int = 4, world_size: int = 1,
-                 hyperconnection_lowrank: int = 320):
+                 hyperconnection_lowrank: int | None = None,
+                 geometry: QwenGeometry = QWEN38_GEOMETRY):
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("decoder token capacity must be a positive integer")
         if type(sample_rows) is not int or sample_rows <= 0:
@@ -192,20 +196,37 @@ class DecoderScratch:
         from .moe import QwenMoeScratch
         from .ple import PLEScratch
 
+        g = geometry
+        if hyperconnection_lowrank is None:
+            hyperconnection_lowrank = g.hc_lowrank
+
         def zeros(*shape):
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
-        embedding, residual, hidden = zeros(tokens, 2560), zeros(tokens, 10240), zeros(tokens, 2560)
-        sample_hidden, logits = zeros(sample_rows, 2560), zeros(sample_rows, 248320)
-        local_logits = zeros(sample_rows, 248320 // world_size) if world_size > 1 else None
-        block_input, block_output = zeros(tokens, 2560), zeros(tokens, 2560)
+        embedding = zeros(tokens, g.hidden_size)
+        residual = zeros(tokens, g.residual_width)
+        hidden = zeros(tokens, g.hidden_size)
+        sample_hidden, logits = zeros(sample_rows, g.hidden_size), zeros(sample_rows, g.vocab_size)
+        local_logits = zeros(sample_rows, g.vocab_size // world_size) if world_size > 1 else None
+        block_input, block_output = zeros(tokens, g.hidden_size), zeros(tokens, g.hidden_size)
         projected = zeros(tokens, (hyperconnection_lowrank + 4 + 15) // 16 * 16)
-        ple = PLEScratch.allocate(tokens, device)
-        gdn = GDNScratch.allocate(tokens, device, world_size=world_size, output=block_output)
-        qsa = QSAScratch.allocate(tokens, device, world_size=world_size, output=block_output)
-        moe = QwenMoeScratch.allocate(tokens, device, intermediate=640 // world_size,
-                                    output=block_output)
-        hc = HyperconnectionScratch.allocate(tokens, device,
-                                            projected=projected, block_input=block_input, lowrank=hyperconnection_lowrank)
+        ple = PLEScratch.allocate(tokens, device, hidden_size=g.hidden_size)
+        gdn = GDNScratch.allocate(
+            tokens, device, world_size=world_size, output=block_output,
+            hidden_size=g.hidden_size, key_heads=g.linear_num_key_heads, value_heads=g.linear_num_value_heads,
+        )
+        qsa = QSAScratch.allocate(
+            tokens, device, world_size=world_size, output=block_output,
+            q_heads=g.num_attention_heads, kv_heads=g.num_key_value_heads, hidden_size=g.hidden_size,
+        )
+        moe = QwenMoeScratch.allocate(
+            tokens, device, intermediate=g.moe_intermediate_size // world_size,
+            output=block_output, hidden_size=g.hidden_size,
+            num_experts=g.num_experts, top_k=g.num_experts_per_tok,
+        )
+        hc = HyperconnectionScratch.allocate(
+            tokens, device, projected=projected, block_input=block_input,
+            lowrank=hyperconnection_lowrank, hidden_size=g.hidden_size, full_lowrank=g.hc_lowrank,
+        )
         return cls(embedding, residual, hidden, sample_hidden, logits, hc, gdn, qsa, ple, moe, local_logits)
 
     def rows(self, tokens: int, sequences: int):
@@ -378,6 +399,7 @@ class PreparedDecoder:
         if verification and scratch.sample_hidden.shape == scratch.hidden.shape:
             scratch = replace(scratch, sample_hidden=scratch.hidden)
         self.weights, self.scratch, self.state = weights, scratch, state
+        self.geometry = g = getattr(weights, "geometry", QWEN38_GEOMETRY)
         self.record_layout = None if gdn_records is None else (
             gdn_records.layers, gdn_records.delta.shape[1], gdn_records.keys.shape[2],
             gdn_records.delta.shape[2], gdn_records.delta.shape[3])
@@ -386,17 +408,19 @@ class PreparedDecoder:
                 residual_output.shape != scratch.residual.shape
                 or residual_output.dtype != torch.bfloat16
                 or residual_output.device != scratch.residual.device):
-            raise ValueError("target feedback requires persistent BF16 [tokens,10240] storage")
+            raise ValueError(f"target feedback requires persistent BF16 [tokens,{g.residual_width}] storage")
         self.residual_output = residual_output
-        if layer_outputs is not None and (layer_outputs.shape != (48, state.tokens, 10240)
+        if layer_outputs is not None and (layer_outputs.shape != (g.num_hidden_layers, state.tokens, g.residual_width)
                 or layer_outputs.dtype != torch.bfloat16 or layer_outputs.device != scratch.hidden.device):
-            raise ValueError("layer trace requires BF16 [48,token_capacity,10240] on the model device")
+            raise ValueError(
+                f"layer trace requires BF16 [{g.num_hidden_layers},token_capacity,{g.residual_width}] on the model device"
+            )
         self.layer_outputs = layer_outputs
         self.context_capture, self.context_layers = None, ()
         self.embedding_injection = embedding_injection
         self.workspaces, self.ple_table, self.qsa_states = workspaces, ple_table, qsa_states
         language = weights.tree.model.language_model
-        sharded_hc = language.layers[0].attn_hyper_connection.input_mix_weight_down.weight.shape[0] < 320
+        sharded_hc = language.layers[0].attn_hyper_connection.input_mix_weight_down.weight.shape[0] < g.hc_lowrank
         half = state.tokens // 2
         shard = getattr(weights, "shard", None)
         row_sharded_qsa_fits = (
@@ -500,11 +524,12 @@ class PreparedDecoder:
                 and half % shard.world_size == 0
             ):
                 st = half // shard.world_size
-                # Pack BF16 hidden (2560) + RouteRecord for top_k=10 (40 BF16 cols) + 24-col padded
-                # shared gate = 2624 BF16 cols (32-element / 64-byte aligned so Inductor keeps rows
-                # strictly contiguous without stride padding).
-                cand_ffn_local = torch.zeros((st, 2624), dtype=torch.bfloat16, device=dev)
-                cand_ffn_full = torch.zeros((half, 2624), dtype=torch.bfloat16, device=dev)
+                # Pack BF16 hidden + RouteRecord (4 * top_k BF16 cols) + padded shared gate
+                # to a 32-element (64-byte) aligned row width so Inductor keeps rows strictly
+                # contiguous without stride padding.
+                ffn_pack_cols = ((g.hidden_size + 4 * g.num_experts_per_tok + 1 + 31) // 32) * 32
+                cand_ffn_local = torch.zeros((st, ffn_pack_cols), dtype=torch.bfloat16, device=dev)
+                cand_ffn_full = torch.zeros((half, ffn_pack_cols), dtype=torch.bfloat16, device=dev)
                 if (
                     PreparedReduceScatter.fits(runtime, scratch.hidden[:half], scratch.hidden[:st])
                     and PreparedGatherShards.fits(runtime, scratch.hidden[:st], scratch.hidden[:half])
@@ -603,7 +628,7 @@ class PreparedDecoder:
                 elif runtime is not None:
                     self.reductions.append((None, None))
                 if progress is not None:
-                    progress(f"prepared {name} layer {index + 1}/48")
+                    progress(f"prepared {name} layer {index + 1}/{g.num_hidden_layers}")
                 continue
             mlp_hc_scratch = tail_scratch if is_single_row_tail else hc_scratch
             mlp_hc_runtime = tail_runtime if is_single_row_tail else runtime
@@ -662,11 +687,11 @@ class PreparedDecoder:
                         ConcurrentGatherShards(ag_1, workspace=workspaces, session=session, parallel_plans=attn_plans),
                         None, None, None, None, None, None,
                     ))
-                    # Pack the final live row's partial attention output (2560), owning-rank
-                    # residual (10240), and owning-rank injection (4) into one aligned BF16
-                    # all-reduce so every rank enters the single-row MLP tail identically.
+                    # Pack the final live row's partial attention output, owning-rank residual,
+                    # and owning-rank injection logits into one aligned BF16 all-reduce so every
+                    # rank enters the single-row MLP tail identically.
                     align = 64 * self.world_size
-                    tail_cols = (2560 + 10240 + 4 + align - 1) // align * align
+                    tail_cols = (g.hidden_size + g.residual_width + g.hc_count + align - 1) // align * align
                     self._tail_pack_cols = tail_cols
                     tail_in = torch.zeros((1, tail_cols), dtype=torch.bfloat16, device=tail_scratch.hidden.device)
                     tail_out = torch.empty_like(tail_in)
@@ -786,7 +811,7 @@ class PreparedDecoder:
                         has_addend=not getattr(moe.experts, "reduces_into_shared", False)),
                 ))
             if progress is not None:
-                progress(f"prepared {name} layer {index + 1}/48")
+                progress(f"prepared {name} layer {index + 1}/{g.num_hidden_layers}")
         module = language.layers[1].ple
         self.ple = PreparedPLE(module,
             {key: getattr(module, key).weight for key in ("key_proj", "value_proj")},
@@ -932,7 +957,7 @@ class PreparedDecoder:
                 scratch.local_logits, scratch.logits, runtime=vocabulary_runtime, session=session,
                 coordinator=coordinator, name=f"{name}.lm_head")
         self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, weights.tree.lm_head.weight,
-            vocabulary=248320, session=session, coordinator=coordinator, name=name + ".prompt")
+            vocabulary=g.vocab_size, session=session, coordinator=coordinator, name=name + ".prompt")
         self.sampler = None
         self.completion_recorder = None
         if not verification:
@@ -969,20 +994,21 @@ class PreparedDecoder:
             raise ValueError("cannot capture context from a single-row final layer")
         self.context_layers = draft_config.target_layers
         self.context_capture = PreparedContextCapture(metadata,
-            2560 * len(self.context_layers), draft_config.attention.window,
+            self.geometry.hidden_size * len(self.context_layers), draft_config.attention.window,
             compact_prefill=compact_prefill)
         self.auxiliary = torch.empty(self.context_capture.shape, dtype=torch.bfloat16,
                                      device=self.context_capture.device)
 
     def _capture_context_layer(self, capture, layer_index: int, res_a: torch.Tensor, res_b: torch.Tensor | None = None):
-        column = self.context_layers.index(layer_index) * 2560
+        hidden_size = self.geometry.hidden_size
+        column = self.context_layers.index(layer_index) * hidden_size
         _, indices, _ = capture
         if indices is None:
             if res_b is None:
-                features = res_a.view(-1, 4, 2560).mean(dim=1)
+                features = res_a.view(-1, 4, hidden_size).mean(dim=1)
             else:
                 features = torch.cat(
-                    (res_a.view(-1, 4, 2560).mean(dim=1), res_b.view(-1, 4, 2560).mean(dim=1)),
+                    (res_a.view(-1, 4, hidden_size).mean(dim=1), res_b.view(-1, 4, hidden_size).mean(dim=1)),
                     dim=0,
                 )
             self.context_capture(capture, features, column)
@@ -996,16 +1022,17 @@ class PreparedDecoder:
                 res_a[indices.clamp(max=half - 1)],
                 res_b[(indices - half).clamp(min=0)],
             )
-        self.context_capture.write_selected(capture, selected.view(-1, 4, 2560).mean(dim=1), column)
+        self.context_capture.write_selected(capture, selected.view(-1, 4, hidden_size).mean(dim=1), column)
 
     def _capture_context_layer_sharded(self, capture, sharded_slots: dict[int, torch.Tensor],
                                        layer_index: int, res_a: torch.Tensor, res_b: torch.Tensor) -> None:
+        hidden_size = self.geometry.hidden_size
         _, indices, live = capture
         st = self.shard_tokens
         if indices is None:
-            local = torch.zeros((2 * self.half_tokens, 2560), dtype=torch.bfloat16, device=res_a.device)
-            local.index_copy_(0, self.shard_rows_a, res_a.view(-1, 4, 2560).mean(dim=1))
-            local.index_copy_(0, self.shard_rows_b, res_b.view(-1, 4, 2560).mean(dim=1))
+            local = torch.zeros((2 * self.half_tokens, hidden_size), dtype=torch.bfloat16, device=res_a.device)
+            local.index_copy_(0, self.shard_rows_a, res_a.view(-1, 4, hidden_size).mean(dim=1))
+            local.index_copy_(0, self.shard_rows_b, res_b.view(-1, 4, hidden_size).mean(dim=1))
             sharded_slots[layer_index] = local
             return
         s0 = self.shard_offset_a
@@ -1016,19 +1043,20 @@ class PreparedDecoder:
         idx_b = (indices - s1).clamp(0, st - 1)
         selected = torch.where(in_a[:, None], res_a[idx_a], res_b[idx_b])
         owned = (in_a | in_b) if live is None else ((in_a | in_b) & live)
-        mean = selected.view(-1, 4, 2560).mean(dim=1)
+        mean = selected.view(-1, 4, hidden_size).mean(dim=1)
         sharded_slots[layer_index] = torch.where(owned[:, None], mean, 0)
 
     def _finish_sharded_context_capture(self, capture, sharded_slots: dict[int, torch.Tensor], *, dependencies=()):
         if self.context_capture_reduce is None or not self.sharded_context_layers:
             return None
+        hidden_size = self.geometry.hidden_size
         ordered = [sharded_slots[layer_index] for layer_index in self.sharded_context_layers]
         reduced = self.context_capture_reduce(torch.cat(ordered, dim=0), dependencies=dependencies)
         rows = ordered[0].shape[0]
         output = capture[0]
         for slot, layer_index in enumerate(self.sharded_context_layers):
-            column = self.context_layers.index(layer_index) * 2560
-            output[:, column:column + 2560].copy_(reduced[slot * rows:(slot + 1) * rows])
+            column = self.context_layers.index(layer_index) * hidden_size
+            output[:, column:column + hidden_size].copy_(reduced[slot * rows:(slot + 1) * rows])
         return reduced
 
     def functional(self, *, session):
@@ -1092,7 +1120,8 @@ class PreparedDecoder:
                 from hyperflare_recipes.components.collectives import PreparedAllReduce
 
                 dev = self.scratch.residual.device
-                row_in = torch.zeros((1, 10240), dtype=torch.bfloat16, device=dev)
+                g = getattr(self, "geometry", QWEN38_GEOMETRY)
+                row_in = torch.zeros((1, g.residual_width), dtype=torch.bfloat16, device=dev)
                 row_out = torch.empty_like(row_in)
                 row_rt = self._barrier_runtime if self._barrier_runtime is not None else self._runtime
                 self.final_row_reduce = PreparedAllReduce(
@@ -1110,7 +1139,8 @@ class PreparedDecoder:
 
                     rows_total = len(self.sharded_context_layers) * self.context_capture.shape[0]
                     dev = self.context_capture.device
-                    ctx_in = torch.zeros((rows_total, 2560), dtype=torch.bfloat16, device=dev)
+                    g = getattr(self, "geometry", QWEN38_GEOMETRY)
+                    ctx_in = torch.zeros((rows_total, g.hidden_size), dtype=torch.bfloat16, device=dev)
                     ctx_out = torch.empty_like(ctx_in)
                     probe = ctx_in[:min(rows_total, self.half_tokens)]
                     ctx_rt = (
@@ -1147,20 +1177,25 @@ class PreparedDecoder:
         route_ids, route_weights, gate = moe.route_shard_runtime(mixed_shard)
         packed_routes = RouteRecord.empty(route_ids.shape[0], route_ids.shape[1], route_ids.device)
         packed_routes.write(route_ids, route_weights)
-        # Pad [st, 1] BF16 shared gate to 24 BF16 columns so total width is 2624 (32-aligned).
-        return torch.cat((mixed_shard, packed_routes.packed, gate.expand(-1, 24)), dim=1)
+        # Pad the [st, 1] BF16 shared gate so total packed row width is 32-aligned (64 bytes).
+        base_cols = mixed_shard.shape[1] + packed_routes.packed.shape[1]
+        pad_cols = ((base_cols + 1 + 31) // 32) * 32 - base_cols
+        return torch.cat((mixed_shard, packed_routes.packed, gate.expand(-1, pad_cols)), dim=1)
 
     @staticmethod
     def _run_ffn_gathered(moe, packed_full: torch.Tensor) -> torch.Tensor:
         from hyperflare_recipes.components.moe import RouteRecord
 
         full_rows = packed_full.shape[0]
-        mixed_full = packed_full[:, :2560].contiguous()
-        route_words = packed_full[:, 2560:2600].contiguous().view(torch.int32)
-        route_ids = torch.empty((full_rows, 10), dtype=torch.int32, device=packed_full.device)
-        route_weights = torch.empty((full_rows, 10), dtype=torch.float32, device=packed_full.device)
+        hidden_size = getattr(moe, "hidden_size", 2560)
+        top_k = getattr(moe, "top_k", 10)
+        route_end = hidden_size + 4 * top_k
+        mixed_full = packed_full[:, :hidden_size].contiguous()
+        route_words = packed_full[:, hidden_size:route_end].contiguous().view(torch.int32)
+        route_ids = torch.empty((full_rows, top_k), dtype=torch.int32, device=packed_full.device)
+        route_weights = torch.empty((full_rows, top_k), dtype=torch.float32, device=packed_full.device)
         RouteRecord(route_words).read(route_ids, route_weights)
-        gate_full = packed_full[:, 2600:2601]
+        gate_full = packed_full[:, route_end:route_end + 1]
         return moe.run_gathered_runtime(mixed_full, route_ids, route_weights, gate_full)
 
     def _run_row_shard_dma(self, runtime, residual, capture):
@@ -1304,7 +1339,10 @@ class PreparedDecoder:
                 local_inj = torch.where(
                     in_a[:, None], row_inj_a, torch.where(in_b[:, None], row_inj_b, torch.zeros_like(row_inj_a)),
                 )
-                pad_cols = self._tail_pack_cols - (2560 + 10240 + 4)
+                hidden_size = self.geometry.hidden_size
+                residual_width = self.geometry.residual_width
+                hc_count = self.geometry.hc_count
+                pad_cols = self._tail_pack_cols - (hidden_size + residual_width + hc_count)
                 packed_tail = torch.cat(
                     (
                         last_block_local,
@@ -1315,9 +1353,10 @@ class PreparedDecoder:
                     dim=1,
                 )
                 reduced_tail = self._tail_reductions[0](packed_tail, dependencies=tail_deps)
-                last_block = reduced_tail[:, :2560].contiguous()
-                last_res = reduced_tail[:, 2560:12800].contiguous()
-                last_inj = reduced_tail[:, 12800:12804].contiguous()
+                res_end = hidden_size + residual_width
+                last_block = reduced_tail[:, :hidden_size].contiguous()
+                last_res = reduced_tail[:, hidden_size:res_end].contiguous()
+                last_inj = reduced_tail[:, res_end:res_end + hc_count].contiguous()
                 last_res, last_norm = attn_hc.combine_norm_runtime(last_res, last_block, last_inj)
                 last_mixed, last_mlp_inj = mlp_hc.mix_runtime(last_res, last_norm)
                 if (getattr(self._tail_reductions[1], "fused_addend", False)
@@ -1678,13 +1717,15 @@ class PreparedDecoder:
 
     def __call__(self, runtime):
         from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords
+        hidden_size = self.geometry.hidden_size
+        residual_width = self.geometry.residual_width
         self.ple.publish_lookahead(runtime.ple)
         self.ple.embedding_lookup.publish(runtime.ple)
         embedding = self.embedding(token_ids=runtime.ple.token_ids, num_rows=runtime.gdn.num_tokens)
         if self.embedding_injection is not None:
             self.embedding_injection.inject(embedding, runtime.injection_errors)
-        residual = torch.empty((embedding.shape[0], 10240), dtype=embedding.dtype, device=embedding.device)
-        residual.view(-1, 4, 2560).copy_(embedding[:, None, :])
+        residual = torch.empty((embedding.shape[0], residual_width), dtype=embedding.dtype, device=embedding.device)
+        residual.view(-1, 4, hidden_size).copy_(embedding[:, None, :])
         records = None
         if self.record_layout is not None:
             layers, rows, key_heads, value_heads, width = self.record_layout

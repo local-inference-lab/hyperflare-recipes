@@ -698,6 +698,7 @@ def test_fused_ple_sm120_and_prefill_gating(monkeypatch):
     assert _supports_fused_ple_triton("prefill", device, 513, allow_fused_triton=True) is False
     assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=False) is False
     assert _supports_fused_ple_triton("decode", device, 1, allow_fused_triton=True) is False
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2048) is False
     assert _supports_fused_ple_triton("prefill", torch.device("cpu"), 1, allow_fused_triton=True) is False
 
 

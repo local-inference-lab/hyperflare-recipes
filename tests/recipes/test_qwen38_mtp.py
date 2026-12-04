@@ -274,6 +274,8 @@ def test_prepared_mtp_triton_gate_defaults_false_and_prefill_absorption_opts_in(
     owner.mtp_weights = weights
     owner.mtp_scratch = scratch
     owner.cache = {48: object()}
+    owner.mtp_layer_idx = 48
+    owner.residual_width = 10240
     owner.rotary = object()
     owner.workspaces = ScratchArena("cpu")
     owner.session = None

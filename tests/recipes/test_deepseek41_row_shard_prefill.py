@@ -1215,7 +1215,7 @@ def test_prepared_decoder_roce_row_shard_eligibility_and_embedding_partition(mon
     for rank in range(4):
         dec, metadata, built_layers, built_boundaries, layer_inputs = _build_roce_decoder_for_eligibility(
             monkeypatch, tokens=tokens, rank=rank, encoder_only=True,
-            row_shard_attention=True, with_replicated_attn=True,
+            overlap=False, row_shard_attention=True, with_replicated_attn=True,
         )
         assert dec.row_shard_dma is False
         assert dec.row_shard_roce is True
@@ -1243,7 +1243,7 @@ def test_prepared_decoder_roce_row_shard_eligibility_and_embedding_partition(mon
     # Terminal prefill row-shards encoder layers 0..19 + boundary only, leaving decoder suffix 20..39 full-row.
     term_dec, _, term_layers, term_boundaries, _ = _build_roce_decoder_for_eligibility(
         monkeypatch, tokens=tokens, rank=2, encoder_only=False,
-        row_shard_attention=True, with_replicated_attn=True,
+        overlap=False, row_shard_attention=True, with_replicated_attn=True,
     )
     assert term_dec.row_shard_roce is True and term_dec.row_shard_roce_attn is True
     assert all(
@@ -1262,7 +1262,7 @@ def test_prepared_decoder_roce_row_shard_eligibility_and_embedding_partition(mon
         {"row_shard_attention": True, "with_replicated_attn": False},
     ):
         no_attn_dec, metadata, no_attn_layers, _, no_attn_inputs = _build_roce_decoder_for_eligibility(
-            monkeypatch, tokens=tokens, rank=1, encoder_only=True, **attn_kw,
+            monkeypatch, tokens=tokens, rank=1, encoder_only=True, overlap=False, **attn_kw,
         )
         assert no_attn_dec.row_shard_roce is True and no_attn_dec.row_shard_roce_attn is False
         assert all(
