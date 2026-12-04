@@ -12,7 +12,9 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, rotate_half
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllGather
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
-from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
+from hyperflare_recipes.components.grouped_convolution import (
+    PreparedGroupedConvolution, can_qwen3_rmsnorm, qwen3_rmsnorm,
+)
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
@@ -494,20 +496,67 @@ class PreparedDraft:
     def forward(self, metadata):
         m = metadata
         embedding = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
-        for norm, conv, attention, post_norm, mlp_conv, mlp, reduce in self.layers:
-            normalized = norm(embedding)
-            attention_input, attention_coefficients = conv.prepare(normalized)
-            attention_output = attention(attention_input, metadata=m)
-            embedding = embedding + conv.finish(attention_output, attention_coefficients)
-            normalized = post_norm(embedding)
-            mlp_input, mlp_coefficients = mlp_conv.prepare(normalized)
-            mlp_output = reduce(mlp(mlp_input))
-            embedding = embedding + mlp_conv.finish(mlp_output, mlp_coefficients)
         sample_indices = m.sample_indices
         if self.logit_slice is not None:
             start, stop = self.logit_slice
             sample_indices = sample_indices.view(-1, self.block_size)[:, start:stop].reshape(-1)
-        hidden = self.norm(embedding[sample_indices])
+        num_layers = len(self.layers)
+        if num_layers == 0:
+            if isinstance(self.norm, Qwen3RMSNorm) and can_qwen3_rmsnorm(
+                embedding, self.norm.weight, indices=sample_indices
+            ):
+                hidden = qwen3_rmsnorm(
+                    embedding, self.norm.weight, self.norm.variance_epsilon, indices=sample_indices
+                )
+            else:
+                hidden = self.norm(embedding[sample_indices])
+        else:
+            first_norm = self.layers[0][0]
+            if isinstance(first_norm, Qwen3RMSNorm) and can_qwen3_rmsnorm(embedding, first_norm.weight):
+                normalized = qwen3_rmsnorm(embedding, first_norm.weight, first_norm.variance_epsilon)
+            else:
+                normalized = first_norm(embedding)
+            for layer_index, (_, conv, attention, post_norm, mlp_conv, mlp, reduce) in enumerate(self.layers):
+                attention_input, attention_coefficients = conv.prepare(normalized)
+                attention_output = attention(attention_input, metadata=m)
+                if (isinstance(conv, PreparedGroupedConvolution) and isinstance(post_norm, Qwen3RMSNorm)
+                        and conv.can_fuse_residual_norm(
+                            attention_output, attention_coefficients, embedding, post_norm.weight
+                        )):
+                    embedding, normalized = conv.finish_residual_norm(
+                        attention_output, attention_coefficients, embedding,
+                        post_norm.weight, post_norm.variance_epsilon,
+                    )
+                else:
+                    embedding = embedding + conv.finish(attention_output, attention_coefficients)
+                    normalized = post_norm(embedding)
+                mlp_input, mlp_coefficients = mlp_conv.prepare(normalized)
+                mlp_output = reduce(mlp(mlp_input))
+                if layer_index + 1 < num_layers:
+                    next_norm = self.layers[layer_index + 1][0]
+                    if (isinstance(mlp_conv, PreparedGroupedConvolution) and isinstance(next_norm, Qwen3RMSNorm)
+                            and mlp_conv.can_fuse_residual_norm(
+                                mlp_output, mlp_coefficients, embedding, next_norm.weight
+                            )):
+                        embedding, normalized = mlp_conv.finish_residual_norm(
+                            mlp_output, mlp_coefficients, embedding,
+                            next_norm.weight, next_norm.variance_epsilon,
+                        )
+                    else:
+                        embedding = embedding + mlp_conv.finish(mlp_output, mlp_coefficients)
+                        normalized = next_norm(embedding)
+                else:
+                    if (isinstance(mlp_conv, PreparedGroupedConvolution) and isinstance(self.norm, Qwen3RMSNorm)
+                            and mlp_conv.can_fuse_residual_norm(
+                                mlp_output, mlp_coefficients, embedding, self.norm.weight, indices=sample_indices
+                            )):
+                        hidden = mlp_conv.finish_residual_norm(
+                            mlp_output, mlp_coefficients, embedding,
+                            self.norm.weight, self.norm.variance_epsilon, indices=sample_indices,
+                        )
+                    else:
+                        embedding = embedding + mlp_conv.finish(mlp_output, mlp_coefficients)
+                        hidden = self.norm(embedding[sample_indices])
         positions = self._output_positions
         if self.shortlist_output:
             local_logits = self.head(hidden)
