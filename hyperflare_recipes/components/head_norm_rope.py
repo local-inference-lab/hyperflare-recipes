@@ -1,8 +1,11 @@
-"""Headwise RMS normalization and partial NeoX rotary embeddings into fixed outputs."""
+"""Headwise RMS normalization and NeoX rotary embeddings into fixed or fresh outputs."""
+
+import math
 
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 
 @triton.jit
@@ -664,3 +667,229 @@ def qk_head_norm_rope_kv_write(
         num_warps=4,
         enable_fp_fusion=False,
     )
+
+
+_MAX_QKV_QWEN3_HEAD_DIM = 256
+
+
+@triton.jit
+def _round_bf16(value):
+    return tl.inline_asm_elementwise(
+        "cvt.rn.bf16.f32 $0, $1;",
+        constraints="=h,f",
+        args=[value],
+        dtype=tl.bfloat16,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _qkv_qwen3_norm_rope(
+    QKV,
+    QW,
+    KW,
+    CosSin,
+    QOut,
+    KOut,
+    VOut,
+    QKV_STRIDE: tl.constexpr,
+    CS_STRIDE: tl.constexpr,
+    Q_HEADS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HALF: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
+    EPS: tl.constexpr,
+    H_PER_CTA: tl.constexpr,
+):
+    group = tl.program_id(0)
+    token = tl.program_id(1)
+    head0 = group * H_PER_CTA
+    heads = head0 + tl.arange(0, H_PER_CTA)
+    cols = tl.arange(0, HALF_BLOCK)
+    col_valid = cols < HALF
+    valid = col_valid[None, :]
+    src_base = token * QKV_STRIDE + heads[:, None] * HEAD_DIM
+    if head0 < Q_HEADS + KV_HEADS:
+        is_q = head0 < Q_HEADS
+        w_ptr = QW if is_q else KW
+        w0 = tl.load(w_ptr + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+        w1 = tl.load(w_ptr + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+        cs_base = token * CS_STRIDE
+        c = tl.load(CosSin + cs_base + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+        s = tl.load(CosSin + cs_base + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+        x0 = tl.load(QKV + src_base + cols[None, :], mask=valid, other=0.0).to(tl.float32)
+        x1 = tl.load(QKV + src_base + HALF + cols[None, :], mask=valid, other=0.0).to(tl.float32)
+        sum_sq = tl.sum(x0 * x0 + x1 * x1, axis=1)
+        inv = libdevice.rsqrt(tl.div_rn(sum_sq, float(HEAD_DIM)) + EPS)[:, None]
+        y0 = _round_bf16(w0 * _round_bf16(x0 * inv).to(tl.float32)).to(tl.float32)
+        y1 = _round_bf16(w1 * _round_bf16(x1 * inv).to(tl.float32)).to(tl.float32)
+        out0 = _round_bf16(_round_bf16(y0 * c).to(tl.float32) + _round_bf16((-y1) * s).to(tl.float32))
+        out1 = _round_bf16(_round_bf16(y1 * c).to(tl.float32) + _round_bf16(y0 * s).to(tl.float32))
+        if is_q:
+            dst_base = (token * Q_HEADS + heads[:, None]) * HEAD_DIM
+            tl.store(QOut + dst_base + cols[None, :], out0, mask=valid)
+            tl.store(QOut + dst_base + HALF + cols[None, :], out1, mask=valid)
+        else:
+            k_heads = heads - Q_HEADS
+            dst_base = (token * KV_HEADS + k_heads[:, None]) * HEAD_DIM
+            tl.store(KOut + dst_base + cols[None, :], out0, mask=valid)
+            tl.store(KOut + dst_base + HALF + cols[None, :], out1, mask=valid)
+    else:
+        v_heads = heads - (Q_HEADS + KV_HEADS)
+        v0 = tl.load(QKV + src_base + cols[None, :], mask=valid, other=0)
+        v1 = tl.load(QKV + src_base + HALF + cols[None, :], mask=valid, other=0)
+        dst_base = (token * KV_HEADS + v_heads[:, None]) * HEAD_DIM
+        tl.store(VOut + dst_base + cols[None, :], v0, mask=valid)
+        tl.store(VOut + dst_base + HALF + cols[None, :], v1, mask=valid)
+
+
+def _qkv_qwen3_norm_rope_config(q_heads: int, kv_heads: int, head_dim: int) -> tuple[int, int, int]:
+    half_block = max(16, triton.next_power_of_2(head_dim // 2))
+    max_heads = 8 if half_block <= 64 else 4
+    heads_per_cta = 1
+    for candidate in (8, 4, 2, 1):
+        if candidate <= max_heads and q_heads % candidate == 0 and kv_heads % candidate == 0:
+            heads_per_cta = candidate
+            break
+    if half_block <= 64:
+        num_warps = heads_per_cta if heads_per_cta >= 4 else 1
+    else:
+        num_warps = max(2, heads_per_cta)
+    return half_block, heads_per_cta, num_warps
+
+
+def rotary_cos_sin(
+    positions: torch.Tensor,
+    inverse: torch.Tensor,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Compute packed [tokens, rotary_dim] (cos, sin) values for one step.
+
+    Accepts either 1D token positions or 2D per-axis positions whose first
+    column holds the temporal position. Negative positions clamp to zero.
+    """
+    if positions.ndim == 2:
+        positions = positions[:, 0]
+    frequencies = positions.clamp_min(0).float()[:, None] * inverse[None]
+    return torch.cat((frequencies.cos().to(dtype), frequencies.sin().to(dtype)), -1)
+
+
+def can_qkv_qwen3_norm_rope(
+    projected_qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    *,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    value_dim: int | None = None,
+    eps: float = 1e-6,
+) -> bool:
+    """Return whether operands satisfy the fused BF16 Q/K Qwen3RMSNorm + NeoX RoPE + V kernel."""
+    if (
+        type(q_heads) is not int
+        or type(kv_heads) is not int
+        or type(head_dim) is not int
+        or q_heads <= 0
+        or kv_heads <= 0
+        or not 2 <= head_dim <= _MAX_QKV_QWEN3_HEAD_DIM
+        or head_dim % 2 != 0
+        or (value_dim is not None and (type(value_dim) is not int or value_dim != head_dim))
+        or type(eps) not in (int, float)
+        or not math.isfinite(eps)
+        or eps < 0
+    ):
+        return False
+    expected_cols = (q_heads + 2 * kv_heads) * head_dim
+    if (
+        not projected_qkv.is_cuda
+        or projected_qkv.dtype != torch.bfloat16
+        or projected_qkv.ndim != 2
+        or not 0 < projected_qkv.shape[0] <= 65535
+        or projected_qkv.shape[1] != expected_cols
+        or projected_qkv.stride(0) < 0
+        or projected_qkv.stride(1) != 1
+    ):
+        return False
+    device = projected_qkv.device
+    tokens = projected_qkv.shape[0]
+    if (
+        not q_weight.is_cuda
+        or not k_weight.is_cuda
+        or not cos_sin.is_cuda
+        or q_weight.device != device
+        or k_weight.device != device
+        or cos_sin.device != device
+        or q_weight.dtype != torch.bfloat16
+        or k_weight.dtype != torch.bfloat16
+        or cos_sin.dtype != torch.bfloat16
+        or q_weight.shape != (head_dim,)
+        or k_weight.shape != (head_dim,)
+        or not q_weight.is_contiguous()
+        or not k_weight.is_contiguous()
+        or cos_sin.ndim != 2
+        or cos_sin.shape != (tokens, head_dim)
+        or cos_sin.stride(0) < 0
+        or cos_sin.stride(1) != 1
+    ):
+        return False
+    max_stride = max(projected_qkv.stride(0), expected_cols, cos_sin.stride(0))
+    return tokens * max_stride < 2**31
+
+
+def qkv_qwen3_norm_rope(
+    projected_qkv: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos_sin: torch.Tensor,
+    *,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused Q/K Qwen3RMSNorm, full NeoX RoPE, and contiguous V extraction from packed [Q, K, V].
+
+    Matches Qwen3RMSNorm BF16 rounding (rounding normalized values to BF16 before multiplying
+    by BF16 weights) and BF16 NeoX rotary rounding while emitting contiguous (q, k, v) tensors.
+    """
+    if not can_qkv_qwen3_norm_rope(
+        projected_qkv, q_weight, k_weight, cos_sin,
+        q_heads=q_heads, kv_heads=kv_heads, head_dim=head_dim, eps=eps,
+    ):
+        raise ValueError(
+            "qkv_qwen3_norm_rope requires matching CUDA BF16 packed [Q, K, V], "
+            "contiguous Q/K norm weights, and [tokens, head_dim] (cos, sin) with even head_dim <= 256"
+        )
+    tokens = projected_qkv.shape[0]
+    device = projected_qkv.device
+    half = head_dim // 2
+    half_block, heads_per_cta, num_warps = _qkv_qwen3_norm_rope_config(q_heads, kv_heads, head_dim)
+    q_out = torch.empty((tokens, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    k_out = torch.empty((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    v_out = torch.empty((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    grid = ((q_heads + 2 * kv_heads) // heads_per_cta, tokens)
+    torch.library.wrap_triton(_qkv_qwen3_norm_rope)[grid](
+        projected_qkv,
+        q_weight,
+        k_weight,
+        cos_sin,
+        q_out,
+        k_out,
+        v_out,
+        projected_qkv.stride(0),
+        cos_sin.stride(0),
+        q_heads,
+        kv_heads,
+        head_dim,
+        half,
+        half_block,
+        float(eps),
+        heads_per_cta,
+        num_warps=num_warps,
+        enable_fp_fusion=False,
+    )
+    return q_out, k_out, v_out
