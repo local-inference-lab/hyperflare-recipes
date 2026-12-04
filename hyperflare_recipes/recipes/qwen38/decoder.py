@@ -308,6 +308,49 @@ def _moe_plans(moe) -> tuple:
     return _moe_shard_plans(moe) + _moe_compute_plans(moe)
 
 
+def _allreduce_accepts(runtime, tensor: torch.Tensor) -> bool:
+    """True when ``runtime`` can execute a lossless all-reduce on ``tensor``."""
+    if runtime is None or getattr(runtime, "wire_mode", "bf16") != "bf16":
+        return False
+    if hasattr(runtime, "algorithm") and runtime.algorithm == "oneshot":
+        accepts = runtime.for_stream().should_allreduce
+    elif hasattr(runtime, "should_allreduce"):
+        accepts = runtime.should_allreduce
+    else:
+        return True
+    return bool(accepts(tensor))
+
+
+def _chunked_allreduce_accepts(runtime, tensor: torch.Tensor) -> bool:
+    """True when every chunk produced by ``PreparedChunkedAllReduce`` fits ``runtime`` losslessly."""
+    if runtime is None or getattr(runtime, "wire_mode", "bf16") != "bf16":
+        return False
+    from b12x.comm import pcie
+
+    rows = tensor.shape[0]
+    row_bytes = tensor[0].numel() * tensor.element_size()
+    if isinstance(runtime, pcie.DmaAllReduce):
+        step = min(rows, runtime.max_bytes // row_bytes)
+        if step < 1:
+            return False
+        while step > 1 and not runtime.should_allreduce(tensor[:step]):
+            step -= 1
+        accepts = runtime.should_allreduce
+    elif hasattr(runtime, "algorithm") and runtime.algorithm == "oneshot":
+        accepts = runtime.for_stream().should_allreduce
+        step = rows
+        while step > 1 and not accepts(tensor[:step]):
+            step = (step + 1) // 2
+    elif hasattr(runtime, "should_allreduce"):
+        accepts = runtime.should_allreduce
+        step = rows
+        while step > 1 and not accepts(tensor[:step]):
+            step = (step + 1) // 2
+    else:
+        return True
+    return all(accepts(tensor[start:min(start + step, rows)]) for start in range(0, rows, step))
+
+
 def _split_prefill_metadata(gdn, qsa, half: int):
     """Derive half-chunk GDN and QSA metadata for [0, half) and [half, 2 * half) on device."""
     from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -501,6 +544,7 @@ class PreparedDecoder:
         self.context_capture_reduce = None
         self.sharded_context_layers = ()
         self._tail_pack_cols = 0
+        tail_runtime = barrier_runtime if barrier_runtime is not None else runtime
         ffn_local_packed = ffn_full_packed = None
         if (
             self.pipelined_prefill
@@ -530,32 +574,50 @@ class PreparedDecoder:
                 ffn_pack_cols = ((g.hidden_size + 4 * g.num_experts_per_tok + 1 + 31) // 32) * 32
                 cand_ffn_local = torch.zeros((st, ffn_pack_cols), dtype=torch.bfloat16, device=dev)
                 cand_ffn_full = torch.zeros((half, ffn_pack_cols), dtype=torch.bfloat16, device=dev)
+                will_single_row_residual = (
+                    is_single_prefill_state
+                    and residual_output is None
+                    and getattr(state, "maintain_draft_state", False)
+                )
+                needs_full_residual_sharded = self._needs_full_residual and not will_single_row_residual
+                tail_fits = True
+                if self.last_layer_single_row_tail:
+                    align = 64 * shard.world_size
+                    cand_tail_cols = (g.hidden_size + g.residual_width + g.hc_count + align - 1) // align * align
+                    cand_tail_in = torch.zeros((1, cand_tail_cols), dtype=torch.bfloat16, device=dev)
+                    cand_moe_in = torch.zeros((1, g.hidden_size), dtype=torch.bfloat16, device=dev)
+                    tail_fits = (
+                        _allreduce_accepts(tail_runtime, cand_tail_in)
+                        and _allreduce_accepts(tail_runtime, cand_moe_in)
+                    )
+                elif not needs_full_residual_sharded and (self._single_row_final_mixer or will_single_row_residual):
+                    cand_row_in = torch.zeros((1, g.residual_width), dtype=torch.bfloat16, device=dev)
+                    tail_fits = _allreduce_accepts(tail_runtime, cand_row_in)
                 if (
                     PreparedReduceScatter.fits(runtime, scratch.hidden[:half], scratch.hidden[:st])
                     and PreparedGatherShards.fits(runtime, scratch.hidden[:st], scratch.hidden[:half])
                     and PreparedGatherShards.fits(runtime, cand_ffn_local, cand_ffn_full)
                     and (not self._needs_full_residual
                          or PreparedChunkedGatherShards.fits(runtime, scratch.residual[:st], scratch.residual[:half]))
+                    and tail_fits
                 ):
                     self.row_shard_dma = True
                     self.shard_tokens = st
                     ffn_local_packed, ffn_full_packed = cand_ffn_local, cand_ffn_full
                     from ignition.preparation.persistent import persistent_copy
+                    from ignition.preparation.tensor_metadata import record_numeric_tensor
 
                     s0 = shard.rank * st
                     self.shard_rows_a = persistent_copy(torch.arange(s0, s0 + st, dtype=torch.int64, device=dev))
                     self.shard_rows_b = persistent_copy(torch.arange(half + s0, half + s0 + st, dtype=torch.int64, device=dev))
                     self.shard_offset_a = persistent_copy(torch.tensor([s0], dtype=torch.int64, device=dev))
                     self.shard_offset_b = persistent_copy(torch.tensor([half + s0], dtype=torch.int64, device=dev))
-                    if (
-                        is_single_prefill_state
-                        and residual_output is None
-                        and getattr(state, "maintain_draft_state", False)
-                    ):
+                    for tensor in (self.shard_rows_a, self.shard_rows_b, self.shard_offset_a, self.shard_offset_b):
+                        record_numeric_tensor(tensor)
+                    if will_single_row_residual:
                         self._single_row_residual = True
                         self._needs_full_residual = False
         tail_scratch = scratch.rows(1, 1) if self._single_row_final_mixer else None
-        tail_runtime = barrier_runtime if barrier_runtime is not None else runtime
         if self.pipelined_prefill:
             layer_scratch = scratch.rows(half, state.rows)
             shard_scratch = scratch.rows(self.shard_tokens, state.rows) if self.row_shard_dma else None
@@ -1062,6 +1124,11 @@ class PreparedDecoder:
     def functional(self, *, session):
         if getattr(self, "_functional_requested", False):
             return self
+        if getattr(self, "residual_output", None) is not None:
+            if getattr(self, "last_layer_cache_only", False):
+                raise ValueError("cannot retain residual output from a cache-only final layer")
+            if getattr(self, "last_layer_single_row_tail", False):
+                raise ValueError("cannot retain residual output from a single-row final layer")
         self._functional_requested = True
         self.embedding.functional(session=session, dynamic_inputs=True)
         for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
@@ -1124,6 +1191,8 @@ class PreparedDecoder:
                 row_in = torch.zeros((1, g.residual_width), dtype=torch.bfloat16, device=dev)
                 row_out = torch.empty_like(row_in)
                 row_rt = self._barrier_runtime if self._barrier_runtime is not None else self._runtime
+                if not _allreduce_accepts(row_rt, row_in):
+                    raise ValueError("row-sharded final row reduction requires an eligible lossless reduction runtime")
                 self.final_row_reduce = PreparedAllReduce(
                     row_in, row_out, runtime=row_rt, session=session,
                     coordinator=self._coordinator, name=f"{self._name}.final_row_reduce",
@@ -1142,14 +1211,13 @@ class PreparedDecoder:
                     g = getattr(self, "geometry", QWEN38_GEOMETRY)
                     ctx_in = torch.zeros((rows_total, g.hidden_size), dtype=torch.bfloat16, device=dev)
                     ctx_out = torch.empty_like(ctx_in)
-                    probe = ctx_in[:min(rows_total, self.half_tokens)]
-                    ctx_rt = (
-                        self._runtime
-                        if self._runtime is not None and self._runtime.should_allreduce(probe)
-                        else self._barrier_runtime
-                    )
+                    ctx_rt = None
+                    for candidate in (self._runtime, self._barrier_runtime):
+                        if _chunked_allreduce_accepts(candidate, ctx_in):
+                            ctx_rt = candidate
+                            break
                     if ctx_rt is None:
-                        raise ValueError("sharded context capture requires an eligible reduction runtime")
+                        raise ValueError("sharded context capture requires an eligible lossless reduction runtime")
                     self.context_capture_reduce = PreparedChunkedAllReduce(
                         ctx_in, ctx_out, runtime=ctx_rt, session=session,
                         coordinator=self._coordinator, name=f"{self._name}.context_capture_reduce",

@@ -410,3 +410,125 @@ def test_prepared_gdn_finish_sequence_runtime_uses_geometry_widths_when_partitio
     out = gdn.finish_sequence_runtime(projected, z, a, b, ba=ba)
     assert out.shape == (4, 4096)
     assert seen["shapes"] == ((4, 8192), (4, 4096), (4, 32), (4, 32))
+
+
+@pytest.mark.parametrize(
+    "flag,match",
+    [
+        ("last_layer_cache_only", "cache-only final layer"),
+        ("last_layer_single_row_tail", "single-row final layer"),
+    ],
+)
+def test_functional_rejects_post_init_residual_output_on_pruned_last_layer(flag, match):
+    from hyperflare_recipes.recipes.qwen38.decoder import PreparedDecoder
+
+    decoder = object.__new__(PreparedDecoder)
+    decoder._functional_requested = False
+    decoder.residual_output = torch.empty((64, 10240), dtype=torch.bfloat16, device="meta")
+    decoder.last_layer_cache_only = flag == "last_layer_cache_only"
+    decoder.last_layer_single_row_tail = flag == "last_layer_single_row_tail"
+
+    with pytest.raises(ValueError, match=match):
+        decoder.functional(session=None)
+    assert decoder._functional_requested is False
+
+
+def test_context_capture_reduce_rejects_compressed_or_unfitted_dma_and_falls_back(monkeypatch):
+    from types import SimpleNamespace
+    from hyperflare_recipes.components import collectives
+    from hyperflare_recipes.recipes.qwen38.decoder import (
+        PreparedDecoder,
+        _allreduce_accepts,
+        _chunked_allreduce_accepts,
+    )
+
+    class _FakeRuntime:
+        def __init__(self, *, wire_mode="bf16", min_bytes=0, max_bytes=1 << 30):
+            self.wire_mode = wire_mode
+            self.min_bytes = min_bytes
+            self.max_bytes = max_bytes
+
+        def should_allreduce(self, tensor):
+            nbytes = tensor.numel() * tensor.element_size()
+            return self.min_bytes <= nbytes <= self.max_bytes
+
+    # Compressed wire mode is rejected for lossless reductions and context capture.
+    compressed = _FakeRuntime(wire_mode="fp8-ring")
+    lossless = _FakeRuntime(wire_mode="bf16")
+    row = torch.empty((1, 10240), dtype=torch.bfloat16, device="meta")
+    assert _allreduce_accepts(compressed, row) is False
+    assert _allreduce_accepts(lossless, row) is True
+    assert _chunked_allreduce_accepts(compressed, torch.empty((16, 2560), dtype=torch.bfloat16, device="meta")) is False
+
+    # Trailing remainder chunk below min_bytes must reject the DMA runtime even when the first chunk fits.
+    from b12x.comm import pcie
+
+    class _FakeDma(_FakeRuntime):
+        pass
+
+    monkeypatch.setattr(pcie, "DmaAllReduce", _FakeDma)
+    row_bytes = 2560 * 2
+    dma_bad_tail = _FakeDma(wire_mode="bf16", min_bytes=4 * row_bytes, max_bytes=8 * row_bytes)
+    # 9 rows split as 8 + 1 -> 1-row remainder < 4 rows min_bytes.
+    ctx_9 = torch.empty((9, 2560), dtype=torch.bfloat16, device="meta")
+    assert dma_bad_tail.should_allreduce(ctx_9[:8]) is True
+    assert _chunked_allreduce_accepts(dma_bad_tail, ctx_9) is False
+
+    class _Noop:
+        def functional(self, **kwargs):
+            return self
+
+    selected = []
+
+    class _StubChunked:
+        def __init__(self, src, dst, *, runtime, **kwargs):
+            selected.append(runtime)
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(collectives, "PreparedChunkedAllReduce", _StubChunked)
+
+    def make_decoder(rt, barrier_rt):
+        dec = object.__new__(PreparedDecoder)
+        dec._functional_requested = False
+        dec.residual_output = None
+        dec.last_layer_cache_only = False
+        dec.last_layer_single_row_tail = False
+        dec.state = _Noop()
+        dec.embedding = _Noop()
+        dec.embedding_injection = None
+        dec.layers = []
+        dec.reductions = ()
+        dec.pipelined_reductions = ()
+        dec._tail_reductions = ()
+        dec.ple = _Noop()
+        dec.final_mixer = None
+        dec.lm_head = None
+        dec.sampler = None
+        dec.row_shard_dma = True
+        dec.final_hidden_gather_a = dec.final_hidden_gather_b = None
+        dec.final_res_gather_a = dec.final_res_gather_b = None
+        dec.final_row_reduce = None
+        dec._single_row_final_mixer = False
+        dec._single_row_residual = False
+        dec.context_layers = (1, 2, 3)
+        dec.context_capture = SimpleNamespace(shape=(3, 2560 * 3), device=torch.device("meta"), functional=lambda: None)
+        dec._runtime = rt
+        dec._barrier_runtime = barrier_rt
+        dec._coordinator = None
+        dec._name = "test_ctx"
+        return dec
+
+    # Compressed DMA falls back to lossless barrier_runtime.
+    make_decoder(compressed, lossless).functional(session=None)
+    assert selected == [lossless]
+
+    # DMA with unfitted remainder chunk also falls back to lossless barrier_runtime.
+    selected.clear()
+    make_decoder(dma_bad_tail, lossless).functional(session=None)
+    assert selected == [lossless]
+
+    # When neither runtime can run a lossless chunked all-reduce, raise explicitly.
+    with pytest.raises(ValueError, match="eligible lossless reduction runtime"):
+        make_decoder(compressed, None).functional(session=None)

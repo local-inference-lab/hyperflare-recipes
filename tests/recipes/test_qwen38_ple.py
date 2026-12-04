@@ -981,3 +981,21 @@ def test_ple_norm_gains_refreshes_on_device_change():
     assert rebuilt is not first
     assert all(t.device == torch.device("meta") and t.dtype == torch.float32 for t in rebuilt)
     assert _ple_norm_gains(module) is rebuilt
+
+
+def test_ple_add_to_residual_does_not_mutate_input():
+    from hyperflare_recipes.recipes.qwen38.ple import PreparedPLE
+
+    class _CanonicalPLE(PreparedPLE):
+        def __call__(self, source, metadata, partitions=None):
+            return torch.full_like(source, 2.0)
+
+    ple = object.__new__(_CanonicalPLE)
+    ple._fused_triton = False
+    residual = torch.ones((4, 16), dtype=torch.bfloat16)
+    before = residual.clone()
+    updated, norm = ple.add_to_residual(residual, None)
+    assert norm is None
+    assert updated is not residual
+    assert torch.equal(residual, before)
+    assert torch.equal(updated, torch.full_like(before, 3.0))

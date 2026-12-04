@@ -205,25 +205,51 @@ def launch_combine_norm(
     if grid[0] <= 0 or grid[0] % 4 != 0:
         raise ValueError(f"combine_norm requires a positive multiple-of-4 grid, got {grid[0]}")
     expected_tokens = grid[0] // 4
-    if state.shape != (expected_tokens, 10240) or not state.is_contiguous():
+    if state.shape != (expected_tokens, 10240) or state.dtype != torch.bfloat16 or not state.is_contiguous():
         raise ValueError(
-            f"combine_norm requires contiguous [{expected_tokens}, 10240] state, got {tuple(state.shape)}"
+            f"combine_norm requires contiguous BF16 [{expected_tokens}, 10240] state, "
+            f"got {tuple(state.shape)} {state.dtype}"
         )
-    if block_output.shape != (expected_tokens, 2560) or not block_output.is_contiguous():
+    if (
+        block_output.shape != (expected_tokens, 2560)
+        or block_output.dtype != torch.bfloat16
+        or not block_output.is_contiguous()
+    ):
         raise ValueError(
-            f"combine_norm requires contiguous [{expected_tokens}, 2560] block_output, got {tuple(block_output.shape)}"
+            f"combine_norm requires contiguous BF16 [{expected_tokens}, 2560] block_output, "
+            f"got {tuple(block_output.shape)} {block_output.dtype}"
         )
-    if injection_logits.stride(1) != 1:
-        raise ValueError("combine_norm requires row-contiguous injection logits")
+    if (
+        injection_logits.ndim != 2
+        or injection_logits.shape != (expected_tokens, 4)
+        or injection_logits.dtype != torch.bfloat16
+        or injection_logits.stride(1) != 1
+    ):
+        raise ValueError(
+            f"combine_norm requires row-contiguous BF16 [{expected_tokens}, 4] injection logits, "
+            f"got {tuple(injection_logits.shape)} {injection_logits.dtype}"
+        )
+    if norm_gain.shape != (10240,) or norm_gain.dtype != torch.float32 or not norm_gain.is_contiguous():
+        raise ValueError(
+            f"combine_norm requires contiguous FP32 [10240] norm_gain, got {tuple(norm_gain.shape)} {norm_gain.dtype}"
+        )
     if options["FUSE_MLP"]:
         if shared_projected is None or shared_gate is None:
             raise ValueError("fused MLP combine_norm requires shared_projected and shared_gate")
-        if shared_projected.shape != block_output.shape or not shared_projected.is_contiguous():
+        if (
+            shared_projected.shape != block_output.shape
+            or shared_projected.dtype != torch.bfloat16
+            or not shared_projected.is_contiguous()
+        ):
             raise ValueError(
-                f"fused MLP combine_norm requires contiguous [{expected_tokens}, 2560] shared_projected"
+                f"fused MLP combine_norm requires contiguous BF16 [{expected_tokens}, 2560] shared_projected"
             )
-        if not shared_gate.is_contiguous() or shared_gate.shape != (state.shape[0], 1):
-            raise ValueError("fused MLP combine_norm requires contiguous [tokens, 1] shared_gate")
+        if (
+            shared_gate.shape != (expected_tokens, 1)
+            or shared_gate.dtype != torch.bfloat16
+            or not shared_gate.is_contiguous()
+        ):
+            raise ValueError("fused MLP combine_norm requires contiguous BF16 [tokens, 1] shared_gate")
     combined = torch.empty_like(state)
     normalized = torch.empty_like(state)
     proj = block_output if shared_projected is None else shared_projected
@@ -549,27 +575,60 @@ def launch_tiled_combine_down(
     shared_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     cn_grid, cn_options, red_grid, red_options, out_rows, expected_tokens = spec
-    if state.shape != (expected_tokens, 10240) or not state.is_contiguous():
+    if state.shape != (expected_tokens, 10240) or state.dtype != torch.bfloat16 or not state.is_contiguous():
         raise ValueError(
-            f"tiled combine_down requires contiguous [{expected_tokens}, 10240] state, got {tuple(state.shape)}"
+            f"tiled combine_down requires contiguous BF16 [{expected_tokens}, 10240] state, "
+            f"got {tuple(state.shape)} {state.dtype}"
         )
-    if block_output.shape != (expected_tokens, 2560) or not block_output.is_contiguous():
+    if (
+        block_output.shape != (expected_tokens, 2560)
+        or block_output.dtype != torch.bfloat16
+        or not block_output.is_contiguous()
+    ):
         raise ValueError(
-            f"tiled combine_down requires contiguous [{expected_tokens}, 2560] block_output, "
-            f"got {tuple(block_output.shape)}"
+            f"tiled combine_down requires contiguous BF16 [{expected_tokens}, 2560] block_output, "
+            f"got {tuple(block_output.shape)} {block_output.dtype}"
         )
     tokens = state.shape[0]
-    if injection_logits.stride(1) != 1:
-        raise ValueError("tiled combine_down requires row-contiguous injection logits")
+    if (
+        injection_logits.ndim != 2
+        or injection_logits.shape != (expected_tokens, 4)
+        or injection_logits.dtype != torch.bfloat16
+        or injection_logits.stride(1) != 1
+    ):
+        raise ValueError(
+            f"tiled combine_down requires row-contiguous BF16 [{expected_tokens}, 4] injection logits, "
+            f"got {tuple(injection_logits.shape)} {injection_logits.dtype}"
+        )
+    if norm_gain.shape != (10240,) or norm_gain.dtype != torch.float32 or not norm_gain.is_contiguous():
+        raise ValueError(
+            f"tiled combine_down requires contiguous FP32 [10240] norm_gain, "
+            f"got {tuple(norm_gain.shape)} {norm_gain.dtype}"
+        )
+    expected_down_rows = cn_options.get("DOWN_ROWS", out_rows)
+    if (
+        down_weight.ndim != 2
+        or tuple(down_weight.shape) != (expected_down_rows, 10240)
+        or down_weight.dtype != torch.bfloat16
+        or not down_weight.is_contiguous()
+    ):
+        raise ValueError(
+            f"tiled combine_down requires contiguous BF16 [{expected_down_rows}, 10240] down_weight, "
+            f"got {tuple(down_weight.shape)} {down_weight.dtype}"
+        )
     if cn_options["FUSE_MLP"]:
         if shared_projected is None or shared_gate is None:
             raise ValueError("fused MLP tiled combine_down requires shared_projected and shared_gate")
-        if shared_projected.shape != block_output.shape or not shared_projected.is_contiguous():
+        if (
+            shared_projected.shape != block_output.shape
+            or shared_projected.dtype != torch.bfloat16
+            or not shared_projected.is_contiguous()
+        ):
             raise ValueError(
-                f"fused MLP tiled combine_down requires contiguous [{expected_tokens}, 2560] shared_projected"
+                f"fused MLP tiled combine_down requires contiguous BF16 [{expected_tokens}, 2560] shared_projected"
             )
-        if shared_gate.shape != (tokens, 1):
-            raise ValueError("fused MLP tiled combine_down requires [tokens, 1] shared_gate")
+        if shared_gate.ndim != 2 or shared_gate.shape != (tokens, 1) or shared_gate.dtype != torch.bfloat16:
+            raise ValueError("fused MLP tiled combine_down requires BF16 [tokens, 1] shared_gate")
     device = state.device
     combined = torch.empty_like(state)
     normalized = torch.empty_like(state)

@@ -507,7 +507,8 @@ def test_prepared_moe_parts_runtime_preserves_num_valid_tokens():
     class FakeExperts:
         reduces_into_shared = False
 
-        def __call__(self, src, ids, weights):
+        def __call__(self, src, ids, weights, *, num_valid_tokens=None):
+            seen["experts_num_valid_tokens"] = num_valid_tokens
             return src * 2.0
 
     moe = PreparedQwenMoe.__new__(PreparedQwenMoe)
@@ -528,8 +529,63 @@ def test_prepared_moe_parts_runtime_preserves_num_valid_tokens():
     valid = torch.tensor([2], dtype=torch.int32)
     routed, projected, gate = moe.parts_runtime(src, num_valid_tokens=valid)
     assert seen["num_valid_tokens"] is valid
+    assert seen["experts_num_valid_tokens"] is valid
     expected = moe(src, num_valid_tokens=valid)
     assert torch.equal(PreparedSharedExpert.finish_runtime(projected, gate, routed), expected)
+
+
+def test_prepared_moe_parts_runtime_with_concurrent_shared_cuda():
+    """PreparedQwenMoe.parts_runtime matches canonical execution when ConcurrentSharedExpert is active."""
+    _requires_cuda()
+    from hyperflare_recipes.recipes.qwen38.moe import PreparedQwenMoe, PreparedSharedExpert, QwenMoeScratch
+    from ignition.preparation.aot import aot_forward
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from tests.recipes.test_qwen38_pipelined_prefill_cuda import _make_nvfp4_moe_weights
+
+    device = torch.device("cuda:0")
+    tokens = 64
+    live = 37
+    weights = _make_nvfp4_moe_weights(device, world=1, seed=713, rank=0)
+    gen = torch.Generator(device=device).manual_seed(719)
+    src = (torch.randn((tokens, 2560), generator=gen, device=device) * 0.2).bfloat16().contiguous()
+    src[live:].zero_()
+    num_valid = torch.tensor([live], dtype=torch.int32, device=device)
+    scratch = QwenMoeScratch.allocate(tokens, device, intermediate=640)
+
+    session = RecordedPreparationSession(
+        device=device,
+        checkpoint="test_moe_parts_concurrent",
+        workload_schema="test_moe_parts_concurrent",
+        numerical_policy="default",
+        autotune_effort="off",
+    )
+    with session:
+        arena = ScratchArena(device, overlap=True)
+        session.register_scratch(arena)
+        moe = PreparedQwenMoe(
+            src, weights, session=session, name="moe_overlap", scratch=scratch,
+            workspace=arena, projection_workspace=arena, prefill=True, num_valid_tokens=num_valid,
+        )
+        assert moe.concurrent_shared is not None
+        moe.functional(session=session)
+        session.tune(show_progress=False)
+        arena.release_preparation()
+
+        out_parts = torch.empty((tokens, 2560), dtype=torch.bfloat16, device=device)
+        out_ref = torch.empty((tokens, 2560), dtype=torch.bfloat16, device=device)
+
+        def run_parts():
+            routed, projected, gate = moe.parts_runtime(src, num_valid_tokens=num_valid)
+            out_parts.copy_(PreparedSharedExpert.finish_runtime(projected, gate, routed))
+
+        def run_ref():
+            out_ref.copy_(moe(src, num_valid_tokens=num_valid))
+
+        aot_forward(run_parts)(run_parts)
+        aot_forward(run_ref)(run_ref)
+        torch.testing.assert_close(out_parts[:live], out_ref[:live], rtol=2e-2, atol=2e-2)
+        assert torch.all(out_parts[live:] == 0)
 
 
 def test_sm120_tiled_combine_down_guard_and_thresholds(monkeypatch):

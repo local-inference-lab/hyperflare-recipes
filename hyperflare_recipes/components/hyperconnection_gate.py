@@ -184,8 +184,27 @@ class PreparedHyperconnectionGate:
     def __call__(self, source, normalized):
         output = torch.empty(self.output_shape, dtype=normalized.dtype, device=normalized.device)
         if self.implementation == "triton_bptr_4acc":
-            if source.shape[0] != self.rows:
-                raise ValueError(f"hyperconnection gate expected {self.rows} rows, got {source.shape[0]}")
+            if (
+                source.ndim != 2
+                or tuple(source.shape) != (self.rows, self.rank)
+                or source.dtype != torch.bfloat16
+                or not source.is_contiguous()
+            ):
+                raise ValueError(
+                    f"hyperconnection gate requires contiguous BF16 [{self.rows}, {self.rank}] source, "
+                    f"got {tuple(source.shape)} {source.dtype}"
+                )
+            expected_norm = (self.rows, self.streams * self.hidden)
+            if (
+                normalized.ndim != 2
+                or tuple(normalized.shape) != expected_norm
+                or normalized.dtype != torch.bfloat16
+                or not normalized.is_contiguous()
+            ):
+                raise ValueError(
+                    f"hyperconnection gate requires contiguous BF16 {list(expected_norm)} normalized input, "
+                    f"got {tuple(normalized.shape)} {normalized.dtype}"
+                )
             torch.library.wrap_triton(_hc_gate_bptr_4acc)[self._grid](
                 source, self.weight, normalized, output, source.shape[0], **self._options,
             )

@@ -195,6 +195,33 @@ def _run_decoder_forward(forward):
     forward()
 
 
+def _run_decoder_forward_with_residual(decoder, out_residual):
+    runtime = decoder.state.begin_runtime()
+    _, _, aux, _ = decoder(runtime)
+    out_residual.copy_(aux.residual)
+
+
+class _HiddenCaptureRecorder:
+    """Picklable callable capturing full-chunk hidden states inside compiled forwards."""
+
+    def __init__(self, target: torch.Tensor):
+        self.target = target
+
+    def __call__(self, values: torch.Tensor):
+        self.target.copy_(values)
+
+
+class _HiddenCaptureScoring:
+    """Minimal scoring hook capturing full-chunk hidden states before sampling."""
+
+    def __init__(self, target: torch.Tensor):
+        self.target = target
+
+    def prepare(self, hidden, lm_head_weight, *, vocabulary, session, coordinator, name):
+        del hidden, lm_head_weight, vocabulary, session, coordinator, name
+        return _HiddenCaptureRecorder(self.target)
+
+
 def _run_decoder_forward_with_capture(decoder, out_draft):
     from tests.recipes.test_qwen38_pipelined_prefill_cuda import _CaptureMetadata
 
@@ -221,6 +248,7 @@ def _tp2_terminal_prefill_worker(
     error_queue,
     num_layers: int = 5,
     maintain_draft_state: bool = True,
+    force_disable_row_shard: bool = False,
 ):
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = str(port)
@@ -241,6 +269,8 @@ def _tp2_terminal_prefill_worker(
     from ignition.components.readiness import ReadinessTimings
     from ignition.preparation.aot import ForwardCache
     from ignition.preparation.collectives import CollectivePreparation
+    from ignition.preparation.tensor_metadata import NumericStorage, tensor_ranges
+    from hyperflare_recipes.components import collectives as collectives_mod
     from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
@@ -251,7 +281,10 @@ def _tp2_terminal_prefill_worker(
 
     collective = dma_rt = vocab_rt = result_rt = qsa_gather_rt = table = None
     sessions = []
+    orig_row_shard_surfaces = collectives_mod.row_shard_surfaces
     try:
+        if force_disable_row_shard:
+            collectives_mod.row_shard_surfaces = lambda _runtime: False
         coordinator = CollectivePreparation(group)
         shard = TensorParallelShard(rank, world)
         weights = _make_mini_model_weights(device, shard, num_layers=num_layers)
@@ -385,7 +418,11 @@ def _tp2_terminal_prefill_worker(
             with pytest.raises(ValueError, match="cache-only final layer"):
                 nonterm_dec.capture_context(capture_meta, bad_cfg, compact_prefill=True)
         nonterm_dec.capture_context(capture_meta, draft_cfg, compact_prefill=True)
-        expect_row_shard = tokens >= 4096 and torch.cuda.get_device_capability(device) == (12, 0)
+        expect_row_shard = (
+            not force_disable_row_shard
+            and tokens >= 4096
+            and torch.cuda.get_device_capability(device) == (12, 0)
+        )
         assert nonterm_dec.row_shard_dma is expect_row_shard
         assert nonterm_dec._single_row_residual is (expect_row_shard and maintain_draft_state)
         assert nonterm_dec.final_row_reduce is None
@@ -394,11 +431,22 @@ def _tp2_terminal_prefill_worker(
         nonterm_dec.release_outputs()
 
         term_state = PreparedDecoderState(split_in, split_req, split_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=maintain_draft_state)
-        term_dec = PreparedDecoder(
-            weights, split_scratch, term_state, split_cache, rotary, table, arena,
-            split_comp, frame, sequence, session=session, name=f"term_{tokens}",
-            max_cache_pages=num_pages, sample=True, **dec_collectives,
-        )
+        with NumericStorage() as numeric:
+            term_dec = PreparedDecoder(
+                weights, split_scratch, term_state, split_cache, rotary, table, arena,
+                split_comp, frame, sequence, session=session, name=f"term_{tokens}",
+                max_cache_pages=num_pages, sample=True, **dec_collectives,
+            )
+            recorded_ranges = numeric.ranges()
+        if expect_row_shard:
+            for shard_tensor in (
+                term_dec.shard_rows_a, term_dec.shard_rows_b,
+                term_dec.shard_offset_a, term_dec.shard_offset_b,
+            ):
+                for start, end in tensor_ranges(shard_tensor):
+                    assert any(lo <= start and end <= hi for lo, hi in recorded_ranges), (
+                        "row-sharded persistent index tensor missing from NumericStorage"
+                    )
         assert term_dec.final_mixer is not None
         assert term_dec.lm_head is not None
         assert term_dec.sampler is not None
@@ -427,17 +475,21 @@ def _tp2_terminal_prefill_worker(
 
         # Classic MTP PreparedPrefillAbsorption attaches residual_output after __init__ and
         # before functional(); verify row_shard_dma declares full residual gathers without an
-        # orphaned final_row_reduce plan.
+        # orphaned final_row_reduce plan, and replay it through compiled CUDA graphs.
+        absorb_dec = absorb_res_out = None
+        absorb_pool = absorb_req = absorb_in = absorb_cache = absorb_comp = None
         if term_dec.row_shard_dma and maintain_draft_state:
+            absorb_pool, absorb_req, absorb_in, absorb_cache, absorb_comp = build_env()
             absorb_state = PreparedDecoderState(
-                split_in, split_req, split_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=True,
+                absorb_in, absorb_req, absorb_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=True,
             )
             absorb_dec = PreparedDecoder(
-                weights, split_scratch, absorb_state, split_cache, rotary, table, arena,
-                split_comp, frame, sequence, session=session, name=f"absorb_{tokens}",
+                weights, split_scratch, absorb_state, absorb_cache, rotary, table, arena,
+                absorb_comp, frame, sequence, session=session, name=f"absorb_{tokens}",
                 max_cache_pages=num_pages, sample=True, **dec_collectives,
             )
-            absorb_dec.residual_output = torch.zeros_like(split_scratch.residual)
+            absorb_res_out = torch.zeros_like(split_scratch.residual)
+            absorb_dec.residual_output = absorb_res_out
             absorb_dec.functional(session=session)
             assert absorb_dec.final_row_reduce is None
             assert absorb_dec.final_res_gather_a is not None
@@ -458,26 +510,31 @@ def _tp2_terminal_prefill_worker(
         ref_dec.layers[3][1].rebind_pages_for_preparation(final_ref_cache[3])
         nonterm_dec.layers[3][1].rebind_pages_for_preparation(final_split_cache[3])
         term_dec.layers[3][1].rebind_pages_for_preparation(final_split_cache[3])
+        final_absorb_cache = None
+        if absorb_dec is not None:
+            final_absorb_cache = {3: absorb_cache[3].resize_pages_for_preparation(num_pages)}
+            absorb_dec.layers[3][1].rebind_pages_for_preparation(final_absorb_cache[3])
 
         fwd_cache = ForwardCache(
-            namespace=f"test_qwen38_terminal_{tokens}",
+            namespace=f"test_qwen38_terminal_{tokens}_{int(force_disable_row_shard)}",
             device=device,
             root=os.path.join(cache_dir, "aot"),
             compile_workers=1,
         )
-        compiled = fwd_cache.prepare_many(
-            {
-                "ref": partial(_run_decoder_forward_with_capture, ref_dec, ref_draft_out),
-                "nonterm": partial(_run_decoder_forward_with_capture, nonterm_dec, split_draft_out),
-                "term": partial(_run_decoder_forward, term_fwd),
-            },
-            {"ref": ("ref", tokens), "nonterm": ("nonterm", tokens), "term": ("term", tokens)},
-            coordinator=coordinator,
-        )
+        targets = {
+            "ref": partial(_run_decoder_forward_with_capture, ref_dec, ref_draft_out),
+            "nonterm": partial(_run_decoder_forward_with_capture, nonterm_dec, split_draft_out),
+            "term": partial(_run_decoder_forward, term_fwd),
+        }
+        keys = {"ref": ("ref", tokens), "nonterm": ("nonterm", tokens), "term": ("term", tokens)}
+        if absorb_dec is not None:
+            targets["absorb"] = partial(_run_decoder_forward_with_residual, absorb_dec, absorb_res_out)
+            keys["absorb"] = ("absorb", tokens)
+        compiled = fwd_cache.prepare_many(targets, keys, coordinator=coordinator)
 
         stream = torch.cuda.Stream(device=device)
         graphs = {}
-        for key in ("ref", "nonterm", "term"):
+        for key in targets:
             dist.barrier(group)
             with torch.cuda.stream(stream):
                 g = torch.cuda.CUDAGraph()
@@ -697,6 +754,26 @@ def _tp2_terminal_prefill_worker(
             gathered_tok = [torch.empty_like(local_tok) for _ in range(world)]
             dist.all_gather(gathered_tok, local_tok, group=group)
             assert torch.equal(gathered_tok[0], gathered_tok[1]), "TP ranks sampled different tokens"
+
+            if absorb_dec is not None:
+                init_env(absorb_req, absorb_in, absorb_pool, final_absorb_cache[3], absorb_comp)
+                sequence.fill_(11)
+                stage_chunk(absorb_in, consumed=0, live_len=tokens, sample_enabled=False, token_values=tok0, rope_offset=13)
+                dist.barrier(group)
+                with torch.cuda.stream(stream):
+                    graphs["absorb"].replay()
+                stream.synchronize()
+                absorb_res_rel = (
+                    (absorb_res_out[tokens - 1].float() - ref_chunk0_residual_repeat.float()).norm()
+                    / ref_chunk0_residual_repeat.float().norm().clamp_min(1e-6)
+                ).item()
+                assert absorb_res_rel <= max(2e-3, 2.5 * res0_repeat) and absorb_res_rel < 0.15, (
+                    f"row-sharded full residual gather diverged: rel_l2={absorb_res_rel:.6f}"
+                )
+                local_res_cpu = absorb_res_out.cpu()
+                gathered_res = [torch.empty_like(local_res_cpu) for _ in range(world)]
+                dist.all_gather(gathered_res, local_res_cpu, group=group)
+                assert torch.equal(gathered_res[0], gathered_res[1]), "row-sharded full residual gather diverged across ranks"
         finally:
             stream.synchronize()
             for g in graphs.values():
@@ -705,6 +782,7 @@ def _tp2_terminal_prefill_worker(
         error_queue.put((rank, repr(exc)))
         raise
     finally:
+        collectives_mod.row_shard_surfaces = orig_row_shard_surfaces
         for active in reversed(sessions):
             active.__exit__(None, None, None)
         if table is not None:
@@ -751,6 +829,491 @@ def test_qwen38_nonterminal_cache_only_last_layer_tp2(tokens):
             join=True,
         )
         assert errors.empty(), errors.get()
+
+
+def test_qwen38_pipelined_non_row_shard_pruned_last_layer_tp2():
+    """Non-row-sharded _run_pipelined executes cache-only and single-row tail last-layer paths on TP2."""
+    _requires_tp2()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ctx = mp.get_context("spawn")
+        errors = ctx.Queue()
+        mp.spawn(
+            _tp2_terminal_prefill_worker,
+            args=(2, port, 4096, tmpdir, errors, 4, False, True),
+            nprocs=2,
+            join=True,
+        )
+        assert errors.empty(), errors.get()
+
+
+def _tp2_row_shard_scored_prefill_worker(rank: int, world: int, port: int, cache_dir: str, error_queue):
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ.setdefault("TRITON_CACHE_DIR", os.path.expanduser("~/.triton/cache"))
+    os.environ["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(cache_dir, f"inductor_{rank}")
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    group = dist.group.WORLD
+
+    from hyperflare_recipes.components import collectives as collectives_mod
+    from hyperflare_recipes.components.collectives import (
+        create_all_gather_runtime,
+        create_all_reduce_runtime,
+        create_dma_all_reduce_runtime,
+        create_result_broadcast_runtime,
+    )
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.attention import QSAState, RotaryTables
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch, PreparedDecoder, PreparedDecoderForward
+    from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs, PreparedDecoderState
+    from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState
+    from hyperflare_recipes.recipes.qwen38.state import HybridStatePool
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.readiness import ReadinessTimings
+    from ignition.preparation.aot import ForwardCache
+    from ignition.preparation.collectives import CollectivePreparation
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from tests.recipes.test_qwen38_pipelined_prefill_cuda import _make_mini_model_weights, _make_synthetic_ple_table
+
+    collective = dma_rt = vocab_rt = result_rt = qsa_gather_rt = table = None
+    sessions = []
+    orig_row_shard_surfaces = collectives_mod.row_shard_surfaces
+    try:
+        tokens, num_layers, context, num_pages, slots = 4096, 4, 16384, 256, 4
+        coordinator = CollectivePreparation(group)
+        shard = TensorParallelShard(rank, world)
+        weights = _make_mini_model_weights(device, shard, num_layers=num_layers)
+        result_layouts = (
+            dict(
+                sampled=((slots,), torch.int64),
+                valid=((slots,), torch.bool),
+                maximum=((slots,), torch.float32),
+                mass=((slots, 1), torch.float32),
+            ),
+        )
+        collective = create_all_reduce_runtime(group, device, max_tokens=tokens, hidden_size=2560)
+        dma_rt = create_dma_all_reduce_runtime(group, device, max_tokens=tokens, hidden_size=2560)
+        vocab_rt = create_all_gather_runtime(group, device, max_rows=1, columns=248320)
+        result_rt = create_result_broadcast_runtime(group, device, layouts=result_layouts)
+        qsa_gather_rt = create_all_gather_runtime(group, device, max_rows=tokens // world, columns=1024 * world)
+        table = _make_synthetic_ple_table(device, tokens=tokens)
+        frame = torch.zeros(1, dtype=torch.int32, device=device)
+        sequence = torch.zeros(1, dtype=torch.int64, device=device)
+        table.sequence = sequence
+        table.timings = ReadinessTimings.allocate(frame, 1)
+        rotary = RotaryTables.allocate(weights.tree.config.text_config, context, device)
+
+        def build_env():
+            pool = HybridStatePool.allocate(slots + 1, device, speculative_tokens=7, world_size=world)
+            requests = DeviceRequestState.allocate(device, capacity=slots)
+            inputs = DecoderInputs.allocate(device, context=context, tokens=tokens, capacity=slots)
+            cache = {3: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=7, kv_heads=1)}
+            completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + 1), device=device)
+            return pool, requests, inputs, cache, completion
+
+        ref_pool, ref_req, ref_in, ref_cache, ref_comp = build_env()
+        opt_pool, opt_req, opt_in, opt_cache, opt_comp = build_env()
+        ref_hidden_out = torch.empty((tokens, 2560), dtype=torch.bfloat16, device=device)
+        opt_hidden_out = torch.empty((tokens, 2560), dtype=torch.bfloat16, device=device)
+
+        session = RecordedPreparationSession(
+            device=device,
+            checkpoint="test_qwen38_row_shard_scored_tp2",
+            workload_schema="test_qwen38_row_shard_scored_tp2",
+            numerical_policy="default",
+            coordinator=coordinator,
+            autotune_effort="off",
+        )
+        session.__enter__()
+        sessions.append(session)
+        arena = ScratchArena(device, overlap=True)
+        session.register_scratch(arena)
+        dec_collectives = dict(
+            runtime=dma_rt, barrier_runtime=collective, vocabulary_runtime=vocab_rt,
+            result_runtime=result_rt, qsa_gather_runtime=qsa_gather_rt, qsa_shard_mode="row",
+            coordinator=coordinator,
+        )
+
+        # Reference: non-row-sharded pipelined scored prefill.
+        collectives_mod.row_shard_surfaces = lambda _runtime: False
+        ref_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=world)
+        ref_state = PreparedDecoderState(ref_in, ref_req, ref_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=False)
+        ref_dec = PreparedDecoder(
+            weights, ref_scratch, ref_state, ref_cache, rotary, table, arena,
+            ref_comp, frame, sequence, session=session, name="scored_ref",
+            max_cache_pages=num_pages, sample=True, scoring=_HiddenCaptureScoring(ref_hidden_out), **dec_collectives,
+        )
+        assert ref_dec.pipelined_prefill is True
+        assert ref_dec.row_shard_dma is False
+        assert ref_dec._single_row_final_mixer is False
+        ref_dec.functional(session=session)
+        ref_dec.release_outputs()
+
+        # Target: row-sharded DMA scored prefill exercising final_hidden_gather_a/b.
+        collectives_mod.row_shard_surfaces = orig_row_shard_surfaces
+        opt_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=world)
+        opt_state = PreparedDecoderState(opt_in, opt_req, opt_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=False)
+        opt_dec = PreparedDecoder(
+            weights, opt_scratch, opt_state, opt_cache, rotary, table, arena,
+            opt_comp, frame, sequence, session=session, name="scored_opt",
+            max_cache_pages=num_pages, sample=True, scoring=_HiddenCaptureScoring(opt_hidden_out), **dec_collectives,
+        )
+        assert opt_dec.row_shard_dma is (torch.cuda.get_device_capability(device) == (12, 0))
+        assert opt_dec._single_row_final_mixer is False
+        if opt_dec.row_shard_dma:
+            assert opt_dec.final_hidden_gather_a is not None
+            assert opt_dec.final_hidden_gather_b is not None
+        opt_dec.functional(session=session)
+        opt_dec.release_outputs()
+
+        session.tune(show_progress=False)
+        arena.release_preparation()
+        final_ref_cache = {3: ref_cache[3].resize_pages_for_preparation(num_pages)}
+        final_opt_cache = {3: opt_cache[3].resize_pages_for_preparation(num_pages)}
+        ref_dec.layers[3][1].rebind_pages_for_preparation(final_ref_cache[3])
+        opt_dec.layers[3][1].rebind_pages_for_preparation(final_opt_cache[3])
+
+        fwd_cache = ForwardCache(
+            namespace="test_qwen38_row_shard_scored_tp2",
+            device=device,
+            root=os.path.join(cache_dir, "aot"),
+            compile_workers=1,
+        )
+        compiled = fwd_cache.prepare_many(
+            {
+                "ref": partial(_run_decoder_forward, PreparedDecoderForward(ref_dec)),
+                "opt": partial(_run_decoder_forward, PreparedDecoderForward(opt_dec)),
+            },
+            {"ref": ("scored_ref", tokens), "opt": ("scored_opt", tokens)},
+            coordinator=coordinator,
+        )
+        stream = torch.cuda.Stream(device=device)
+        graphs = {}
+        try:
+            for key in ("ref", "opt"):
+                dist.barrier(group)
+                with torch.cuda.stream(stream):
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, stream=stream):
+                        compiled[key]()
+                    stream.synchronize()
+                graphs[key] = g
+
+            live_len = 2777
+            gen = torch.Generator(device="cpu").manual_seed(6101)
+            toks = torch.randint(10, 50000, (tokens,), generator=gen, dtype=torch.int64).to(device)
+            def reset_scored(req, inp, pool, qsa_st, comp):
+                pool.backing.zero_()
+                qsa_st.main_k_cache.zero_()
+                qsa_st.main_v_cache.zero_()
+                qsa_st.compressed_k_cache.zero_()
+                qsa_st.raw_k_ring.zero_()
+                qsa_st.raw_logical_positions.fill_(-1)
+                qsa_st.raw_rope_positions.fill_(-1)
+                qsa_st.raw_interval_start_positions.fill_(-1)
+                comp.records.zero_()
+                req.generation.zero_()
+                req.status.zero_()
+                req.status[0] = 1
+                req.generation[0] = 3
+                req.consumed_tokens.zero_()
+                req.generated_tokens.zero_()
+                req.pending_token.fill_(-1)
+                req.ple_history.fill_(248044)
+                req.rng_counter.zero_()
+                req.seed.fill_(42)
+                req.parameters.zero_()
+                req.parameters[0].copy_(torch.tensor([1.0, 1.0, 0.0, 1.0, 0.0, 0.0], device=device))
+                req.top_k.fill_(1)
+                req.max_new_tokens.fill_(16)
+                inp.request_state_rows.zero_()
+                inp.request_state_rows[0, 0] = 1
+                inp.row_slot_ids.fill_(-1)
+                inp.row_slot_ids[0] = 0
+                inp.row_generations.zero_()
+                inp.row_generations[0] = 3
+                inp.live_rows[0] = 1
+                inp.query_lengths.zero_()
+                inp.query_lengths[0] = live_len
+                inp.sample_enabled.zero_()
+                inp.sample_enabled[0] = 1
+                inp.token_ids.fill_(248044)
+                inp.token_ids[:live_len].copy_(toks[:live_len])
+                inp.prefill_positions.zero_()
+                base_pos = torch.arange(0, live_len, dtype=torch.int64, device=device)
+                inp.prefill_positions[:live_len, 0].copy_(base_pos)
+                inp.prefill_positions[:live_len, 1].copy_(base_pos)
+                inp.prefill_positions[:live_len, 2].copy_(base_pos)
+                inp.page_tables.fill_(-1)
+                pages = (live_len + 63) // 64
+                inp.page_tables[0, :pages] = torch.arange(pages, dtype=torch.int32, device=device)
+
+            sequence.fill_(1)
+            reset_scored(ref_req, ref_in, ref_pool, final_ref_cache[3], ref_comp)
+            dist.barrier(group)
+            with torch.cuda.stream(stream):
+                graphs["ref"].replay()
+            stream.synchronize()
+            ref_repeat_hidden = ref_hidden_out[:live_len].clone()
+
+            reset_scored(ref_req, ref_in, ref_pool, final_ref_cache[3], ref_comp)
+            reset_scored(opt_req, opt_in, opt_pool, final_opt_cache[3], opt_comp)
+            dist.barrier(group)
+            with torch.cuda.stream(stream):
+                graphs["ref"].replay()
+                graphs["opt"].replay()
+            stream.synchronize()
+
+            ref_repeat = (
+                (ref_repeat_hidden.float() - ref_hidden_out[:live_len].float()).norm()
+                / ref_hidden_out[:live_len].float().norm().clamp_min(1e-6)
+            ).item()
+            rel = (
+                (opt_hidden_out[:live_len].float() - ref_hidden_out[:live_len].float()).norm()
+                / ref_hidden_out[:live_len].float().norm().clamp_min(1e-6)
+            ).item()
+            assert rel <= max(2e-3, 2.5 * ref_repeat) and rel < 0.15, (
+                f"row-sharded scored prefill hidden diverged: rel_l2={rel:.6f} (repeat={ref_repeat:.6f})"
+            )
+            assert torch.all(opt_hidden_out[live_len:] == 0)
+            local_hid_cpu = opt_hidden_out[:live_len].cpu()
+            gathered = [torch.empty_like(local_hid_cpu) for _ in range(world)]
+            dist.all_gather(gathered, local_hid_cpu, group=group)
+            assert torch.equal(gathered[0], gathered[1]), "row-sharded final_hidden_gather diverged across ranks"
+        finally:
+            stream.synchronize()
+            for g in graphs.values():
+                g.reset()
+    except BaseException as exc:  # noqa: BLE001
+        error_queue.put((rank, repr(exc)))
+        raise
+    finally:
+        collectives_mod.row_shard_surfaces = orig_row_shard_surfaces
+        for active in reversed(sessions):
+            active.__exit__(None, None, None)
+        if table is not None:
+            table.close()
+        for rt in (qsa_gather_rt, result_rt, vocab_rt, dma_rt, collective):
+            if rt is not None:
+                rt.close()
+        dist.destroy_process_group()
+
+
+def test_qwen38_row_shard_scored_prefill_tp2():
+    """Scored prefill on SM120 row-sharded DMA executes final_hidden_gather_a/b with full-chunk parity."""
+    _requires_tp2()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        ctx = mp.get_context("spawn")
+        errors = ctx.Queue()
+        mp.spawn(
+            _tp2_row_shard_scored_prefill_worker,
+            args=(2, port, tmpdir, errors),
+            nprocs=2,
+            join=True,
+        )
+        assert errors.empty(), errors.get()
+
+
+def test_qwen38_decoder_tiled_combine_mix_end_to_end_tp1(monkeypatch):
+    """PreparedDecoder with tokens > 4096 exercises tiled combine_mix, PLE handoff, and prefetched final_mixer."""
+    _requires_cuda()
+    device = torch.device("cuda:0")
+    if torch.cuda.get_device_capability(device) != (12, 0):
+        pytest.skip("requires SM120 tiled combine_down")
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38 import hyperconnection as hc_mod
+    from hyperflare_recipes.recipes.qwen38.attention import QSAState, RotaryTables
+    from hyperflare_recipes.recipes.qwen38.decoder import DecoderScratch, PreparedDecoder, PreparedDecoderForward
+    from hyperflare_recipes.recipes.qwen38.decoder_state import DecoderInputs, PreparedDecoderState
+    from hyperflare_recipes.recipes.qwen38.sampling import DeviceRequestState
+    from hyperflare_recipes.recipes.qwen38.state import HybridStatePool
+    from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+    from ignition.components.readiness import ReadinessTimings
+    from ignition.preparation.aot import ForwardCache
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from tests.recipes.test_qwen38_pipelined_prefill_cuda import _make_mini_model_weights, _make_synthetic_ple_table
+
+    tokens, num_layers, context, num_pages, slots = 4160, 4, 8192, 128, 4
+    shard = TensorParallelShard(0, 1)
+    weights = _make_mini_model_weights(device, shard, num_layers=num_layers)
+    table = _make_synthetic_ple_table(device, tokens=tokens)
+    frame = torch.zeros(1, dtype=torch.int32, device=device)
+    sequence = torch.zeros(1, dtype=torch.int64, device=device)
+    table.sequence = sequence
+    table.timings = ReadinessTimings.allocate(frame, 1)
+    rotary = RotaryTables.allocate(weights.tree.config.text_config, context, device)
+
+    def build_env():
+        pool = HybridStatePool.allocate(slots + 1, device, speculative_tokens=7, world_size=1)
+        req = DeviceRequestState.allocate(device, capacity=slots)
+        inp = DecoderInputs.allocate(device, context=context, tokens=tokens, capacity=slots)
+        cache = {3: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=7, kv_heads=2)}
+        comp = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + 1), device=device)
+        return pool, req, inp, cache, comp
+
+    ref_pool, ref_req, ref_in, ref_cache, ref_comp = build_env()
+    opt_pool, opt_req, opt_in, opt_cache, opt_comp = build_env()
+    ref_hidden_out = torch.empty((tokens, 2560), dtype=torch.bfloat16, device=device)
+    opt_hidden_out = torch.empty((tokens, 2560), dtype=torch.bfloat16, device=device)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        session = RecordedPreparationSession(
+            device=device,
+            checkpoint="test_qwen38_tiled_combine_e2e_tp1",
+            workload_schema="test_qwen38_tiled_combine_e2e_tp1",
+            numerical_policy="default",
+            autotune_effort="off",
+        )
+        graphs = {}
+        stream = torch.cuda.Stream(device=device)
+        try:
+            with session:
+                arena = ScratchArena(device, overlap=True)
+                session.register_scratch(arena)
+
+                opt_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=1)
+                opt_state = PreparedDecoderState(opt_in, opt_req, opt_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=False)
+                opt_dec = PreparedDecoder(
+                    weights, opt_scratch, opt_state, opt_cache, rotary, table, arena,
+                    opt_comp, frame, sequence, session=session, name="tiled_opt",
+                    max_cache_pages=num_pages, sample=True, scoring=_HiddenCaptureScoring(opt_hidden_out),
+                )
+                assert opt_dec.layers[0][0].has_combine_mix is True
+                assert opt_dec.layers[1][2].has_combine_mix_mlp is True
+                assert opt_dec.layers[-1][2].has_combine_mix_mlp is True
+                opt_dec.functional(session=session)
+                opt_dec.release_outputs()
+
+                monkeypatch.setattr(hc_mod, "supports_tiled_combine_down", lambda *args, **kwargs: False)
+                ref_scratch = DecoderScratch.allocate(tokens, device, sample_rows=1, world_size=1)
+                ref_state = PreparedDecoderState(ref_in, ref_req, ref_pool, tokens=tokens, rows=1, mode="prefill", maintain_draft_state=False)
+                ref_dec = PreparedDecoder(
+                    weights, ref_scratch, ref_state, ref_cache, rotary, table, arena,
+                    ref_comp, frame, sequence, session=session, name="tiled_ref",
+                    max_cache_pages=num_pages, sample=True, scoring=_HiddenCaptureScoring(ref_hidden_out),
+                )
+                assert ref_dec.layers[0][0].has_combine_mix is False
+                assert ref_dec.layers[1][2].has_combine_mix_mlp is False
+                ref_dec.functional(session=session)
+                ref_dec.release_outputs()
+
+                session.tune(show_progress=False)
+                arena.release_preparation()
+                final_ref_cache = {3: ref_cache[3].resize_pages_for_preparation(num_pages)}
+                final_opt_cache = {3: opt_cache[3].resize_pages_for_preparation(num_pages)}
+                ref_dec.layers[3][1].rebind_pages_for_preparation(final_ref_cache[3])
+                opt_dec.layers[3][1].rebind_pages_for_preparation(final_opt_cache[3])
+
+                fwd_cache = ForwardCache(
+                    namespace="test_qwen38_tiled_combine_e2e_tp1",
+                    device=device,
+                    root=os.path.join(tmpdir, "aot"),
+                    compile_workers=1,
+                )
+                compiled = fwd_cache.prepare_many(
+                    {
+                        "ref": partial(_run_decoder_forward, PreparedDecoderForward(ref_dec)),
+                        "opt": partial(_run_decoder_forward, PreparedDecoderForward(opt_dec)),
+                    },
+                    {"ref": ("tiled_ref", tokens), "opt": ("tiled_opt", tokens)},
+                )
+                for key in ("ref", "opt"):
+                    with torch.cuda.stream(stream):
+                        g = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g, stream=stream):
+                            compiled[key]()
+                        stream.synchronize()
+                    graphs[key] = g
+
+                live_len = 4111
+                gen = torch.Generator(device="cpu").manual_seed(8199)
+                toks = torch.randint(10, 50000, (tokens,), generator=gen, dtype=torch.int64).to(device)
+                def reset_tiled(req, inp, pool, qsa_st, comp):
+                    pool.backing.zero_()
+                    qsa_st.main_k_cache.zero_()
+                    qsa_st.main_v_cache.zero_()
+                    qsa_st.compressed_k_cache.zero_()
+                    qsa_st.raw_k_ring.zero_()
+                    qsa_st.raw_logical_positions.fill_(-1)
+                    qsa_st.raw_rope_positions.fill_(-1)
+                    qsa_st.raw_interval_start_positions.fill_(-1)
+                    comp.records.zero_()
+                    req.generation.zero_()
+                    req.status.zero_()
+                    req.status[0] = 1
+                    req.generation[0] = 2
+                    req.consumed_tokens.zero_()
+                    req.generated_tokens.zero_()
+                    req.pending_token.fill_(-1)
+                    req.ple_history.fill_(248044)
+                    req.rng_counter.zero_()
+                    req.seed.fill_(19)
+                    req.parameters.zero_()
+                    req.parameters[0].copy_(torch.tensor([1.0, 1.0, 0.0, 1.0, 0.0, 0.0], device=device))
+                    req.top_k.fill_(1)
+                    req.max_new_tokens.fill_(16)
+                    inp.request_state_rows.zero_()
+                    inp.request_state_rows[0, 0] = 1
+                    inp.row_slot_ids.fill_(-1)
+                    inp.row_slot_ids[0] = 0
+                    inp.row_generations.zero_()
+                    inp.row_generations[0] = 2
+                    inp.live_rows[0] = 1
+                    inp.query_lengths.zero_()
+                    inp.query_lengths[0] = live_len
+                    inp.sample_enabled.zero_()
+                    inp.sample_enabled[0] = 1
+                    inp.token_ids.fill_(248044)
+                    inp.token_ids[:live_len].copy_(toks[:live_len])
+                    inp.prefill_positions.zero_()
+                    base_pos = torch.arange(0, live_len, dtype=torch.int64, device=device)
+                    inp.prefill_positions[:live_len, 0].copy_(base_pos)
+                    inp.prefill_positions[:live_len, 1].copy_(base_pos)
+                    inp.prefill_positions[:live_len, 2].copy_(base_pos)
+                    inp.page_tables.fill_(-1)
+                    pages = (live_len + 63) // 64
+                    inp.page_tables[0, :pages] = torch.arange(pages, dtype=torch.int32, device=device)
+
+                sequence.fill_(1)
+                reset_tiled(ref_req, ref_in, ref_pool, final_ref_cache[3], ref_comp)
+                with torch.cuda.stream(stream):
+                    graphs["ref"].replay()
+                stream.synchronize()
+                ref_repeat_hidden = ref_hidden_out[:live_len].clone()
+
+                reset_tiled(ref_req, ref_in, ref_pool, final_ref_cache[3], ref_comp)
+                reset_tiled(opt_req, opt_in, opt_pool, final_opt_cache[3], opt_comp)
+                with torch.cuda.stream(stream):
+                    graphs["ref"].replay()
+                    graphs["opt"].replay()
+                stream.synchronize()
+
+                ref_repeat = (
+                    (ref_repeat_hidden.float() - ref_hidden_out[:live_len].float()).norm()
+                    / ref_hidden_out[:live_len].float().norm().clamp_min(1e-6)
+                ).item()
+                rel = (
+                    (opt_hidden_out[:live_len].float() - ref_hidden_out[:live_len].float()).norm()
+                    / ref_hidden_out[:live_len].float().norm().clamp_min(1e-6)
+                ).item()
+                assert rel <= max(2e-3, 2.5 * ref_repeat) and rel < 0.15, (
+                    f"tiled combine_mix end-to-end decoder diverged: rel_l2={rel:.6f} (repeat={ref_repeat:.6f})"
+                )
+                assert torch.all(opt_hidden_out[live_len:] == 0)
+        finally:
+            stream.synchronize()
+            for g in graphs.values():
+                g.reset()
+            table.close()
 
 
 def test_qwen38_nonterminal_cache_only_last_layer_tp1():

@@ -286,7 +286,7 @@ class PreparedQwenMoe:
         logits = self.router_projection(source)
         routes = (self.routing(logits) if num_valid_tokens is None
                   else self.routing(logits, num_valid_tokens=num_valid_tokens))
-        routed = self.experts(source, routes.ids, routes.weights)
+        routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
             gate = pending.gate
@@ -307,7 +307,7 @@ class PreparedQwenMoe:
                 gate = pending.gate
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
-        routed = self.experts(source, routes.ids, routes.weights)
+        routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
             gate = pending.gate

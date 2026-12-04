@@ -1028,15 +1028,14 @@ class PreparedPLE:
         return out, (next_norm if emit_norm else None)
 
     def add_to_residual(self, residual: torch.Tensor, metadata, partitions=None) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Compute PLE contribution, add it to ``residual``, and optionally emit layer-1 norm."""
+        """Return ``residual`` plus the PLE contribution and an optional layer-1 norm without mutating ``residual``."""
         if getattr(self, "_fused_triton", False):
             return self._run_fused(
                 residual, metadata, partitions,
                 add_residual=True,
                 emit_norm=self._next_norm_gain is not None,
             )
-        residual.add_(self(residual, metadata, partitions))
-        return residual, None
+        return residual + self(residual, metadata, partitions), None
 
     def __call__(self, source: torch.Tensor, metadata, partitions=None) -> torch.Tensor:
         if getattr(self, "_fused_triton", False):
