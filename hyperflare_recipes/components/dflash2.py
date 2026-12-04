@@ -19,6 +19,9 @@ from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.paged_batch import rotary_positions
+from hyperflare_recipes.components.shortlist_topk import (
+    can_shortlist_topk, shortlist_topk, shortlist_topk_merge, shortlist_topk_pack,
+)
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.examples import declaration_tensor
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
@@ -453,11 +456,37 @@ class PreparedDraft:
     def _shortlist_from_local_logits(self, local_logits):
         local_vocab = local_logits.shape[-1]
         padded = local_vocab * self.world_size != self.vocabulary_size
+        monotonic = self.multiplier > 0 and (self.softcap is None or self.softcap > 0)
+        if monotonic and can_shortlist_topk(
+            local_logits, self.vocab_offset, top_k=self.top_k,
+            vocabulary_size=self.vocabulary_size, world_size=self.world_size,
+            shortlist_cols=self.shortlist_cols if self.shortlist_gather is not None else 0,
+        ):
+            if self.shortlist_gather is not None:
+                packet = shortlist_topk_pack(
+                    local_logits, self.vocab_offset, top_k=self.top_k,
+                    vocabulary_size=self.vocabulary_size,
+                    multiplier=self.multiplier, softcap=self.softcap,
+                    padded=padded, shortlist_cols=self.shortlist_cols,
+                )
+                gathered = self.shortlist_gather(packet)
+                unary, ids = shortlist_topk_merge(
+                    gathered, top_k=self.top_k,
+                    world_size=self.world_size, shortlist_cols=self.shortlist_cols,
+                )
+            else:
+                unary, ids = shortlist_topk(
+                    local_logits, self.vocab_offset, top_k=self.top_k,
+                    vocabulary_size=self.vocabulary_size,
+                    multiplier=self.multiplier, softcap=self.softcap,
+                    padded=padded,
+                )
+            positions = self._output_positions
+            return unary.view(-1, positions, self.top_k), ids.view(-1, positions, self.top_k)
         valid_col = None
         if padded:
             col_ids = torch.arange(local_vocab, device=local_logits.device, dtype=torch.int32) + self.vocab_offset
             valid_col = col_ids < self.vocabulary_size
-        monotonic = self.multiplier > 0 and (self.softcap is None or self.softcap > 0)
         if monotonic:
             if padded:
                 local_logits = torch.where(valid_col[None, :], local_logits, -torch.inf)
