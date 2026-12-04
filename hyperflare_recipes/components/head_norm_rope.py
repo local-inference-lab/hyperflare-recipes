@@ -893,3 +893,342 @@ def qkv_qwen3_norm_rope(
         enable_fp_fusion=False,
     )
     return q_out, k_out, v_out
+
+
+_MAX_CONTEXT_KV_LAYERS = 8
+
+
+@triton.jit
+def _context_kv_qwen3_norm_rope_scatter(
+    KV,
+    CosSin,
+    Slots,
+    KW0, KW1, KW2, KW3, KW4, KW5, KW6, KW7,
+    KC0, KC1, KC2, KC3, KC4, KC5, KC6, KC7,
+    VC0, VC1, VC2, VC3, VC4, VC5, VC6, VC7,
+    KV_STRIDE: tl.constexpr,
+    CS_STRIDE: tl.constexpr,
+    CACHE_ROW_STRIDE,
+    CACHE_TOK_STRIDE,
+    CACHE_HEAD_STRIDE,
+    SLOT_CAPACITY,
+    WINDOW: tl.constexpr,
+    NUM_LAYERS: tl.constexpr,
+    KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    HALF: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
+    EPS: tl.constexpr,
+    H_PER_CTA: tl.constexpr,
+):
+    token = tl.program_id(0)
+    slot = tl.load(Slots + token).to(tl.int64)
+    if (slot < 0) | (slot >= SLOT_CAPACITY):
+        return
+    groups_per_layer: tl.constexpr = KV_HEADS // H_PER_CTA
+    pid_y = tl.program_id(1)
+    layer = pid_y // groups_per_layer
+    h_group = pid_y % groups_per_layer
+    head0 = h_group * H_PER_CTA
+    heads = head0 + tl.arange(0, H_PER_CTA)
+    cols = tl.arange(0, HALF_BLOCK)
+    col_valid = cols < HALF
+    valid = col_valid[None, :]
+
+    w0 = tl.zeros((1, HALF_BLOCK), dtype=tl.float32)
+    w1 = tl.zeros((1, HALF_BLOCK), dtype=tl.float32)
+    if layer == 0:
+        w0 = tl.load(KW0 + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+        w1 = tl.load(KW0 + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    if NUM_LAYERS > 1:
+        if layer == 1:
+            w0 = tl.load(KW1 + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+            w1 = tl.load(KW1 + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    if NUM_LAYERS > 2:
+        if layer == 2:
+            w0 = tl.load(KW2 + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+            w1 = tl.load(KW2 + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    if NUM_LAYERS > 3:
+        if layer == 3:
+            w0 = tl.load(KW3 + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+            w1 = tl.load(KW3 + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    if NUM_LAYERS > 4:
+        if layer == 4:
+            w0 = tl.load(KW4 + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+            w1 = tl.load(KW4 + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    if NUM_LAYERS > 5:
+        if layer == 5:
+            w0 = tl.load(KW5 + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+            w1 = tl.load(KW5 + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    if NUM_LAYERS > 6:
+        if layer == 6:
+            w0 = tl.load(KW6 + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+            w1 = tl.load(KW6 + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    if NUM_LAYERS > 7:
+        if layer == 7:
+            w0 = tl.load(KW7 + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+            w1 = tl.load(KW7 + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+
+    token64 = token.to(tl.int64)
+    cs_base = token64 * CS_STRIDE
+    c = tl.load(CosSin + cs_base + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+    s = tl.load(CosSin + cs_base + HALF + cols, mask=col_valid, other=0.0).to(tl.float32)[None, :]
+
+    layer_cols: tl.constexpr = 2 * KV_HEADS * HEAD_DIM
+    k_src_base = token64 * KV_STRIDE + layer * layer_cols + heads[:, None] * HEAD_DIM
+    v_src_base = k_src_base + KV_HEADS * HEAD_DIM
+
+    x0 = tl.load(KV + k_src_base + cols[None, :], mask=valid, other=0.0).to(tl.float32)
+    x1 = tl.load(KV + k_src_base + HALF + cols[None, :], mask=valid, other=0.0).to(tl.float32)
+    sum_sq = tl.sum(x0 * x0 + x1 * x1, axis=1)
+    inv = libdevice.rsqrt(tl.div_rn(sum_sq, float(HEAD_DIM)) + EPS)[:, None]
+    y0 = _round_bf16(w0 * _round_bf16(x0 * inv).to(tl.float32)).to(tl.float32)
+    y1 = _round_bf16(w1 * _round_bf16(x1 * inv).to(tl.float32)).to(tl.float32)
+    k0_fp8 = _round_bf16(
+        _round_bf16(y0 * c).to(tl.float32) + _round_bf16((-y1) * s).to(tl.float32)
+    ).to(tl.float32).to(tl.float8e4nv)
+    k1_fp8 = _round_bf16(
+        _round_bf16(y1 * c).to(tl.float32) + _round_bf16(y0 * s).to(tl.float32)
+    ).to(tl.float32).to(tl.float8e4nv)
+
+    v0_fp8 = tl.load(KV + v_src_base + cols[None, :], mask=valid, other=0.0).to(tl.float32).to(tl.float8e4nv)
+    v1_fp8 = tl.load(KV + v_src_base + HALF + cols[None, :], mask=valid, other=0.0).to(tl.float32).to(tl.float8e4nv)
+
+    page = slot // WINDOW
+    offset = slot - page * WINDOW
+    dst_base = (
+        page * CACHE_ROW_STRIDE
+        + offset * CACHE_TOK_STRIDE
+        + heads[:, None].to(tl.int64) * CACHE_HEAD_STRIDE
+    )
+    if layer == 0:
+        tl.store(KC0 + dst_base + cols[None, :], k0_fp8, mask=valid)
+        tl.store(KC0 + dst_base + HALF + cols[None, :], k1_fp8, mask=valid)
+        tl.store(VC0 + dst_base + cols[None, :], v0_fp8, mask=valid)
+        tl.store(VC0 + dst_base + HALF + cols[None, :], v1_fp8, mask=valid)
+    if NUM_LAYERS > 1:
+        if layer == 1:
+            tl.store(KC1 + dst_base + cols[None, :], k0_fp8, mask=valid)
+            tl.store(KC1 + dst_base + HALF + cols[None, :], k1_fp8, mask=valid)
+            tl.store(VC1 + dst_base + cols[None, :], v0_fp8, mask=valid)
+            tl.store(VC1 + dst_base + HALF + cols[None, :], v1_fp8, mask=valid)
+    if NUM_LAYERS > 2:
+        if layer == 2:
+            tl.store(KC2 + dst_base + cols[None, :], k0_fp8, mask=valid)
+            tl.store(KC2 + dst_base + HALF + cols[None, :], k1_fp8, mask=valid)
+            tl.store(VC2 + dst_base + cols[None, :], v0_fp8, mask=valid)
+            tl.store(VC2 + dst_base + HALF + cols[None, :], v1_fp8, mask=valid)
+    if NUM_LAYERS > 3:
+        if layer == 3:
+            tl.store(KC3 + dst_base + cols[None, :], k0_fp8, mask=valid)
+            tl.store(KC3 + dst_base + HALF + cols[None, :], k1_fp8, mask=valid)
+            tl.store(VC3 + dst_base + cols[None, :], v0_fp8, mask=valid)
+            tl.store(VC3 + dst_base + HALF + cols[None, :], v1_fp8, mask=valid)
+    if NUM_LAYERS > 4:
+        if layer == 4:
+            tl.store(KC4 + dst_base + cols[None, :], k0_fp8, mask=valid)
+            tl.store(KC4 + dst_base + HALF + cols[None, :], k1_fp8, mask=valid)
+            tl.store(VC4 + dst_base + cols[None, :], v0_fp8, mask=valid)
+            tl.store(VC4 + dst_base + HALF + cols[None, :], v1_fp8, mask=valid)
+    if NUM_LAYERS > 5:
+        if layer == 5:
+            tl.store(KC5 + dst_base + cols[None, :], k0_fp8, mask=valid)
+            tl.store(KC5 + dst_base + HALF + cols[None, :], k1_fp8, mask=valid)
+            tl.store(VC5 + dst_base + cols[None, :], v0_fp8, mask=valid)
+            tl.store(VC5 + dst_base + HALF + cols[None, :], v1_fp8, mask=valid)
+    if NUM_LAYERS > 6:
+        if layer == 6:
+            tl.store(KC6 + dst_base + cols[None, :], k0_fp8, mask=valid)
+            tl.store(KC6 + dst_base + HALF + cols[None, :], k1_fp8, mask=valid)
+            tl.store(VC6 + dst_base + cols[None, :], v0_fp8, mask=valid)
+            tl.store(VC6 + dst_base + HALF + cols[None, :], v1_fp8, mask=valid)
+    if NUM_LAYERS > 7:
+        if layer == 7:
+            tl.store(KC7 + dst_base + cols[None, :], k0_fp8, mask=valid)
+            tl.store(KC7 + dst_base + HALF + cols[None, :], k1_fp8, mask=valid)
+            tl.store(VC7 + dst_base + cols[None, :], v0_fp8, mask=valid)
+            tl.store(VC7 + dst_base + HALF + cols[None, :], v1_fp8, mask=valid)
+
+
+def _context_kv_scatter_config(kv_heads: int, head_dim: int) -> tuple[int, int, int]:
+    half_block = max(16, triton.next_power_of_2(head_dim // 2))
+    max_heads = 8 if half_block <= 64 else 4
+    heads_per_cta = 1
+    for candidate in (8, 4, 2, 1):
+        if candidate <= max_heads and kv_heads % candidate == 0:
+            heads_per_cta = candidate
+            break
+    if half_block <= 64:
+        num_warps = heads_per_cta if heads_per_cta >= 4 else 1
+    else:
+        num_warps = max(2, heads_per_cta)
+    return half_block, heads_per_cta, num_warps
+
+
+def _pad_layer_args(tensors: tuple[torch.Tensor, ...] | list[torch.Tensor]) -> tuple[torch.Tensor | None, ...]:
+    return tuple(tensors) + (None,) * (_MAX_CONTEXT_KV_LAYERS - len(tensors))
+
+
+def can_context_kv_qwen3_norm_rope_scatter(
+    projected_kv: torch.Tensor,
+    k_weights: tuple[torch.Tensor, ...] | list[torch.Tensor],
+    cos_sin: torch.Tensor | None,
+    slots: torch.Tensor,
+    k_caches: tuple[torch.Tensor, ...] | list[torch.Tensor],
+    v_caches: tuple[torch.Tensor, ...] | list[torch.Tensor],
+    *,
+    kv_heads: int,
+    head_dim: int,
+    window: int,
+    value_dim: int | None = None,
+    eps: float = 1e-6,
+) -> bool:
+    """Return whether operands satisfy fused multi-layer K Qwen3RMSNorm + NeoX RoPE + FP8 ring scatter."""
+    num_layers = len(k_weights)
+    if (
+        not 1 <= num_layers <= _MAX_CONTEXT_KV_LAYERS
+        or len(k_caches) != num_layers
+        or len(v_caches) != num_layers
+        or type(kv_heads) is not int
+        or type(head_dim) is not int
+        or type(window) is not int
+        or kv_heads <= 0
+        or not 2 <= head_dim <= _MAX_QKV_QWEN3_HEAD_DIM
+        or head_dim % 2 != 0
+        or window <= 0
+        or (value_dim is not None and (type(value_dim) is not int or value_dim != head_dim))
+        or type(eps) not in (int, float)
+        or not math.isfinite(eps)
+        or eps < 0
+    ):
+        return False
+    expected_cols = num_layers * 2 * kv_heads * head_dim
+    if (
+        not projected_kv.is_cuda
+        or projected_kv.dtype != torch.bfloat16
+        or projected_kv.ndim != 2
+        or not 0 < projected_kv.shape[0] < 2**31
+        or projected_kv.shape[1] != expected_cols
+        or projected_kv.stride(0) < 0
+        or projected_kv.stride(1) != 1
+    ):
+        return False
+    device = projected_kv.device
+    tokens = projected_kv.shape[0]
+    if (
+        not slots.is_cuda
+        or slots.device != device
+        or slots.ndim != 1
+        or slots.numel() != tokens
+        or not slots.is_contiguous()
+        or slots.dtype not in (torch.int32, torch.int64)
+    ):
+        return False
+    if cos_sin is not None and (
+        not cos_sin.is_cuda
+        or cos_sin.device != device
+        or cos_sin.dtype != torch.bfloat16
+        or cos_sin.ndim != 2
+        or cos_sin.shape != (tokens, head_dim)
+        or cos_sin.stride(0) < 0
+        or cos_sin.stride(1) != 1
+    ):
+        return False
+    for kw in k_weights:
+        if (
+            not kw.is_cuda
+            or kw.device != device
+            or kw.dtype != torch.bfloat16
+            or kw.shape != (head_dim,)
+            or not kw.is_contiguous()
+        ):
+            return False
+    first_cache = k_caches[0]
+    if (
+        not first_cache.is_cuda
+        or first_cache.device != device
+        or first_cache.dtype != torch.float8_e4m3fn
+        or first_cache.ndim != 4
+        or first_cache.shape[0] <= 0
+        or tuple(first_cache.shape[1:]) != (window, kv_heads, head_dim)
+        or first_cache.stride(3) != 1
+        or first_cache.stride(0) < 0
+        or first_cache.stride(1) < 0
+        or first_cache.stride(2) < 0
+    ):
+        return False
+    expected_shape = first_cache.shape
+    expected_stride = first_cache.stride()
+    for cache in (*k_caches[1:], *v_caches):
+        if (
+            not cache.is_cuda
+            or cache.device != device
+            or cache.dtype != torch.float8_e4m3fn
+            or cache.shape != expected_shape
+            or cache.stride() != expected_stride
+        ):
+            return False
+    _, heads_per_cta, _ = _context_kv_scatter_config(kv_heads, head_dim)
+    if num_layers * (kv_heads // heads_per_cta) > 65535:
+        return False
+    return True
+
+
+def context_kv_qwen3_norm_rope_scatter(
+    projected_kv: torch.Tensor,
+    k_weights: tuple[torch.Tensor, ...] | list[torch.Tensor],
+    cos_sin: torch.Tensor,
+    slots: torch.Tensor,
+    k_caches: tuple[torch.Tensor, ...] | list[torch.Tensor],
+    v_caches: tuple[torch.Tensor, ...] | list[torch.Tensor],
+    *,
+    kv_heads: int,
+    head_dim: int,
+    window: int,
+    eps: float,
+) -> None:
+    """Fused multi-layer K Qwen3RMSNorm, full NeoX RoPE, FP8 E4M3 saturation, and ring scatter.
+
+    Passes every target key and value ring buffer as an explicit Triton argument so Inductor
+    mutation analysis and Heliopause state-row relocation observe all written regions directly.
+    Negative or out-of-range slots perform no writes.
+    """
+    if cos_sin is None or not can_context_kv_qwen3_norm_rope_scatter(
+        projected_kv, k_weights, cos_sin, slots, k_caches, v_caches,
+        kv_heads=kv_heads, head_dim=head_dim, window=window, eps=eps,
+    ):
+        raise ValueError(
+            "context_kv_qwen3_norm_rope_scatter requires matching CUDA BF16 packed context KV, "
+            "contiguous key norm weights, [tokens, head_dim] (cos, sin), slots, and 1..8 FP8 ring pairs"
+        )
+    num_layers = len(k_weights)
+    tokens = projected_kv.shape[0]
+    half = head_dim // 2
+    half_block, heads_per_cta, num_warps = _context_kv_scatter_config(kv_heads, head_dim)
+    first = k_caches[0]
+    slot_capacity = first.shape[0] * window
+    grid = (tokens, num_layers * (kv_heads // heads_per_cta))
+    torch.library.wrap_triton(_context_kv_qwen3_norm_rope_scatter)[grid](
+        projected_kv,
+        cos_sin,
+        slots,
+        *_pad_layer_args(k_weights),
+        *_pad_layer_args(k_caches),
+        *_pad_layer_args(v_caches),
+        projected_kv.stride(0),
+        cos_sin.stride(0),
+        first.stride(0),
+        first.stride(1),
+        first.stride(2),
+        slot_capacity,
+        window,
+        num_layers,
+        kv_heads,
+        head_dim,
+        half,
+        half_block,
+        float(eps),
+        heads_per_cta,
+        num_warps=num_warps,
+        enable_fp_fusion=False,
+    )

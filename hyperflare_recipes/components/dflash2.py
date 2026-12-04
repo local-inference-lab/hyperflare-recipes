@@ -16,11 +16,19 @@ from hyperflare_recipes.components.grouped_convolution import (
     PreparedGroupedConvolution, can_qwen3_rmsnorm, qwen3_rmsnorm,
 )
 from hyperflare_recipes.components.head_norm_rope import (
-    can_qkv_qwen3_norm_rope, qkv_qwen3_norm_rope, rotary_cos_sin as _rotary_cos_sin,
+    can_context_kv_qwen3_norm_rope_scatter,
+    can_qkv_qwen3_norm_rope,
+    context_kv_qwen3_norm_rope_scatter,
+    qkv_qwen3_norm_rope,
+    rotary_cos_sin as _rotary_cos_sin,
 )
 from hyperflare_recipes.components.linear import prepare_projection
 from hyperflare_recipes.components.mlp import MLPScratch, PreparedMLP
-from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
+from hyperflare_recipes.components.paged_attention import (
+    PreparedPagedAttention,
+    PreparedPagedKVWriter,
+    _FunctionalPagedKVWriter,
+)
 from hyperflare_recipes.components.paged_batch import rotary_positions
 from hyperflare_recipes.components.shortlist_topk import (
     can_shortlist_topk, shortlist_topk, shortlist_topk_merge, shortlist_topk_pack,
@@ -157,9 +165,53 @@ class PreparedContext:
                 slots, session=session, name=f"{name}.{index}.write",
                 caller_owned_placeholders=True).functional()
             self.layers.append((norm, writer))
+        self._unit_scale_writers = tuple(writer for _, writer in self.layers)
 
     def functional(self):
         return self
+
+    def _try_fused_kv_scatter(self, kv, rope, slots) -> bool:
+        if not self.layers or not kv.is_cuda or kv.dtype != torch.bfloat16:
+            return False
+        if self.inverse.ndim != 1 or self.inverse.numel() * 2 != self.key_dim:
+            return False
+        if (rope.device != kv.device or self.inverse.device != kv.device
+                or rope.ndim not in (1, 2) or rope.shape[0] != kv.shape[0]):
+            return False
+        unit_writers = getattr(self, "_unit_scale_writers", None)
+        if unit_writers is None or len(unit_writers) != len(self.layers):
+            return False
+        eps = None
+        k_weights, k_caches, v_caches = [], [], []
+        for (norm, writer), default_writer in zip(self.layers, unit_writers, strict=True):
+            if (not isinstance(norm, Qwen3RMSNorm)
+                    or type(writer) is not _FunctionalPagedKVWriter
+                    or writer is not default_writer):
+                return False
+            if eps is None:
+                eps = norm.variance_epsilon
+            elif norm.variance_epsilon != eps:
+                return False
+            k_cache = writer.arguments.get("k_cache")
+            v_cache = writer.arguments.get("v_cache")
+            if k_cache is None or v_cache is None:
+                return False
+            k_weights.append(norm.weight)
+            k_caches.append(k_cache)
+            v_caches.append(v_cache)
+        if not can_context_kv_qwen3_norm_rope_scatter(
+            kv, k_weights, None, slots, k_caches, v_caches,
+            kv_heads=self.kv_heads, head_dim=self.key_dim, value_dim=self.value_dim,
+            window=self.window, eps=eps,
+        ):
+            return False
+        cos_sin = _rotary_cos_sin(rope, self.inverse, kv.dtype)
+        context_kv_qwen3_norm_rope_scatter(
+            kv, k_weights, cos_sin, slots, k_caches, v_caches,
+            kv_heads=self.kv_heads, head_dim=self.key_dim,
+            window=self.window, eps=eps,
+        )
+        return True
 
     def __call__(self, auxiliary, counts, metadata):
         m = metadata
@@ -184,8 +236,14 @@ class PreparedContext:
             # Metadata of a pool with a rotary offset region carries per-axis positions.
             rope = axes[indices] if self.compact else axes
         slots = torch.where(valid, states * self.window + positions.remainder(self.window), -1)
-        projected = self.norm(self.gather(self.project(auxiliary)))
+        gathered = self.gather(self.project(auxiliary))
+        if isinstance(self.norm, Qwen3RMSNorm) and can_qwen3_rmsnorm(gathered, self.norm.weight):
+            projected = qwen3_rmsnorm(gathered, self.norm.weight, self.norm.variance_epsilon)
+        else:
+            projected = self.norm(gathered)
         kv = self.project_kv(projected)
+        if self._try_fused_kv_scatter(kv, rope, slots):
+            return
         key_shape = (auxiliary.shape[0], self.kv_heads, self.key_dim)
         width = self.kv_heads * self.key_dim
         chunks = kv.view(auxiliary.shape[0], len(self.layers), width + self.kv_heads * self.value_dim)
