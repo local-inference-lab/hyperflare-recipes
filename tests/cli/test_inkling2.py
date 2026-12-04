@@ -37,8 +37,8 @@ def test_small_directory_retains_its_recipe(tmp_path):
     assert resolve(str(tmp_path)).recipe is RECIPE
 
 
-def test_inkling_defaults_cover_tp4_seven_drafts_and_vision():
-    assert RECIPE.tensor_parallel == (4,)
+def test_inkling_defaults_cover_tp2_tp4_seven_drafts_and_vision():
+    assert RECIPE.tensor_parallel == (2, 4)
     assert (RECIPE.context, RECIPE.concurrency, RECIPE.prefill_chunk) == (1048576, 8, 4096)
     assert RECIPE.max_concurrency == 32
     assert (RECIPE.max_images, RECIPE.image_bytes) == (4, 32 << 20)
@@ -174,3 +174,77 @@ def test_inkling_terminal_prefill_catalog_split(chunk, expected):
     assert terminal == expected
     if terminal:
         assert max(c for c in caps if c not in terminal) == 128
+
+
+def test_inkling_exl3_mcg_checkpoint_resolves_and_allows_tp2(tmp_path):
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.inkling2.config import ModelConfig
+
+    shard_file = tmp_path / "model-00001-of-00001.safetensors"
+    shard_file.write_bytes(b"\x00" * 4096)
+    mtp_file = tmp_path / "mtp.safetensors"
+    mtp_file.write_bytes(b"\x00" * 1024)
+    (tmp_path / "config.json").write_text(json.dumps({
+        "architectures": ["Inkling2ForConditionalGeneration"],
+        "model_type": "inkling2",
+        "quantization_config": {
+            "quant_method": "exl3",
+            "codebook": "mcg",
+            "bits": 2.55,
+        },
+        "text_config": {
+            "hidden_size": 4096,
+            "num_hidden_layers": 48,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 1024,
+            "vocab_size": 200058,
+            "rms_norm_eps": 1e-6,
+            "local_window_size": 512,
+            "layer_types": ["sliding_attention"] * 47 + ["full_attention"],
+            "conv_kernel_size": 4,
+            "residual_block_size": 4,
+            "routed_scaling_factor": 1.0,
+        },
+        "vision_config": {
+            "hidden_size": 1152,
+            "intermediate_size": 4304,
+            "num_hidden_layers": 27,
+            "num_attention_heads": 16,
+            "patch_size": 14,
+            "spatial_merge_size": 2,
+            "image_size": 384,
+        },
+    }))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": 4096},
+        "weight_map": {"model.embed_tokens.weight": shard_file.name},
+    }))
+    resolved = resolve(str(tmp_path))
+    assert resolved.recipe is RECIPE
+    assert resolved.checkpoint.stored_bytes == 4096 + 1024
+    assert resolved.checkpoint.draft_bytes == 1024
+    assert resolved.checkpoint.expansion_bytes == 0
+
+    cfg = ModelConfig(
+        text=SimpleNamespace(loop=None, heads=32, kv_heads=4, intermediate=2304, vocabulary=200058),
+        vision=None,
+        draft=SimpleNamespace(heads=32, kv_heads=4, intermediate=18432),
+        quantization={"quant_method": "exl3", "codebook": "mcg"},
+    )
+    class _Shard:
+        def __init__(self, world_size):
+            self.world_size = world_size
+        def partition(self, n, alignment=1):
+            assert n % (self.world_size * alignment) == 0
+        def padded_partition(self, n, alignment=1):
+            return (0, n // self.world_size)
+
+    cfg.validate_shard(_Shard(2))
+    cfg.validate_shard(_Shard(4))
+    with pytest.raises(ValueError, match="tensor parallelism"):
+        cfg.validate_shard(_Shard(1))
+

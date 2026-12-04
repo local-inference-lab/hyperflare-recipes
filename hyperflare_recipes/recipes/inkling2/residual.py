@@ -232,9 +232,9 @@ class PreparedResidualMix:
         self.fused_compiled = prepare_triton(fused_kernel, fused_args, fused_grid, **self.options).compiled
 
     def _can_use_sm103_cuda(self, sources, addend) -> bool:
-        if not self.use_sm103_cuda or self._sm103_ext is None:
-            return False
         if torch.compiler.is_compiling() or get_proxy_mode() is not None:
+            return False
+        if not self.use_sm103_cuda or self._sm103_ext is None:
             return False
         device = self.queries.device
         if not all(_is_aligned_bf16_row_tensor(src, self.tokens, self.hidden, device) for src in sources):
@@ -257,7 +257,7 @@ class PreparedResidualMix:
                 list(sources), self.queries, [], list(output), addend, float(self.eps), True
             )
             return output
-        if self.compiled is None:
+        if not (torch.compiler.is_compiling() or get_proxy_mode() is not None) and self.compiled is None:
             self._prepare_triton_kernels(sources[0])
         arguments = (
             sources
@@ -284,7 +284,7 @@ class PreparedResidualMix:
                 list(sources), self.queries, list(self.norms), list(outputs), addend, float(self.eps), False
             )
             return outputs
-        if self.fused_compiled is None:
+        if not (torch.compiler.is_compiling() or get_proxy_mode() is not None) and self.fused_compiled is None:
             self._prepare_triton_kernels(sources[0])
         norm_args = self.norms + (self.norms[0],) * (3 - self.streams)
         out_args = outputs + (outputs[0],) * (3 - self.streams)

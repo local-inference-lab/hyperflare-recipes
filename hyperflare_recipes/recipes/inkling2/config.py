@@ -400,15 +400,23 @@ class ModelConfig:
         if mini:
             if not quantization.get("model", {}).get("parameter_groups"):
                 raise ValueError("Inkling 2 Mini requires hf_quant_config.json parameter_groups")
+        elif quantization.get("quant_method") == "exl3":
+            if str(quantization.get("codebook", "")).lower() != "mcg":
+                raise ValueError("Inkling 2 EXL3 preparation requires the 'mcg' codebook")
         elif quantization.get("quant_algo") != "NVFP4":
-            raise ValueError("Inkling 2 preparation requires the checkpoint's NVFP4 weights")
+            raise ValueError("Inkling 2 preparation requires NVFP4 or EXL3 MCG weights")
         return cls(text, VisionConfig.from_dict(vision_config),
                    DraftConfig.from_dict(config.get("mtp_config"), text), quantization)
 
     def validate_shard(self, shard):
-        required = 1 if self.text.loop is not None else WORLD_SIZE
-        if shard.world_size != required:
-            raise ValueError(f"this Inkling 2 checkpoint requires tensor parallelism of {required}")
+        if self.text.loop is not None:
+            allowed = (1,)
+        elif self.quantization.get("quant_method") == "exl3":
+            allowed = (2, WORLD_SIZE)
+        else:
+            allowed = (WORLD_SIZE,)
+        if shard.world_size not in allowed:
+            raise ValueError(f"this Inkling 2 checkpoint requires tensor parallelism in {allowed}")
         for width in (self.text.heads, self.text.kv_heads, self.draft.heads, self.draft.kv_heads):
             shard.partition(width)
         shard.partition(self.text.intermediate, alignment=EXPERT_ALIGNMENT)
