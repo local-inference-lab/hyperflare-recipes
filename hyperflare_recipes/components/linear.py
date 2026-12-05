@@ -24,7 +24,7 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 
 
 def prepare_projection(source, weight, output, *, session, name, workspace, activation_mode="auto", staging=None,
-                       bias=None, source_activation="identity", compute_sms: int | None = None):
+                       bias=None, source_activation="identity", compute_sms: int | None = None, encoded=None):
     """Bind a projection without changing its checkpoint weight representation."""
     from .block_fp8 import BlockFP8Projection, BlockFP8Weight
     from .tensor_fp8 import TensorFP8Projection, TensorFP8Weight
@@ -46,7 +46,7 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
     return QuantizedProjection(source, weight, output, session=session, name=name,
                                workspace=workspace, activation_mode=activation_mode,
                                source_activation=source_activation, bias=bias,
-                               compute_sms=compute_sms)
+                               compute_sms=compute_sms, encoded=encoded)
 
 
 class PreparedProjectionGroup:
@@ -110,6 +110,25 @@ class PreparedProjectionGroup:
                 if destination is not None:
                     destination.copy_(value)
         return self.output
+
+    def call_parts(self, source, *, weight=None):
+        """Return each part's projection output directly without staging copies into a combined buffer."""
+        parts = None if weight is None else (weight.parts if hasattr(weight, "parts") else weight)
+        if self.output is None:
+            if parts is None:
+                return tuple(projection(source) for projection in self.projections)
+            return tuple(projection(source, weight=part)
+                         for projection, part in zip(self.projections, parts, strict=True))
+        if parts is None:
+            return tuple(
+                projection(source).clone() if destination is not None else projection(source).contiguous()
+                for projection, destination in zip(self.projections, self.copies, strict=True)
+            )
+        return tuple(
+            projection(source, weight=part).clone() if destination is not None
+            else projection(source, weight=part).contiguous()
+            for projection, part, destination in zip(self.projections, parts, self.copies, strict=True)
+        )
 
 
 class BatchedUnquantizedProjection:
@@ -524,7 +543,9 @@ class QuantizedProjection:
                 w_values, w_scales = self.parts[0], self.parts[1]
             else:
                 packed = weight.weight
-                w_values, w_scales = packed.values, mxfp8.dense_scale_storage(packed.scale_mma)
+                w_values = packed.values
+                # Inverse of dense_scale_view_from_storage's permute(3, 4, 1, 5, 2, 0), Dynamo-safe.
+                w_scales = packed.scale_mma.view(torch.uint8).permute(5, 2, 4, 0, 1, 3)
             gemm.mxfp8_mm_bases(encoded_bases[0], encoded_bases[2],
                 w_values, w_scales, output, workspace, plan=self.plan)
             return output
