@@ -20,11 +20,10 @@ from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle, require_prepared
 
 from ignition.preparation.examples import declaration_tensor
-from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
-from .native_operator import compile_triton, is_sm120, native_contract, native_plan
+from .native_operator import compile_triton, is_sm120, native_contract, native_plan, persistent_scalar_i32
 from .selected_attention import metadata_tensor, tensor_facts
 
 
@@ -45,22 +44,6 @@ def _splitk_router_splits(k: int) -> int:
     while chunks % splits:
         splits -= 1
     return splits
-
-
-def _persistent_scalar_i32(examples, value: int, device) -> torch.Tensor:
-    """Return a persistent 1-element int32 tensor holding ``value``, deduplicated in ``examples``."""
-    device = torch.device(device)
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
-    if examples is not None:
-        key = ("flare.persistent_scalar_i32", device, int(value))
-        tensor = examples.get(key)
-        if tensor is None:
-            tensor = examples[key] = persistent_copy(
-                torch.full((1,), int(value), dtype=torch.int32, device=device)
-            )
-        return tensor
-    return persistent_copy(torch.full((1,), int(value), dtype=torch.int32, device=device))
 
 
 @dataclass(frozen=True)
@@ -344,8 +327,6 @@ class PreparedInkling2SplitKRouter:
         source,
         weight,
         bias,
-        ids,
-        weights,
         *,
         session,
         name,
@@ -356,6 +337,8 @@ class PreparedInkling2SplitKRouter:
         tokens, hidden = source.shape
         experts = weight.shape[0]
         splits = _splitk_router_splits(hidden)
+        if experts < 16 or experts % 16 != 0:
+            raise ValueError("split-K router requires experts >= 16 divisible by 16")
         if hidden < 128 or hidden % 64 != 0 or splits < 2:
             raise ValueError("split-K router requires hidden >= 128 divisible by 64 with at least 2 splits")
         if num_valid_tokens is not None and (
@@ -375,7 +358,7 @@ class PreparedInkling2SplitKRouter:
         self.device = source.device
         self.has_valid_tokens = num_valid_tokens is not None
         self.dummy_valid_tokens = (
-            None if self.has_valid_tokens else _persistent_scalar_i32(examples, tokens, source.device)
+            None if self.has_valid_tokens else persistent_scalar_i32(examples, tokens, source.device)
         )
         valid_arg = self.dummy_valid_tokens if num_valid_tokens is None else num_valid_tokens
         partials = declaration_tensor(
@@ -385,7 +368,21 @@ class PreparedInkling2SplitKRouter:
             torch.float32,
             source.device,
         )
-        declaration = (source, weight, bias, partials, ids, weights, valid_arg)
+        ids_ex = declaration_tensor(
+            examples,
+            "inkling.splitk_router.ids",
+            (tokens, 8),
+            torch.int32,
+            source.device,
+        )
+        weights_ex = declaration_tensor(
+            examples,
+            "inkling.splitk_router.weights",
+            (tokens, 8),
+            torch.float32,
+            source.device,
+        )
+        declaration = (source, weight, bias, partials, ids_ex, weights_ex, valid_arg)
         self.query = SplitKRouterQuery(
             tuple(tensor_facts(t) for t in declaration),
             tokens,

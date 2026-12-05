@@ -134,9 +134,87 @@ def test_splitk_router_rejects_zero_and_single_split_hidden(monkeypatch):
         assert not router_ops.splitk_router_eligible(src, weight, bias, top_k=8)
         with pytest.raises(ValueError, match="splits"):
             router_ops.PreparedInkling2SplitKRouter(
-                src, weight, bias, None, None,
+                src, weight, bias,
                 session=None, name="invalid_hidden", route_scale=2.5,
             )
+
+
+def test_splitk_router_rejects_invalid_experts(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 0))
+    monkeypatch.setattr(router_ops, "_has_splitk_router_kernel", lambda: True)
+
+    hidden = 256
+    src = SimpleNamespace(
+        device=torch.device("cuda:0"),
+        shape=(4, hidden),
+        dtype=torch.bfloat16,
+        is_contiguous=lambda: True,
+        data_ptr=lambda: 256,
+    )
+    for experts in (0, 8, 20):
+        weight = SimpleNamespace(
+            device=torch.device("cuda:0"),
+            shape=(experts, hidden),
+            dtype=torch.bfloat16,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 256,
+        )
+        bias = SimpleNamespace(
+            device=torch.device("cuda:0"),
+            shape=(experts,),
+            dtype=torch.float32,
+            is_contiguous=lambda: True,
+            data_ptr=lambda: 256,
+        )
+        assert not router_ops.splitk_router_eligible(src, weight, bias, top_k=8)
+        with pytest.raises(ValueError, match="experts"):
+            router_ops.PreparedInkling2SplitKRouter(
+                src, weight, bias,
+                session=None, name="invalid_experts", route_scale=2.5,
+            )
+
+
+def test_splitk_router_branch_skips_router_scratch_allocation(monkeypatch):
+    import hyperflare_recipes.recipes.inkling2.mini_decoder as mini_decoder
+    from hyperflare_recipes.components.moe import RouterScratch
+
+    constructed = []
+
+    class FakeSplitKRouter:
+        def __init__(self, source, weight, bias, *, session, name, route_scale, num_valid_tokens=None, examples=None):
+            constructed.append((source, weight, bias, session, name, route_scale, num_valid_tokens, examples))
+
+        def functional(self, *, session=None):
+            return ("functional", session)
+
+    monkeypatch.setattr(mini_decoder, "splitk_router_eligible", lambda *_a, **_kw: True)
+    monkeypatch.setattr(mini_decoder, "PreparedInkling2SplitKRouter", FakeSplitKRouter)
+    monkeypatch.setattr(
+        RouterScratch,
+        "allocate",
+        classmethod(lambda cls, *_a, **_kw: (_ for _ in ()).throw(AssertionError("RouterScratch should not allocate"))),
+    )
+
+    layer = object.__new__(mini_decoder.PreparedLoopLayer)
+    src = torch.zeros((4, 256), dtype=torch.bfloat16)
+    weights = SimpleNamespace(
+        router=torch.zeros((128, 256), dtype=torch.bfloat16),
+        correction=torch.zeros((128,), dtype=torch.float32),
+    )
+    text = SimpleNamespace(experts=128, experts_per_token=8, route_scale=2.5)
+    meta = SimpleNamespace(live_counts=torch.tensor([4], dtype=torch.int32))
+    examples = {}
+
+    routes = layer._build_router(
+        src, weights, text, meta, tokens=4, session="sess", name="layer0", example=None, examples=examples,
+    )
+    assert routes is None
+    assert layer.router is None
+    assert layer.router_projection is None
+    assert layer.splitk_router == ("functional", "sess")
+    assert len(constructed) == 1
+    assert constructed[0][4] == "layer0.splitk_router"
+    assert constructed[0][7] is examples
 
 
 def test_splitk_router_validates_runtime_source():
@@ -253,8 +331,54 @@ def test_supports_relative_prefill_precheck_without_examples(monkeypatch):
     assert len(calls) == 1
 
 
+def test_supports_relative_decode_rejects_head_dim_mismatch(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 0))
+    calls = []
+
+    class FakeDecodeMod:
+        @staticmethod
+        def supports(**kwargs):
+            calls.append(kwargs)
+            return True
+
+    monkeypatch.setattr(decode_ops, "_relative_decode_module", lambda: FakeDecodeMod)
+
+    class FakeTensor:
+        def __init__(self, shape, dtype, stride, ptr=256):
+            self.shape = shape
+            self.dtype = dtype
+            self._stride = stride
+            self._ptr = ptr
+            self.device = torch.device("cuda:0")
+            self.ndim = len(shape)
+
+        def stride(self, dim=None):
+            return self._stride if dim is None else self._stride[dim]
+
+        def data_ptr(self):
+            return self._ptr
+
+        def element_size(self):
+            return 2 if self.dtype == torch.bfloat16 else 1
+
+    q = FakeTensor((4, 24, 128), torch.bfloat16, (24 * 128, 128, 1))
+    kc_match = FakeTensor((2, 1152, 4, 128), torch.float8_e4m3fn, (1152 * 4 * 128, 4 * 128, 128, 1))
+    kc_mismatch = FakeTensor((2, 1152, 4, 64), torch.float8_e4m3fn, (1152 * 4 * 64, 4 * 64, 64, 1))
+
+    assert decode_ops.supports_relative_decode(
+        query=q, key_cache=kc_match, value_cache=kc_match,
+        is_window=True, commit_ring=True, window=1024, rel_extent=1024, max_q_per_req=1,
+    )
+    assert len(calls) == 1
+    assert not decode_ops.supports_relative_decode(
+        query=q, key_cache=kc_mismatch, value_cache=kc_mismatch,
+        is_window=True, commit_ring=True, window=1024, rel_extent=1024, max_q_per_req=1,
+    )
+    assert len(calls) == 1
+
+
 def test_persistent_zero_buffer_deduplicates_in_examples():
-    from hyperflare_recipes.components.native_operator import persistent_zero_buffer
+    from hyperflare_recipes.components.native_operator import persistent_scalar_i32, persistent_zero_buffer
 
     examples = {}
     a = persistent_zero_buffer(examples, (1, 1), torch.int32, torch.device("cpu"))
@@ -265,6 +389,15 @@ def test_persistent_zero_buffer_deduplicates_in_examples():
     assert a is not c
     assert a.item() == 0
     assert c.item() == 0
+
+    s1 = persistent_scalar_i32(examples, 8, torch.device("cpu"))
+    s2 = persistent_scalar_i32(examples, 8, torch.device("cpu"))
+    s3 = persistent_scalar_i32(examples, 4, torch.device("cpu"))
+    assert s1 is s2
+    assert s1.data_ptr() == s2.data_ptr()
+    assert s1 is not s3
+    assert s1.dtype == torch.int32 and s1.shape == (1,) and s1.item() == 8
+    assert s3.dtype == torch.int32 and s3.shape == (1,) and s3.item() == 4
 
 
 # ---------------------------------------------------------------------------
@@ -310,13 +443,12 @@ def test_splitk_router_matches_prepared_router_and_masks_padding(tokens, valid_c
     bias = torch.randn((experts,), dtype=torch.float32, device=device) * 0.1
     valid_tokens = torch.tensor([valid_count], dtype=torch.int32, device=device)
     logits_ex = torch.empty((tokens, experts), dtype=torch.float32, device=device)
-    routes_ex = RouterScratch.allocate(tokens, device, experts=experts, top_k=top_k)
 
     assert router_ops.splitk_router_eligible(source, weight, bias, top_k)
 
     with _make_session(device) as session:
         splitk = router_ops.PreparedInkling2SplitKRouter(
-            source, weight, bias, routes_ex.ids, routes_ex.weights,
+            source, weight, bias,
             session=session, name="splitk", route_scale=route_scale, num_valid_tokens=valid_tokens,
         ).functional(session=session)
         ref_proj = UnquantizedProjection(
@@ -368,11 +500,10 @@ def test_splitk_router_tied_inputs_match_prepared_router(case):
 
     valid_tokens = torch.tensor([tokens], dtype=torch.int32, device=device)
     logits_ex = torch.empty((tokens, experts), dtype=torch.float32, device=device)
-    routes_ex = RouterScratch.allocate(tokens, device, experts=experts, top_k=top_k)
 
     with _make_session(device) as session:
         splitk = router_ops.PreparedInkling2SplitKRouter(
-            source, weight, bias, routes_ex.ids, routes_ex.weights,
+            source, weight, bias,
             session=session, name="splitk_tied", route_scale=route_scale, num_valid_tokens=valid_tokens,
         ).functional(session=session)
         ref_proj = UnquantizedProjection(

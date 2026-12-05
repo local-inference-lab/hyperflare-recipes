@@ -12,7 +12,6 @@ from hyperflare_recipes.components.inkling2_router_ops import (
     PreparedInkling2SplitKRouter,
     splitk_router_eligible,
 )
-from hyperflare_recipes.components.moe import RouterScratch
 from hyperflare_recipes.components.rms_norm import PreparedTorchRMSNorm
 from hyperflare_recipes.components.situ_experts import PreparedSiTUExperts
 from ignition.preparation.examples import declaration_tensor
@@ -47,17 +46,15 @@ class PreparedLoopLayer(PreparedLayer):
 
     def _build_router(self, source, weights, text, metadata, *, tokens, session, name, example, examples=None):
         if splitk_router_eligible(source, weights.router, weights.correction, text.experts_per_token):
-            device = weights.router.device
-            routes = RouterScratch.allocate(tokens, device, experts=text.experts, top_k=text.experts_per_token)
             self.router_dtype = weights.router.dtype
             self.router_projection = None
             self.router = None
             self.splitk_router = PreparedInkling2SplitKRouter(
-                source, weights.router, weights.correction, routes.ids, routes.weights,
+                source, weights.router, weights.correction,
                 session=session, name=name + ".splitk_router", route_scale=text.route_scale,
                 num_valid_tokens=metadata.live_counts[:1], examples=examples,
             ).functional(session=session)
-            return routes
+            return None
         self.splitk_router = None
         return super()._build_router(source, weights, text, metadata, tokens=tokens, session=session,
                                      name=name, example=example, examples=examples)

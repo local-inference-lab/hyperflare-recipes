@@ -124,6 +124,8 @@ def supports_relative_decode(
         return False
     if key_cache.ndim != 4 or value_cache.ndim != 4 or key_cache.shape != value_cache.shape:
         return False
+    if query.ndim != 3 or query.shape[2] != key_cache.shape[3]:
+        return False
     if not (
         operand_aligned(query, 16)
         and operand_aligned(key_cache, 16)
@@ -318,8 +320,6 @@ class PreparedRelativeDecodeAttention:
         new_value,
         key_cache=None,
         value_cache=None,
-        staged_key=None,
-        staged_value=None,
         page_table=None,
         state_rows=None,
         starts=None,
@@ -333,17 +333,9 @@ class PreparedRelativeDecodeAttention:
         kc = self.cache[0] if key_cache is None else key_cache
         vc = self.cache[1] if value_cache is None else value_cache
         if self.is_window and not self.commit_ring:
-            cap = self.page_or_window + self.max_q_per_req
-            sk = (
-                torch.empty((self.batch, cap, self.kv_heads, self.head_dim), dtype=torch.float8_e4m3fn, device=query.device)
-                if staged_key is None
-                else staged_key
-            )
-            sv = (
-                torch.empty((self.batch, cap, self.kv_heads, self.head_dim), dtype=torch.float8_e4m3fn, device=query.device)
-                if staged_value is None
-                else staged_value
-            )
+            stage_shape = (self.batch, self.page_or_window + self.max_q_per_req, self.kv_heads, self.head_dim)
+            sk = torch.empty(stage_shape, dtype=torch.float8_e4m3fn, device=query.device)
+            sv = torch.empty(stage_shape, dtype=torch.float8_e4m3fn, device=query.device)
         else:
             sk, sv = self.dummy_u8, self.dummy_u8
         pt = self.dummy_pt if self.is_window else page_table

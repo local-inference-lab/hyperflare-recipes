@@ -18,7 +18,7 @@ from b12x.preparation import (
     custom_plan,
     scratch_buffer_spec,
 )
-from ignition.preparation.persistent import persistent_zeros
+from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.scratch import planned_scratch
 
 _REGISTERED_TRITON_DEVICES: WeakKeyDictionary = WeakKeyDictionary()
@@ -52,19 +52,48 @@ def operand_aligned(tensor: torch.Tensor, align: int) -> bool:
     return all((stride * elem) % align == 0 for stride in tensor.stride()[:-1])
 
 
-def persistent_zero_buffer(examples, shape, dtype, device) -> torch.Tensor:
-    """Return a persistent zero tensor, deduplicated by ``(device, shape, dtype)`` in ``examples``."""
+def _persistent_example(
+    examples,
+    role: str,
+    attrs: tuple,
+    device,
+    factory: Callable[[torch.device], torch.Tensor],
+) -> torch.Tensor:
+    """Normalize ``device`` and deduplicate a persistent tensor in ``examples``."""
     device = torch.device(device)
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    shape = tuple(shape)
     if examples is not None:
-        key = ("flare.persistent_zeros", device, shape, dtype)
+        key = (role, device, *attrs)
         tensor = examples.get(key)
         if tensor is None:
-            tensor = examples[key] = persistent_zeros(shape, dtype, device)
+            tensor = examples[key] = factory(device)
         return tensor
-    return persistent_zeros(shape, dtype, device)
+    return factory(device)
+
+
+def persistent_zero_buffer(examples, shape, dtype, device) -> torch.Tensor:
+    """Return a persistent zero tensor, deduplicated by ``(device, shape, dtype)`` in ``examples``."""
+    shape = tuple(shape)
+    return _persistent_example(
+        examples,
+        "flare.persistent_zeros",
+        (shape, dtype),
+        device,
+        lambda dev: persistent_zeros(shape, dtype, dev),
+    )
+
+
+def persistent_scalar_i32(examples, value: int, device) -> torch.Tensor:
+    """Return a persistent 1-element int32 tensor holding ``value``, deduplicated in ``examples``."""
+    value = int(value)
+    return _persistent_example(
+        examples,
+        "flare.persistent_scalar_i32",
+        (value,),
+        device,
+        lambda dev: persistent_copy(torch.full((1,), value, dtype=torch.int32, device=dev)),
+    )
 
 
 def compile_triton(kernel, grid, *args, **kwargs):
