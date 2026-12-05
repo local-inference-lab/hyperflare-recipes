@@ -239,7 +239,7 @@ def test_qwen38_prefill_absorption_passes_mrope_and_validated_lengths():
     assert written[-1][2].tolist() == [-1, -1, -1, -1]
 
 
-def test_dflash_rejects_context_above_draft_limit_and_qwen4_geometry(tmp_path):
+def test_dflash_rejects_context_above_draft_limit(tmp_path):
     from dataclasses import replace
     import json
     from ignition import planning
@@ -251,8 +251,9 @@ def test_dflash_rejects_context_above_draft_limit_and_qwen4_geometry(tmp_path):
     dflash_params = replace(base_params, speculation=replace(RECIPE.speculation, method="dflash2"))
     with pytest.raises(ValueError, match="max_position_embeddings 262,144"):
         PreparationConfig(parameters=dflash_params, draft_snapshot=Path("draft"), context=524288)
-    with pytest.raises(ValueError, match="not supported for qwen4_35b"):
-        PreparationConfig(parameters=dflash_params, draft_snapshot=Path("draft"), geometry=QWEN4_35B_GEOMETRY)
+    qwen4_cfg = PreparationConfig(parameters=dflash_params, draft_snapshot=Path("draft"),
+                                  geometry=QWEN4_35B_GEOMETRY, context=524288)
+    assert qwen4_cfg.context == 524288
 
     yarn = {"mrope_interleaved": True, "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25,
             "rope_theta": 10000000, "rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 262144}

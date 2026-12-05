@@ -373,7 +373,11 @@ def _read_small(manifest: CheckpointManifest, name: str) -> torch.Tensor:
         return source.get_tensor(name).clone()
 
 
-def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_size=1):
+def _ple_is_fp8(manifest: CheckpointManifest) -> bool:
+    return f"{PLE_PREFIX}.ngram_embedding.weight_scale" in manifest.tensors
+
+
+def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_size=1, quant_mode: str = "nvfp4_group16"):
     eos = config["eos_token_id"]
     return ple_embedding.Caps(
         device=device,
@@ -389,7 +393,7 @@ def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_si
         tp_size=world_size,
         tp_rank=rank,
         table_alignment=config["make_ngram_vocab_size_divisible_by"],
-        quant_mode="nvfp4_group16",
+        quant_mode=quant_mode,
         table_memory="io_uring",
     )
 
@@ -397,8 +401,10 @@ def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_si
 def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1):
     """Validate exact checkpoint geometry without allocating its table."""
     g = manifest.geometry
+    fp8 = _ple_is_fp8(manifest)
     config = json.loads((manifest.snapshot / "config.json").read_text())["text_config"]
-    caps = _caps(config, torch.device(device), 1, 1, rank=rank, world_size=world_size)
+    caps = _caps(config, torch.device(device), 1, 1, rank=rank, world_size=world_size,
+                 quant_mode="fp8_e4m3_per_tensor" if fp8 else "nvfp4_group16")
     geometry = ple_embedding.compute_geometry(
         caps,
         prime_sizes=_read_small(manifest, f"{PLE_PREFIX}.ngram_heads_vocab_sizes"),
@@ -406,7 +412,14 @@ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1):
         multipliers=_read_small(manifest, f"{PLE_PREFIX}.layer_multipliers"),
     )
     layout = ple_embedding.storage_layout(caps, geometry=geometry)
-    if (
+    if fp8:
+        if getattr(layout, "weight_scale_shape", None) not in (None, (0,), (1,)):
+            raise ValueError(f"FP8 PLE layout unexpectedly requested scale plane {layout.weight_scale_shape}")
+        if layout.weight_shape != (g.ple_table_rows // world_size, g.ple_embedding_width):
+            raise ValueError(
+                f"FP8 PLE checkpoint requires {g.ple_table_planes} planes totaling {g.ple_table_rows} rows"
+            )
+    elif (
         layout.weight_shape != (g.ple_table_rows // world_size, g.ple_packed_width)
         or layout.weight_scale_shape != (g.ple_table_rows // world_size, g.ple_scale_width)
     ):
@@ -423,7 +436,7 @@ class PLETable:
     geometry: ple_embedding.GeometryTensors
     scale: torch.Tensor
     weights: torch.Tensor
-    scales: torch.Tensor
+    scales: torch.Tensor | None
     hashes: torch.Tensor
     mailbox: object
     ready: object
@@ -441,16 +454,28 @@ class PLETable:
 
         device = torch.device(device)
         g = manifest.geometry
+        fp8 = _ple_is_fp8(manifest)
         config, layout = table_layout(manifest, device)
-        scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale_2")
-        if scale.dtype != torch.float32 or scale.shape != (1,) or not bool(torch.isfinite(scale).all() & (scale > 0).all()):
-            raise ValueError("PLE global scale must be a finite positive FP32 scalar")
-        sources = []
-        with phase(progress, "Prepare embedding tables") as stage:
-            for suffix, columns, dtype in (
+        if fp8:
+            scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale")
+            if scale.dtype != torch.bfloat16 or scale.shape != (1,) or not bool(torch.isfinite(scale.float()).all() & (scale.float() > 0).all()):
+                raise ValueError("FP8 PLE global scale must be a finite positive BF16 scalar")
+            plane_specs = (("weight", g.ple_embedding_width, "F8_E4M3"),)
+            weight_cols = g.ple_embedding_width
+            table_bytes = g.ple_fp8_bytes
+        else:
+            scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale_2")
+            if scale.dtype != torch.float32 or scale.shape != (1,) or not bool(torch.isfinite(scale).all() & (scale > 0).all()):
+                raise ValueError("PLE global scale must be a finite positive FP32 scalar")
+            plane_specs = (
                 ("weight", g.ple_packed_width, "U8"),
                 ("weight_scale", g.ple_scale_width, "F8_E4M3"),
-            ):
+            )
+            weight_cols = g.ple_packed_width
+            table_bytes = g.ple_table_bytes
+        sources = []
+        with phase(progress, "Prepare embedding tables") as stage:
+            for suffix, columns, dtype in plane_specs:
                 plane = []
                 for shard in range(g.ple_table_planes):
                     name = f"{PLE_PREFIX}.ngram_embedding.shard_{shard}.{suffix}"
@@ -476,26 +501,30 @@ class PLETable:
                     prefetch_mailbox.host_view.zero_()
                 ready = torch.cuda.Event(external=True)
                 ready.record(torch.cuda.current_stream(device))
+                scales_buf = None if fp8 else torch.zeros((tokens * heads, g.ple_scale_width), dtype=torch.uint8, device=device)
                 table = cls(config, layout, ple_embedding.allocate_geometry(layout.geometry, device=device,
                     allocate=persistent_empty),
                     persistent_empty(scale.shape, scale.dtype, device).copy_(scale),
-                    torch.zeros((tokens * heads, g.ple_packed_width), dtype=torch.uint8, device=device),
-                    torch.zeros((tokens * heads, g.ple_scale_width), dtype=torch.uint8, device=device),
+                    torch.zeros((tokens * heads, weight_cols), dtype=torch.uint8, device=device),
+                    scales_buf,
                     torch.full((tokens, heads), -1, dtype=torch.int64, device=device), mailbox, ready, tuple(sources),
-                    float(scale.item()), prefetch_mailbox=prefetch_mailbox)
+                    float(scale.float().item()), prefetch_mailbox=prefetch_mailbox)
             except BaseException:
                 if prefetch_mailbox is not None:
                     prefetch_mailbox.close()
                 mailbox.close()
                 raise
-            stage.update(f"{g.ple_table_bytes / (1 << 30):.1f} GiB table")
+            stage.update(f"{table_bytes / (1 << 30):.1f} GiB table")
         return table
 
     def buffers(self):
-        return dict(ple_weights=self.weights, ple_scales=self.scales, ple_hashes=self.hashes,
-                    ple_requests=self.mailbox.device_view,
-                    **({"ple_prefetch": self.prefetch_mailbox.device_view} if self.prefetch_mailbox is not None else {}),
-                    **self.timings.buffers())
+        out = dict(ple_weights=self.weights, ple_hashes=self.hashes,
+                   ple_requests=self.mailbox.device_view,
+                   **({"ple_prefetch": self.prefetch_mailbox.device_view} if self.prefetch_mailbox is not None else {}),
+                   **self.timings.buffers())
+        if self.scales is not None:
+            out["ple_scales"] = self.scales
+        return out
 
     def events(self):
         return {"ple_ready": self.ready.cuda_event}
@@ -509,18 +538,22 @@ class PLETable:
             hashes[target] = list(getattr(self.layout.geometry, name))
         weight_shape = getattr(self.layout, "weight_shape", None)
         caps = self.layout.caps
+        fp8 = self.scales is None
         if weight_shape is not None:
             table_rows = weight_shape[0] * getattr(caps, "tp_size", 1)
             embedding_width = caps.embedding_dim // caps.head_count
         else:
             table_rows = TABLE_ROWS
             embedding_width = 160
-        table = dict(layer=1, rows=table_rows, embedding_width=embedding_width, scale_block=16,
-            encoding="NVFP4_E4M3_GLOBAL", weight_buffer="ple_weights", scale_buffer="ple_scales",
+        table = dict(layer=1, rows=table_rows, embedding_width=embedding_width,
+            scale_block=0 if fp8 else 16,
+            encoding="FP8_E4M3_GLOBAL" if fp8 else "NVFP4_E4M3_GLOBAL",
+            weight_buffer="ple_weights", scale_buffer="" if fp8 else "ple_scales",
             hash_buffer="ple_hashes", ready_event="ple_ready", request_buffer="ple_requests",
             **({"prefetch_buffer": "ple_prefetch"} if self.prefetch_mailbox is not None else {}),
             global_scale=self.global_scale, hash=hashes)
-        for name, sources in zip(("weights", "scales"), self.sources, strict=True):
+        plane_names = ("weights",) if fp8 else ("weights", "scales")
+        for name, sources in zip(plane_names, self.sources, strict=True):
             table[name] = [dict(path=str(source.path), offset=source.offset, nbytes=source.nbytes)
                            for source in sources]
         return dict(pad_token_id=self.layout.caps.eos_token_id,
@@ -720,7 +753,8 @@ class PreparedPLE:
                 raise ValueError("canonical PLE parameters must share the graph device")
         sequences = metadata.query_start_loc.numel() - 1
         caps = _caps(table.config, self.device, self.tokens, sequences,
-                     rank=table.layout.caps.tp_rank, world_size=table.layout.caps.tp_size)
+                     rank=table.layout.caps.tp_rank, world_size=table.layout.caps.tp_size,
+                     quant_mode=table.layout.caps.quant_mode)
         from hyperflare_recipes.components.collectives import readiness_barrier
         from ignition.components.ngram_delivery import PreparedPLELookup
 

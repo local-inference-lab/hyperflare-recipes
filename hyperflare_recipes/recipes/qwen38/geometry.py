@@ -44,6 +44,7 @@ class QwenGeometry:
     vision_out_hidden_size: int
     norm_weight_dtypes: tuple[str, ...] = ("F32",)
     strict_frontend_hashes: bool = True
+    dflash_capture_mixed_input: bool = False
 
     @property
     def residual_width(self) -> int:
@@ -108,6 +109,10 @@ class QwenGeometry:
     @property
     def ple_row_bytes(self) -> int:
         return self.ple_packed_width + self.ple_scale_width
+
+    @property
+    def ple_fp8_bytes(self) -> int:
+        return self.ple_table_rows * self.ple_embedding_width
 
     @property
     def ple_table_bytes(self) -> int:
@@ -241,6 +246,7 @@ QWEN4_35B_GEOMETRY = QwenGeometry(
     vision_out_hidden_size=2048,
     norm_weight_dtypes=("F32", "BF16"),
     strict_frontend_hashes=False,
+    dflash_capture_mixed_input=True,
 )
 
 GEOMETRIES = (QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY)
