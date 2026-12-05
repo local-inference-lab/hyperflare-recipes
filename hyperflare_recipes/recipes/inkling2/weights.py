@@ -70,13 +70,16 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, drafting=True, vision=True, layers=None,
-             draft_head_quantization=None, markov_head_quantization=None):
+             draft_head_quantization=None, markov_head_quantization=None, a16_max_tokens=None):
         before = torch.cuda.memory_allocated(device)
         loader_type = InklingWeightLoader
         if "model.llm.embed.weight" in manifest.tensors:
             from .mini_weights import MiniWeightLoader
             loader_type = MiniWeightLoader
-        with loader_type(manifest, device, shard=shard, progress=progress, vision=vision) as loader:
+        loader_kwargs = dict(shard=shard, progress=progress, vision=vision)
+        if loader_type is Inkling2Loader:
+            loader_kwargs["a16_max_tokens"] = a16_max_tokens
+        with loader_type(manifest, device, **loader_kwargs) as loader:
             c = loader.config
             count = c.text.layers if layers is None else layers
             if type(count) is not int or not 1 <= count <= c.text.layers:
@@ -122,11 +125,11 @@ class ModelWeights:
 
 
 class InklingWeightLoader(DirectWeightLoader):
-    def __init__(self, manifest, device, *, shard, progress=None, vision=True):
+    def __init__(self, manifest, device, *, shard, progress=None, vision=True, a16_max_tokens=None):
         super().__init__(manifest, device, progress=progress)
         self.config = ModelConfig.load(manifest.snapshot)
         self.config.validate_shard(shard)
-        self.shard, self.vision = shard, vision
+        self.shard, self.vision, self.a16_max_tokens = shard, vision, a16_max_tokens
 
     @cached_property
     def quantization(self):
@@ -179,7 +182,7 @@ class InklingWeightLoader(DirectWeightLoader):
                                       separate_inputs=c.loop is not None and c.loop.core_start <= index < c.loop.core_end)
         attention_query = None if index == 0 else scaled_query(
             self.load_tensor(prefix + ".attention_input.query"), c.hidden)
-        return LayerWeights(attention, load_experts(self, index, shard=s),
+        return LayerWeights(attention, load_experts(self, index, shard=s, a16_max_tokens=self.a16_max_tokens),
             self.load_tensor(prefix + ".mlp.gate.weight"),
             self.load_tensor(prefix + ".mlp.gate.e_score_correction_bias"),
             self.load_tensor(prefix + ".post_attention_convolution.conv1d.weight"),
