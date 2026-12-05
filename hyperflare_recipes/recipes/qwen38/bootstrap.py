@@ -525,8 +525,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "shard_hyperconnections": config.shard_hyperconnections,
                    "force_moe_decode_a16": config.force_moe_decode_a16,
                    "speculative_method": config.speculative_method,
-                   "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
-                   **tiered.identity_fields()},
+                   "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization},
+        forward_namespace=tiered.identity_fields(),
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
     graphs = {}

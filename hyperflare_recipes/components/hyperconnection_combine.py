@@ -201,6 +201,8 @@ def launch_combine_norm(
     options: dict,
     shared_projected: torch.Tensor | None = None,
     shared_gate: torch.Tensor | None = None,
+    out_combined: torch.Tensor | None = None,
+    out_normalized: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if grid[0] <= 0 or grid[0] % 4 != 0:
         raise ValueError(f"combine_norm requires a positive multiple-of-4 grid, got {grid[0]}")
@@ -250,8 +252,8 @@ def launch_combine_norm(
             or not shared_gate.is_contiguous()
         ):
             raise ValueError("fused MLP combine_norm requires contiguous BF16 [tokens, 1] shared_gate")
-    combined = torch.empty_like(state)
-    normalized = torch.empty_like(state)
+    combined = torch.empty_like(state) if out_combined is None else out_combined
+    normalized = torch.empty_like(state) if out_normalized is None else out_normalized
     proj = block_output if shared_projected is None else shared_projected
     gate = injection_logits if shared_gate is None else shared_gate
     torch.library.wrap_triton(_combine_norm_5x512)[grid](
