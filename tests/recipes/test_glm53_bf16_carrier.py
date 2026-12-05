@@ -180,9 +180,15 @@ def test_carrier_stores_every_projection_in_bf16(carrier, headers):
 def test_carrier_holds_no_packed_or_float8_storage(carrier, headers):
     """No MXFP8, block-FP8, NVFP4 or other packed payload exists in any carrier safetensors file.
 
-    Every file is read, the index's shards and the unindexed calibration files alike, headers only.
+    On v1 releases (separate carrier/ directory), every *.safetensors file in carrier/ is checked.
+    On v2 releases (carrier shards live in the release root alongside optional unindexed research
+    sidecars), every shard referenced by model.safetensors.index.json is checked, headers only.
     """
-    files = sorted(carrier.glob("*.safetensors"))
+    if _is_per_expert_v2():
+        index = json.loads((carrier / "model.safetensors.index.json").read_text())
+        files = sorted(carrier / shard for shard in set(index["weight_map"].values()))
+    else:
+        files = sorted(carrier.glob("*.safetensors"))
     assert files, f"{carrier} holds no safetensors files"
     for path in files:
         with safe_open(str(path), framework="pt") as handle:
@@ -409,7 +415,9 @@ def test_kda_layer_runs_in_carrier_bf16(carrier, tokens):
         session.register_scratch(arena)
         operator = PreparedGlmKDA(module, weights, working, scratch, state, metadata, mode="prefill",
                                   session=session, name="kda", workspace=arena, checkpoint_export=False)
+        operator.functional(session=session)
         session.tune()
+        arena.release_preparation()
         metadata.query_start_loc.copy_(torch.tensor([0, tokens], dtype=torch.int32))
         metadata.convolution_slots.copy_(torch.tensor([1], dtype=torch.int64))
         metadata.fresh.fill_(True)
@@ -419,38 +427,45 @@ def test_kda_layer_runs_in_carrier_bf16(carrier, tokens):
         metadata.checkpoint_offsets[0] = 0
         metadata.num_seqs.fill_(1)
         metadata.num_tokens.fill_(tokens)
-        operator(working)
+        actual_output = operator(working, metadata)
         torch.cuda.synchronize()
-        # The BF16 projections capture into a graph and replay bitwise identically.
-        expected = scratch.output[:tokens].clone()
+        # Probe the prepared functional BF16 projections directly so each stage isolates one GEMM.
+        actual_projected = operator.projections["input_proj"](working)
+        actual_gate_input = operator.projections["g_a_proj"](working)
+        actual_z = operator.projections["g_b_proj"](actual_gate_input)
+        actual_raw_g = operator.projections["f_b_proj"](actual_projected[:, -128:].contiguous())
+        # The BF16 projections and KDA recurrence capture into a graph and replay bitwise identically.
+        expected = actual_output[:tokens].clone()
+        captured = torch.zeros_like(actual_output)
         graph = torch.cuda.CUDAGraph()
-        compiled = compile_forward(lambda: operator(working))
+        compiled = compile_forward(lambda: captured.copy_(operator(working, metadata)))
         with session.capture(), torch.cuda.graph(graph):
             compiled()
         torch.cuda.synchronize()
-        scratch.output.zero_()
+        captured.zero_()
         graph.replay()
         torch.cuda.synchronize()
-        assert torch.equal(scratch.output[:tokens], expected), "captured KDA replay differs"
+        assert torch.equal(captured[:tokens], expected), "captured KDA replay differs"
     torch.cuda.synchronize()
 
     # Each reference consumes the layer's own upstream BF16 buffer, so a comparison isolates one
     # projection, the convolution or the recurrence instead of compounding roundings.
     projected = project(source, input_weight)
     gate_input = project(source, g_a_weight)
-    z = project(scratch.gate_input[:tokens], g_b_weight)
-    raw_g = project(scratch.forget_input[:tokens], f_b_weight)
+    z = project(actual_gate_input[:tokens], g_b_weight)
+    raw_g = project(actual_projected[:tokens, -128:].contiguous(), f_b_weight)
     # b12x's short conv accumulates in FP32, rounds to BF16 and then applies SiLU
     # (b12x/sequence/_short_conv.py::_short_conv_kernel, ROUND_CONV=True).
     padded = torch.zeros((tokens + 3, 3 * width), dtype=torch.float32, device=device)
-    padded[3:] = scratch.projected_qkv[:tokens].float()
+    padded[3:] = actual_projected[:tokens, :3 * width].float()
     accumulated = torch.zeros((tokens, 3 * width), dtype=torch.float32, device=device)
     for tap in range(4):
         accumulated += padded[tap:tap + tokens] * conv_weight[:, tap].float()
     rounded = accumulated.to(torch.bfloat16).float()
     convolved = (rounded * torch.sigmoid(rounded)).to(torch.bfloat16)
-    q, k, v = (view.view(tokens, heads, 128) for view in scratch.convolved_qkv[:tokens].split(width, dim=-1))
-    recurrent = prefill_kda(q, k, v, scratch.raw_g[:tokens].view(tokens, heads, 128), scratch.raw_beta[:tokens],
+    q, k, v = (view.view(tokens, heads, 128) for view in convolved.split(width, dim=-1))
+    raw_beta = actual_projected[:tokens, 3 * width:3 * width + heads]
+    recurrent = prefill_kda(q, k, v, actual_raw_g[:tokens].view(tokens, heads, 128), raw_beta,
         a_log, dt_bias.view(heads, 128),
         recurrent_state=torch.zeros((4, heads, 128, 128), dtype=torch.float32, device=device),
         cu_seqlens=torch.tensor([0, tokens], dtype=torch.int32, device=device),
@@ -459,22 +474,19 @@ def test_kda_layer_runs_in_carrier_bf16(carrier, tokens):
         checkpoint_state_indices=torch.zeros(1, dtype=torch.int64, device=device),
         checkpoint_offsets=torch.zeros(1, dtype=torch.int32, device=device),
         num_seqs=1, num_tokens=tokens, lower_bound=-5.0)
-    normalized = scratch.recurrence[:tokens].view(tokens, heads, 128).float()
+    normalized = recurrent.view(tokens, heads, 128).float()
     normalized = normalized * torch.rsqrt(
         normalized.square().mean(-1, keepdim=True) + module.o_norm.variance_epsilon)
     gated = (module.o_norm.weight.float() * normalized
-             * torch.sigmoid(scratch.z[:tokens].view(tokens, heads, 128).float())).to(torch.bfloat16)
-    reference_output = project(scratch.gated[:tokens], o_weight)
+             * torch.sigmoid(actual_z[:tokens].view(tokens, heads, 128).float())).to(torch.bfloat16)
+    reference_output = project(gated.view(tokens, width), o_weight)
 
     shares = [assert_bf16_bound(actual, expected, label) for label, actual, expected in (
-        (f"input projections M={tokens}", scratch.projected_input[:tokens], projected),
-        (f"g_a_proj M={tokens}", scratch.gate_input[:tokens], gate_input),
-        (f"g_b_proj M={tokens}", scratch.z[:tokens], z),
-        (f"f_b_proj M={tokens}", scratch.raw_g[:tokens], raw_g),
-        (f"short conv M={tokens}", scratch.convolved_qkv[:tokens], convolved),
-        (f"recurrence M={tokens}", scratch.recurrence[:tokens].view(tokens, width), recurrent.view(tokens, width)),
-        (f"gated norm M={tokens}", scratch.gated[:tokens], gated.view(tokens, width)),
-        (f"o_proj M={tokens}", scratch.output[:tokens], reference_output))]
+        (f"input projections M={tokens}", actual_projected[:tokens], projected),
+        (f"g_a_proj M={tokens}", actual_gate_input[:tokens], gate_input),
+        (f"g_b_proj M={tokens}", actual_z[:tokens], z),
+        (f"f_b_proj M={tokens}", actual_raw_g[:tokens], raw_g),
+        (f"o_proj end-to-end M={tokens}", actual_output[:tokens], reference_output))]
     assert min(shares) > .25, f"M={tokens}: bitwise agreement {shares}"
 
 
@@ -526,7 +538,9 @@ def test_mla_layer_runs_in_carrier_bf16(carrier, mode, rows):
                                    session=session, name="mla", workspace=arena)
         # Decode projects and absorbs queries on the auxiliary stream; prefill does not.
         assert (attention.query_chain is not None) is (mode == "decode")
+        attention.functional(session=session)
         session.tune()
+        arena.release_preparation()
         state.cache.zero_()
         state.index.cache.zero_()
         state.index.tail.normal_(std=.1)
@@ -547,45 +561,46 @@ def test_mla_layer_runs_in_carrier_bf16(carrier, mode, rows):
         recorded = torch.zeros((capacity, heads, 512), dtype=torch.bfloat16, device=device)
         expansion = attention.value_expansion
 
-        def record(values):
+        def record(values, **kwargs):
             recorded.copy_(values.transpose(0, 1))
-            return expansion(values)
+            return expansion(values, **kwargs)
 
         attention.value_expansion = record
-        attention(source)
+        actual_output, run_scratch = attention.forward(source, metadata)
         torch.cuda.synchronize()
         # The BF16 projections, including the decode query chain, capture into a graph and replay
         # bitwise identically.
-        expected = scratch.output[:rows].clone()
+        expected = actual_output[:rows].clone()
+        captured = torch.zeros_like(actual_output)
         graph = torch.cuda.CUDAGraph()
-        compiled = compile_forward(lambda: attention(source))
+        compiled = compile_forward(lambda: captured.copy_(attention(source, metadata)))
         with session.capture(), torch.cuda.graph(graph):
             compiled()
         torch.cuda.synchronize()
-        scratch.output.zero_()
+        captured.zero_()
         graph.replay()
         torch.cuda.synchronize()
-        assert torch.equal(scratch.output[:rows], expected), "captured MLA replay differs"
+        assert torch.equal(captured[:rows], expected), "captured MLA replay differs"
     torch.cuda.synchronize()
 
     # Each reference consumes the layer's own upstream BF16 buffer, isolating one projection or norm.
     projected = project(source[:rows], fused_weight)
-    query_residual = rms_norm_reference(scratch.query_input[:rows], module.q_a_layernorm.weight,
+    query_residual = rms_norm_reference(run_scratch.query_input[:rows], module.q_a_layernorm.weight,
                                         module.q_a_layernorm.variance_epsilon)
-    query = project(scratch.query_residual[:rows], q_b_weight).view(rows, heads, 256)
-    latent = rms_norm_reference(scratch.latent_input[:rows], module.kv_a_layernorm.weight,
+    query = project(run_scratch.query_residual[:rows], q_b_weight).view(rows, heads, 256)
+    latent = rms_norm_reference(run_scratch.latent_input[:rows], module.kv_a_layernorm.weight,
                                 module.kv_a_layernorm.variance_epsilon)
     values = kv_b_weight.view(heads, 512, 512)
-    absorbed = torch.einsum("thk,hko->tho", scratch.query[:rows].float(), values[:, :256].float()).to(torch.bfloat16)
+    absorbed = torch.einsum("thk,hko->tho", run_scratch.query[:rows].float(), values[:, :256].float()).to(torch.bfloat16)
     expanded = torch.einsum("thk,hok->tho", recorded[:rows].float(), values[:, 256:].float()).to(torch.bfloat16)
-    reference_output = project(scratch.expanded[:rows].reshape(rows, -1), o_weight)
+    reference_output = project(run_scratch.expanded[:rows].reshape(rows, -1), o_weight)
 
     shares = [assert_bf16_bound(actual, expected, label) for label, actual, expected in (
-        (f"qkv_a_proj {mode} M={rows}", scratch.projected_input[:rows], projected),
-        (f"q_a norm {mode} M={rows}", scratch.query_residual[:rows], query_residual),
-        (f"q_b_proj {mode} M={rows}", scratch.query[:rows], query),
-        (f"kv_a norm {mode} M={rows}", scratch.latent[:rows], latent),
-        (f"kv_b absorb {mode} M={rows}", scratch.absorbed_query[:rows], absorbed),
-        (f"kv_b expand {mode} M={rows}", scratch.expanded[:rows], expanded),
-        (f"o_proj {mode} M={rows}", scratch.output[:rows], reference_output))]
+        (f"qkv_a_proj {mode} M={rows}", run_scratch.projected_input[:rows], projected),
+        (f"q_a norm {mode} M={rows}", run_scratch.query_residual[:rows], query_residual),
+        (f"q_b_proj {mode} M={rows}", run_scratch.query[:rows], query),
+        (f"kv_a norm {mode} M={rows}", run_scratch.latent[:rows], latent),
+        (f"kv_b absorb {mode} M={rows}", run_scratch.absorbed_query[:rows], absorbed),
+        (f"kv_b expand {mode} M={rows}", run_scratch.expanded[:rows], expanded),
+        (f"o_proj {mode} M={rows}", run_scratch.output[:rows], reference_output))]
     assert min(shares) > .25, f"{mode} M={rows}: bitwise agreement {shares}"

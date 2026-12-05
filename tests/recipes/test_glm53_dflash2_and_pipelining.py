@@ -51,7 +51,7 @@ def _synthetic_dflash2_dir(tmp_path: Path) -> Path:
 
 requires_dflash2 = pytest.mark.skipif(
     DFLASH2_SNAPSHOT is None or not (DFLASH2_SNAPSHOT / "config.json").is_file(),
-    reason="set FLARE_GLM53_DFLASH2_SNAPSHOT to a local GLM-5.3-Flash-DFlash2-MXFP8 checkpoint directory",
+    reason="set FLARE_GLM53_DFLASH2_SNAPSHOT to a local GLM-5.3-Flash-DFlash2 checkpoint directory",
 )
 requires_cuda = pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
@@ -205,6 +205,7 @@ def test_glm53_dflash2_mxfp8_real_checkpoint_load_context_and_draft_cuda(world_r
     from b12x.gemm._shared.wo_mxfp8 import dequantize_mxfp8_rows_torch
     from b12x.preparation import PreparationSession
     from hyperflare_recipes.components.dflash2 import DraftScratch, PreparedContext, PreparedDraft
+    from hyperflare_recipes.components.dflash2_weights import _is_modelopt_mxfp8
     from hyperflare_recipes.components.paged_batch import Metadata
     from ignition.preparation.compilation import compile_forward
     from ignition.preparation.scratch import ScratchArena
@@ -213,34 +214,47 @@ def test_glm53_dflash2_mxfp8_real_checkpoint_load_context_and_draft_cuda(world_r
     device = torch.device("cuda:0")
     draft_cfg = load_draft_config(DFLASH2_SNAPSHOT)
     shard = TensorParallelShard(rank, world)
-    weights_obj = DraftWeights.load(DFLASH2_SNAPSHOT, draft_cfg, device, shard)
+    native_mxfp8 = _is_modelopt_mxfp8(draft_cfg.text)
 
-    # Verify native ModelOpt MXFP8 weights (including conv projections and candidate selector).
-    assert isinstance(weights_obj.projection, MXFP8LinearWeight)
-    assert isinstance(weights_obj.context_kv, MXFP8LinearWeight)
-    assert isinstance(weights_obj.selector["projection"], MXFP8LinearWeight)
-    assert weights_obj.projection.out_features == 4096 // world
-    assert weights_obj.projection.in_features == 20480
-    assert weights_obj.selector["projection"].out_features == 256
-    assert weights_obj.selector["projection"].in_features == 4096
-    for layer in weights_obj.layers:
-        assert isinstance(layer.qkv, MXFP8LinearWeight)
-        assert isinstance(layer.output, MXFP8LinearWeight)
-        assert isinstance(layer.mlp.gate_up, MXFP8LinearWeight)
-        assert isinstance(layer.mlp.down, MXFP8LinearWeight)
-        assert isinstance(layer.attention_conv["projection"], MXFP8LinearWeight)
-        assert isinstance(layer.mlp_conv["projection"], MXFP8LinearWeight)
-
-    # Verify context_kv matches each layer's k_proj and v_proj rows bit-for-bit.
     def _decode(w):
-        return dequantize_mxfp8_rows_torch(w.weight.values, w.weight.scale_rows)[:, :w.in_features].bfloat16()
+        if isinstance(w, MXFP8LinearWeight):
+            return dequantize_mxfp8_rows_torch(w.weight.values, w.weight.scale_rows)[:, :w.in_features].bfloat16()
+        return w
 
-    decoded_ctx = _decode(weights_obj.context_kv)
-    q_width = (32 // world) * 128
-    kv_width = 2 * (8 // world) * 128
-    for idx, layer in enumerate(weights_obj.layers):
-        qkv_dec = _decode(layer.qkv)
-        assert torch.equal(decoded_ctx[idx * kv_width:(idx + 1) * kv_width], qkv_dec[q_width:])
+    def _shape(w):
+        return (w.out_features, w.in_features) if isinstance(w, MXFP8LinearWeight) else tuple(w.shape)
+
+    def _assert_weight_types_and_parity(obj, *, expect_body_mxfp8: bool, expect_aux_mxfp8: bool):
+        body_cls = MXFP8LinearWeight if expect_body_mxfp8 else torch.Tensor
+        aux_cls = MXFP8LinearWeight if expect_aux_mxfp8 else torch.Tensor
+        assert isinstance(obj.projection, body_cls)
+        assert isinstance(obj.context_kv, body_cls)
+        assert isinstance(obj.selector["projection"], aux_cls)
+        assert _shape(obj.projection) == (4096 // world, 20480)
+        assert _shape(obj.selector["projection"]) == (256, 4096)
+        for layer in obj.layers:
+            assert isinstance(layer.qkv, body_cls)
+            assert isinstance(layer.output, body_cls)
+            assert isinstance(layer.mlp.gate_up, body_cls)
+            assert isinstance(layer.mlp.down, body_cls)
+            assert isinstance(layer.attention_conv["projection"], aux_cls)
+            assert isinstance(layer.mlp_conv["projection"], aux_cls)
+        decoded_ctx = _decode(obj.context_kv)
+        q_width = (32 // world) * 128
+        kv_width = 2 * (8 // world) * 128
+        for idx, layer in enumerate(obj.layers):
+            qkv_dec = _decode(layer.qkv)
+            assert torch.equal(decoded_ctx[idx * kv_width:(idx + 1) * kv_width], qkv_dec[q_width:])
+
+    if native_mxfp8:
+        weights_obj = DraftWeights.load(DFLASH2_SNAPSHOT, draft_cfg, device, shard)
+        _assert_weight_types_and_parity(weights_obj, expect_body_mxfp8=True, expect_aux_mxfp8=True)
+    else:
+        bf16_weights = DraftWeights.load(DFLASH2_SNAPSHOT, draft_cfg, device, shard, online_mxfp8=False)
+        _assert_weight_types_and_parity(bf16_weights, expect_body_mxfp8=False, expect_aux_mxfp8=False)
+        del bf16_weights
+        weights_obj = DraftWeights.load(DFLASH2_SNAPSHOT, draft_cfg, device, shard, online_mxfp8=True)
+        _assert_weight_types_and_parity(weights_obj, expect_body_mxfp8=True, expect_aux_mxfp8=False)
 
     # On TP1 run full end-to-end PreparedContext + PreparedDraft + CUDA graph capture/replay.
     if world != 1:
