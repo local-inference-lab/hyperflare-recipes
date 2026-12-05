@@ -24,7 +24,7 @@ from .hyperconnection import packed_down_projection, hyperconnection_extents
 from .model import create_model_tree
 from .moe import QwenMoeWeights
 from .vision import VisionWeights
-from .weights import QwenWeightLoader
+from .weights import QwenWeightLoader, allocate_expert_scale_scratch
 from ignition.preparation.rebuild_manifest import weight_container
 
 
@@ -63,7 +63,9 @@ class ModelWeights:
     Canonical quantized Linear and expert parameters remain on meta storage;
     their prepared replacements own the checkpoint's packed representations.
     PLE table ownership is separate because those tables reside in mapped host
-    memory. Expert layers expand their CSF block scales once at load.
+    memory. Expert layers expand their CSF block scales once at load unless
+    ``expert_scale_compression='csf'`` retains compressed scales with
+    shared per-layer scratch.
     """
 
     tree: torch.nn.Module
@@ -78,6 +80,7 @@ class ModelWeights:
              *, progress: Callable[[str], None] | None = None,
              shard: TensorParallelShard = TensorParallelShard(0, 1),
              shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
+             expert_scale_compression: str | None = None,
              tiered_packer=None, include_replicated_row_shard: bool | None = None) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
@@ -87,6 +90,13 @@ class ModelWeights:
             raise ValueError(f"the Qwen recipe requires {SUPPORTED_ARCHITECTURES}")
         if force_moe_decode_a16 and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
             raise ValueError("force_moe_decode_a16 requires SM120/121 packed NVFP4 experts")
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError("expert_scale_compression must be None or 'csf'")
+        if expert_scale_compression is not None:
+            if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+                raise ValueError("expert_scale_compression requires SM120/121 GPUs")
+            if tiered_packer is not None:
+                raise ValueError("expert_scale_compression cannot accompany tiered MoE offload")
         free_bytes, _ = device_memory_info(device)
         stored = sum(tensor.nbytes for tensor in manifest.tensors.values()
                      if tensor.component not in ("mtp", "ple_tables"))
@@ -108,8 +118,14 @@ class ModelWeights:
             else (bool(include_replicated_row_shard) and not shard_hyperconnections)
         )
         layers = []
+        scale_scratch = (
+            allocate_expert_scale_scratch(device, shard=shard, geometry=g)
+            if expert_scale_compression == "csf"
+            else None
+        )
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
-                              force_moe_decode_a16=force_moe_decode_a16) as loader:
+                              force_moe_decode_a16=force_moe_decode_a16,
+                              expert_scale_compression=expert_scale_compression) as loader:
             def parameters(paths, extents=None, *, temporary=False):
                 for path, value in zip(paths, loader.load_tensors(paths, extents=extents, temporary=temporary), strict=True):
                     parent, _, attribute = path.rpartition(".")
@@ -169,6 +185,7 @@ class ModelWeights:
                 moe = QwenMoeWeights.load(
                     loader,
                     layer,
+                    scale_scratch=scale_scratch,
                     tiered_packer=tiered_packer,
                     include_replicated_shared=(layer >= 1 and load_replicated_row_shard),
                 )

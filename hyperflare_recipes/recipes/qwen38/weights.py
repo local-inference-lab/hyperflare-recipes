@@ -149,10 +149,14 @@ class QwenWeightLoader(DirectWeightLoader):
     layer of GPU staging for partitioning and native-layout preparation.
     """
 
-    def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False, **kwargs):
+    def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,
+                 expert_scale_compression=None, **kwargs):
         super().__init__(*args, **kwargs)
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError("Qwen expert scale compression must be None or 'csf'")
         self.shard = shard
         self.force_moe_decode_a16 = force_moe_decode_a16
+        self.expert_scale_compression = expert_scale_compression
         self.geometry = getattr(self.manifest, "geometry", QWEN38_GEOMETRY)
 
     def _selected_names(self):
@@ -245,6 +249,11 @@ class QwenWeightLoader(DirectWeightLoader):
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
             mode = "a16"
             activation_options["a4_prefill"] = True
+        if self.expert_scale_compression is not None:
+            if fmt not in ("nvfp4", "nvfp4_csf"):
+                raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
+            if scale_scratch is None:
+                raise ValueError("Qwen expert scale compression requires scale_scratch")
         if fmt != "nvfp4_csf":
             return self.load_fp4_experts(
                 tuple(f"{prefix}.{expert}" for expert in ids),
@@ -252,6 +261,8 @@ class QwenWeightLoader(DirectWeightLoader):
                 format=fmt, activation_mode=mode,
                 intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32 if fmt == "mxfp4" else 16),
                 scale_vectors=_expert_scale_vectors(self._sources, layer, ids) if mode == "a4" or self.force_moe_decode_a16 else None,
+                scale_compression=self.expert_scale_compression,
+                scale_scratch=scale_scratch if self.expert_scale_compression is not None else None,
                 **activation_options)
         return self.load_nvfp4_experts(
             tuple(f"{TEXT_PREFIX}.layers.{layer}.mlp.experts.{expert}" for expert in ids),
