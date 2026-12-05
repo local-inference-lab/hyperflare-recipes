@@ -91,7 +91,8 @@ def _default_parameters() -> Kimi3Parameters:
     )
 
 
-def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="all", context_parallel_size=None):
+def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="all", context_parallel_size=None,
+                           extra_fields=None):
     """Scope kernel selections to target geometry, independently of attached drafts.
 
     The target-only descriptor retains its empty draft field. Each operator's
@@ -106,6 +107,8 @@ def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="a
         value["online_mxfp8_scope"] = online_mxfp8_scope
     if context_parallel_size is not None and context_parallel_size != world_size:
         value["context_parallel_size"] = context_parallel_size
+    if extra_fields:
+        value.update(extra_fields)
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
@@ -167,6 +170,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.row_shard_prefill
 
     @property
+    def tiered_moe_offload(self):
+        return self.parameters.tiered_moe_offload
+
+    @property
     def context_parallel(self) -> bool:
         return self.parameters.context_parallel.enabled
 
@@ -206,6 +213,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Kimi preparation requires eight or sixteen distinct GPUs")
         if self.context_parallel_size not in (4, 8, 16) or self.context_parallel_size > len(self.devices):
             raise ValueError("Kimi context parallelism requires DCP4, DCP8 or DCP16 within the GPU count")
+        if self.tiered_moe_offload.enabled and self.row_shard_prefill:
+            raise ValueError("tiered_moe_offload cannot accompany row_shard_prefill")
         request_capacity(self.max_active)
         selection = self.benchmark_selection
         if selection is not None:
@@ -331,10 +340,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     model_config = ModelConfig.load(snapshot)
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(snapshot, config.context, recipe="Kimi")
-    if config.draft_checkpoint is not None and config.speculative_method != "dspark":
-        draft_raw = json.loads((Path(config.draft_checkpoint) / "config.json").read_text())
-        if config.speculative_method == "dflash2" or draft_raw.get("architectures") == ["DFlash2DraftModel"]:
-            validate_max_position_embeddings(config.draft_checkpoint, config.context, recipe="Kimi DFlash2")
     if model_config.dsa is not None:
         if not config.context_parallel:
             raise ValueError("Kimi K3.1 preparation requires context parallelism")
@@ -346,6 +351,29 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         headers = [shard.header_sha256 for shard in manifest.shards]
+    from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+    text_cfg = model_config.text
+    num_moe_layers = int(text_cfg["num_hidden_layers"]) - int(text_cfg["first_k_dense_replace"])
+    tiered = TieredMoeAttachment.configure(
+        config.tiered_moe_offload,
+        model_tag="kimi31" if model_config.dsa is not None else "kimi3",
+        num_layers=num_moe_layers,
+        num_experts=int(text_cfg["num_experts"]),
+        hidden_size=int(text_cfg["hidden_size"]),
+        intermediate_size=int(text_cfg["moe_intermediate_size"]) // shard.world_size,
+        top_k=int(text_cfg["num_experts_per_token"]),
+        kernel_cache=config.kernel_cache,
+        s_active_decode=128,
+        s_active_prefill=128,
+        max_decode_tokens=16,
+        router_score_mode="sigmoid",
+        k_dma=1,
+        k_nvme=2,
+        rank=shard.rank,
+        world_size=shard.world_size,
+    )
+    replicate_routers = bool(tiered.enabled and tiered.config is not None and tiered.config.predictor_mode != "none")
     with core_storage.transient():
         peers = None if group is None or core_storage.peer_storage is None else (group, core_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
@@ -354,11 +382,23 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     draft_head_quantization=config.draft_head_quantization,
                                     draft_body_quantization=config.draft_body_quantization,
                                     markov_head_quantization=config.markov_head_quantization,
-                                    speculative_method=config.speculative_method)
-        if isinstance(weights.config.draft, DFlash2Config):
-            weights.config.draft.validate_context(config.context)
+                                    speculative_method=config.speculative_method,
+                                    offload_packer=tiered.packer,
+                                    replicate_routers=replicate_routers)
         del manifest
         release_unused()
+    if tiered.enabled:
+        first_moe = int(weights.config.text["first_k_dense_replace"])
+        moe_layers = weights.layers[first_moe:]
+        if replicate_routers:
+            tiered.bind_routers(
+                tuple(layer["full_router"] for layer in moe_layers),
+                router_biases=tuple(layer["correction"] for layer in moe_layers),
+                device=device,
+                core_storage=core_storage,
+            )
+        else:
+            tiered.bind_routers((), router_biases=None, device=device, core_storage=core_storage)
     transient = contextlib.ExitStack()
     transient.enter_context(core_storage.transient())
     layout = continuation_layout(weights.config, shard.world_size, speculative_tokens=config.draft_tokens)
@@ -422,13 +462,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 draft_context_collective = create_head_exchange(group, device, max_rows=channel_rows,
                     heads=shard.world_size, head_dim=(weights.config.draft.layers*576//shard.world_size+7)//8*8,
                     ipc=core_storage.peer_storage, **dcp_kwargs)
-                conv_channels = (
-                    2 * weights.config.draft.conv_kernel_size * weights.config.hidden
-                    // weights.config.draft.conv_group_size
-                )
                 convolution_collective = create_head_exchange(group, device,
                     max_rows=slots*(config.draft_tokens+1), heads=shard.world_size,
-                    head_dim=conv_channels//shard.world_size, ipc=core_storage.peer_storage,
+                    head_dim=4*weights.config.hidden//16//shard.world_size, ipc=core_storage.peer_storage,
                     **dcp_kwargs)
             elif config.markov_head_quantization is None:
                 markov_collective = create_all_gather_runtime(group, device, max_rows=slots,
@@ -525,7 +561,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                                      head_dim=-(-latent // 8) * 8, ipc=core_storage.peer_storage)
                                 for rows in sorted({min(8, max_tokens), channel_rows}))
         identity = target_tuning_identity(weights.config, headers, shard.world_size,
-            online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size)
+            online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
+            extra_fields=tiered.identity_fields())
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -591,6 +628,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             request_pending_token=requests.pending_token,
             sampling_grammar_mask=requests.grammar_mask, frame_index=frame,
             submission_sequence=sequence, **completion.buffers())
+        tiered.register_buffers(buffers)
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
         ipc=core_storage.peer_storage, runtime=collective, coordinator=coordinator)
     forwards, signatures, metadata = {}, {}, {}
@@ -788,6 +826,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             retain_graphs=config.retain_graphs, materialize=materialize,
             warmup_storage=core_storage,
             compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "vision", "speculative"))
+        tiered_export = tiered.export_kwargs(
+            stream=stream,
+            graph_pool=graph_pool,
+            core_storage=core_storage,
+            serving_graph_names=tuple(graphs.keys()),
+        )
+    except BaseException:
+        tiered.close()
+        raise
     finally:
         deferred_pool.materialize()
     observers = None
@@ -823,8 +870,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                         vocabulary=vocabulary, page_tokens=config.page_tokens,
                                         draft_lag=0 if drafting else None, vision=bool(patches)))
     free, total = torch.cuda.mem_get_info(device)
+    offloaded_bytes = (
+        0
+        if tiered.runtime is None
+        else tiered.runtime.config.num_layers * tiered.runtime.config.num_experts * tiered.runtime.layout.slab_bytes
+    )
     memory = dict(rank=rank, world_size=shard.world_size, device=config.devices[rank], weights_bytes=weights.allocated_bytes,
-        mapped_host_bytes=0, offloaded_bytes=0, continuation_bytes=pool.backing.nbytes, state_rows=state_rows,
+        mapped_host_bytes=0, offloaded_bytes=offloaded_bytes, continuation_bytes=pool.backing.nbytes, state_rows=state_rows,
         preparation_state_rows=int(pool.memory_capacity[0].item()),
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,
         pages=pages, page_bytes=page_bytes(weights.config), page_tokens=config.page_tokens,
@@ -847,6 +899,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         components=('embedding', 'norm', 'head', 'output_res_score', 'vision', 'draft'), aliases=aliases),
         device=config.devices[rank], graphs=graphs, buffers=buffers, signatures=signatures,
         max_active=config.max_active, session=session, server_config=server_config, memory_report=memory,
+        **tiered_export,
         benchmark_state=state, benchmark_pool=pool if state is not None else None,
         benchmark_requests=requests if state is not None else None,
         benchmark_prefills=None if state is None else {},
@@ -861,18 +914,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         (() if context is None or getattr(context, "published_candidates", None) is None
                          else (context.published_candidates,)) +
                         (() if context is None or getattr(context, "staging", None) is None
-                         else (context.staging, context.index_staging)),
+                         else (context.staging, context.index_staging)) +
+                        tiered.close_resources(),
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
                            *storage_ranges([
                                *(() if context is None or getattr(context, "staging", None) is None
                                  else (context.staging.tensor, context.index_staging.tensor)),
                                *(() if context is None or getattr(context, "published_candidates", None) is None
                                  else (context.published_candidates.pages.tensor,)),
-                               *(() if not patches else (vision_state.arena,))]), *completion.zero_ranges()),
+                               *(() if not patches else (vision_state.arena,))]), *completion.zero_ranges(),
+                           *tiered.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, forwards, context,
                    compiled, stream, graph_pool, session, coordinator, collective, prefill_collective,
                    vocabulary_collective, embedding_collective, router_collective, route_collective,
                    prefill_route_collective,
                    vision_inputs, vision_prefill, vision_state, deferred_pool,
                    speculation, context_collective, markov_collective, latent_runtimes,
-                   draft_context_collective, convolution_collective))
+                   draft_context_collective, convolution_collective, *tiered.resources()))

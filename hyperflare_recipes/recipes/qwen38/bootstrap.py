@@ -337,7 +337,7 @@ def prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, pr
 
 
 def _validate_rotary_context(text_config, context: int, device: torch.device,
-                             geometry: QwenGeometry = QWEN38_GEOMETRY, draft_config=None) -> None:
+                             geometry: QwenGeometry = QWEN38_GEOMETRY) -> None:
     ceiling = serving_context({"rope_parameters": dict(text_config.rope_parameters)}, geometry=geometry)
     if context > ceiling:
         raise ValueError(
@@ -346,8 +346,6 @@ def _validate_rotary_context(text_config, context: int, device: torch.device,
     native = geometry.max_position_embeddings
     if (context > native or ceiling > native) and sm103.is_sm103(device):
         raise ValueError("a rope-scaled context is not measured on SM103")
-    if draft_config is not None:
-        draft_config.validate_context(context)
 
 
 def _qwen4_template_asset(source: bytes) -> dict[str, str]:
@@ -596,7 +594,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 geometry=g)
             workspaces = ScratchArena(device, overlap=config.stream_overlap)
             text_config = weights.tree.config.text_config
-            _validate_rotary_context(text_config, config.context, device, geometry=g, draft_config=draft_config)
+            _validate_rotary_context(text_config, config.context, device, geometry=g)
             rotary = RotaryTables.allocate(text_config, config.context, device)
             cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, g.num_key_value_heads // shard.world_size))
                      for index in (*g.qsa_layers, *((g.mtp_layer_idx,) if has_mtp else ()))}

@@ -239,12 +239,17 @@ class PreparedGroupedConvolution:
         if self.hidden % group_size or self.tokens % block_size or not 1 <= self.taps <= block_size:
             raise ValueError("dynamic convolution groups and blocks must divide their input extents")
         channels = 2 * self.taps * self.hidden // group_size
-        for key, width in (("coefficients", channels), ("before", self.hidden), ("after", self.hidden)):
+
+        def ensure_buffer(key, width, dtype):
             if key not in buffers:
-                buffers[key] = torch.zeros((capacity, width), dtype=torch.bfloat16, device=source.device)
+                buffers[key] = torch.zeros((capacity, width), dtype=dtype, device=source.device)
             elif buffers[key].ndim != 2 or buffers[key].shape[0] < self.tokens or buffers[key].shape[1] != width:
                 raise ValueError(f"dynamic convolution buffer {key} must have shape (>= {self.tokens}, {width})")
-        self.coefficients, self.before, self.after = (buffers[k][:self.tokens] for k in ("coefficients", "before", "after"))
+            return buffers[key][:self.tokens]
+
+        self.coefficients = ensure_buffer("coefficients", channels, torch.bfloat16)
+        self.before = ensure_buffer("before", self.hidden, torch.bfloat16)
+        self.after = ensure_buffer("after", self.hidden, torch.bfloat16)
         self.gather = None
         local = self.coefficients
         if runtime is not None:
@@ -252,17 +257,7 @@ class PreparedGroupedConvolution:
 
             if channels % runtime.world_size:
                 raise ValueError("dynamic convolution channels must be divisible by tensor-parallel world size")
-            local_width = channels // runtime.world_size
-            if "local_coefficients" not in buffers:
-                buffers["local_coefficients"] = torch.zeros((capacity, local_width),
-                                                            dtype=source.dtype, device=source.device)
-            elif (buffers["local_coefficients"].ndim != 2
-                  or buffers["local_coefficients"].shape[0] < self.tokens
-                  or buffers["local_coefficients"].shape[1] != local_width):
-                raise ValueError(
-                    f"dynamic convolution buffer local_coefficients must have shape (>= {self.tokens}, {local_width})"
-                )
-            local = buffers["local_coefficients"][:self.tokens]
+            local = ensure_buffer("local_coefficients", channels // runtime.world_size, source.dtype)
             self.gather = PreparedChunkedAllGather(local, self.coefficients, runtime=runtime,
                 session=session, coordinator=coordinator, name=name + ".gather")
         self.project = UnquantizedProjection(source, weights["projection"], local,

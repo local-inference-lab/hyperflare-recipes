@@ -8,6 +8,36 @@ import json
 from pathlib import Path
 
 
+def _matches(actual, expected) -> bool:
+    if type(expected) in (int, bool):
+        return type(actual) is type(expected) and actual == expected
+    if type(expected) is float:
+        return type(actual) in (int, float) and actual == expected
+    return actual == expected
+
+
+def conv_geometry(config) -> tuple[int, int]:
+    """Return validated (conv_kernel_size, conv_group_size) from a DFlash2 draft config."""
+    options = config.text.get("dflash_config")
+    if not isinstance(options, dict):
+        raise ValueError("DFlash2 requires a dflash_config mapping")
+    taps, group = options.get("conv_kernel_size"), options.get("conv_group_size")
+    if type(taps) is not int or taps <= 0:
+        raise ValueError("DFlash2 requires a positive conv_kernel_size")
+    if type(group) is not int or group <= 0:
+        raise ValueError("DFlash2 requires a positive conv_group_size")
+    return taps, group
+
+
+def conv_channels(config) -> int:
+    """Return dynamic convolution coefficient channels for a DFlash2 draft config."""
+    taps, group = conv_geometry(config)
+    hidden = config.text["hidden_size"]
+    if hidden % group:
+        raise ValueError("DFlash2 conv_group_size must divide hidden_size")
+    return 2 * taps * (hidden // group)
+
+
 @dataclass(frozen=True)
 class DraftAttentionGeometry:
     heads: int
@@ -39,15 +69,15 @@ class DFlash2Config:
         required = dict(model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_act="silu",
             dtype="bfloat16", attention_bias=False, attention_dropout=0., tie_word_embeddings=False,
             use_sliding_window=True, is_causal=False)
-        if any(text.get(name) != value for name, value in required.items()):
+        if any(name not in text or not _matches(text[name], value) for name, value in required.items()):
             raise ValueError("unsupported DFlash2 decoder arithmetic")
         options = text.get("dflash_config")
         if not isinstance(options, dict):
             raise ValueError("DFlash2 requires a dflash_config mapping")
         for name, value in expected.items():
             actual = options if name == "dflash_config" else text.get(name)
-            matches = (all(actual.get(key) == entry for key, entry in value.items())
-                       if name == "dflash_config" else actual == value)
+            matches = (all(key in actual and _matches(actual[key], entry) for key, entry in value.items())
+                       if name == "dflash_config" else name in text and _matches(actual, value))
             if not matches:
                 raise ValueError(f"DFlash2 checkpoint disagrees with its declared {name}")
         for name in ("hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads",
@@ -115,6 +145,10 @@ class DFlash2Config:
     @property
     def conv_group_size(self):
         return self.text["dflash_config"]["conv_group_size"]
+
+    @property
+    def conv_channels(self) -> int:
+        return conv_channels(self)
 
     @property
     def max_position_embeddings(self) -> int | None:
