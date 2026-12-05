@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import TYPE_CHECKING
 
+from ignition.preparation.checkpoint import CheckpointError
+
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.weights import DirectWeightLoader
 from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
@@ -18,6 +20,7 @@ from .geometry import QWEN38_GEOMETRY, QwenGeometry
 
 if TYPE_CHECKING:
     import torch
+
     from b12x.gemm.blockscaled import Weight
     from b12x.moe.fused_moe import PreparedExperts
 
@@ -195,13 +198,28 @@ class QwenWeightLoader(DirectWeightLoader):
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
         g = self.geometry
         kv = tuple(head * g.head_dim for head in self.shard.replicated_partition(g.num_key_value_heads))
-        return {
+        out = {
             "qkv_proj": self.load_linear_group(
                 tuple(f"{prefix}.{name}" for name in ("q_proj", "k_proj", "v_proj")),
                 row_ranges=(self.shard.partition(g.qsa_q_proj_width), kv, kv)),
             "o_proj": self.load_linear(f"{prefix}.o_proj", columns=self.shard.partition(g.qsa_o_proj_width)),
             "indexer.index_qk_proj": self.load_linear(f"{prefix}.indexer.index_qk_proj"),
         }
+        k_scale_name = f"{prefix}.k_proj.k_scale"
+        v_scale_name = f"{prefix}.v_proj.v_scale"
+        has_k, has_v = k_scale_name in self._sources, v_scale_name in self._sources
+        if has_k != has_v:
+            raise CheckpointError(f"{prefix}: k_proj.k_scale and v_proj.v_scale must be paired")
+        if has_k:
+            import torch
+            from ignition.preparation.persistent import persistent_copy
+
+            for key, name in (("k_scale", k_scale_name), ("v_scale", v_scale_name)):
+                scale = self.load_tensor(name, temporary=True).reshape(1).to(torch.float32)
+                if not bool(torch.isfinite(scale).all() and (scale > 0).all()):
+                    raise CheckpointError(f"{name}: KV cache scale must be finite and positive")
+                out[key] = persistent_copy(scale)
+        return out
 
     def load_experts(
         self, layer: int, *, expert_ids: Sequence[int] | None = None,

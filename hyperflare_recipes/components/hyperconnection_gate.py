@@ -298,6 +298,7 @@ class PreparedHyperconnectionGate:
         self.emit_mxfp8 = bool(emit_mxfp8)
         self._mxfp8_pack_bf16_cols = int(mxfp8_pack_bf16_cols)
         self._emit_bf16_with_mxfp8 = bool(emit_bf16_with_mxfp8)
+        self._zero_mxfp8_tail = not self._emit_bf16_with_mxfp8
         if self.emit_mxfp8 and (hidden <= 0 or hidden % 32 != 0):
             raise ValueError("MXFP8 hyperconnection gate emission requires positive hidden % 32 == 0")
         self.weight, self.output, self.workspace = weight, output, workspace
@@ -337,27 +338,7 @@ class PreparedHyperconnectionGate:
                 )
             self.implementation = "triton_bptr_4acc_mxfp8_packed"
             self.plan = None
-            grid = (triton.cdiv(rows, 64) * triton.cdiv(hidden, 32),)
-            packed_dummy = torch.empty(
-                (rows, self._mxfp8_pack_bf16_cols * 2), dtype=torch.uint8, device=source.device
-            )
-            warmup_triton(
-                _hc_gate_bptr_4acc_mxfp8_packed.fn,
-                (source, weight, normalized, output, packed_dummy, rows),
-                grid,
-                H=hidden,
-                R=rank,
-                BM=64,
-                BH=32,
-                BK=32,
-                GROUP_M=8,
-                EVICT_NORM=(rows >= 4096),
-                EMIT_BF16=self._emit_bf16_with_mxfp8,
-                PACK_STRIDE_B=self._mxfp8_pack_bf16_cols * 2,
-                ZERO_TAIL=not self._emit_bf16_with_mxfp8,
-                num_warps=_BPTR_4ACC_CONFIG.num_warps,
-                num_stages=_BPTR_4ACC_CONFIG.num_stages,
-            )
+            self._warmup_mxfp8_packed(source, normalized, output, emit_bf16=self._emit_bf16_with_mxfp8)
             return
 
         triton_eligible = allow_triton_gate and triton_base and rank == 320 and rows >= 64
@@ -401,6 +382,44 @@ class PreparedHyperconnectionGate:
                 run=lambda: state.run(source, weight, normalized, output, workspace)),
             benchmark_call=benchmark,
         ),))
+
+    def _warmup_mxfp8_packed(self, source, normalized, output, *, emit_bf16: bool) -> None:
+        grid = (triton.cdiv(self.rows, 64) * triton.cdiv(self.hidden, 32),)
+        packed_dummy = torch.empty(
+            (self.rows, self._mxfp8_pack_bf16_cols * 2), dtype=torch.uint8, device=source.device
+        )
+        warmup_triton(
+            _hc_gate_bptr_4acc_mxfp8_packed.fn,
+            (source, self.weight, normalized, output, packed_dummy, self.rows),
+            grid,
+            H=self.hidden,
+            R=self.rank,
+            BM=64,
+            BH=32,
+            BK=32,
+            GROUP_M=8,
+            EVICT_NORM=(self.rows >= 4096),
+            EMIT_BF16=emit_bf16,
+            PACK_STRIDE_B=self._mxfp8_pack_bf16_cols * 2,
+            ZERO_TAIL=self._zero_mxfp8_tail,
+            num_warps=_BPTR_4ACC_CONFIG.num_warps,
+            num_stages=_BPTR_4ACC_CONFIG.num_stages,
+        )
+
+    def enable_bf16_with_mxfp8(self) -> None:
+        """Emit pre-quantization BF16 mixed output alongside packed MXFP8 before functional conversion."""
+        if self.implementation != "triton_bptr_4acc_mxfp8_packed":
+            raise RuntimeError("PreparedHyperconnectionGate was not prepared for MXFP8-packed output")
+        if self._emit_bf16_with_mxfp8:
+            return
+        if self.output is None:
+            raise RuntimeError("cannot enable BF16 emission after functional conversion")
+        dev = self.output.device
+        source_dummy = torch.zeros((self.rows, self.rank), dtype=torch.bfloat16, device=dev)
+        norm_dummy = torch.zeros((self.rows, self.streams * self.hidden), dtype=torch.bfloat16, device=dev)
+        out_dummy = torch.empty_like(self.output)
+        self._warmup_mxfp8_packed(source_dummy, norm_dummy, out_dummy, emit_bf16=True)
+        self._emit_bf16_with_mxfp8 = True
 
     def functional(self, *, session):
         self.output_shape, self.workspace_shape = tuple(self.output.shape), tuple(self.workspace.shape)
@@ -492,7 +511,7 @@ class PreparedHyperconnectionGate:
             EVICT_NORM=(rows >= 4096),
             EMIT_BF16=self._emit_bf16_with_mxfp8,
             PACK_STRIDE_B=pack_bf16_cols * 2,
-            ZERO_TAIL=not self._emit_bf16_with_mxfp8,
+            ZERO_TAIL=self._zero_mxfp8_tail,
         )
         return (output if self._emit_bf16_with_mxfp8 else None), packed
 

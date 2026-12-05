@@ -61,10 +61,11 @@ from .checkpoint_schema import (
     MODEL_ID,
     REVISION,
 )
-from .geometry import QWEN38_GEOMETRY, QwenGeometry
+from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, QwenGeometry
 from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 
+from .draft_config import draft_spec
 from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
 from .attention import QSAState, RotaryTables
 from .decoder import (
@@ -131,6 +132,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.draft_head_quantization
 
     @property
+    def mtp_expert_quantization(self) -> str | None:
+        return self.parameters.mtp_expert_quantization
+
+    @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
 
@@ -160,6 +165,10 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError("draft head quantization must be nvfp4 or mxfp8")
+        if self.mtp_expert_quantization not in (None, "nvfp4"):
+            raise ValueError("MTP expert quantization must be nvfp4")
+        if self.mtp_expert_quantization is not None and (not self.mtp or self.speculative_method != "mtp"):
+            raise ValueError("--mtp-expert-quantization requires MTP speculation")
         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
                 not self.mtp or self.speculative_method != "dflash2"):
             raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2")
@@ -207,7 +216,8 @@ class PreparationConfig(BasePreparationConfig):
         if type(self.mixed_prefill) is not bool:
             raise TypeError("mixed_prefill must be a boolean")
         world_size = 1 if self.devices is None else len(self.devices)
-        minimum_snapshot = (RECIPE.speculative_methods["dflash2"].ranks[world_size].state_row_bytes
+        active_recipe = QWEN4_35B_RECIPE if self.geometry is QWEN4_35B_GEOMETRY else RECIPE
+        minimum_snapshot = (active_recipe.speculative_methods["dflash2"].ranks[world_size].state_row_bytes
             if self.mtp and self.speculative_method == "dflash2" else
             HybridStateLayout.build(
                 speculative_tokens=7 if self.mtp else 0,
@@ -299,11 +309,11 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
         value["draft"] = None
         if config.mtp:
             value["draft"] = dict(method=config.speculative_method,
-                online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization)
+                online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization,
+                mtp_expert_quantization=config.mtp_expert_quantization)
             if draft_config is not None:
-                from .draft_config import REPOSITORY, REVISION as draft_revision
-
-                value["draft"].update(repository=REPOSITORY, revision=draft_revision, config=draft_config.text)
+                spec = draft_spec(geometry)
+                value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -438,12 +448,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         mtp_weights = MTPWeights.load(manifest, device,
             embedding_weight=weights.tree.model.language_model.embed_tokens.weight,
             lm_head_weight=weights.tree.lm_head.weight, progress=progress, shard=shard,
-            shard_hyperconnections=config.shard_hyperconnections)
+            shard_hyperconnections=config.shard_hyperconnections,
+            expert_quantization=config.mtp_expert_quantization)
     if has_dflash:
         from .draft_config import load as load_draft_config
         from hyperflare_recipes.components.dflash2_weights import DraftWeights
 
-        draft_config = load_draft_config(config.draft_snapshot)
+        draft_config = load_draft_config(config.draft_snapshot, geometry=g)
         draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
                                           progress=progress, online_mxfp8=config.online_mxfp8)
         from .dflash import draft_embedding as rank_draft_embedding

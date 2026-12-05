@@ -12,15 +12,27 @@ from ignition.preparation.scratch import planned_scratch
 from .resources import candidate_inputs
 
 
+_SMALL_VRAM_HISTORY_PAGES = 4096  # 256K tokens (64-tok pages) to bound autotune VRAM on <=36 GiB GPUs.
+
+
 class QSABenchmarkInputs:
-    def __init__(self, caps, binding, dynamic):
+    def __init__(self, caps, binding, dynamic, *, max_history_pages: int | None = None):
         rows = dynamic["query"].shape[0]
         active = min(rows, caps.max_batch)
         width = (rows + active - 1) // active
         suffix_pages = (width + caps.main_page_size - 1) // caps.main_page_size
-        history_pages = min((caps.max_seq_len - width) // caps.main_page_size,
-                            caps.num_main_cache_pages - active * suffix_pages,
-                            caps.num_compressed_cache_pages - active * suffix_pages)
+        device = dynamic["query"].device
+        if max_history_pages is None and device.type == "cuda":
+            if torch.cuda.get_device_properties(device).total_memory <= (36 << 30):
+                max_history_pages = _SMALL_VRAM_HISTORY_PAGES
+        bounds = [
+            (caps.max_seq_len - width) // caps.main_page_size,
+            caps.num_main_cache_pages - active * suffix_pages,
+            caps.num_compressed_cache_pages - active * suffix_pages,
+        ]
+        if max_history_pages is not None:
+            bounds.append(max_history_pages)
+        history_pages = min(bounds)
         if history_pages < 0:
             raise ValueError("QSA benchmark page capacity cannot hold the active request intervals")
         pages = history_pages + active * suffix_pages
@@ -42,8 +54,12 @@ class QSABenchmarkInputs:
         generator = torch.Generator(device=device).manual_seed(530129)
         for name in ("main_k_cache", "main_v_cache", "compressed_k_cache", "raw_k_ring"):
             value = self.binding[name]
-            value.copy_(torch.randn(value.shape, dtype=torch.bfloat16, device=device,
-                                    generator=generator).to(value.dtype))
+            chunk = 256
+            for start in range(0, value.shape[0], chunk):
+                stop = min(start + chunk, value.shape[0])
+                part = value[start:stop]
+                part.copy_(torch.randn(part.shape, dtype=torch.bfloat16, device=device,
+                                       generator=generator).to(value.dtype))
         for name in ("query", "index_query", "raw_index_key"):
             self.dynamic[name].normal_(generator=generator)
         bounds = torch.arange(caps.max_batch + 1, device=device).clamp_max(active) * rows // active

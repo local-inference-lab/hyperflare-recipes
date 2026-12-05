@@ -529,7 +529,7 @@ class PreparedDecoder:
                 f"layer trace requires BF16 [{g.num_hidden_layers},token_capacity,{g.residual_width}] on the model device"
             )
         self.layer_outputs = layer_outputs
-        self.context_capture, self.context_layers = None, ()
+        self.context_capture, self.context_layers, self.capture_mixed_input = None, (), False
         self.embedding_injection = embedding_injection
         self.workspaces, self.ple_table, self.qsa_states = workspaces, ple_table, qsa_states
         language = weights.tree.model.language_model
@@ -1270,8 +1270,9 @@ class PreparedDecoder:
                     inputs.live_rows, completion, frame_index, submission_sequence)
                 self.completion_recorder.prepare()
 
-    def capture_context(self, metadata, draft_config, *, compact_prefill=False):
+    def capture_context(self, metadata, draft_config, *, compact_prefill=False, examples=None):
         from hyperflare_recipes.components.dflash2 import PreparedContextCapture
+        from ignition.preparation.examples import declaration_tensor
 
         if getattr(self, "_functional_requested", False):
             raise RuntimeError("context capture must be configured before functional conversion")
@@ -1279,19 +1280,32 @@ class PreparedDecoder:
             raise ValueError("cannot capture context from a cache-only final layer")
         if self.last_layer_single_row_tail and (len(self.layers) - 1) in draft_config.target_layers:
             raise ValueError("cannot capture context from a single-row final layer")
+        self.capture_mixed_input = bool(self.geometry.dflash_capture_mixed_input)
+        if self.capture_mixed_input and any(layer + 1 >= len(self.layers) for layer in draft_config.target_layers):
+            raise ValueError("mixed-input context capture requires a following decoder layer for every target tap")
+        if self.capture_mixed_input and getattr(self, "row_shard_dma", False):
+            for layer in draft_config.target_layers:
+                tap_index = layer + 1
+                if self.row_shard_att_pack[tap_index].mode == "mxfp8":
+                    self.layers[tap_index][0].enable_bf16_with_mxfp8()
         self.context_layers = draft_config.target_layers
         self.context_capture = PreparedContextCapture(metadata,
             self.geometry.hidden_size * len(self.context_layers), draft_config.attention.window,
             compact_prefill=compact_prefill)
-        self.auxiliary = torch.empty(self.context_capture.shape, dtype=torch.bfloat16,
-                                     device=self.context_capture.device)
+        self.auxiliary = declaration_tensor(examples, "dflash.decoder.auxiliary",
+            self.context_capture.shape, torch.bfloat16, self.context_capture.device)
 
-    def _capture_context_layer(self, capture, layer_index: int, res_a: torch.Tensor, res_b: torch.Tensor | None = None):
+    def _capture_context_layer(
+        self, capture, layer_index: int, res_a: torch.Tensor, res_b: torch.Tensor | None = None
+    ):
+        mixed = self.capture_mixed_input
         hidden_size = self.geometry.hidden_size
         column = self.context_layers.index(layer_index) * hidden_size
         _, indices, _ = capture
         if indices is None:
-            if res_b is None:
+            if mixed:
+                features = res_a if res_b is None else torch.cat((res_a, res_b), dim=0)
+            elif res_b is None:
                 features = res_a.view(-1, 4, hidden_size).mean(dim=1)
             else:
                 features = torch.cat(
@@ -1309,17 +1323,23 @@ class PreparedDecoder:
                 res_a[indices.clamp(max=half - 1)],
                 res_b[(indices - half).clamp(min=0)],
             )
-        self.context_capture.write_selected(capture, selected.view(-1, 4, hidden_size).mean(dim=1), column)
+        features = selected if mixed else selected.view(-1, 4, hidden_size).mean(dim=1)
+        self.context_capture.write_selected(capture, features, column)
 
-    def _capture_context_layer_sharded(self, capture, sharded_slots: dict[int, torch.Tensor],
-                                       layer_index: int, res_a: torch.Tensor, res_b: torch.Tensor) -> None:
+    def _capture_context_layer_sharded(
+        self, capture, sharded_slots: dict[int, torch.Tensor],
+        layer_index: int, res_a: torch.Tensor, res_b: torch.Tensor
+    ) -> None:
+        mixed = self.capture_mixed_input
         hidden_size = self.geometry.hidden_size
         _, indices, live = capture
         st = self.shard_tokens
         if indices is None:
             local = torch.zeros((2 * self.half_tokens, hidden_size), dtype=torch.bfloat16, device=res_a.device)
-            local.index_copy_(0, self.shard_rows_a, res_a.view(-1, 4, hidden_size).mean(dim=1))
-            local.index_copy_(0, self.shard_rows_b, res_b.view(-1, 4, hidden_size).mean(dim=1))
+            feat_a = res_a if mixed else res_a.view(-1, 4, hidden_size).mean(dim=1)
+            feat_b = res_b if mixed else res_b.view(-1, 4, hidden_size).mean(dim=1)
+            local.index_copy_(0, self.shard_rows_a, feat_a)
+            local.index_copy_(0, self.shard_rows_b, feat_b)
             sharded_slots[layer_index] = local
             return
         s0 = self.shard_offset_a
@@ -1330,8 +1350,8 @@ class PreparedDecoder:
         idx_b = (indices - s1).clamp(0, st - 1)
         selected = torch.where(in_a[:, None], res_a[idx_a], res_b[idx_b])
         owned = (in_a | in_b) if live is None else ((in_a | in_b) & live)
-        mean = selected.view(-1, 4, hidden_size).mean(dim=1)
-        sharded_slots[layer_index] = torch.where(owned[:, None], mean, 0)
+        features = selected if mixed else selected.view(-1, 4, hidden_size).mean(dim=1)
+        sharded_slots[layer_index] = torch.where(owned[:, None], features, 0)
 
     def _finish_sharded_context_capture(self, capture, sharded_slots: dict[int, torch.Tensor], *, dependencies=()):
         if self.context_capture_reduce is None or not self.sharded_context_layers:
@@ -1427,7 +1447,7 @@ class PreparedDecoder:
                 if gather is not None:
                     gather.functional(session=session)
             if self.context_capture is not None:
-                self.sharded_context_layers = tuple(l for l in self.context_layers if l >= 1)
+                self.sharded_context_layers = tuple(l for l in self.context_layers if self.capture_mixed_input or l >= 1)
                 if self.sharded_context_layers:
                     from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 
@@ -1516,20 +1536,37 @@ class PreparedDecoder:
 
     def _mix_att_shard(
         self, layer_index: int, res_sh: torch.Tensor, norm_sh: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         from hyperflare_recipes.components.row_shard_pack import write_extra_into_packed_mxfp8
 
         attn_hc, attention, _, _ = self.layers[layer_index]
         pack = self.row_shard_att_pack[layer_index]
         if pack.mode == "bf16":
-            return attn_hc.mix_runtime(res_sh, norm_sh)
+            mixed_bf16, inj = attn_hc.mix_runtime(res_sh, norm_sh)
+            return mixed_bf16, inj, mixed_bf16
         mixed_bf16, inj, packed = attn_hc.mix_runtime_mxfp8_packed(
             res_sh, norm_sh, pack_bf16_cols=pack.pack_cols
         )
         if pack.mode == "mxfp8_ba":
             ba_sh = attention.project_ba_shard_runtime(mixed_bf16)
             packed = write_extra_into_packed_mxfp8(packed, ba_sh, hidden=self.geometry.hidden_size)
-        return packed, inj
+        return packed, inj, mixed_bf16
+
+    def _capture_mixed_att_shard(
+        self,
+        capture,
+        sharded_slots: dict[int, torch.Tensor],
+        layer_index: int,
+        mixed_a: torch.Tensor | None,
+        mixed_b: torch.Tensor | None,
+    ) -> None:
+        if self.capture_mixed_input and layer_index in self.context_layers:
+            if mixed_a is None or mixed_b is None:
+                raise RuntimeError(
+                    f"mixed-input context capture for layer {layer_index} requires BF16 mixed output "
+                    f"from layer {layer_index + 1}"
+                )
+            self._capture_context_layer_sharded(capture, sharded_slots, layer_index, mixed_a, mixed_b)
 
     def _unpack_att_full(self, layer_index: int, gathered: torch.Tensor):
         from hyperflare_recipes.components.row_shard_pack import unpack_mxfp8_to_encoded_bases
@@ -1576,7 +1613,7 @@ class PreparedDecoder:
         mlp_b = cr_mlp_1.finish(p_mlp_b, res_a)
         res_b = mlp_hc0.combine_runtime(res_b, mlp_b, mlp_inj_b)
         residual = torch.cat((res_a, res_b), dim=0)
-        if 0 in self.context_layers:
+        if not self.capture_mixed_input and 0 in self.context_layers:
             self._capture_context_layer(capture, 0, residual)
 
         if hasattr(self.ple, "add_to_residual"):
@@ -1591,9 +1628,11 @@ class PreparedDecoder:
         # Prologue for Layer 1: gather half-A attention input while preparing half-B so the
         # wavefront loop enters every layer with attn_a_full ready.
         cr_ag_0_1 = self.pipelined_reductions[1][0]
-        mixed_a_sh, attn_inj_a = self._mix_att_shard(1, res_a, None)
+        mixed_a_sh, attn_inj_a, ctx_a_sh = self._mix_att_shard(1, res_a, None)
         p_ag_a = cr_ag_0_1.start(mixed_a_sh)
-        mixed_b_sh, attn_inj_b = self._mix_att_shard(1, res_b, None)
+        mixed_b_sh, attn_inj_b, ctx_b_sh = self._mix_att_shard(1, res_b, None)
+        self._capture_mixed_att_shard(capture, sharded_ctx_slots, 0, ctx_a_sh, ctx_b_sh)
+        ctx_a_sh = None
         attn_a_full = cr_ag_0_1.finish(p_ag_a, mixed_b_sh)
         pending_prev_b = None
 
@@ -1613,9 +1652,11 @@ class PreparedDecoder:
                     if prev_shared_b_sh is not None:
                         prev_mlp_b = prev_mlp_b + prev_shared_b_sh
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if (index - 1) in self.context_layers:
+                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                    mixed_b_sh, _ = self._mix_att_shard(index, res_b, norm_b)
+                    mixed_b_sh, _, ctx_b_sh = self._mix_att_shard(index, res_b, norm_b)
+                    self._capture_mixed_att_shard(capture, sharded_ctx_slots, index - 1, ctx_a_sh, ctx_b_sh)
+                    ctx_a_sh = None
                     ag_b_deps = (prev_mlp_b, mixed_b_sh)
                 else:
                     ag_b_deps = (attn_a_full, mixed_b_sh)
@@ -1639,9 +1680,11 @@ class PreparedDecoder:
                         if prev_shared_b_sh is not None:
                             prev_mlp_b = prev_mlp_b + prev_shared_b_sh
                         res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                        if (index - 1) in self.context_layers:
+                        if not self.capture_mixed_input and (index - 1) in self.context_layers:
                             self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                        mixed_b_sh, attn_inj_b = self._mix_att_shard(index, res_b, norm_b)
+                        mixed_b_sh, attn_inj_b, ctx_b_sh = self._mix_att_shard(index, res_b, norm_b)
+                        self._capture_mixed_att_shard(capture, sharded_ctx_slots, index - 1, ctx_a_sh, ctx_b_sh)
+                        ctx_a_sh = None
                         ag_b_deps = (gathered_a, mixed_b_sh)
                         pending_prev_b = None
                     else:
@@ -1663,9 +1706,11 @@ class PreparedDecoder:
                         if prev_shared_b_sh is not None:
                             prev_mlp_b = prev_mlp_b + prev_shared_b_sh
                         res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                        if (index - 1) in self.context_layers:
+                        if not self.capture_mixed_input and (index - 1) in self.context_layers:
                             self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                        mixed_b_sh, attn_inj_b = self._mix_att_shard(index, res_b, norm_b)
+                        mixed_b_sh, attn_inj_b, ctx_b_sh = self._mix_att_shard(index, res_b, norm_b)
+                        self._capture_mixed_att_shard(capture, sharded_ctx_slots, index - 1, ctx_a_sh, ctx_b_sh)
+                        ctx_a_sh = None
                         ag_b_deps = (prev_mlp_b, mixed_b_sh)
                         pending_prev_b = None
                     else:
@@ -1742,9 +1787,11 @@ class PreparedDecoder:
                     if prev_shared_b_sh is not None:
                         prev_mlp_b = prev_mlp_b + prev_shared_b_sh
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if (index - 1) in self.context_layers:
+                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                    mixed_b_sh, attn_inj_b = self._mix_att_shard(index, res_b, norm_b)
+                    mixed_b_sh, attn_inj_b, ctx_b_sh = self._mix_att_shard(index, res_b, norm_b)
+                    self._capture_mixed_att_shard(capture, sharded_ctx_slots, index - 1, ctx_a_sh, ctx_b_sh)
+                    ctx_a_sh = None
                     ag_b_deps = (prev_mlp_b, mixed_b_sh)
                     pending_prev_b = None
                 else:
@@ -1786,9 +1833,11 @@ class PreparedDecoder:
                     if prev_shared_b_sh is not None:
                         prev_mlp_b = prev_mlp_b + prev_shared_b_sh
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if (index - 1) in self.context_layers:
+                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                    mixed_b_sh, attn_inj_b = self._mix_att_shard(index, res_b, norm_b)
+                    mixed_b_sh, attn_inj_b, ctx_b_sh = self._mix_att_shard(index, res_b, norm_b)
+                    self._capture_mixed_att_shard(capture, sharded_ctx_slots, index - 1, ctx_a_sh, ctx_b_sh)
+                    ctx_a_sh = None
                     ag_b_deps = (gathered_a, mixed_b_sh)
                     pending_prev_b = None
                 else:
@@ -1823,9 +1872,11 @@ class PreparedDecoder:
                     if prev_shared_b_sh is not None:
                         prev_mlp_b = prev_mlp_b + prev_shared_b_sh
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if (index - 1) in self.context_layers:
+                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer_sharded(capture, sharded_ctx_slots, index - 1, res_a, res_b)
-                    mixed_b_sh, attn_inj_b = self._mix_att_shard(index, res_b, norm_b)
+                    mixed_b_sh, attn_inj_b, ctx_b_sh = self._mix_att_shard(index, res_b, norm_b)
+                    self._capture_mixed_att_shard(capture, sharded_ctx_slots, index - 1, ctx_a_sh, ctx_b_sh)
+                    ctx_a_sh = None
                     ag_b_deps = (prev_mlp_b, mixed_b_sh)
                     pending_prev_b = None
                 else:
@@ -1862,7 +1913,7 @@ class PreparedDecoder:
                     mlp_a = mlp_a + shared_a_sh
                 shared_b_sh = None if shared_src_b is None else moe.local_shared_runtime(shared_src_b)
                 res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
-                next_mixed_a_sh, next_attn_inj_a = self._mix_att_shard(index + 1, res_a, norm_a)
+                next_mixed_a_sh, next_attn_inj_a, next_ctx_a_sh = self._mix_att_shard(index + 1, res_a, norm_a)
                 ffn_b_full = cr_ffn_1.finish(
                     p_ffn_b, next_mixed_a_sh, dependencies=() if shared_b_sh is None else (shared_b_sh,)
                 )
@@ -1873,6 +1924,7 @@ class PreparedDecoder:
                 attn_a_full = next_cr_ag_0.finish(p_next_ag_a, moe_b)
 
                 p_mlp_b = cr_mlp_1.start(moe_b, dependencies=(attn_a_full,))
+                ctx_a_sh = next_ctx_a_sh if (self.capture_mixed_input and index in self.context_layers) else None
                 attn_inj_a = next_attn_inj_a
                 pending_prev_b = (cr_mlp_1, mlp_hc, p_mlp_b, res_b, mlp_inj_b, shared_b_sh)
             else:
@@ -1896,7 +1948,7 @@ class PreparedDecoder:
                     res_b, norm_b = mlp_hc.combine_norm_runtime(res_b, mlp_b, mlp_inj_b)
                 else:
                     res_b = mlp_hc.combine_runtime(res_b, mlp_b, mlp_inj_b)
-                if index in self.context_layers:
+                if not self.capture_mixed_input and index in self.context_layers:
                     self._capture_context_layer_sharded(capture, sharded_ctx_slots, index, res_a, res_b)
 
         ctx_reduced = self._finish_sharded_context_capture(
@@ -1965,10 +2017,12 @@ class PreparedDecoder:
                 if pending_prev is not None:
                     prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, attention.state.compressed_k_cache)
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if (index - 1) in self.context_layers:
+                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer(capture, index - 1, res_a, res_b)
                     pending_prev = None
                 mixed_b, _ = attn_hc.mix_runtime(res_b, norm_b)
+                if self.capture_mixed_input and (index - 1) in self.context_layers:
+                    self._capture_context_layer(capture, index - 1, mixed_a, mixed_b)
                 attention(mixed_b, qsa_b)
                 return residual, None
             if self.last_layer_single_row_tail and index == last_layer:
@@ -1990,10 +2044,12 @@ class PreparedDecoder:
                         prev_mlp_b = prev_cr_mlp_1.finish(prev_p_mlp_b, out_a)
                 if pending_prev is not None:
                     res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
-                    if (index - 1) in self.context_layers:
+                    if not self.capture_mixed_input and (index - 1) in self.context_layers:
                         self._capture_context_layer(capture, index - 1, res_a, res_b)
                     pending_prev = None
                 mixed_b, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
+                if self.capture_mixed_input and (index - 1) in self.context_layers:
+                    self._capture_context_layer(capture, index - 1, mixed_a, mixed_b)
                 if has_row_gather:
                     stage_b = attention.pre_gather_runtime(mixed_b, qsa_b)
                     out_b = attention.post_gather_runtime(stage_b, gather_dependencies=(out_a,))
@@ -2052,10 +2108,12 @@ class PreparedDecoder:
                 res_b, norm_b = prev_mlp_hc.combine_norm_runtime(prev_res_b, prev_mlp_b, prev_inj_b)
                 if self.layer_outputs is not None:
                     self.layer_outputs[index - 1][h:].copy_(res_b)
-                if (index - 1) in self.context_layers:
+                if not self.capture_mixed_input and (index - 1) in self.context_layers:
                     self._capture_context_layer(capture, index - 1, res_a, res_b)
                 pending_prev = None
             mixed_b, attn_inj_b = attn_hc.mix_runtime(res_b, norm_b)
+            if self.capture_mixed_input and (index - 1) in self.context_layers:
+                self._capture_context_layer(capture, index - 1, mixed_a, mixed_b)
             if not is_qsa:
                 out_b = attention(mixed_b, metadata=gdn_b)
                 att_a = cr_att_0.finish(p_att_a, out_b)
@@ -2087,7 +2145,7 @@ class PreparedDecoder:
                 residual = torch.cat((res_a, res_b), dim=0)
                 if self.layer_outputs is not None:
                     self.layer_outputs[0].copy_(residual)
-                if 0 in self.context_layers:
+                if not self.capture_mixed_input and 0 in self.context_layers:
                     self._capture_context_layer(capture, 0, residual)
             elif index < last_layer:
                 pending_prev = (cr_mlp_1, mlp_hc, p_mlp_b, res_a, mlp_a, mlp_inj_a, res_b, mlp_inj_b)
@@ -2106,7 +2164,7 @@ class PreparedDecoder:
                     normalized = None
                 if self.layer_outputs is not None:
                     self.layer_outputs[index].copy_(residual)
-                if index in self.context_layers:
+                if not self.capture_mixed_input and index in self.context_layers:
                     self._capture_context_layer(capture, index, residual)
         return residual, normalized
 
@@ -2155,6 +2213,8 @@ class PreparedDecoder:
                     prefetched_mix = None
                 else:
                     mixed, injection = attn_hc.mix_runtime(residual, normalized)
+                if self.capture_mixed_input and (index - 1) in self.context_layers:
+                    self._capture_context_layer(capture, index - 1, mixed)
                 if mlp_hc is None:
                     attention(mixed, runtime.qsa)
                     normalized = None
@@ -2219,7 +2279,7 @@ class PreparedDecoder:
                         residual, normalized = mlp_hc.combine_norm_runtime(residual, block, injection)
                 if self.layer_outputs is not None:
                     self.layer_outputs[index].copy_(residual)
-                if index in self.context_layers:
+                if not self.capture_mixed_input and index in self.context_layers:
                     self._capture_context_layer(capture, index, residual)
         if not self.sample:
             self.state.finish_runtime(runtime, None, residual)

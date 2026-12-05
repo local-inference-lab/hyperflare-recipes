@@ -405,6 +405,89 @@ def test_hc_gate_mxfp8_fail_closed_validation(monkeypatch):
     with pytest.raises(ValueError, match="normalized"):
         gate.call_mxfp8_packed(src, norm[:-1], pack_bf16_cols=pack_cols)
 
+    # enable_bf16_with_mxfp8 rejects non-MXFP8 and post-functional gates, is idempotent when already enabled,
+    # and preserves _zero_mxfp8_tail when enabling BF16 emission before functional conversion.
+    with pytest.raises(RuntimeError, match="not prepared for MXFP8-packed"):
+        plain_gate.enable_bf16_with_mxfp8()
+    gate._emit_bf16_with_mxfp8 = True
+    gate.output = None
+    gate.enable_bf16_with_mxfp8()
+    gate._emit_bf16_with_mxfp8 = False
+    with pytest.raises(RuntimeError, match="after functional conversion"):
+        gate.enable_bf16_with_mxfp8()
+    gate.output = out
+    gate._zero_mxfp8_tail = True
+    warmup_calls = []
+    gate._warmup_mxfp8_packed = lambda s, n, o, *, emit_bf16: warmup_calls.append(
+        (tuple(s.shape), tuple(n.shape), tuple(o.shape), emit_bf16, o is not out)
+    )
+    gate.enable_bf16_with_mxfp8()
+    assert gate._emit_bf16_with_mxfp8 is True
+    assert gate._zero_mxfp8_tail is True
+    assert warmup_calls == [((rows, rank), (rows, 4 * hidden), (rows, hidden), True, True)]
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires FLARE_RUN_CUDA_TESTS=1",
+)
+@pytest.mark.parametrize(
+    "rows,hidden,rank,pack_cols",
+    [
+        (130, 2560, 320, 1344),
+        (130, 2048, 256, 1056),
+    ],
+)
+def test_hc_gate_enable_bf16_with_mxfp8_preserves_tail_zeroing(rows, hidden, rank, pack_cols):
+    from b12x.preparation import PreparationSession
+    from b12x.quantization import mxfp8
+
+    from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate
+
+    dev = _require_sm120()
+    streams = 4
+    gen = torch.Generator(device="cpu").manual_seed(1400 + rows + hidden)
+    src = (torch.randn((rows, rank), generator=gen) * 0.25).bfloat16().to(dev)
+    weight = (torch.randn((streams * hidden, rank), generator=gen) * 0.05).bfloat16().to(dev)
+    norm = (torch.randn((rows, streams * hidden), generator=gen) * 0.5).bfloat16().to(dev)
+    out = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
+    ws = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=dev)
+    out_ref = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
+    ws_ref = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=dev)
+
+    with PreparationSession(device=dev, autotune=False, compile_workers=1) as session:
+        gate = PreparedHyperconnectionGate(
+            src, weight, norm, out, ws, session=session, name="hc_tap",
+            allow_triton_gate=True, emit_mxfp8=True, mxfp8_pack_bf16_cols=pack_cols,
+            emit_bf16_with_mxfp8=False,
+        )
+        gate_ref = PreparedHyperconnectionGate(
+            src, weight, norm, out_ref, ws_ref, session=session, name="hc_tap_ref",
+            allow_triton_gate=True, emit_mxfp8=True, mxfp8_pack_bf16_cols=pack_cols,
+            emit_bf16_with_mxfp8=True,
+        )
+        gate.enable_bf16_with_mxfp8()
+        gate.functional(session=session)
+        gate_ref.functional(session=session)
+
+    ref_bf16, _ = gate_ref.call_mxfp8_packed(src, norm, pack_bf16_cols=pack_cols)
+    poison = torch.full((rows, pack_cols * 2), 0xA5, dtype=torch.uint8, device=dev)
+    del poison
+    mixed, packed = gate.call_mxfp8_packed(src, norm, pack_bf16_cols=pack_cols)
+    assert mixed is not None
+    assert torch.equal(mixed.view(torch.uint16), ref_bf16.view(torch.uint16))
+    expected_mxfp8 = mxfp8.quantize_mxfp8_rows_torch(ref_bf16)
+    vals, sc_rows, sc_mma = unpack_mxfp8_to_encoded_bases(packed, hidden=hidden)
+    assert torch.equal(vals.view(torch.uint8), expected_mxfp8.values.view(torch.uint8))
+    assert torch.equal(sc_rows, expected_mxfp8.scale_rows.view(torch.uint8))
+    assert torch.equal(sc_mma, mxfp8.dense_scale_storage(expected_mxfp8.scale_mma))
+    tail_start = hidden + hidden // 32
+    if pack_cols * 2 > tail_start:
+        assert torch.equal(
+            packed.view(torch.uint8)[:, tail_start:],
+            torch.zeros((rows, pack_cols * 2 - tail_start), dtype=torch.uint8, device=dev),
+        )
+
 
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",

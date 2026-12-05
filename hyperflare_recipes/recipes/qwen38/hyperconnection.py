@@ -329,6 +329,11 @@ class PreparedHyperconnection:
                                                   self.plans["scaled_silu"].handle)
         return self.gate(bottleneck, normalized), injection
 
+    def enable_bf16_with_mxfp8(self) -> None:
+        if not self.emit_mxfp8:
+            raise ValueError("PreparedHyperconnection was not prepared with emit_mxfp8=True")
+        self.gate.enable_bf16_with_mxfp8()
+
     def mix_runtime_mxfp8_packed(self, residual, normalized=None, *, pack_bf16_cols: int):
         if not self.emit_mxfp8:
             raise ValueError("PreparedHyperconnection was not prepared with emit_mxfp8=True")

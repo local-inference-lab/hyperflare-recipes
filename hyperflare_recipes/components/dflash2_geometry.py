@@ -38,7 +38,7 @@ class DFlash2Config:
     def from_dict(cls, text, *, target_hidden, target_vocabulary, target_layers, expected):
         required = dict(model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_act="silu",
             dtype="bfloat16", attention_bias=False, attention_dropout=0., tie_word_embeddings=False,
-            use_sliding_window=True, is_causal=False)
+            use_sliding_window=True, is_causal=expected.get("is_causal", False))
         if any(text.get(name) != value for name, value in required.items()):
             raise ValueError("unsupported DFlash2 decoder arithmetic")
         options = text.get("dflash_config", {})
@@ -60,7 +60,7 @@ class DFlash2Config:
                 or float(text.get("rms_norm_eps", 0)) <= 0):
             raise ValueError("DFlash2 requires default rotary embeddings and positive normalization epsilon")
         if (text["hidden_size"] != target_hidden or text.get("vocab_size") != target_vocabulary
-                or text.get("num_target_layers") != target_layers):
+                or text.get("num_target_layers") not in (None, target_layers)):
             raise ValueError("DFlash2 draft does not match the target model")
         taps = options.get("target_layer_ids", [])
         if (not taps or any(type(index) is not int or not 0 <= index < target_layers for index in taps)
@@ -72,6 +72,10 @@ class DFlash2Config:
             if text.get(name, value) != value or options.get(name, value) != value:
                 raise ValueError("unsupported DFlash2 output transform")
         return cls(text)
+
+    @property
+    def is_causal(self) -> bool:
+        return bool(self.text.get("is_causal", False))
 
     @property
     def layers(self):

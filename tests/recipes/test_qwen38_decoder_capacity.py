@@ -686,3 +686,102 @@ def test_ba_col_offset_i32_host_validation():
     ):
         with pytest.raises(ValueError):
             _ba_col_offset_i32(*args)
+
+
+def test_row_shard_mixed_input_context_capture_plumbing(monkeypatch):
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components import dflash2, row_shard_pack
+    from hyperflare_recipes.recipes.qwen38.decoder import PreparedDecoder, _RowShardAttPack
+
+    enabled: list[int] = []
+
+    def _make_hc(idx: int, *, emit_bf16: bool = True):
+        def _enable():
+            enabled.append(idx)
+
+        def _mix(res_sh, norm_sh):
+            return res_sh + 1, torch.full((res_sh.shape[0], 4), float(idx), dtype=torch.bfloat16)
+
+        def _mix_packed(res_sh, norm_sh, *, pack_bf16_cols: int):
+            bf16 = (res_sh + 2) if emit_bf16 else None
+            packed = torch.full((res_sh.shape[0], pack_bf16_cols), float(idx), dtype=torch.bfloat16)
+            inj = torch.full((res_sh.shape[0], 4), float(idx), dtype=torch.bfloat16)
+            return bf16, inj, packed
+
+        return SimpleNamespace(
+            enable_bf16_with_mxfp8=_enable,
+            mix_runtime=_mix,
+            mix_runtime_mxfp8_packed=_mix_packed,
+        )
+
+    def _make_attn():
+        return SimpleNamespace(project_ba_shard_runtime=lambda x: x[:, :2] * 3)
+
+    dec = object.__new__(PreparedDecoder)
+    dec.geometry = SimpleNamespace(hidden_size=4, dflash_capture_mixed_input=True)
+    dec.last_layer_cache_only = False
+    dec.last_layer_single_row_tail = False
+    dec.row_shard_dma = True
+    dec.row_shard_att_pack = [
+        _RowShardAttPack(mode="bf16", pack_cols=0),
+        _RowShardAttPack(mode="mxfp8", pack_cols=6),
+        _RowShardAttPack(mode="mxfp8_ba", pack_cols=8),
+        _RowShardAttPack(mode="mxfp8", pack_cols=6),
+        _RowShardAttPack(mode="bf16", pack_cols=0),
+    ]
+    dec.layers = [
+        (_make_hc(0), _make_attn(), None, None),
+        (_make_hc(1, emit_bf16=True), _make_attn(), None, None),
+        (_make_hc(2, emit_bf16=True), _make_attn(), None, None),
+        (_make_hc(3, emit_bf16=False), _make_attn(), None, None),
+        (_make_hc(4), _make_attn(), None, None),
+    ]
+
+    # Final-layer tap validation fails before enabling BF16 emission on earlier tapped layers.
+    bad_draft = SimpleNamespace(target_layers=(0, 4), attention=SimpleNamespace(window=16))
+    with pytest.raises(ValueError, match="following decoder layer"):
+        dec.capture_context(None, bad_draft)
+    assert enabled == []
+
+    class _StubContextCapture:
+        def __init__(self, metadata, width, window, *, compact_prefill=False):
+            self.shape = (4, width)
+            self.device = torch.device("cpu")
+
+    monkeypatch.setattr(dflash2, "PreparedContextCapture", _StubContextCapture)
+    draft = SimpleNamespace(target_layers=(0, 1, 3), attention=SimpleNamespace(window=16))
+    dec.capture_context(None, draft)
+    # Only tap 0 -> layer 1 has mode == "mxfp8"; tap 1 -> layer 2 is "mxfp8_ba", tap 3 -> layer 4 is "bf16",
+    # and untapped layer 3 ("mxfp8") remains untouched.
+    assert enabled == [1]
+
+    monkeypatch.setattr(
+        row_shard_pack, "write_extra_into_packed_mxfp8", lambda packed, extra, *, hidden: packed + 10
+    )
+    res_sh = torch.arange(8, dtype=torch.bfloat16).view(2, 4)
+    send_bf16, _, ctx_bf16 = dec._mix_att_shard(0, res_sh, None)
+    assert send_bf16 is ctx_bf16 and torch.equal(ctx_bf16, res_sh + 1)
+
+    send_mxfp8, _, ctx_mxfp8 = dec._mix_att_shard(1, res_sh, None)
+    assert send_mxfp8.shape == (2, 6) and torch.equal(ctx_mxfp8, res_sh + 2)
+
+    send_ba, _, ctx_ba = dec._mix_att_shard(2, res_sh, None)
+    assert send_ba.shape == (2, 8) and torch.all(send_ba == 12) and torch.equal(ctx_ba, res_sh + 2)
+
+    send_untapped, _, ctx_untapped = dec._mix_att_shard(3, res_sh, None)
+    assert send_untapped.shape == (2, 6) and ctx_untapped is None
+
+    dec.shard_tokens = 2
+    dec.half_tokens = 2
+    dec.shard_rows_a = torch.tensor([0, 1], dtype=torch.int64)
+    dec.shard_rows_b = torch.tensor([2, 3], dtype=torch.int64)
+    slots: dict[int, torch.Tensor] = {}
+    dec._capture_mixed_att_shard((None, None, None), slots, 0, res_sh + 2, res_sh + 5)
+    assert torch.equal(slots[0], torch.cat((res_sh + 2, res_sh + 5), dim=0))
+    dec._capture_mixed_att_shard((None, None, None), slots, 2, None, None)
+    assert 2 not in slots
+    with pytest.raises(RuntimeError, match="BF16 mixed output"):
+        dec._capture_mixed_att_shard((None, None, None), slots, 0, None, res_sh)
+    dec.capture_mixed_input = False
+    dec._capture_mixed_att_shard((None, None, None), slots, 0, None, None)
