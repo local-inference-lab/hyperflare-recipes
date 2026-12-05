@@ -2,6 +2,9 @@ version = 1
 revision = 5
 requires-python = "==3.12.*"
 
+[manifest]
+overrides = [{ name = "flashinfer-python", extras = ["b12x"], git = "https://github.com/local-inference-lab/flashinfer.git?branch=main" }]
+
 [[package]]
 name = "accelerate"
 version = "1.14.0"
@@ -400,7 +403,7 @@ source = { git = "https://github.com/NVIDIA/hyperflare-inference.git?subdirector
 [[package]]
 name = "flashinfer-python"
 version = "0.7.3"
-source = { git = "https://github.com/local-inference-lab/flashinfer.git?rev=3c5c7b14886a7b8904e2963f7d678dbf3a4a755e#3c5c7b14886a7b8904e2963f7d678dbf3a4a755e" }
+source = { git = "https://github.com/local-inference-lab/flashinfer.git?branch=main#01e963d03f0ee397bee6123cd163c1574444b13c" }
 dependencies = [
     { name = "apache-tvm-ffi" },
     { name = "click" },
