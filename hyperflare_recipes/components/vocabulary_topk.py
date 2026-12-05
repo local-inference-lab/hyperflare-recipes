@@ -3,16 +3,15 @@
 
 """Vocabulary-sharded top-k target distributions and sparse chain verification.
 
-Target logits stay sharded across tensor-parallel ranks. Each rank applies
-request penalties, temperature scaling, and grammar masking in a single pass
-over its local vocabulary shard, extracts its top-k candidates into a compact
-packet, and gathers only those candidates across ranks before applying softmax,
-top-p, and min-p.
+Target logits stay sharded across tensor-parallel ranks. Each rank scans its
+local vocabulary shard in one streaming pass, extracts up to ``max_top_k``
+candidates per position, gathers only those compact packets when
+``world_size > 1``, and applies tie-preserving top-k, softmax, top-p, and
+min-p filtering.
 
-Because the global top-k support is bounded, chain verification evaluates draft
-acceptance, survival ratios, and rejection residuals directly over the sparse
-draft and target supports without materializing dense full-vocabulary
-probability buffers.
+Chain verification evaluates draft acceptance, monotonic survival ratios, and
+rejection residuals directly over the bounded sparse draft and target supports
+without materializing dense full-vocabulary probability buffers.
 """
 
 from __future__ import annotations
@@ -23,11 +22,15 @@ import triton.language as tl
 
 from ignition.components.sampling import RUNNING
 from ignition.preparation.persistent import persistent_copy
-from ignition.preparation.scratch import bind_scratch
-from ignition.preparation.triton import launch_triton, prepare_triton
+from ignition.preparation.triton import PreparedTriton, launch_triton, warmup_triton
 
 from hyperflare_recipes.components.collectives import PreparedAllGather
-from .shortlist_topk import _f32_u32_to_ord, _ord_u32_to_f32_u32
+from .shortlist_topk import (
+    _bf16_u16_to_ord,
+    _f32_u32_to_ord,
+    _ord_u16_to_bf16_u16,
+    _ord_u32_to_f32_u32,
+)
 from .speculation import (
     SpeculativeAcceptance,
     TARGET_RNG_DOMAIN,
@@ -41,6 +44,7 @@ DEFAULT_TOP_K = 32
 _MAX_STAGE2_CANDS = 2048
 _MAX_VOCAB = 1 << 24
 _ID_MASK = tl.constexpr(0xFFFFFF)
+_U32_PAD_MAX = tl.constexpr(0xFFFFFFFF)
 _KEY_PAD_MAX = tl.constexpr(0x7FFFFFFFFFFFFFFF)
 _TARGET_DOMAIN = tl.constexpr(TARGET_RNG_DOMAIN)
 # Largest float32 strictly below 1.0 (1.0 - 2^-24).
@@ -73,24 +77,22 @@ def bounded_vocabulary_top_k(sampling_defaults, *, capacity: int = DEFAULT_TOP_K
 
 def _plan_stage1(rows: int, local_vocab: int, top_k: int) -> tuple[int, int, int, int]:
     """Choose Stage 1 tiling: ``(tile, tiles_per_chunk, num_chunks, num_warps)``."""
-    if local_vocab <= 1024:
-        tile = max(64, triton.next_power_of_2(local_vocab))
-        num_warps = 1 if tile <= 256 else (2 if tile <= 512 else 4)
-        return tile, 1, 1, num_warps
-    tile = 1024
+    if local_vocab <= 512:
+        return max(64, triton.next_power_of_2(local_vocab)), 1, 1, 1
+    tile = 512
     tpc = 1
     while triton.cdiv(local_vocab, tile * tpc) * top_k > _MAX_STAGE2_CANDS:
         tpc *= 2
-    while tpc < 16:
+    while tpc < 64:
         next_chunks = triton.cdiv(local_vocab, tile * (tpc * 2))
-        if next_chunks < 1 or rows * next_chunks < 1024:
+        if next_chunks < 1 or rows * next_chunks < 1920:
             break
         tpc *= 2
-    return tile, tpc, triton.cdiv(local_vocab, tile * tpc), 2
+    return tile, tpc, triton.cdiv(local_vocab, tile * tpc), 1
 
 
-def _merge_launch_config(total_cands: int) -> tuple[int, int]:
-    block = max(32, triton.next_power_of_2(total_cands))
+def _merge_launch_config(total_cands: int, k_pad: int = 32) -> tuple[int, int]:
+    block = max(32, k_pad, triton.next_power_of_2(total_cands))
     if block <= 256:
         return block, 2
     if block <= 1024:
@@ -169,6 +171,7 @@ def _topk_target_stage1(
     HAS_3D_GRAMMAR: tl.constexpr,
     HAS_TOKEN_LIMITS: tl.constexpr,
     PADDED: tl.constexpr,
+    IS_BF16: tl.constexpr,
     K_MAX: tl.constexpr,
     K_PAD: tl.constexpr,
     TILE: tl.constexpr,
@@ -178,9 +181,13 @@ def _topk_target_stage1(
     """Score one chunk of a local vocabulary shard and emit packed top-K keys.
 
     Each valid entry packs ``(ord_u32(score) << 24) | (0xFFFFFF - global_id)``
-    into a nonnegative signed ``int64`` key. ``+-NaN`` maps to ``0xFFFFFFFF``
-    (strictly above ``+inf``), ``-0.0`` equals ``+0.0``, and equal scores break
-    ties by lower ``global_id``. Unused lanes carry ``-1``.
+    into a nonnegative signed ``int64`` key (``+-NaN > +inf > finite > -inf``,
+    ``-0.0 == +0.0``, lower ``global_id`` breaks ties); unused lanes hold ``-1``.
+
+    On neutral-penalty, unmasked BF16 rows with ``1e-30 <= temp_divisor <= 65536``,
+    FP32 ``div_rn(bf16, temp_divisor)`` is strictly order-preserving on every finite
+    BF16 value, so the scan tracks chunk-local ``uint32`` keys and applies
+    ``div_rn`` only to the winning ``K_MAX`` candidates.
     """
     pid0 = tl.program_id(0)
     chunk = tl.program_id(1)
@@ -211,6 +218,60 @@ def _topk_target_stage1(
     temp_divisor = tl.where(temperature > 0.0, temperature, 1.0)
     grammar_enabled = tl.load(GrammarEnabled + safe) != 0
 
+    offs = tl.arange(0, TILE)
+    chunk_base = chunk * (TILES_PER_CHUNK * TILE)
+    logit_base = pid0.to(tl.int64) * logit_stride
+
+    if IS_BF16 and (TILES_PER_CHUNK * TILE <= 65536):
+        fast_bf16 = neutral & (~grammar_enabled) & (temp_divisor >= 1e-30) & (temp_divisor <= 65536.0)
+        if fast_bf16:
+            top_u32 = tl.where(
+                k_offs < K_MAX,
+                tl.zeros((K_PAD,), dtype=tl.uint32),
+                tl.full((K_PAD,), _U32_PAD_MAX, dtype=tl.uint32),
+            )
+            min_u32 = tl.full((), 0, dtype=tl.uint32)
+            min_ord = tl.full((), 0, dtype=tl.uint32)
+            for t in range(TILES_PER_CHUNK):
+                in_chunk = t * TILE + offs
+                cols = chunk_base + in_chunk
+                gid = vocab_off + cols
+                inside = ((cols < LOCAL_VOCAB) & (gid < VOCAB_SIZE)) if PADDED else (cols < LOCAL_VOCAB)
+                raw_u16 = tl.load(
+                    Logits + logit_base + cols, mask=inside, other=0, eviction_policy="evict_first",
+                ).to(tl.uint16, bitcast=True)
+                ord_u32 = tl.where(inside, _bf16_u16_to_ord(raw_u16).to(tl.uint32), 0)
+                if t == 0:
+                    packed = tl.where(inside, (ord_u32 << 16) | (0xFFFF ^ in_chunk.to(tl.uint32)), 0)
+                    for k_idx in range(K_MAX):
+                        best = tl.max(packed, axis=0)
+                        packed = tl.where(packed == best, 0, packed)
+                        top_u32 = tl.where(k_offs == k_idx, best, top_u32)
+                    min_u32 = tl.min(top_u32, axis=0)
+                    min_ord = min_u32 >> 16
+                else:
+                    # Strictly increasing chunk offsets mean ties at min_ord cannot beat min_u32.
+                    if tl.max(ord_u32, axis=0) > min_ord:
+                        packed = tl.where(ord_u32 > min_ord, (ord_u32 << 16) | (0xFFFF ^ in_chunk.to(tl.uint32)), 0)
+                        best = tl.max(packed, axis=0)
+                        while best > min_u32:
+                            min_pos = tl.argmin(top_u32, axis=0)
+                            top_u32 = tl.where(k_offs == min_pos, best, top_u32)
+                            min_u32 = tl.min(top_u32, axis=0)
+                            packed = tl.where(packed == best, 0, packed)
+                            best = tl.max(packed, axis=0)
+                        min_ord = min_u32 >> 16
+
+            is_valid = (k_offs < K_MAX) & (top_u32 != 0)
+            w_ord16 = ((top_u32 >> 16) & 0xFFFF).to(tl.uint16)
+            w_gid = vocab_off + chunk_base + (0xFFFF ^ (top_u32 & 0xFFFF)).to(tl.int32)
+            w_f32 = _ord_u16_to_bf16_u16(w_ord16).to(tl.bfloat16, bitcast=True).to(tl.float32)
+            w_scaled = tl.math.div_rn(w_f32, temp_divisor)
+            w_ord32 = _f32_u32_to_ord(w_scaled.to(tl.uint32, bitcast=True))
+            final_keys = tl.where(is_valid, (w_ord32.to(tl.int64) << 24) | (_ID_MASK - w_gid).to(tl.int64), -1)
+            tl.store(OutKeys + out_base + k_offs, final_keys, mask=k_offs < K_MAX)
+            return
+
     # Lanes >= K_MAX hold INT64_MAX so tl.min/tl.argmin only inspect active slots 0..K_MAX-1.
     top_keys = tl.where(
         k_offs < K_MAX,
@@ -219,19 +280,14 @@ def _topk_target_stage1(
     )
     min_key = tl.full((), -1, dtype=tl.int64)
 
-    offs = tl.arange(0, TILE)
-    chunk_base = chunk * (TILES_PER_CHUNK * TILE)
-    logit_base = pid0.to(tl.int64) * logit_stride
-
     for t in range(TILES_PER_CHUNK):
         cols = chunk_base + t * TILE + offs
         gid = vocab_off + cols
-        if PADDED:
-            inside = (cols < LOCAL_VOCAB) & (gid < VOCAB_SIZE)
-        else:
-            inside = cols < LOCAL_VOCAB
+        inside = ((cols < LOCAL_VOCAB) & (gid < VOCAB_SIZE)) if PADDED else (cols < LOCAL_VOCAB)
 
-        score = tl.load(Logits + logit_base + cols, mask=inside, other=0.0).to(tl.float32)
+        score = tl.load(
+            Logits + logit_base + cols, mask=inside, other=0.0, eviction_policy="evict_first",
+        ).to(tl.float32)
         if not neutral:
             count = tl.load(Histogram + safe * hist_stride + gid, mask=inside, other=0)
             for idx in tl.static_range(MAX_PREFIX):
@@ -246,8 +302,7 @@ def _topk_target_stage1(
             if HAS_3D_GRAMMAR:
                 word = tl.load(
                     GrammarMask + safe * mask_row_stride + prefix.to(tl.int64) * mask_col_stride + gid // 32,
-                    mask=inside,
-                    other=0,
+                    mask=inside, other=0,
                 )
             else:
                 word = tl.load(GrammarMask + safe * mask_row_stride + gid // 32, mask=inside, other=0)
@@ -259,14 +314,20 @@ def _topk_target_stage1(
             (ord_u32.to(tl.int64) << 24) | (_ID_MASK - gid).to(tl.int64),
             tl.full((TILE,), -1, dtype=tl.int64),
         )
-
-        best = tl.max(packed, axis=0)
-        while best > min_key:
-            min_pos = tl.argmin(top_keys, axis=0)
-            top_keys = tl.where(k_offs == min_pos, best, top_keys)
+        if t == 0:
+            for k_idx in range(K_MAX):
+                best = tl.max(packed, axis=0)
+                packed = tl.where(packed == best, -1, packed)
+                top_keys = tl.where(k_offs == k_idx, best, top_keys)
             min_key = tl.min(top_keys, axis=0)
-            packed = tl.where(packed == best, tl.full((TILE,), -1, dtype=tl.int64), packed)
+        else:
             best = tl.max(packed, axis=0)
+            while best > min_key:
+                min_pos = tl.argmin(top_keys, axis=0)
+                top_keys = tl.where(k_offs == min_pos, best, top_keys)
+                min_key = tl.min(top_keys, axis=0)
+                packed = tl.where(packed == best, -1, packed)
+                best = tl.max(packed, axis=0)
 
     tl.store(OutKeys + out_base + k_offs, top_keys, mask=k_offs < K_MAX)
 
@@ -278,37 +339,34 @@ def _topk_target_stage2_pack(
     TOTAL_CANDS: tl.constexpr,
     BLOCK_S2: tl.constexpr,
     K_MAX: tl.constexpr,
+    K_PAD: tl.constexpr,
     WORDS_PER_RANK: tl.constexpr,
 ):
     """Merge Stage 1 chunk keys into a rank's sorted ``[scores(K_MAX), ids(K_MAX), zeros]`` packet."""
     pid0 = tl.program_id(0)
     offs = tl.arange(0, BLOCK_S2)
     keys = tl.load(InKeys + pid0.to(tl.int64) * TOTAL_CANDS + offs, mask=offs < TOTAL_CANDS, other=-1)
+    top_keys = tl.topk(keys, K_PAD, descending=True)
+
+    k_offs = tl.arange(0, K_PAD)
+    k_mask = k_offs < K_MAX
+    is_valid = top_keys >= 0
+    win_ord = ((top_keys >> 24) & 0xFFFFFFFF).to(tl.uint32)
+    win_gid = (_ID_MASK - (top_keys & _ID_MASK)).to(tl.int32)
+    win_score = tl.where(is_valid, _ord_u32_to_f32_u32(win_ord).to(tl.float32, bitcast=True), -float("inf"))
+    win_id = tl.where(is_valid, win_gid, -1)
+
     out_base = pid0.to(tl.int64) * WORDS_PER_RANK
-
-    for k_idx in range(K_MAX):
-        best = tl.max(keys, axis=0)
-        keys = tl.where(keys == best, tl.full((BLOCK_S2,), -1, dtype=tl.int64), keys)
-        is_valid = best >= 0
-        win_ord = ((best >> 24) & 0xFFFFFFFF).to(tl.uint32)
-        win_gid = (_ID_MASK - (best & _ID_MASK)).to(tl.int32)
-        win_score = tl.where(is_valid, _ord_u32_to_f32_u32(win_ord).to(tl.float32, bitcast=True), -float("inf"))
-        win_id = tl.where(is_valid, win_gid, -1)
-        tl.store(OutPacket + out_base + k_idx, win_score.to(tl.int32, bitcast=True))
-        tl.store(OutPacket + out_base + K_MAX + k_idx, win_id)
-
+    tl.store(OutPacket + out_base + k_offs, win_score.to(tl.int32, bitcast=True), mask=k_mask)
+    tl.store(OutPacket + out_base + K_MAX + k_offs, win_id, mask=k_mask)
     if WORDS_PER_RANK > 2 * K_MAX:
         pad_idx = 2 * K_MAX + offs
-        tl.store(
-            OutPacket + out_base + pad_idx,
-            tl.zeros((BLOCK_S2,), dtype=tl.int32),
-            mask=pad_idx < WORDS_PER_RANK,
-        )
+        tl.store(OutPacket + out_base + pad_idx, tl.zeros((BLOCK_S2,), dtype=tl.int32), mask=pad_idx < WORDS_PER_RANK)
 
 
-@triton.jit
-def _apply_topk_policy_and_store(
-    top_keys,
+@triton.jit(do_not_specialize=["in_stride", "candidate_stride"])
+def _topk_target_finish(
+    InData,
     Candidates,
     Slots,
     Generations,
@@ -323,8 +381,12 @@ def _apply_topk_policy_and_store(
     OutIds,
     OutProbs,
     OutValid,
+    in_stride,
     candidate_stride,
-    pid0,
+    GATHERED: tl.constexpr,
+    TOTAL_CANDS: tl.constexpr,
+    WORDS_PER_RANK: tl.constexpr,
+    BLOCK_S2: tl.constexpr,
     CAPACITY: tl.constexpr,
     BATCH: tl.constexpr,
     BATCH_PAD: tl.constexpr,
@@ -339,27 +401,43 @@ def _apply_topk_policy_and_store(
     K_PAD: tl.constexpr,
     RUNNING_STATE: tl.constexpr,
 ):
-    """Validate policy and row liveness, run softmax + top-p + min-p, and store sparse outputs."""
+    """Merge Stage 1 or all-gathered candidates, validate policy, and emit sparse distributions."""
+    pid0 = tl.program_id(0)
+    idx = tl.arange(0, BLOCK_S2)
+    in_range = idx < TOTAL_CANDS
+    if GATHERED:
+        rank_idx = idx // K_MAX
+        slot_idx = idx % K_MAX
+        rank_base = pid0.to(tl.int64) * in_stride + rank_idx * WORDS_PER_RANK
+        val_u32 = tl.load(InData + rank_base + slot_idx, mask=in_range, other=0).to(tl.uint32, bitcast=True)
+        gid = tl.load(InData + rank_base + K_MAX + slot_idx, mask=in_range, other=-1).to(tl.int32)
+        entry_valid = in_range & (gid >= 0) & (gid < VOCAB_SIZE)
+        ord_u32 = _f32_u32_to_ord(val_u32)
+        keys = tl.where(
+            entry_valid,
+            (ord_u32.to(tl.int64) << 24) | (_ID_MASK - gid).to(tl.int64),
+            tl.full((BLOCK_S2,), -1, dtype=tl.int64),
+        )
+    else:
+        keys = tl.load(InData + pid0.to(tl.int64) * in_stride + idx, mask=in_range, other=-1)
+
+    top_keys = tl.topk(keys, K_PAD, descending=True)
+
     row = pid0 // WIDTH
     col = pid0 % WIDTH
     prefix = col + PREFIX_OFFSET
-
     live, safe = _row_is_live(
         Slots, Generations, LiveRows, Generation, Status,
         row, CAPACITY, BATCH, BATCH_PAD, RUNNING_STATE,
     )
 
     prefix_valid = True
-    for idx in tl.static_range(MAX_PREFIX):
-        if idx < prefix:
-            cand = tl.load(Candidates + row * candidate_stride + idx)
+    for p_idx in tl.static_range(MAX_PREFIX):
+        if p_idx < prefix:
+            cand = tl.load(Candidates + row * candidate_stride + p_idx)
             prefix_valid &= (cand >= 0) & (cand < VOCAB_SIZE)
 
-    if HAS_TOKEN_LIMITS:
-        limit_ok = col < tl.load(TokenLimits + row)
-    else:
-        limit_ok = True
-
+    limit_ok = (col < tl.load(TokenLimits + row)) if HAS_TOKEN_LIMITS else True
     gram_en = tl.load(GrammarEnabled + safe) != 0
     if HAS_3D_GRAMMAR:
         cnt = tl.load(GrammarMaskCount + safe)
@@ -376,7 +454,6 @@ def _apply_topk_policy_and_store(
 
     temp_valid = (temperature == temperature) & (temperature >= 0.0) & (temperature < float("inf"))
     is_greedy = temperature == 0.0
-    # Enforce the declared bounded top-k contract on device for stochastic rows; greedy uses k=1.
     policy_ok = is_greedy | ((k_req >= 1) & (k_req <= K_MAX))
     k_eff = tl.where(is_greedy, 1, tl.minimum(tl.maximum(k_req, 1), K_MAX))
     top_p_ok = (top_p == top_p) & (top_p >= 0.0) & (top_p < float("inf"))
@@ -388,16 +465,13 @@ def _apply_topk_policy_and_store(
     s_ids = tl.where(s_present, (_ID_MASK - (top_keys & _ID_MASK)).to(tl.int32), 0)
     s_scores = tl.where(s_present, _ord_u32_to_f32_u32(s_ord).to(tl.float32, bitcast=True), -float("inf"))
 
-    # Because NaN > +inf > finite > -inf in the packed key order, rank 0 alone detects any NaN,
-    # any +inf, or an all--inf row across the entire vocabulary.
+    # NaN > +inf > finite > -inf in packed key order, so rank 0 alone detects any NaN, +inf, or all--inf row.
     top1_present = tl.sum((s_present & (k_offs == 0)).to(tl.int32), axis=0) != 0
     top1_score = tl.sum(tl.where(k_offs == 0, s_scores, 0.0), axis=0)
     top1_is_nan = tl.sum(((k_offs == 0) & (s_scores != s_scores)).to(tl.int32), axis=0) != 0
     finite = top1_present & (~top1_is_nan) & (tl.abs(top1_score) < float("inf"))
 
     elem_finite = s_present & (s_scores == s_scores) & (tl.abs(s_scores) < float("inf"))
-    # Preserve top-k boundary ties within the extracted max_top_k support (matching FlashInfer
-    # top_k_mask_logits_out and draft_sampling.py); greedy (temperature == 0) keeps only rank 0.
     at_k = s_present & (k_offs == k_eff - 1)
     has_at_k = tl.max(at_k.to(tl.int32), axis=0) != 0
     k_pivot = tl.where(has_at_k, tl.max(tl.where(at_k, s_scores, -float("inf")), axis=0), -float("inf"))
@@ -408,172 +482,29 @@ def _apply_topk_policy_and_store(
     w_sum = tl.sum(weights, axis=0)
     probs = tl.math.div_rn(weights, tl.where(w_sum > 0.0, w_sum, 1.0))
 
-    # Top-p keeps the shortest descending prefix reaching top_p plus every active token tied
-    # with its boundary probability (matching FlashInfer top_p_renorm_probs_out).
     before = tl.cumsum(probs, axis=0) - probs
     p_cutoff = tl.min(tl.where(active & ((k_offs == 0) | (before < top_p)), probs, float("inf")), axis=0)
-    keep_top_p = tl.where(top_p >= 1.0, True, probs >= p_cutoff)
-    kept = active & keep_top_p
+    kept = active & tl.where(top_p >= 1.0, True, probs >= p_cutoff)
     probs = tl.where(kept, probs, 0.0)
     p_sum = tl.sum(probs, axis=0)
     probs = tl.math.div_rn(probs, tl.where(p_sum > 0.0, p_sum, 1.0))
 
-    # Min-p against the largest remaining probability, then renormalize.
     if_min_p = tl.where(min_p > 0.0, probs >= tl.max(probs, axis=0) * min_p, True)
     kept = kept & (probs > 0.0) & if_min_p
     probs = tl.where(kept, probs, 0.0)
     mass = tl.sum(probs, axis=0)
     row_valid = (
-        live
-        & prefix_valid
-        & limit_ok
-        & gram_ok
-        & finite
-        & temp_valid
-        & policy_ok
-        & top_p_ok
-        & min_p_ok
-        & (mass > 0.0)
-        & (mass == mass)
-        & (mass < float("inf"))
+        live & prefix_valid & limit_ok & gram_ok & finite & temp_valid & policy_ok & top_p_ok & min_p_ok
+        & (mass > 0.0) & (mass == mass) & (mass < float("inf"))
     )
     probs = tl.math.div_rn(probs, tl.where(mass > 0.0, mass, 1.0))
 
     out_ids = tl.where(row_valid & kept, s_ids, 0).to(tl.int64)
     out_probs = tl.where(row_valid, tl.where(kept, probs, 0.0), tl.where(k_offs == 0, 1.0, 0.0))
-
     out_base = pid0.to(tl.int64) * K_MAX
     tl.store(OutIds + out_base + k_offs, out_ids, mask=k_offs < K_MAX)
     tl.store(OutProbs + out_base + k_offs, out_probs, mask=k_offs < K_MAX)
     tl.store(OutValid + pid0, row_valid)
-
-
-@triton.jit(do_not_specialize=["candidate_stride"])
-def _topk_target_finish_local(
-    InKeys,
-    Candidates,
-    Slots,
-    Generations,
-    LiveRows,
-    Generation,
-    Status,
-    TopK,
-    Params,
-    GrammarEnabled,
-    GrammarMaskCount,
-    TokenLimits,
-    OutIds,
-    OutProbs,
-    OutValid,
-    candidate_stride,
-    TOTAL_CANDS: tl.constexpr,
-    BLOCK_S2: tl.constexpr,
-    CAPACITY: tl.constexpr,
-    BATCH: tl.constexpr,
-    BATCH_PAD: tl.constexpr,
-    WIDTH: tl.constexpr,
-    VOCAB_SIZE: tl.constexpr,
-    PREFIX_OFFSET: tl.constexpr,
-    MAX_PREFIX: tl.constexpr,
-    HAS_3D_GRAMMAR: tl.constexpr,
-    GRAMMAR_ROWS: tl.constexpr,
-    HAS_TOKEN_LIMITS: tl.constexpr,
-    K_MAX: tl.constexpr,
-    K_PAD: tl.constexpr,
-    RUNNING_STATE: tl.constexpr,
-):
-    """Single-rank fused merge and policy filter over Stage 1 chunk keys."""
-    pid0 = tl.program_id(0)
-    offs = tl.arange(0, BLOCK_S2)
-    keys = tl.load(InKeys + pid0.to(tl.int64) * TOTAL_CANDS + offs, mask=offs < TOTAL_CANDS, other=-1)
-    k_offs = tl.arange(0, K_PAD)
-    top_keys = tl.full((K_PAD,), -1, dtype=tl.int64)
-    for k_idx in range(K_MAX):
-        best = tl.max(keys, axis=0)
-        keys = tl.where(keys == best, tl.full((BLOCK_S2,), -1, dtype=tl.int64), keys)
-        top_keys = tl.where(k_offs == k_idx, best, top_keys)
-
-    _apply_topk_policy_and_store(
-        top_keys,
-        Candidates, Slots, Generations, LiveRows, Generation, Status, TopK, Params,
-        GrammarEnabled, GrammarMaskCount, TokenLimits,
-        OutIds, OutProbs, OutValid, candidate_stride, pid0,
-        CAPACITY, BATCH, BATCH_PAD, WIDTH, VOCAB_SIZE,
-        PREFIX_OFFSET, MAX_PREFIX, HAS_3D_GRAMMAR, GRAMMAR_ROWS, HAS_TOKEN_LIMITS,
-        K_MAX, K_PAD, RUNNING_STATE,
-    )
-
-
-@triton.jit(do_not_specialize=["gathered_stride", "candidate_stride"])
-def _topk_target_finish_gathered(
-    GatheredI32,
-    Candidates,
-    Slots,
-    Generations,
-    LiveRows,
-    Generation,
-    Status,
-    TopK,
-    Params,
-    GrammarEnabled,
-    GrammarMaskCount,
-    TokenLimits,
-    OutIds,
-    OutProbs,
-    OutValid,
-    gathered_stride,
-    candidate_stride,
-    WORLD_SIZE: tl.constexpr,
-    WORDS_PER_RANK: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    CAPACITY: tl.constexpr,
-    BATCH: tl.constexpr,
-    BATCH_PAD: tl.constexpr,
-    WIDTH: tl.constexpr,
-    VOCAB_SIZE: tl.constexpr,
-    PREFIX_OFFSET: tl.constexpr,
-    MAX_PREFIX: tl.constexpr,
-    HAS_3D_GRAMMAR: tl.constexpr,
-    GRAMMAR_ROWS: tl.constexpr,
-    HAS_TOKEN_LIMITS: tl.constexpr,
-    K_MAX: tl.constexpr,
-    K_PAD: tl.constexpr,
-    RUNNING_STATE: tl.constexpr,
-):
-    """Multi-rank merge and policy filter over all-gathered per-rank top-K packets."""
-    pid0 = tl.program_id(0)
-    idx = tl.arange(0, BLOCK_M)
-    total = WORLD_SIZE * K_MAX
-    in_range = idx < total
-    rank_idx = idx // K_MAX
-    slot_idx = idx % K_MAX
-    rank_base = pid0.to(tl.int64) * gathered_stride + rank_idx * WORDS_PER_RANK
-    val_u32 = tl.load(GatheredI32 + rank_base + slot_idx, mask=in_range, other=0).to(tl.uint32, bitcast=True)
-    gid = tl.load(GatheredI32 + rank_base + K_MAX + slot_idx, mask=in_range, other=-1).to(tl.int32)
-    entry_valid = in_range & (gid >= 0) & (gid < VOCAB_SIZE)
-    ord_u32 = _f32_u32_to_ord(val_u32)
-    keys = tl.where(
-        entry_valid,
-        (ord_u32.to(tl.int64) << 24) | (_ID_MASK - gid).to(tl.int64),
-        tl.full((BLOCK_M,), -1, dtype=tl.int64),
-    )
-
-    k_offs = tl.arange(0, K_PAD)
-    top_keys = tl.full((K_PAD,), -1, dtype=tl.int64)
-    for k_idx in range(K_MAX):
-        best = tl.max(keys, axis=0)
-        keys = tl.where(keys == best, tl.full((BLOCK_M,), -1, dtype=tl.int64), keys)
-        top_keys = tl.where(k_offs == k_idx, best, top_keys)
-
-    _apply_topk_policy_and_store(
-        top_keys,
-        Candidates, Slots, Generations, LiveRows, Generation, Status, TopK, Params,
-        GrammarEnabled, GrammarMaskCount, TokenLimits,
-        OutIds, OutProbs, OutValid, candidate_stride, pid0,
-        CAPACITY, BATCH, BATCH_PAD, WIDTH, VOCAB_SIZE,
-        PREFIX_OFFSET, MAX_PREFIX, HAS_3D_GRAMMAR, GRAMMAR_ROWS, HAS_TOKEN_LIMITS,
-        K_MAX, K_PAD, RUNNING_STATE,
-    )
 
 
 @triton.jit
@@ -701,12 +632,10 @@ def _sparse_chain_verify_kernel(
                     still_accepting = step_accept
                     accepted = tl.where(step_accept, accepted + 1, accepted)
 
-    # Sample the correction token at the first rejection step or the bonus token at step == safe_limit - 1.
     sample_step = tl.minimum(accepted, WIDTH - 1)
     t_base = (row_i64 * WIDTH + sample_step) * K_T
     t_ids = tl.load(TargetIds + t_base + kt_offs, mask=kt_mask, other=0)
     t_probs = tl.load(TargetProbs + t_base + kt_offs, mask=kt_mask, other=0.0)
-
     sample_probs = tl.where(kt_mask, t_probs, 0.0)
     sample_active = kt_mask & (t_probs > 0.0)
 
@@ -729,8 +658,7 @@ def _sparse_chain_verify_kernel(
             sample_probs = tl.where(has_res, norm_res, sample_probs)
             sample_active = tl.where(has_res, kt_mask & (res > 0.0), sample_active)
 
-    has_any_active = tl.max(sample_active.to(tl.int32), axis=0) != 0
-    valid = valid & has_any_active
+    valid = valid & (tl.max(sample_active.to(tl.int32), axis=0) != 0)
 
     u_final = _philox_uniform(seed, offset + WIDTH)
     cdf = tl.cumsum(sample_probs, axis=0)
@@ -744,11 +672,7 @@ def _sparse_chain_verify_kernel(
     w_offs = tl.arange(0, WIDTH_PAD)
     w_mask = w_offs < WIDTH
     if HAS_DRAFTS:
-        draft_row = tl.load(
-            Drafts + row_i64 * (WIDTH - 1) + w_offs,
-            mask=w_offs < (WIDTH - 1),
-            other=-1,
-        )
+        draft_row = tl.load(Drafts + row_i64 * (WIDTH - 1) + w_offs, mask=w_offs < (WIDTH - 1), other=-1)
         emitted_tokens = tl.where(w_offs < accepted, draft_row, next_token)
     else:
         emitted_tokens = tl.full((WIDTH_PAD,), 0, dtype=tl.int64) + next_token
@@ -767,16 +691,24 @@ def _sparse_chain_verify_kernel(
     tl.store(OutIncrement + row, tl.where(valid, RESERVATION, 0))
 
 
-class PreparedVocabularyTopKDistributions:
-    """Sharded single-pass top-k target distributions with on-device policy enforcement.
+def _launch_op(op: PreparedTriton, args: tuple):
+    # Skip reading op.compiled during compilation so AOT guard serialization never captures CompiledKernel.
+    compiled = None if torch.compiler.is_compiling() else op.compiled
+    launch_triton(op.kernel, compiled, args, op.grid, **op.options)
 
-    Consumes rank-local ``[B, W, local_V]`` or ``[B*W, local_V]`` BF16/FP32
-    logits, applies request penalties, temperature, and 2D/3D grammar masks,
-    exchanges only ``max_top_k`` score/ID pairs per position across ranks, and
-    returns normalized sparse FP32 distributions ``(ids, probabilities, valid)``.
-    Requests whose device ``top_k`` exceeds ``max_top_k`` (or disables top-k)
-    when ``temperature > 0`` are explicitly invalidated.
-    """
+
+def _resolve_rows(owner, slots, generations, live_rows, label: str):
+    resolved = []
+    for name, val in (("slots", slots), ("generations", generations), ("live_rows", live_rows)):
+        t = getattr(owner, name) if val is None else val
+        if t is None:
+            raise ValueError(f"{label} requires runtime {name} when prepared with dynamic_inputs=True")
+        resolved.append(t)
+    return tuple(resolved)
+
+
+class PreparedVocabularyTopKDistributions:
+    """Sharded single-pass top-k target distributions with on-device policy enforcement."""
 
     def __init__(
         self,
@@ -799,6 +731,7 @@ class PreparedVocabularyTopKDistributions:
         token_limits: torch.Tensor | None = None,
         workspace=None,
     ):
+        del workspace
         if type(max_top_k) is not int or not 1 <= max_top_k <= MAX_TOP_K:
             raise ValueError(f"max_top_k must be an integer in [1, {MAX_TOP_K}]")
         if logits.dtype not in (torch.bfloat16, torch.float32) or not logits.is_contiguous():
@@ -809,8 +742,7 @@ class PreparedVocabularyTopKDistributions:
             batch = slots.shape[0]
             if batch <= 0 or logits.shape[0] % batch != 0:
                 raise ValueError("2D vocabulary top-k logits must have rows divisible by batch size")
-            width = logits.shape[0] // batch
-            local_vocab = logits.shape[1]
+            width, local_vocab = logits.shape[0] // batch, logits.shape[1]
         else:
             raise ValueError("vocabulary top-k logits require [B, W, local_V] or [B*W, local_V] shape")
 
@@ -819,14 +751,10 @@ class PreparedVocabularyTopKDistributions:
         world = 1 if runtime is None else runtime.world_size
         vocab = requests.vocab_size
         if (
-            type(start) is not int
-            or local_vocab <= 0
-            or start < 0
-            or start % local_vocab != 0
-            or start + local_vocab > local_vocab * world
+            type(start) is not int or local_vocab <= 0 or start < 0
+            or start % local_vocab != 0 or start + local_vocab > local_vocab * world
             or not (local_vocab * (world - 1) < vocab <= local_vocab * world)
-            or vocab > _MAX_VOCAB
-            or local_vocab * world > _MAX_VOCAB
+            or vocab > _MAX_VOCAB or local_vocab * world > _MAX_VOCAB
         ):
             raise ValueError(
                 "vocabulary top-k shards require equal contiguous partitions covering the vocabulary within 2^24 tokens"
@@ -844,19 +772,13 @@ class PreparedVocabularyTopKDistributions:
         if grammar_masks is not None:
             if grammar_masks.ndim != 3 or not 1 <= grammar_masks.shape[1] < (1 << 31):
                 raise ValueError("conditional grammar requires a positive Int32 mask-row capacity")
-            _tensor(
-                grammar_masks,
-                (requests.capacity, grammar_masks.shape[1], (vocab + 31) // 32),
-                torch.int32,
-                device,
-                "grammar_masks",
-            )
+            _tensor(grammar_masks, (requests.capacity, grammar_masks.shape[1], (vocab + 31) // 32),
+                    torch.int32, device, "grammar_masks")
             _tensor(grammar_mask_count, (requests.capacity,), torch.int32, device, "grammar_mask_count")
             if width + prefix_offset > grammar_masks.shape[1]:
                 raise ValueError("conditional grammar prefix exceeds prepared mask rows")
 
-        self.logits = logits
-        self.state = requests
+        self.logits, self.state = logits, requests
         self.slots, self.generations, self.live_rows = slots, generations, live_rows
         self.candidates, self.prefix_offset = candidate_prefix_ids, prefix_offset
         self.grammar_masks, self.grammar_mask_count = grammar_masks, grammar_mask_count
@@ -864,9 +786,7 @@ class PreparedVocabularyTopKDistributions:
         self._has_token_limits = token_limits is not None
         self._has_3d_grammar = grammar_masks is not None
         self.batch, self.width, self.local_vocab = batch, width, local_vocab
-        self.vocab_size = vocab
-        self.world = world
-        self.max_top_k = max_top_k
+        self.vocab_size, self.world, self.max_top_k = vocab, world, max_top_k
         self.padded = (local_vocab * world) != vocab
         # Rank-local vocabulary offset is a persistent binding so TP peers share one compiled forward.
         self.vocabulary_offset = persistent_copy(torch.tensor([start], dtype=torch.int32, device=device))
@@ -874,212 +794,160 @@ class PreparedVocabularyTopKDistributions:
         rows = batch * width
         self._tile, self._tpc, self._num_chunks, self._stage1_warps = _plan_stage1(rows, local_vocab, max_top_k)
         self._total_cands = self._num_chunks * max_top_k
+        self._k_pad = max(2, triton.next_power_of_2(max_top_k))
+        self._is_bf16 = logits.dtype == torch.bfloat16
 
         self.ids = torch.zeros((batch, width, max_top_k), dtype=torch.int64, device=device)
         self.probabilities = torch.zeros((batch, width, max_top_k), dtype=torch.float32, device=device)
         self.valid = torch.zeros((batch, width), dtype=torch.bool, device=device)
+        self._stage1_keys = torch.empty((rows, self._total_cands), dtype=torch.int64, device=device)
 
-        scratch_spec = dict(stage1_keys=((rows, self._total_cands), torch.int64))
         if world > 1:
             self.topk_cols = topk_packet_bf16_cols(max_top_k)
             self.words_per_rank = self.topk_cols // 2
-            scratch_spec["packet"] = ((rows, self.words_per_rank), torch.int32)
-            scratch_spec["gathered"] = ((rows, world * self.words_per_rank), torch.int32)
-        else:
-            self.topk_cols = 0
-            self.words_per_rank = 0
-        self.scratch = bind_scratch(scratch_spec, device=device, workspace=workspace)
-        if world > 1:
+            self._packet = torch.empty((rows, self.words_per_rank), dtype=torch.int32, device=device)
+            self._gathered = torch.empty((rows, world * self.words_per_rank), dtype=torch.int32, device=device)
             self.gather = PreparedAllGather(
-                self.scratch["packet"].view(torch.bfloat16),
-                self.scratch["gathered"].view(torch.bfloat16),
-                runtime=runtime,
-                session=session,
-                coordinator=coordinator,
-                name=name + ".gather",
+                self._packet.view(torch.bfloat16),
+                self._gathered.view(torch.bfloat16),
+                runtime=runtime, session=session, coordinator=coordinator, name=name + ".gather",
             )
         else:
-            self.gather = None
+            self.topk_cols = self.words_per_rank = 0
+            self._packet = self._gathered = self.gather = None
         self.operations = ()
         self._functional = False
+
+    def _kernel_specs(self):
+        state, b, w = self.state, self.batch, self.width
+        gmask = self.grammar_masks if self._has_3d_grammar else state.grammar_mask
+        g_rows = gmask.shape[1] if self._has_3d_grammar else 0
+        max_prefix = w - 1 + self.prefix_offset
+        s1_opts = dict(
+            CAPACITY=state.capacity, WIDTH=w, LOCAL_VOCAB=self.local_vocab, VOCAB_SIZE=self.vocab_size,
+            PREFIX_OFFSET=self.prefix_offset, MAX_PREFIX=max_prefix,
+            HAS_3D_GRAMMAR=self._has_3d_grammar, HAS_TOKEN_LIMITS=self._has_token_limits,
+            PADDED=self.padded, IS_BF16=self._is_bf16, K_MAX=self.max_top_k, K_PAD=self._k_pad,
+            TILE=self._tile, TILES_PER_CHUNK=self._tpc, NUM_CHUNKS=self._num_chunks,
+            num_warps=self._stage1_warps, enable_fp_fusion=False,
+        )
+        gathered = self.world > 1
+        finish_cands = self.world * self.max_top_k if gathered else self._total_cands
+        block_f, warps_f = _merge_launch_config(finish_cands, self._k_pad)
+        finish_opts = dict(
+            GATHERED=gathered, TOTAL_CANDS=finish_cands, WORDS_PER_RANK=self.words_per_rank,
+            BLOCK_S2=block_f, CAPACITY=state.capacity, BATCH=b,
+            BATCH_PAD=max(2, triton.next_power_of_2(b)), WIDTH=w, VOCAB_SIZE=self.vocab_size,
+            PREFIX_OFFSET=self.prefix_offset, MAX_PREFIX=max_prefix,
+            HAS_3D_GRAMMAR=self._has_3d_grammar, GRAMMAR_ROWS=g_rows,
+            HAS_TOKEN_LIMITS=self._has_token_limits, K_MAX=self.max_top_k, K_PAD=self._k_pad,
+            RUNNING_STATE=RUNNING, num_warps=warps_f, enable_fp_fusion=False,
+        )
+        pack_opts = None
+        if gathered:
+            block_p, warps_p = _merge_launch_config(max(self._total_cands, self.words_per_rank), self._k_pad)
+            pack_opts = dict(
+                TOTAL_CANDS=self._total_cands, BLOCK_S2=block_p, K_MAX=self.max_top_k,
+                K_PAD=self._k_pad, WORDS_PER_RANK=self.words_per_rank, num_warps=warps_p,
+            )
+        return s1_opts, pack_opts, finish_opts
+
+    def _s1_args(self, logits, candidates, slots, limits, stage1_keys):
+        state = self.state
+        gmask = self.grammar_masks if self._has_3d_grammar else state.grammar_mask
+        return (
+            logits, self.vocabulary_offset, state.histogram, candidates, slots,
+            state.parameters, gmask, state.grammar_enabled,
+            slots if limits is None else limits, stage1_keys,
+            logits.stride(-2), state.histogram.stride(0), gmask.stride(0),
+            gmask.stride(1) if self._has_3d_grammar else 0, candidates.stride(0),
+        )
+
+    def _finish_args(self, in_data, candidates, slots, generations, live_rows, limits, ids, probabilities, valid):
+        state = self.state
+        gcount = self.grammar_mask_count if self._has_3d_grammar else slots
+        return (
+            in_data, candidates, slots, generations, live_rows,
+            state.generation, state.status, state.top_k, state.parameters,
+            state.grammar_enabled, gcount, slots if limits is None else limits,
+            ids, probabilities, valid, in_data.stride(0), candidates.stride(0),
+        )
 
     def prepare(self):
         if self.operations:
             return
         if self.logits.device.type != "cuda":
             raise ValueError("vocabulary top-k distributions require CUDA")
-        state, s = self.state, self.scratch
-        b, w = self.batch, self.width
-        rows = b * w
-        k_pad = max(2, triton.next_power_of_2(self.max_top_k))
-        batch_pad = max(2, triton.next_power_of_2(b))
-        max_prefix = w - 1 + self.prefix_offset
-        gmask = self.grammar_masks if self._has_3d_grammar else state.grammar_mask
-        gcount = self.grammar_mask_count if self._has_3d_grammar else self.slots
-        g_row_stride = gmask.stride(0)
-        g_col_stride = gmask.stride(1) if self._has_3d_grammar else 0
-        g_rows = gmask.shape[1] if self._has_3d_grammar else 0
-        limits_arg = self.slots if self.token_limits is None else self.token_limits
-        logit_stride = self.logits.stride(-2)
+        rows = self.batch * self.width
+        s1_opts, pack_opts, finish_opts = self._kernel_specs()
 
-        stage1 = prepare_triton(
-            _topk_target_stage1,
-            (
-                self.logits,
-                self.vocabulary_offset,
-                state.histogram,
-                self.candidates,
-                self.slots,
-                state.parameters,
-                gmask,
-                state.grammar_enabled,
-                limits_arg,
-                s["stage1_keys"],
-                logit_stride,
-                state.histogram.stride(0),
-                g_row_stride,
-                g_col_stride,
-                self.candidates.stride(0),
-            ),
-            (rows, self._num_chunks, 1),
-            CAPACITY=state.capacity,
-            WIDTH=w,
-            LOCAL_VOCAB=self.local_vocab,
-            VOCAB_SIZE=self.vocab_size,
-            PREFIX_OFFSET=self.prefix_offset,
-            MAX_PREFIX=max_prefix,
-            HAS_3D_GRAMMAR=self._has_3d_grammar,
-            HAS_TOKEN_LIMITS=self._has_token_limits,
-            PADDED=self.padded,
-            K_MAX=self.max_top_k,
-            K_PAD=k_pad,
-            TILE=self._tile,
-            TILES_PER_CHUNK=self._tpc,
-            NUM_CHUNKS=self._num_chunks,
-            num_warps=self._stage1_warps,
-            enable_fp_fusion=False,
+        s1_args = self._s1_args(self.logits, self.candidates, self.slots, self.token_limits, self._stage1_keys)
+        s1_grid = (rows, self._num_chunks, 1)
+        op_s1 = PreparedTriton(
+            _topk_target_stage1, warmup_triton(_topk_target_stage1, s1_args, s1_grid, **s1_opts), (), s1_grid, s1_opts,
         )
 
-        common_finish_kwargs = dict(
-            CAPACITY=state.capacity,
-            BATCH=b,
-            BATCH_PAD=batch_pad,
-            WIDTH=w,
-            VOCAB_SIZE=self.vocab_size,
-            PREFIX_OFFSET=self.prefix_offset,
-            MAX_PREFIX=max_prefix,
-            HAS_3D_GRAMMAR=self._has_3d_grammar,
-            GRAMMAR_ROWS=g_rows,
-            HAS_TOKEN_LIMITS=self._has_token_limits,
-            K_MAX=self.max_top_k,
-            K_PAD=k_pad,
-            RUNNING_STATE=RUNNING,
-            enable_fp_fusion=False,
+        f_grid = (rows, 1, 1)
+        in_data = self._gathered if self.world > 1 else self._stage1_keys
+        f_args = self._finish_args(
+            in_data, self.candidates, self.slots, self.generations, self.live_rows,
+            self.token_limits, self.ids, self.probabilities, self.valid,
+        )
+        op_f = PreparedTriton(
+            _topk_target_finish, warmup_triton(_topk_target_finish, f_args, f_grid, **finish_opts), (), f_grid, finish_opts,
         )
 
         if self.world == 1:
-            block_s2, warps_s2 = _merge_launch_config(self._total_cands)
-            finish = prepare_triton(
-                _topk_target_finish_local,
-                (
-                    s["stage1_keys"],
-                    self.candidates,
-                    self.slots,
-                    self.generations,
-                    self.live_rows,
-                    state.generation,
-                    state.status,
-                    state.top_k,
-                    state.parameters,
-                    state.grammar_enabled,
-                    gcount,
-                    limits_arg,
-                    self.ids,
-                    self.probabilities,
-                    self.valid,
-                    self.candidates.stride(0),
-                ),
-                (rows, 1, 1),
-                TOTAL_CANDS=self._total_cands,
-                BLOCK_S2=block_s2,
-                num_warps=warps_s2,
-                **common_finish_kwargs,
-            )
-            self.operations = (stage1, finish)
+            self.operations = (op_s1, op_f)
         else:
-            block_s2, warps_s2 = _merge_launch_config(max(self._total_cands, self.words_per_rank))
-            pack = prepare_triton(
+            op_p = PreparedTriton(
                 _topk_target_stage2_pack,
-                (s["stage1_keys"], s["packet"]),
-                (rows, 1, 1),
-                TOTAL_CANDS=self._total_cands,
-                BLOCK_S2=block_s2,
-                K_MAX=self.max_top_k,
-                WORDS_PER_RANK=self.words_per_rank,
-                num_warps=warps_s2,
+                warmup_triton(_topk_target_stage2_pack, (self._stage1_keys, self._packet), f_grid, **pack_opts),
+                (), f_grid, pack_opts,
             )
-            block_m, warps_m = _merge_launch_config(self.world * self.max_top_k)
-            finish = prepare_triton(
-                _topk_target_finish_gathered,
-                (
-                    s["gathered"],
-                    self.candidates,
-                    self.slots,
-                    self.generations,
-                    self.live_rows,
-                    state.generation,
-                    state.status,
-                    state.top_k,
-                    state.parameters,
-                    state.grammar_enabled,
-                    gcount,
-                    limits_arg,
-                    self.ids,
-                    self.probabilities,
-                    self.valid,
-                    s["gathered"].stride(0),
-                    self.candidates.stride(0),
-                ),
-                (rows, 1, 1),
-                WORLD_SIZE=self.world,
-                WORDS_PER_RANK=self.words_per_rank,
-                BLOCK_M=block_m,
-                num_warps=warps_m,
-                **common_finish_kwargs,
-            )
-            self.operations = (stage1, pack, finish)
+            self.operations = (op_s1, op_p, op_f)
 
     def functional(self, *, session=None, dynamic_inputs=False):
         if self._functional:
             return self
         if not self.operations:
             raise RuntimeError("vocabulary top-k distributions require prepare() before functional conversion")
-        values = dict(
-            self.scratch,
-            logits=self.logits,
-            candidates=self.candidates,
-            ids=self.ids,
-            probabilities=self.probabilities,
-            valid=self.valid,
-        )
-        if self._has_token_limits:
-            values["token_limits"] = self.token_limits
-        row_inputs = dict(slots=self.slots, generations=self.generations, live_rows=self.live_rows)
-        self.local_layout = {name: (tuple(t.shape), t.dtype) for name, t in values.items() if t is not None}
-        names = {id(t): name for name, t in values.items() if t is not None}
-        names.update({id(t): name for name, t in row_inputs.items()})
-        for op in self.operations:
-            op.local_slots = tuple((idx, names[id(val)]) for idx, val in enumerate(op.args) if id(val) in names)
-            op.args = tuple(None if id(val) in names else val for val in op.args)
         if self.gather is not None:
             self.gather.functional(session=session)
-        self.logits = self.candidates = self.ids = self.probabilities = self.valid = self.scratch = None
+        self.logits = self.candidates = self.ids = self.probabilities = self.valid = None
+        self._stage1_keys = self._packet = self._gathered = None
         if dynamic_inputs:
             self.slots = self.generations = self.live_rows = None
             if self._has_token_limits:
                 self.token_limits = None
         self._functional = True
         return self
+
+    def _execute(self, logits, candidates, slots, generations, live_rows, limits, ids, probabilities, valid):
+        device, rows = logits.device, self.batch * self.width
+        stage1_keys = (
+            torch.empty((rows, self._total_cands), dtype=torch.int64, device=device)
+            if self._functional
+            else self._stage1_keys
+        )
+        _launch_op(self.operations[0], self._s1_args(logits, candidates, slots, limits, stage1_keys))
+        if self.world == 1:
+            in_data, op_f = stage1_keys, self.operations[1]
+        else:
+            op_p, op_f = self.operations[1], self.operations[2]
+            packet = (
+                torch.empty((rows, self.words_per_rank), dtype=torch.int32, device=device)
+                if self._functional
+                else self._packet
+            )
+            _launch_op(op_p, (stage1_keys, packet))
+            in_data = self.gather(packet.view(torch.bfloat16)).view(torch.int32)
+
+        _launch_op(
+            op_f,
+            self._finish_args(in_data, candidates, slots, generations, live_rows, limits, ids, probabilities, valid),
+        )
+        return ids, probabilities, valid
 
     def run(
         self,
@@ -1101,85 +969,34 @@ class PreparedVocabularyTopKDistributions:
         limits = self.token_limits if token_limits is None else token_limits
         if (limits is not None) != self._has_token_limits:
             raise ValueError("vocabulary top-k token_limits must match the prepared contract")
-        device = logits.device
-        skip = {"logits", "candidates", "token_limits", "gathered"}
-        if ids is not None:
-            skip.add("ids")
-        if probabilities is not None:
-            skip.add("probabilities")
-        if valid is not None:
-            skip.add("valid")
-        local = {
-            name: torch.empty(shape, dtype=dtype, device=device)
-            for name, (shape, dtype) in self.local_layout.items()
-            if name not in skip
-        }
-        local["logits"] = logits
-        local["candidates"] = candidates
-        if self._has_token_limits:
-            local["token_limits"] = limits
-        if ids is not None:
-            local["ids"] = ids
-        if probabilities is not None:
-            local["probabilities"] = probabilities
-        if valid is not None:
-            local["valid"] = valid
         if logits.ndim not in (2, 3) or not logits.is_contiguous():
             raise ValueError("vocabulary top-k run() requires contiguous 2D or 3D logits")
-        for name, val in (("slots", slots), ("generations", generations), ("live_rows", live_rows)):
-            resolved = getattr(self, name) if val is None else val
-            if resolved is None:
-                raise ValueError(f"vocabulary top-k requires runtime {name} when prepared with dynamic_inputs=True")
-            local[name] = resolved
-
-        def _launch(op, extra_strides=()):
-            args = list(op.args)
-            for idx, key in op.local_slots:
-                args[idx] = local[key]
-            for idx, stride_val in extra_strides:
-                args[idx] = stride_val
-            launch_triton(op.kernel, op.compiled, tuple(args), op.grid, **op.options)
-
-        if self.world == 1:
-            stage1, finish = self.operations
-            _launch(stage1, ((10, logits.stride(-2)), (14, candidates.stride(0))))
-            _launch(finish, ((15, candidates.stride(0)),))
-        else:
-            stage1, pack, finish = self.operations
-            _launch(stage1, ((10, logits.stride(-2)), (14, candidates.stride(0))))
-            _launch(pack)
-            gathered_i32 = self.gather(local["packet"].view(torch.bfloat16)).view(torch.int32)
-            local["gathered"] = gathered_i32
-            _launch(finish, ((15, gathered_i32.stride(0)), (16, candidates.stride(0))))
-        return local["ids"], local["probabilities"], local["valid"]
+        slots, generations, live_rows = _resolve_rows(self, slots, generations, live_rows, "vocabulary top-k")
+        device, b, w, k = logits.device, self.batch, self.width, self.max_top_k
+        ids = torch.empty((b, w, k), dtype=torch.int64, device=device) if ids is None else ids
+        probabilities = (
+            torch.empty((b, w, k), dtype=torch.float32, device=device) if probabilities is None else probabilities
+        )
+        valid = torch.empty((b, w), dtype=torch.bool, device=device) if valid is None else valid
+        return self._execute(logits, candidates, slots, generations, live_rows, limits, ids, probabilities, valid)
 
     def __call__(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if not self.operations:
             raise RuntimeError("vocabulary top-k distributions require prepare() before execution")
         if self._functional:
             raise RuntimeError("functional vocabulary top-k distributions require run(logits, candidates, ...)")
-        if self.world == 1:
-            stage1, finish = self.operations
-            stage1()
-            finish()
-        else:
-            stage1, pack, finish = self.operations
-            stage1()
-            pack()
-            self.gather(self.scratch["packet"].view(torch.bfloat16))
-            finish()
-        return self.ids, self.probabilities, self.valid
+        return self._execute(
+            self.logits, self.candidates, self.slots, self.generations, self.live_rows,
+            self.token_limits, self.ids, self.probabilities, self.valid,
+        )
 
 
 class PreparedSparseChainVerification:
     """Serial-chain speculative verification over bounded sparse draft and target supports.
 
-    Each request evaluates draft acceptance, monotonic survival ratios, and
-    residual correction ``max(p - q, 0)`` (or bonus token sampling when every
-    draft is accepted or ``W == 1``) in one Triton launch, emitting the exact
-    ``SpeculativeAcceptance`` ABI consumed by ``PreparedSpeculativeCommit``.
-    Active positive-probability entries in ``target_ids`` must carry distinct
-    token IDs per ``(row, step)``.
+    Emits the ``SpeculativeAcceptance`` ABI consumed by ``PreparedSpeculativeCommit``.
+    Active positive-probability entries in ``target_ids`` must carry distinct token IDs
+    per ``(row, step)``.
     """
 
     def __init__(
@@ -1229,114 +1046,89 @@ class PreparedSparseChainVerification:
             _tensor(draft_support_probs, (batch, width - 1, s_d), torch.float32, device, "draft_support_probs")
         else:
             s_d = 1
-            if draft_support_ids is not None:
-                if draft_support_ids.ndim != 3 or draft_support_ids.shape[:2] != (batch, 0) or draft_support_ids.dtype != torch.int64 or draft_support_ids.device != device or not draft_support_ids.is_contiguous():
-                    raise ValueError("width-1 draft_support_ids requires contiguous int64 [B, 0, S_d]")
-            if draft_support_probs is not None:
-                if draft_support_probs.ndim != 3 or draft_support_probs.shape[:2] != (batch, 0) or draft_support_probs.dtype != torch.float32 or draft_support_probs.device != device or not draft_support_probs.is_contiguous():
-                    raise ValueError("width-1 draft_support_probs requires contiguous float32 [B, 0, S_d]")
+            for tensor, dtype, label in (
+                (draft_support_ids, torch.int64, "draft_support_ids"),
+                (draft_support_probs, torch.float32, "draft_support_probs"),
+            ):
+                if tensor is not None and (
+                    tensor.ndim != 3 or tensor.shape[:2] != (batch, 0) or tensor.dtype != dtype
+                    or tensor.device != device or not tensor.is_contiguous()
+                ):
+                    raise ValueError(f"width-1 {label} requires contiguous {dtype} [B, 0, S_d]")
 
-        draft_valid = (
-            torch.ones((batch, width - 1), dtype=torch.bool, device=device)
-            if draft_valid is None
-            else draft_valid
-        )
-        target_valid = (
-            torch.ones((batch, width), dtype=torch.bool, device=device)
-            if target_valid is None
-            else target_valid
-        )
+        draft_valid = torch.ones((batch, width - 1), dtype=torch.bool, device=device) if draft_valid is None else draft_valid
+        target_valid = torch.ones((batch, width), dtype=torch.bool, device=device) if target_valid is None else target_valid
         _tensor(draft_valid, (batch, width - 1), torch.bool, device, "draft_valid")
         _tensor(target_valid, (batch, width), torch.bool, device, "target_valid")
         if token_limits is not None:
             _tensor(token_limits, (batch,), torch.int32, device, "token_limits")
 
-        self.draft_support_ids = draft_support_ids
-        self.draft_support_probs = draft_support_probs
-        self.drafts = drafts
-        self.target_ids = target_ids
-        self.target_probs = target_probs
-        self.draft_valid = draft_valid
-        self.target_valid = target_valid
-        self.token_limits = token_limits
-        self._has_token_limits = token_limits is not None
-        self._has_drafts = has_drafts
-        self.state = requests
+        self.draft_support_ids, self.draft_support_probs = draft_support_ids, draft_support_probs
+        self.drafts, self.target_ids, self.target_probs = drafts, target_ids, target_probs
+        self.draft_valid, self.target_valid, self.token_limits = draft_valid, target_valid, token_limits
+        self._has_token_limits, self._has_drafts = token_limits is not None, has_drafts
+        self.state, self.rng = requests, rng
         self.slots, self.generations, self.live_rows = slots, generations, live_rows
-        self.rng = rng
-        self.batch, self.width = batch, width
-        self.k_t, self.s_d = k_t, s_d
+        self.batch, self.width, self.k_t, self.s_d = batch, width, k_t, s_d
         self.draw_reservation = 4 * ((width + 1 + 3) // 4)
         self.output = SpeculativeAcceptance.allocate(batch, width, device) if output is None else output
         self.output.validate(batch, width, device)
-        self._dummy_survival = None if has_drafts else torch.empty((1,), dtype=torch.float32, device=device)
+        self._surv_dummy = None if has_drafts else torch.empty((1,), dtype=torch.float32, device=device)
         self.kernel = None
         self._functional = False
+
+    def _build_args(
+        self, draft_support_ids, draft_support_probs, drafts, target_ids, target_probs,
+        draft_valid, target_valid, limits, slots, generations, live_rows, out,
+    ):
+        state = self.state
+        # When width == 1, OutSurvival is never stored; pass a disjoint float32 tensor so
+        # Triton mutation analysis stays free of input/output aliasing.
+        surv_arg = (
+            out.survival
+            if self._has_drafts
+            else (torch.empty((1,), dtype=torch.float32, device=target_ids.device) if self._functional else self._surv_dummy)
+        )
+        return (
+            draft_support_ids if self._has_drafts else target_ids,
+            draft_support_probs if self._has_drafts else target_probs,
+            drafts if self._has_drafts else target_ids,
+            target_ids, target_probs,
+            draft_valid if self._has_drafts else target_valid,
+            target_valid,
+            slots if limits is None else limits,
+            slots, generations, live_rows,
+            state.generation, state.status, state.seed,
+            self.rng.generation, self.rng.target_offset,
+            out.token_ids, out.proposed_count, out.accepted_drafts, out.offered_drafts,
+            out.valid, out.rng_increment, surv_arg,
+        )
 
     def prepare(self):
         if self.kernel is not None:
             return
         if self.target_ids.device.type != "cuda":
             raise ValueError("sparse chain verification requires CUDA")
-        state, out = self.state, self.output
         b, w = self.batch, self.width
-        d_ids_arg = self.draft_support_ids if self._has_drafts else self.target_ids
-        d_probs_arg = self.draft_support_probs if self._has_drafts else self.target_probs
-        drafts_arg = self.drafts if self._has_drafts else self.target_ids
-        d_valid_arg = self.draft_valid if self._has_drafts else self.target_valid
-        limits_arg = self.slots if self.token_limits is None else self.token_limits
-        # When width == 1, survival has shape (B, 0); OutSurvival is never stored, so pass a disjoint float32 tensor
-        # to keep Triton mutation analysis free of input/output aliasing.
-        surv_arg = out.survival if self._has_drafts else self._dummy_survival
         surv_width = max(1, w - 1)
-
-        self.kernel = prepare_triton(
-            _sparse_chain_verify_kernel,
-            (
-                d_ids_arg,
-                d_probs_arg,
-                drafts_arg,
-                self.target_ids,
-                self.target_probs,
-                d_valid_arg,
-                self.target_valid,
-                limits_arg,
-                self.slots,
-                self.generations,
-                self.live_rows,
-                state.generation,
-                state.status,
-                state.seed,
-                self.rng.generation,
-                self.rng.target_offset,
-                out.token_ids,
-                out.proposed_count,
-                out.accepted_drafts,
-                out.offered_drafts,
-                out.valid,
-                out.rng_increment,
-                surv_arg,
-            ),
-            (b, 1, 1),
-            CAPACITY=state.capacity,
-            BATCH=b,
-            BATCH_PAD=max(2, triton.next_power_of_2(b)),
-            WIDTH=w,
-            WIDTH_PAD=max(2, triton.next_power_of_2(w)),
-            SURV_WIDTH=surv_width,
-            SURV_PAD=max(2, triton.next_power_of_2(surv_width)),
-            VOCAB_SIZE=state.vocab_size,
-            K_T=self.k_t,
-            K_T_PAD=max(2, triton.next_power_of_2(self.k_t)),
-            S_D=self.s_d,
-            S_D_PAD=max(2, triton.next_power_of_2(self.s_d)),
-            HAS_DRAFTS=self._has_drafts,
-            HAS_TOKEN_LIMITS=self._has_token_limits,
-            RESERVATION=self.draw_reservation,
-            RUNNING_STATE=RUNNING,
-            num_warps=4,
-            enable_fp_fusion=False,
+        opts = dict(
+            CAPACITY=self.state.capacity, BATCH=b, BATCH_PAD=max(2, triton.next_power_of_2(b)),
+            WIDTH=w, WIDTH_PAD=max(2, triton.next_power_of_2(w)),
+            SURV_WIDTH=surv_width, SURV_PAD=max(2, triton.next_power_of_2(surv_width)),
+            VOCAB_SIZE=self.state.vocab_size, K_T=self.k_t, K_T_PAD=max(2, triton.next_power_of_2(self.k_t)),
+            S_D=self.s_d, S_D_PAD=max(2, triton.next_power_of_2(self.s_d)),
+            HAS_DRAFTS=self._has_drafts, HAS_TOKEN_LIMITS=self._has_token_limits,
+            RESERVATION=self.draw_reservation, RUNNING_STATE=RUNNING,
+            num_warps=4, enable_fp_fusion=False,
         )
+        grid = (b, 1, 1)
+        args = self._build_args(
+            self.draft_support_ids, self.draft_support_probs, self.drafts, self.target_ids, self.target_probs,
+            self.draft_valid, self.target_valid, self.token_limits, self.slots, self.generations, self.live_rows,
+            self.output,
+        )
+        compiled = warmup_triton(_sparse_chain_verify_kernel, args, grid, **opts)
+        self.kernel = PreparedTriton(_sparse_chain_verify_kernel, compiled, (), grid, opts)
 
     def functional(self, *, session=None, dynamic_inputs=False):
         del session
@@ -1344,44 +1136,9 @@ class PreparedSparseChainVerification:
             return self
         if self.kernel is None:
             raise RuntimeError("sparse chain verification requires prepare() before functional conversion")
-        op = self.kernel
-        slot_map = {
-            3: "target_ids",
-            4: "target_probs",
-            6: "target_valid",
-            16: "out_token_ids",
-            17: "out_proposed_count",
-            18: "out_accepted_drafts",
-            19: "out_offered_drafts",
-            20: "out_valid",
-            21: "out_rng_increment",
-        }
-        if self._has_drafts:
-            slot_map.update({
-                0: "draft_support_ids",
-                1: "draft_support_probs",
-                2: "drafts",
-                5: "draft_valid",
-                22: "out_survival",
-            })
-        else:
-            slot_map.update({
-                0: "target_ids",
-                1: "target_probs",
-                2: "target_ids",
-                5: "target_valid",
-                22: "dummy_survival",
-            })
-        slot_map.update({8: "slots", 9: "generations", 10: "live_rows"})
-        if self._has_token_limits:
-            slot_map[7] = "token_limits"
-        else:
-            slot_map[7] = "slots"
-        op.local_slots = tuple(sorted(slot_map.items()))
-        op.args = tuple(None if idx in slot_map else val for idx, val in enumerate(op.args))
         self.draft_support_ids = self.draft_support_probs = self.drafts = None
-        self.target_ids = self.target_probs = self.draft_valid = self.target_valid = None
-        self.output = self._dummy_survival = None
+        self.target_ids = self.target_probs = self.draft_valid = self.target_valid = self.output = None
+        self._surv_dummy = None
         if dynamic_inputs:
             self.slots = self.generations = self.live_rows = None
             if self._has_token_limits:
@@ -1412,43 +1169,20 @@ class PreparedSparseChainVerification:
         limits = self.token_limits if token_limits is None else token_limits
         if (limits is not None) != self._has_token_limits:
             raise ValueError("sparse verification token_limits must match the prepared contract")
-        device = target_ids.device
-        out = SpeculativeAcceptance.allocate(self.batch, self.width, device) if output is None else output
         if self._has_drafts and (draft_support_ids is None or draft_support_probs is None):
             raise ValueError("sparse verification with width > 1 requires draft_support_ids and draft_support_probs")
+        device = target_ids.device
+        out = SpeculativeAcceptance.allocate(self.batch, self.width, device) if output is None else output
         if target_valid is None:
             target_valid = torch.ones((self.batch, self.width), dtype=torch.bool, device=device)
         if self._has_drafts and draft_valid is None:
             draft_valid = torch.ones((self.batch, self.width - 1), dtype=torch.bool, device=device)
-
-        local = {
-            "draft_support_ids": draft_support_ids,
-            "draft_support_probs": draft_support_probs,
-            "drafts": drafts,
-            "target_ids": target_ids,
-            "target_probs": target_probs,
-            "draft_valid": draft_valid,
-            "target_valid": target_valid,
-            "token_limits": limits,
-            "out_token_ids": out.token_ids,
-            "out_proposed_count": out.proposed_count,
-            "out_accepted_drafts": out.accepted_drafts,
-            "out_offered_drafts": out.offered_drafts,
-            "out_valid": out.valid,
-            "out_rng_increment": out.rng_increment,
-            "out_survival": out.survival,
-            "dummy_survival": None if self._has_drafts else torch.empty((1,), dtype=torch.float32, device=device),
-        }
-        for name, val in (("slots", slots), ("generations", generations), ("live_rows", live_rows)):
-            resolved = getattr(self, name) if val is None else val
-            if resolved is None:
-                raise ValueError(f"sparse verification requires runtime {name} when prepared with dynamic_inputs=True")
-            local[name] = resolved
-        op = self.kernel
-        args = list(op.args)
-        for idx, key in op.local_slots:
-            args[idx] = local[key]
-        launch_triton(op.kernel, op.compiled, tuple(args), op.grid, **op.options)
+        slots, generations, live_rows = _resolve_rows(self, slots, generations, live_rows, "sparse verification")
+        args = self._build_args(
+            draft_support_ids, draft_support_probs, drafts, target_ids, target_probs,
+            draft_valid, target_valid, limits, slots, generations, live_rows, out,
+        )
+        _launch_op(self.kernel, args)
         return out
 
     def __call__(self) -> SpeculativeAcceptance:
@@ -1456,5 +1190,10 @@ class PreparedSparseChainVerification:
             raise RuntimeError("sparse chain verification requires prepare() before execution")
         if self._functional:
             raise RuntimeError("functional sparse chain verification requires run(...)")
-        self.kernel()
+        args = self._build_args(
+            self.draft_support_ids, self.draft_support_probs, self.drafts, self.target_ids, self.target_probs,
+            self.draft_valid, self.target_valid, self.token_limits, self.slots, self.generations, self.live_rows,
+            self.output,
+        )
+        _launch_op(self.kernel, args)
         return self.output
