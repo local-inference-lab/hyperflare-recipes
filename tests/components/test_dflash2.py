@@ -18,7 +18,8 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 @pytest.mark.parametrize('world', [1, 2, 4, 8])
 def test_non_square_attention_scratch_and_proposal_views(world):
     config = SimpleNamespace(block_size=8,
-        text=dict(hidden_size=5120, intermediate_size=12288, vocab_size=128),
+        text=dict(hidden_size=5120, intermediate_size=12288, vocab_size=128,
+                  dflash_config=dict(conv_kernel_size=2, conv_group_size=16)),
         attention=DraftAttentionGeometry(32, 8, 128, 128, 128, 10000000., 2048))
     shard = TensorParallelShard(0, world)
     scratch = DraftScratch.allocate(config, shard, 32, 'meta')
@@ -49,7 +50,8 @@ def test_non_square_attention_scratch_and_proposal_views(world):
 @pytest.mark.parametrize("width", [8, 13, 16])
 def test_effective_block_preserves_checkpoint_and_scratch_fields(width):
     config = SimpleNamespace(block_size=8,
-        text=dict(hidden_size=5120, intermediate_size=17408, vocab_size=128),
+        text=dict(hidden_size=5120, intermediate_size=17408, vocab_size=128,
+                  dflash_config=dict(conv_kernel_size=2, conv_group_size=16)),
         attention=DraftAttentionGeometry(32, 8, 128, 128, 128, 10000000., 2048))
     shard = TensorParallelShard(0, 1)
     scratch = DraftScratch.allocate(config, shard, width, "meta", block_size=width)
@@ -558,3 +560,246 @@ def test_parallel_draft_prepare_binds_2d_shortlist_scores_example(monkeypatch):
         assert id_stride == (block * top_k, 1)
     kernel = draft_sampling._draft_shortlist_score_candidates
     assert {"candidate_stride", "score_stride", "id_stride"}.issubset(set(kernel.do_not_specialize))
+
+
+def _valid_dflash2_dict():
+    from hyperflare_recipes.recipes.qwen38.draft_config import EXPECTED
+
+    return dict(
+        model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_act="silu",
+        dtype="bfloat16", attention_bias=False, attention_dropout=0., tie_word_embeddings=False,
+        use_sliding_window=True, is_causal=False, layer_types=["sliding_attention"] * 5,
+    ) | copy.deepcopy(EXPECTED)
+
+
+@pytest.mark.parametrize("mutate,match", [
+    (lambda d: d.__setitem__("is_causal", 0), "decoder arithmetic"),
+    (lambda d: d.__setitem__("use_sliding_window", 1), "decoder arithmetic"),
+    (lambda d: d.__setitem__("attention_bias", 0), "decoder arithmetic"),
+    (lambda d: d.__setitem__("attention_dropout", False), "decoder arithmetic"),
+    (lambda d: d.__setitem__("dflash_config", None), "dflash_config mapping"),
+    (lambda d: d.__setitem__("max_position_embeddings", 0), "max_position_embeddings"),
+    (lambda d: d.__setitem__("max_position_embeddings", True), "max_position_embeddings"),
+    (lambda d: d.__setitem__("sliding_window", 4), "block_size must not exceed sliding_window"),
+    (lambda d: d["dflash_config"].__setitem__("conv_kernel_size", 9), "conv_kernel_size must not exceed block_size"),
+    (lambda d: d["dflash_config"].__setitem__("conv_kernel_size", 0), "positive conv_kernel_size"),
+    (lambda d: d["dflash_config"].__setitem__("conv_kernel_size", 2.0), "positive conv_kernel_size"),
+    (lambda d: d["dflash_config"].__setitem__("conv_group_size", 3), "conv_group_size must divide hidden_size"),
+    (lambda d: d["dflash_config"].__setitem__("selector_rank", 0), "positive selector_rank"),
+    (lambda d: d["dflash_config"].__setitem__("selector_top_k", 0), "positive selector_top_k"),
+    (lambda d: d["dflash_config"].__setitem__("mask_token_id", True), "mask token"),
+    (lambda d: d.__setitem__("output_multiplier", True), "output transform"),
+    (lambda d: d.__setitem__("input_embedding_scale", 2.0), "input embedding scale"),
+    (lambda d: d["dflash_config"].__setitem__("input_embedding_scale", 0.5), "input embedding scale"),
+    (lambda d: d.__setitem__("input_embedding_scale", True), "input embedding scale"),
+])
+def test_dflash2_config_enforces_window_conv_context_and_scale_contracts(mutate, match):
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+
+    raw = _valid_dflash2_dict()
+    mutate(raw)
+    with pytest.raises(ValueError, match=match):
+        DFlash2Config.from_dict(raw, target_hidden=2560, target_vocabulary=248320,
+                                target_layers=48, expected={})
+
+
+def test_dflash2_config_exposes_conv_and_validates_context():
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+
+    raw = _valid_dflash2_dict()
+    config = DFlash2Config.from_dict(raw, target_hidden=2560, target_vocabulary=248320,
+                                     target_layers=48, expected={})
+    assert (config.conv_kernel_size, config.conv_group_size) == (2, 16)
+    assert config.conv_channels == 2 * 2 * 2560 // 16
+    assert config.max_position_embeddings == 262144
+    config.validate_context(262144)
+    with pytest.raises(ValueError, match="max_position_embeddings 262,144"):
+        config.validate_context(262145)
+
+
+def test_draft_convolution_geometry_follows_config():
+    from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
+
+    config = SimpleNamespace(
+        block_size=8,
+        text=dict(
+            hidden_size=256, intermediate_size=512, vocab_size=128,
+            dflash_config=dict(conv_kernel_size=3, conv_group_size=32),
+        ),
+        attention=DraftAttentionGeometry(4, 2, 64, 64, 64, 10000., 64),
+    )
+    shard = TensorParallelShard(0, 1)
+    scratch = DraftScratch.allocate(config, shard, 8, "cpu")
+    templates = _draft_templates(config, shard, scratch, "cpu")
+    expected_channels = 2 * 3 * 256 // 32
+    assert expected_channels != 4 * 256 // 16
+    assert templates.convolution["coefficients"].shape == (8, expected_channels)
+
+    # Missing or non-positive dflash_config convolution keys fail fast without default substitution.
+    for bad_text, match in (
+        (dict(hidden_size=256, intermediate_size=512, vocab_size=128), "dflash_config mapping"),
+        (dict(hidden_size=256, intermediate_size=512, vocab_size=128,
+              dflash_config=dict(conv_group_size=32)), "positive conv_kernel_size"),
+        (dict(hidden_size=256, intermediate_size=512, vocab_size=128,
+              dflash_config=dict(conv_kernel_size=3)), "positive conv_group_size"),
+    ):
+        bad_cfg = SimpleNamespace(block_size=8, text=bad_text, attention=config.attention)
+        with pytest.raises(ValueError, match=match):
+            _draft_templates(bad_cfg, shard, scratch, "cpu")
+
+    source = torch.zeros((8, 256), dtype=torch.bfloat16)
+    weights = {
+        "base": torch.zeros((2, 3, 256), dtype=torch.bfloat16),
+        "projection": torch.zeros((expected_channels, 256), dtype=torch.bfloat16),
+    }
+    bad_buffers = {
+        "coefficients": torch.zeros((8, expected_channels - 1), dtype=torch.bfloat16),
+        "before": torch.zeros((8, 256), dtype=torch.bfloat16),
+        "after": torch.zeros((8, 256), dtype=torch.bfloat16),
+    }
+    with pytest.raises(ValueError, match="dynamic convolution buffer coefficients"):
+        PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
+                                   session=None, name="conv", buffers=bad_buffers)
+    for key, shape in (
+        ("coefficients", (8, expected_channels, 1)),
+        ("before", (4, 256)),
+        ("after", (8, 128)),
+    ):
+        buffers = {
+            "coefficients": torch.zeros((8, expected_channels), dtype=torch.bfloat16),
+            "before": torch.zeros((8, 256), dtype=torch.bfloat16),
+            "after": torch.zeros((8, 256), dtype=torch.bfloat16),
+        }
+        buffers[key] = torch.zeros(shape, dtype=torch.bfloat16)
+        with pytest.raises(ValueError, match=f"dynamic convolution buffer {key}"):
+            PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
+                                       session=None, name="conv", buffers=buffers)
+
+    # Distributed convolution checks divisibility against the configured 48-channel width and local buffer shape.
+    valid_buffers = {
+        "coefficients": torch.zeros((8, expected_channels), dtype=torch.bfloat16),
+        "before": torch.zeros((8, 256), dtype=torch.bfloat16),
+        "after": torch.zeros((8, 256), dtype=torch.bfloat16),
+    }
+    for world_size in (5, 32):
+        with pytest.raises(ValueError, match="divisible by tensor-parallel world size"):
+            PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
+                                       session=None, name="conv", buffers=dict(valid_buffers),
+                                       runtime=SimpleNamespace(world_size=world_size))
+    bad_local = dict(valid_buffers, local_coefficients=torch.zeros((8, expected_channels // 2 - 1), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="dynamic convolution buffer local_coefficients"):
+        PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
+                                   session=None, name="conv", buffers=bad_local,
+                                   runtime=SimpleNamespace(world_size=2))
+
+
+def test_dflash2_preparation_rejects_block_exceeding_sliding_window():
+    from hyperflare_recipes.components.dflash2_preparation import DFlash2Preparation
+    from ignition.components.sampling import DeviceRequestState
+
+    draft = SimpleNamespace(
+        block_size=8,
+        text=dict(hidden_size=64, intermediate_size=128, vocab_size=128,
+                  dflash_config=dict(conv_kernel_size=2, conv_group_size=16)),
+        attention=DraftAttentionGeometry(2, 1, 32, 32, 32, 10000., 4),
+    )
+    weights = SimpleNamespace(config=SimpleNamespace(draft=draft), shard=TensorParallelShard(0, 1))
+    pool = SimpleNamespace(backing=torch.zeros((2, 16), dtype=torch.uint8))
+    requests = DeviceRequestState.allocate("cpu", vocab_size=128, capacity=2)
+    with pytest.raises(ValueError, match="exceed the draft sliding window"):
+        DFlash2Preparation(weights, pool, requests, None, None, decoder=None, embedding=None, head=None,
+                           page_tokens=64, completion=None, frame=None, sequence=None, session=None,
+                           workspace=None, verification_width=4, block_size=8)
+
+    wide_conv = SimpleNamespace(
+        block_size=4,
+        text=dict(hidden_size=64, intermediate_size=128, vocab_size=128,
+                  dflash_config=dict(conv_kernel_size=3, conv_group_size=16)),
+        attention=DraftAttentionGeometry(2, 1, 32, 32, 32, 10000., 64),
+    )
+    wide_weights = SimpleNamespace(config=SimpleNamespace(draft=wide_conv), shard=TensorParallelShard(0, 1))
+    with pytest.raises(ValueError, match="cover the draft convolution kernel size"):
+        DFlash2Preparation(wide_weights, pool, requests, None, None, decoder=None, embedding=None, head=None,
+                           page_tokens=64, completion=None, frame=None, sequence=None, session=None,
+                           workspace=None, verification_width=2, block_size=2)
+    # Verification-only width=1 builds no draft module and permits block_size=1.
+    width_one = DFlash2Preparation(wide_weights, pool, requests, None, None, decoder=None, embedding=None, head=None,
+                                   page_tokens=64, completion=None, frame=None, sequence=None, session=None,
+                                   workspace=None, verification_width=1, block_size=1)
+    assert width_one.block_size == 1
+
+    missing_conv = SimpleNamespace(
+        block_size=4,
+        text=dict(hidden_size=64, intermediate_size=128, vocab_size=128),
+        attention=DraftAttentionGeometry(2, 1, 32, 32, 32, 10000., 64),
+    )
+    missing_weights = SimpleNamespace(config=SimpleNamespace(draft=missing_conv), shard=TensorParallelShard(0, 1))
+    with pytest.raises(ValueError, match="dflash_config mapping"):
+        DFlash2Preparation(missing_weights, pool, requests, None, None, decoder=None, embedding=None, head=None,
+                           page_tokens=64, completion=None, frame=None, sequence=None, session=None,
+                           workspace=None, verification_width=2, block_size=4)
+
+
+def test_candidate_selector_clamps_out_of_bounds_predecessor():
+    from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
+
+    batch, block, top_k, vocab, rank_dim = 3, 2, 4, 16, 8
+    gen = torch.Generator().manual_seed(73)
+    selector = object.__new__(PreparedCandidateSelector)
+    selector.top_k = top_k
+    selector.weights = {
+        "predecessor": torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16),
+        "successor": torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16),
+    }
+    features = torch.randn((batch, block, rank_dim), generator=gen, dtype=torch.bfloat16)
+    selector.projected = features
+    unary = torch.randn((batch, block, top_k), generator=gen, dtype=torch.float32)
+    ids = torch.tensor([[[0, 1, 2, 3], [4, 5, 6, 7]]] * batch, dtype=torch.int64)
+    predecessor = torch.tensor([-1, 5, vocab], dtype=torch.int64)
+
+    scored = selector.score_shortlist(predecessor, 1, features, unary, ids)
+    assert torch.all(scored[0] == -torch.inf)
+    assert torch.all(scored[2] == -torch.inf)
+    coded = selector.weights["predecessor"][5] * features[1, 1]
+    expected_mid = unary[1, 1] + torch.matmul(selector.weights["successor"][ids[1, 1]], coded).float()
+    assert torch.equal(scored[1], expected_mid)
+
+    logits = torch.zeros((batch, vocab), dtype=torch.float32)
+    selector._correct(logits, predecessor, 1, unary[:, 1], ids[:, 1])
+    assert torch.all(logits[0] == -torch.inf)
+    assert torch.all(logits[2] == -torch.inf)
+    assert torch.equal(logits[1, ids[1, 1]], expected_mid)
+
+    functional = selector._functional_correct(
+        torch.zeros((batch, vocab), dtype=torch.float32), predecessor, 1, features[:, 1], unary[:, 1], ids[:, 1]
+    )
+    assert torch.equal(functional, logits)
+
+    # Valid boundary tokens (0 and vocab - 1) must not be clobbered by colliding out-of-range IDs.
+    mixed_ids = torch.tensor([
+        [0, -1, vocab - 1, vocab],       # valid 0 followed by -1, valid vocab-1 followed by vocab
+        [-1, 5, vocab, 7],               # no valid token 0; invalid entries must leave column 0 at -inf
+        [vocab, 0, -2, 3],               # invalid before valid 0, then another invalid
+    ], dtype=torch.int64)
+    valid_pred = torch.tensor([2, 4, 6], dtype=torch.int64)
+    mixed_unary = torch.tensor([
+        [1.25, 9.0, -0.75, 8.0],
+        [7.0, 2.5, 6.0, -1.5],
+        [5.0, 0.5, 4.0, 1.0],
+    ], dtype=torch.float32)
+    mixed_logits = torch.zeros((batch, vocab), dtype=torch.float32)
+    selector._correct(mixed_logits, valid_pred, 1, mixed_unary, mixed_ids)
+    mixed_func = selector._functional_correct(
+        torch.zeros((batch, vocab), dtype=torch.float32), valid_pred, 1, features[:, 1], mixed_unary, mixed_ids
+    )
+    assert torch.equal(mixed_logits, mixed_func)
+    for row in range(batch):
+        row_coded = selector.weights["predecessor"][valid_pred[row]] * features[row, 1]
+        expected_row = torch.full((vocab,), -torch.inf, dtype=torch.float32)
+        for col in range(top_k):
+            tok = int(mixed_ids[row, col])
+            if 0 <= tok < vocab:
+                expected_row[tok] = mixed_unary[row, col] + torch.dot(
+                    selector.weights["successor"][tok], row_coded
+                ).float()
+        assert torch.equal(mixed_logits[row], expected_row)

@@ -202,6 +202,13 @@ class PreparationConfig(BasePreparationConfig):
         max_context = max(MAX_SCALED_CONTEXT, self.geometry.max_position_embeddings)
         if self.device < 0 or not 64 <= self.context <= max_context or self.context % 64:
             raise ValueError(f"device must be nonnegative and context must be 64-aligned in [64,{max_context}]")
+        if self.mtp and self.speculative_method == "dflash2":
+            draft_limit = draft_spec(self.geometry).expected.get("max_position_embeddings")
+            if draft_limit is not None and self.context > draft_limit:
+                raise ValueError(
+                    f"context {self.context:,} exceeds DFlash2 draft "
+                    f"max_position_embeddings {draft_limit:,}"
+                )
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("prefill chunk size must be 64-aligned in [64,context]")
         if self.pages is not None and (type(self.pages) is not int or self.pages <= 0):
@@ -442,6 +449,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         from hyperflare_recipes.components.dflash2_weights import DraftWeights
 
         draft_config = load_draft_config(config.draft_snapshot, geometry=g)
+        draft_config.validate_context(config.context)
         draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
                                           progress=progress, online_mxfp8=config.online_mxfp8)
         from .dflash import draft_embedding as rank_draft_embedding

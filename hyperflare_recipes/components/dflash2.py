@@ -11,6 +11,7 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm, rotate_half
 
 from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllGather
+from hyperflare_recipes.components.dflash2_geometry import conv_channels, conv_geometry
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
 from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
 from hyperflare_recipes.components.linear import prepare_projection
@@ -227,6 +228,7 @@ class DraftScratch:
 def _draft_templates(config, shard, scratch, device, *, examples=None):
     attention, text = config.attention, config.text
     tokens, hidden, block = scratch.tokens, scratch.hidden_size, scratch.block_size
+    coefficients_width = conv_channels(config)
     heads, kv_heads = attention.local(shard)
     rows = tokens // block
     pages = rows * ((attention.window + block + PAGE_TOKENS - 1) // PAGE_TOKENS)
@@ -257,7 +259,7 @@ def _draft_templates(config, shard, scratch, device, *, examples=None):
         local_logits=empty("local_logits", (tokens, scratch.local_vocabulary_size)),
         gathered_logits=empty("gathered_logits", (tokens, scratch.local_vocabulary_size * shard.world_size)),
         convolution={
-            "coefficients": empty("convolution.coefficients", (tokens, 2 * 2 * hidden // 16)),
+            "coefficients": empty("convolution.coefficients", (tokens, coefficients_width)),
             "before": empty("convolution.before", (tokens, hidden)),
             "after": empty("convolution.after", (tokens, hidden)),
         },
@@ -345,11 +347,12 @@ class PreparedDraft:
             runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
             num_rows=metadata.live_counts[:1]).functional(session=session, dynamic_inputs=True)
         self.layers = []
+        _, conv_group = conv_geometry(c)
         for index, layer in enumerate(weights.draft.layers):
             prefix = f"{name}.layer{index}"
             attention_source, mlp_source = s.convolution["before"], s.convolution["before"]
             conv = {kind: PreparedGroupedConvolution(s.normalized, getattr(layer, kind), block_size=scratch.block_size,
-                group_size=16, session=session, name=prefix + "." + kind, buffers=s.convolution,
+                group_size=conv_group, session=session, name=prefix + "." + kind, buffers=s.convolution,
                 token_capacity=s.convolution["before"].shape[0], runtime=convolution_runtime,
                 coordinator=coordinator) for kind in ("attention_conv", "mlp_conv")}
             for operation in conv.values():
