@@ -865,15 +865,17 @@ class PreparedDraftBlockBroadcast:
                     sampled=((depth, batch), torch.int64), valid=((depth, batch), torch.bool))
 
     def __init__(self, proposals, drafts, probabilities, valid, sampled, *, runtime,
-                 session, coordinator, name):
+                 session, coordinator, name, write_dense=True):
         from hyperflare_recipes.components.collectives import PreparedBroadcast
 
         batch, depth = drafts.shape
         if not proposals or len(proposals) != depth or any(p.broadcast is not None for p in proposals):
             raise ValueError("block proposal broadcast requires an unbroadcast complete proposal chain")
-        if (probabilities.shape[:2] != (batch, depth) or valid.shape != drafts.shape
-                or sampled.shape != (batch,)):
+        if (valid.shape != drafts.shape or sampled.shape != (batch,)
+                or (write_dense and (probabilities is None or probabilities.shape[:2] != (batch, depth)))
+                or (not write_dense and probabilities is not None and probabilities.shape[:2] != (batch, depth))):
             raise ValueError("block proposal outputs must cover every request and draft position")
+        self.write_dense = bool(write_dense)
         self.layout = self.broadcast_layout(batch, depth)
         examples = {key: torch.empty(shape, dtype=dtype, device=drafts.device)
                     for key, (shape, dtype) in self.layout.items()}
@@ -893,15 +895,27 @@ class PreparedDraftBlockBroadcast:
         state["sampled"][position].copy_(sampled)
         state["valid"][position].copy_(scratch["valid"][:, 0])
 
-    def finish(self, state, drafts, probabilities, valid, sampled, active, limits):
+    def finish(self, state, drafts, probabilities, valid, sampled, active, limits, *, write_dense=None):
         self.broadcast(tuple(state.values()))
         drafts.copy_(state["sampled"].T)
         sampled.copy_(state["sampled"][-1])
         positions = torch.arange(drafts.shape[1], device=drafts.device)
         valid.copy_(state["valid"].T & active[:, None] & (positions[None, :] < limits[:, None] - 1))
+        emit_dense = self.write_dense if write_dense is None else bool(write_dense)
+        if not emit_dense:
+            support_ids = state["support_ids"].permute(1, 0, 2).contiguous()
+            raw_probs = state["support_probabilities"].permute(1, 0, 2)
+            # Scatter-compatible broadcast storage repeats token zero's probability across every
+            # padding slot. Retain only the first token-zero entry so sparse verification sees
+            # unit probability mass and exact q(0) by summation over matching IDs.
+            is_zero = support_ids == 0
+            first_zero = is_zero & (is_zero.to(torch.int32).cumsum(-1) == 1)
+            support_probs = torch.where(is_zero & ~first_zero, 0.0, raw_probs).contiguous()
+            return support_ids, support_probs
         probabilities.zero_()
         probabilities.scatter_(2, state["support_ids"].permute(1, 0, 2),
                                state["support_probabilities"].permute(1, 0, 2))
+        return None
 
 
 def _fused_walk_launch_config(rank_dim: int, k_pad: int) -> tuple[int, int]:

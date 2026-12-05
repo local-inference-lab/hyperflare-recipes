@@ -144,7 +144,7 @@ class PreparedTarget:
     """Expose Qwen's target forward to the shared speculative round."""
 
     def __init__(self, owner, scratch, metadata, *, session, name, workspace, mode,
-                 **collectives):
+                 vocabulary_parallel=False, **collectives):
         self.session = session
         self.state = PreparedTargetState(owner, metadata)
         wide = metadata.max_query_tokens > 1
@@ -160,10 +160,13 @@ class PreparedTarget:
             owner.completion, owner.frame, owner.sequence, session=session, name=name,
             max_cache_pages=owner.max_cache_pages, verification=True,
             gdn_records=owner.records if wide else None, gdn_in_place=not wide,
+            vocabulary_parallel=vocabulary_parallel,
             **qsa_shard, **collectives)
         self.forward.capture_context(metadata, owner.weights.config.draft)
         self.auxiliary = self.forward.auxiliary
+        self.local_logits = self.forward.local_logits
         self.scratch = SimpleNamespace(logits=self.forward.scratch.logits,
+            local_logits=self.forward.local_logits,
             hidden=self.forward.scratch.sample_hidden)
         self.commit_counts = torch.zeros_like(metadata.lengths)
         self.replay = None
@@ -180,7 +183,7 @@ class PreparedTarget:
         self.forward.release_outputs()
         if self.replay is not None:
             self.replay.functional(session=self.session, dynamic_metadata=True)
-        self.scratch = self.auxiliary = self.commit_counts = None
+        self.scratch = self.auxiliary = self.commit_counts = self.local_logits = None
 
     def __call__(self, metadata):
         runtime = self.state.begin_runtime(metadata)
@@ -222,7 +225,8 @@ class SpeculativePreparation(DFlash2Preparation):
                  runtime=None, vocabulary_runtime=None, coordinator=None, verification_width=8,
                  sampling_workspace=None, gather_runtime=None, result_runtime=None,
                  shortlist_runtime=None, qsa_gather_runtime=None,
-                 block_proposal_broadcast=False, shortlist_only=False):
+                 block_proposal_broadcast=False, shortlist_only=False,
+                 vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None):
         self.target_weights, self.cache, self.rotary, self.table = weights, cache, rotary, table
         self.context, self.max_cache_pages = context, max_cache_pages
         self.qsa_gather_runtime = qsa_gather_runtime
@@ -248,7 +252,9 @@ class SpeculativePreparation(DFlash2Preparation):
             runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
             block_size=draft_config.block_size, gather_runtime=gather_runtime,
             result_runtime=result_runtime, shortlist_runtime=shortlist_runtime,
-            block_proposal_broadcast=block_proposal_broadcast, shortlist_only=shortlist_only)
+            block_proposal_broadcast=block_proposal_broadcast, shortlist_only=shortlist_only,
+            vocabulary_top_k=vocabulary_top_k, target_topk_runtime=target_topk_runtime,
+            logprob_runtime=logprob_runtime)
 
     def buffers(self):
         return {}

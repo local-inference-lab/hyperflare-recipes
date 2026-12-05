@@ -18,6 +18,7 @@ class DFlash2Preparation:
                  verification_width=8, study_width=None, runtime=None,
                  vocabulary_runtime=None, coordinator=None, block_size=None, gather_runtime=None, examples=None,
                  result_runtime=None, shortlist_runtime=None, block_proposal_broadcast=False, shortlist_only=False,
+                 vocabulary_top_k=None, target_topk_runtime=None, logprob_runtime=None,
                  ):
         width = verification_width if study_width is None else study_width
         if type(width) is not int or not 1 <= width <= 16:
@@ -32,6 +33,9 @@ class DFlash2Preparation:
         self.gather_runtime = gather_runtime
         self.result_runtime = result_runtime
         self.block_proposal_broadcast = block_proposal_broadcast
+        self.vocabulary_top_k = vocabulary_top_k
+        self.target_topk_runtime = target_topk_runtime
+        self.logprob_runtime = logprob_runtime
         self.markov_runtime = None
         self.owners = []
         self.forwards = SimpleNamespace(decoder=decoder,
