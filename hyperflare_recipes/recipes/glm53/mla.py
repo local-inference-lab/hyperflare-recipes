@@ -421,7 +421,10 @@ class QueryChain:
         else:
             items = [qb]
         if isinstance(ab, tuple):
-            items.extend(ab)
+            items.extend(
+                t.view(torch.uint8) if t.dtype == torch.float8_e8m0fnu else t
+                for t in ab
+            )
         else:
             items.append(ab)
         return items
@@ -870,11 +873,14 @@ class PreparedGlmMLA:
         cache_payload = torch.cat((latent, norm_key, gate), dim=-1)
         return query_res, idx_query, weight_in, cache_payload
 
-    def _prepare_query_slice(self, query_res_s, *, weights=None):
+    def _prepare_query_slice(self, query_res_s, *, out=None, weights=None):
         rows = query_res_s.shape[0]
         qb_w = None if weights is None else weights.q_b_proj
         ab_w = None if weights is None else weights.absorb
         query = self.projections["q_b_proj"](query_res_s, weight=qb_w).view(rows, 64, 256)
+        if out is not None:
+            self.query_absorption(query.transpose(0, 1), output=out.transpose(0, 1), weight=ab_w)
+            return out
         return self.query_absorption(query.transpose(0, 1), weight=ab_w).transpose(0, 1).contiguous()
 
     def prepare_query_shard(self, query_res_sh, *, weights=None):
@@ -886,7 +892,7 @@ class PreparedGlmMLA:
         absorbed = torch.empty((rows, 64, 512), dtype=torch.bfloat16, device=query_res_sh.device)
         for start in range(0, rows, step):
             end = start + step
-            absorbed[start:end].copy_(self._prepare_query_slice(query_res_sh[start:end], weights=weights))
+            self._prepare_query_slice(query_res_sh[start:end], out=absorbed[start:end], weights=weights)
         return absorbed
 
     def start_query_shard(self, query_res_sh, *, dependencies=(), weights=None):

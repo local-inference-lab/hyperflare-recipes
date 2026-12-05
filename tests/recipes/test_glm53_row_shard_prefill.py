@@ -414,3 +414,307 @@ def test_tp2_roce_and_dma_row_shard_eligibility(monkeypatch):
     assert not decoder.pipelined
     assert decoder.shard_rows is not None and decoder.shard_rows.numel() == 2048
     assert decoder.final_gather is not None
+
+
+def test_mla_prepare_query_shard_writes_directly_into_absorbed_buffer():
+    from hyperflare_recipes.recipes.glm53.mla import PreparedGlmMLA
+
+    mla = object.__new__(PreparedGlmMLA)
+    mla.row_shard_slice = 4
+    received_outputs = []
+
+    def fake_q_b_proj(src, *, weight=None):
+        del weight
+        return src[:, :1].expand(src.shape[0], 64 * 256).contiguous()
+
+    def fake_absorb(query_t, output=None, *, weight=None):
+        del weight
+        assert query_t.shape == (64, 4, 256)
+        assert output is not None
+        assert output.shape == (64, 4, 512)
+        assert output.stride() == (512, 64 * 512, 1)
+        received_outputs.append(output)
+        output.copy_(query_t[:, :, :1].expand(64, 4, 512) * 2)
+        return output
+
+    mla.projections = {"q_b_proj": fake_q_b_proj}
+    mla.query_absorption = fake_absorb
+
+    query_res = torch.arange(8, dtype=torch.bfloat16)[:, None].expand(8, 1536).contiguous()
+    absorbed = mla.prepare_query_shard(query_res)
+    assert absorbed.shape == (8, 64, 512) and absorbed.is_contiguous()
+    assert len(received_outputs) == 2
+    base_ptr = absorbed.untyped_storage().data_ptr()
+    assert all(out.untyped_storage().data_ptr() == base_ptr for out in received_outputs)
+    assert received_outputs[0].storage_offset() == 0
+    assert received_outputs[1].storage_offset() == 4 * 64 * 512
+    expected = (torch.arange(8, dtype=torch.bfloat16) * 2)[:, None, None].expand(8, 64, 512)
+    assert torch.equal(absorbed, expected)
+
+
+def test_quantized_projection_accepts_caller_output_slice_and_validates_layout(monkeypatch):
+    from hyperflare_recipes.components import linear
+
+    proj = object.__new__(linear.QuantizedProjection)
+    proj.output = None
+    proj.output_layout = ((4, 8), (8, 1), torch.bfloat16)
+    proj.workspace = None
+    proj.workspace_nbytes = 16
+    proj.encoded = None
+    proj.encoded_layout = None
+    proj.sm103 = False
+    proj.bias = None
+    proj.weight = "default_weight"
+    proj.plan = "plan"
+
+    calls = []
+
+    def fake_mm(source, weight, *, out, plan, workspace):
+        calls.append((weight, out, workspace.numel()))
+        out.copy_(source[:, :8] + 1)
+        return out
+
+    monkeypatch.setattr(linear.blockscaled, "mm", fake_mm)
+
+    seg = torch.zeros((8, 8), dtype=torch.bfloat16)
+    seg_a, seg_b = seg[:4], seg[4:]
+    src_a = torch.full((4, 16), 2.0, dtype=torch.bfloat16)
+    src_b = torch.full((4, 16), 5.0, dtype=torch.bfloat16)
+
+    out_a = proj(src_a, output=seg_a)
+    out_b = proj(src_b, output=seg_b, weight="runtime_weight")
+    assert out_a is seg_a and out_b is seg_b
+    assert torch.equal(seg[:4], torch.full((4, 8), 3.0, dtype=torch.bfloat16))
+    assert torch.equal(seg[4:], torch.full((4, 8), 6.0, dtype=torch.bfloat16))
+    assert calls[0][0] == "default_weight" and calls[1][0] == "runtime_weight"
+    assert calls[0][2] == 16 and calls[1][2] == 16
+
+    with pytest.raises(ValueError, match="prepared shape, strides, dtype, and device"):
+        proj(src_a, output=torch.empty((4, 10), dtype=torch.bfloat16)[:, :8])
+    with pytest.raises(ValueError, match="prepared shape, strides, dtype, and device"):
+        proj(src_a, output=torch.empty((4, 8), dtype=torch.float32))
+
+
+def test_quantized_projection_bias_overlap_guard_and_fake_tensor_mode(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    from hyperflare_recipes.components import linear
+
+    proj = object.__new__(linear.QuantizedProjection)
+    proj.output = None
+    proj.output_layout = ((1, 8), (8, 1), torch.bfloat16)
+    proj.workspace = None
+    proj.workspace_nbytes = 16
+    proj.encoded = None
+    proj.encoded_layout = None
+    proj.sm103 = False
+    proj.weight = "default_weight"
+    proj.plan = "plan"
+
+    def fake_mm(source, weight, *, out, plan, workspace):
+        del weight, plan, workspace
+        out.copy_(source[:, :8])
+        return out
+
+    monkeypatch.setattr(linear.blockscaled, "mm", fake_mm)
+
+    bias = torch.full((8,), 2.0, dtype=torch.bfloat16)
+    proj.bias = bias
+    src = torch.full((1, 16), 3.0, dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="projection output must not overlap bias"):
+        proj(src, output=bias.view(1, 8))
+
+    out = torch.zeros((1, 8), dtype=torch.bfloat16)
+    res = proj(src, output=out)
+    assert res is out
+    assert torch.equal(out, torch.full((1, 8), 5.0, dtype=torch.bfloat16))
+
+    with FakeTensorMode():
+        fake_bias = torch.empty((8,), dtype=torch.bfloat16)
+        fake_out = torch.empty((1, 8), dtype=torch.bfloat16)
+        fake_src = torch.empty((1, 16), dtype=torch.bfloat16)
+        proj.bias = fake_bias
+        traced_out = proj(fake_src, output=fake_out)
+        assert traced_out is fake_out
+
+    proj.bias = bias
+    gm = make_fx(lambda x, o: proj(x, output=o), tracing_mode="fake", _allow_non_fake_inputs=True)(src, out)
+    assert gm is not None
+
+
+def test_grouped_projection_direct_functional_write_avoids_copy():
+    from hyperflare_recipes.components import linear
+
+    class FakeDirectUnquantized(linear.UnquantizedProjection):
+        def __init__(self, output_layout):
+            self.output_layout = output_layout
+            self.received = []
+
+        def __call__(self, source, output=None, *, weight=None):
+            assert output is not None
+            self.received.append((output, weight))
+            output.fill_(7.0)
+            return output
+
+    class FakeStagedQuantized(linear.QuantizedProjection):
+        def __init__(self):
+            # Contiguous staging layout differs from strided group slice (stride (6, 1)),
+            # forcing PreparedProjectionGroup to copy from a contiguous temporary.
+            self.output_layout = ((4, 4), (4, 1), torch.bfloat16)
+
+        def __call__(self, source, output=None, *, encoded_bases=None, weight=None):
+            del encoded_bases, weight
+            assert output is None
+            return torch.full((source.shape[0], 4), 3.0, dtype=source.dtype)
+
+    group = object.__new__(linear.PreparedProjectionGroup)
+    group.output = None
+    group.output_layout = ((4, 6), (6, 1), torch.bfloat16)
+    group.widths = (4, 2)
+    direct_proj = FakeDirectUnquantized(((4, 2), (6, 1), torch.bfloat16))
+    group.projections = [FakeStagedQuantized(), direct_proj]
+
+    result = group(torch.zeros((4, 8), dtype=torch.bfloat16))
+    assert result.shape == (4, 6)
+    assert len(direct_proj.received) == 1
+    assert direct_proj.received[0][0].untyped_storage().data_ptr() == result.untyped_storage().data_ptr()
+    assert direct_proj.received[0][1] is None
+    assert torch.equal(result[:, :4], torch.full((4, 4), 3.0, dtype=torch.bfloat16))
+    assert torch.equal(result[:, 4:], torch.full((4, 2), 7.0, dtype=torch.bfloat16))
+
+
+def test_kda_split_mxfp8_zero_copy_segment_and_stride_contract(monkeypatch):
+    from hyperflare_recipes.components import linear
+    from hyperflare_recipes.components.weights import GroupedLinearWeights
+    from hyperflare_recipes.recipes.glm53 import kda as kda_module
+
+    class FakeQuantized(linear.QuantizedProjection):
+        def __init__(self, fill):
+            self.fill = fill
+            self.seen_weights = []
+
+        def __call__(self, source, output=None, *, encoded_bases=None, weight=None):
+            del encoded_bases
+            self.seen_weights.append(weight)
+            assert output is not None
+            output.fill_(self.fill)
+            return output
+
+    class FakeUnquantized(linear.UnquantizedProjection):
+        def __init__(self, width, fills):
+            self.width = width
+            self.fills = iter(fills) if isinstance(fills, (tuple, list)) else None
+            self.fill = None if self.fills is not None else fills
+            self.bound_output = None
+            self.seen_weights = []
+
+        def __call__(self, source, output=None, *, weight=None):
+            self.seen_weights.append(weight)
+            value = next(self.fills) if self.fills is not None else self.fill
+            if output is not None:
+                output.fill_(value)
+                return output
+            if self.bound_output is None:
+                self.bound_output = torch.empty(
+                    (source.shape[0], self.width), dtype=source.dtype, device=source.device
+                )
+            self.bound_output.fill_(value)
+            return self.bound_output
+
+    op = object.__new__(kda_module.PreparedGlmKDA)
+    op._split_input_proj = True
+    op.world = 2
+    op.tokens = 4
+    op.seg_tokens = 8
+    op.rank_index = torch.tensor([0], dtype=torch.int64)
+    op.segment_eye = torch.eye(128, dtype=torch.float32).unsqueeze(0)
+    op.conv_plan = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(nbytes=16),))
+    op.recurrent_plan = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(nbytes=16),))
+    op.weights = {
+        "conv1d.weight": torch.zeros((24576, 4), dtype=torch.bfloat16),
+        "A_log": torch.zeros((64,), dtype=torch.float32),
+        "dt_bias": torch.zeros((64 * 128,), dtype=torch.float32),
+    }
+    qkv_proj = FakeQuantized(1.5)
+    bf_proj = FakeUnquantized(192, (2.5, 4.5))
+    fb_proj = FakeQuantized(3.5)
+    op.projections = {"qkv_proj": qkv_proj, "beta_forget_proj": bf_proj, "f_b_proj": fb_proj}
+
+    assert op.zero_copy_segment is True
+    assert op.segment_projected_width == 24576
+
+    seg_proj = torch.empty((8, 24576), dtype=torch.bfloat16)
+    seg_raw_g = torch.empty((8, 8192), dtype=torch.bfloat16)
+    seg_proj_a, seg_proj_b = seg_proj[:4], seg_proj[4:]
+    seg_raw_g_a, seg_raw_g_b = seg_raw_g[:4], seg_raw_g[4:]
+    src = torch.zeros((4, 4096), dtype=torch.bfloat16)
+    rt_w = SimpleNamespace(
+        input_proj=GroupedLinearWeights(parts=("w_qkv", "w_bf"), widths=(24576, 192)),
+        f_b_proj="w_fb",
+        conv1d=op.weights["conv1d.weight"],
+        A_log=op.weights["A_log"],
+        dt_bias=op.weights["dt_bias"],
+    )
+
+    qkv_a, beta_a, fin_a = op.project_input_shard(src, out=seg_proj_a, weights=rt_w)
+    qkv_b, beta_b, fin_b = op.project_input_shard(src, out=seg_proj_b, weights=rt_w)
+    raw_g_a = op.project_forget_shard(fin_a, out=seg_raw_g_a, weights=rt_w)
+    raw_g_b = op.project_forget_shard(fin_b, out=seg_raw_g_b, weights=rt_w)
+
+    assert qkv_a is seg_proj_a and qkv_b is seg_proj_b
+    assert raw_g_a is seg_raw_g_a and raw_g_b is seg_raw_g_b
+    assert beta_a.shape == (4, 64) and beta_a.is_contiguous()
+    assert beta_b.shape == (4, 64) and beta_b.is_contiguous()
+    assert fin_a.shape == (4, 128) and fin_a.is_contiguous()
+    assert torch.equal(beta_a, torch.full((4, 64), 2.5, dtype=torch.bfloat16))
+    assert torch.equal(beta_b, torch.full((4, 64), 4.5, dtype=torch.bfloat16))
+    assert qkv_proj.seen_weights == ["w_qkv", "w_qkv"]
+    assert bf_proj.seen_weights == ["w_bf", "w_bf"]
+    assert fb_proj.seen_weights == ["w_fb", "w_fb"]
+
+    observed = {}
+
+    def fake_short_conv(plan, *, x, out, **kwargs):
+        del plan, kwargs
+        observed["conv_x"] = x
+        out.zero_()
+
+    def fake_summarize(plan, *, raw_g, raw_beta, pool, output, **kwargs):
+        del plan, kwargs
+        observed["raw_g"] = raw_g
+        observed["raw_beta"] = raw_beta
+        pool[2].zero_()
+        pool[3].zero_()
+        output.zero_()
+
+    monkeypatch.setattr(kda_module, "run_short_conv", fake_short_conv)
+    monkeypatch.setattr(kda_module.kda_prefill, "segment_summarize", fake_summarize)
+
+    meta = DeltaMetadata.allocate(1, torch.device("cpu"))
+    meta.num_seqs.fill_(1)
+    meta.num_tokens.fill_(16)
+    halo_full = torch.zeros((2, 3, 24576 + 12288), dtype=torch.bfloat16)
+    op.summarize_segment(
+        qkv_a, qkv_b, raw_g_a, raw_g_b, beta_a, beta_b, halo_full, meta,
+        seg_projected=seg_proj, seg_raw_g=seg_raw_g, weights=rt_w,
+    )
+    assert observed["conv_x"] is seg_proj
+    assert observed["conv_x"].stride() == (24576, 1)
+    assert observed["raw_g"].untyped_storage().data_ptr() == seg_raw_g.untyped_storage().data_ptr()
+    assert observed["raw_beta"].shape == (8, 64)
+    assert torch.equal(observed["raw_beta"][:4], torch.full((4, 64), 2.5, dtype=torch.bfloat16))
+    assert torch.equal(observed["raw_beta"][4:], torch.full((4, 64), 4.5, dtype=torch.bfloat16))
+    with pytest.raises(NotImplementedError, match="project_input_shard"):
+        op(src, meta)
+
+    # Fused BF16 path retains 24768-wide zero-copy segment layout.
+    bf16_op = object.__new__(kda_module.PreparedGlmKDA)
+    bf16_op._split_input_proj = False
+    bf16_op.projections = {
+        "input_proj": FakeUnquantized(24768, 1.0),
+        "f_b_proj": FakeUnquantized(8192, 1.0),
+    }
+    assert bf16_op.zero_copy_segment is True
+    assert bf16_op.segment_projected_width == 24768

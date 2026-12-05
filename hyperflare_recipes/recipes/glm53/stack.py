@@ -23,6 +23,10 @@ from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.mhc import MHCScratch
+from hyperflare_recipes.components.mhc_overlap import (
+    fused_nonlagged_mhc_deferrable,
+    link_fused_nonlagged_mhc_layers,
+)
 from hyperflare_recipes.components.mlp import MLPScratch
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -290,6 +294,7 @@ class PreparedDecoder:
                  metadata: DecoderMetadata, *, mode, runtime, vocabulary_runtime, coordinator, session, name,
                  workspace, progress=None, feedback=None, max_cache_pages=None, context=None, kda_records=None,
                  scoring=None, vision=None, row_shard_prefill=False, row_shard_attention=False, row_shard_exchange=None,
+                 kda_templates=None, mla_templates=None,
                  boundary_runtime=None, sharded_feedback=False, sample=True):
         if not sample and mode != "prefill":
             raise ValueError("GLM non-sampling decoder requires prefill mode")
@@ -460,8 +465,8 @@ class PreparedDecoder:
                     mla=mla_row_shard_scratch if use_row_shard_mla else scratch.mla,
                     attention_output=scratch.attention_output[:rows], mlp_output=scratch.mlp_output[:rows])
 
-        kda_templates: dict[object, dict[str, object]] = {}
-        mla_templates: dict[object, dict[str, object]] = {}
+        kda_templates = {} if kda_templates is None else kda_templates
+        mla_templates = {} if mla_templates is None else mla_templates
         if use_row_shard_kda or use_row_shard_mla:
             # Share one transient full-head weight template per distinct layer weight format for
             # tuning only; projections drop their references at finalization so zero replicated
@@ -494,6 +499,14 @@ class PreparedDecoder:
                         layer_template = full_kda_template(
                             layer_weights.attention, world_size=weights.shard.world_size, device=self.device)
                         kda_templates[fmt] = layer_template
+            prev_layer = self.layers[index - 1] if index > 0 else None
+            prev_can_defer = (
+                mode == "decode"
+                and not self.pipelined
+                and gathered_input is None
+                and fused_nonlagged_mhc_deferrable(prev_layer, runtime)
+            )
+            prev_sparse = index > 0 and isinstance(weights.layers[index - 1].mlp, MoEWeights)
             layer = PreparedGlmLayer(module, layer_weights.attention, layer_weights.mlp, layer_weights.residual,
                 scratch.residual if index == 0 else scratch.mlp_output, scratch.residual,
                 scratch.layer(module.block_type, sparse=isinstance(layer_weights.mlp, MoEWeights)), layer_state,
@@ -516,10 +529,14 @@ class PreparedDecoder:
                 contiguous_shards=self.contiguous_shards,
                 mlp_quarters=self.mlp_quarters,
                 gathered_mlp=gathered_mlp,
-                num_valid_tokens=metadata.recurrent.num_tokens if gathered_input is None else None)
+                num_valid_tokens=metadata.recurrent.num_tokens if gathered_input is None else None,
+                prev_can_defer=prev_can_defer,
+                prev_sparse=prev_sparse)
             self.layers.append(layer)
             if progress is not None:
                 progress(f"declared {mode} layer {index + 1}/45")
+        if not self.pipelined and mode == "decode":
+            link_fused_nonlagged_mhc_layers(self.layers)
         if self.weight_gather is not None and (self.pipelined or self.weight_gather.async_roce):
             from .decoder import _collect_plans
 

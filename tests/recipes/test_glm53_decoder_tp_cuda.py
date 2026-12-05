@@ -100,9 +100,16 @@ def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, follow
             for item in (layer, following):
                 if item is None:
                     continue
-                item.attention_hc = observe(item.attention_hc, scratch.attention_hc.normalized, -1)
-                item.attention_reduce = observe(item.attention_reduce, scratch.attention_output)
-                item.mlp_hc = observe(item.mlp_hc, scratch.mlp_hc.normalized, -1)
+                if item.attn_fused_mhc is not None:
+                    item.attn_fused_mhc = observe(item.attn_fused_mhc, scratch.attention_hc.normalized, -1)
+                elif item.attention_hc is not None:
+                    item.attention_hc = observe(item.attention_hc, scratch.attention_hc.normalized, -1)
+                if item.attention_reduce is not None:
+                    item.attention_reduce = observe(item.attention_reduce, scratch.attention_output)
+                if item.mlp_fused_mhc is not None:
+                    item.mlp_fused_mhc = observe(item.mlp_fused_mhc, scratch.mlp_hc.normalized, -1)
+                elif item.mlp_hc is not None:
+                    item.mlp_hc = observe(item.mlp_hc, scratch.mlp_hc.normalized, -1)
             if layer_index >= 3:
                 moe = layer.mlp
                 moe.router_projection = observe(moe.router_projection, scratch.mlp.router_logits)
@@ -165,9 +172,10 @@ def _rank(rank, world, rendezvous, snapshot, mode, capacity, layer_index, follow
                 metadata.num_tokens.fill_(count)
             stages = {
                 "attention_norm": scratch.attention_hc.normalized,
-                "attention": scratch.attention_output,
                 "mlp_input": scratch.mlp_hc.normalized,
             }
+            if any(item.attention_reduce is not None for item in (layer, following) if item is not None):
+                stages["attention"] = scratch.attention_output
             if layer_index >= 3:
                 stages.update(router_logits=scratch.mlp.router_logits, ids=scratch.mlp.router.ids,
                               weights=scratch.mlp.router.weights, shared=scratch.mlp.shared.output)
