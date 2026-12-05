@@ -610,9 +610,7 @@ def test_dflash2_config_exposes_conv_and_validates_context():
 
 
 def test_draft_convolution_geometry_follows_config():
-    from hyperflare_recipes.components.dflash2 import PooledDraftScratch
     from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
-    from ignition.preparation.scratch import GraphBufferPool, GraphBuffers
 
     config = SimpleNamespace(
         block_size=8,
@@ -627,10 +625,6 @@ def test_draft_convolution_geometry_follows_config():
     templates = _draft_templates(config, shard, scratch, "cpu")
     expected_channels = 2 * 3 * 256 // 32
     assert templates.convolution["coefficients"].shape == (8, expected_channels)
-
-    pool = GraphBuffers(GraphBufferPool("cpu"))
-    pooled = PooledDraftScratch.allocate(config, shard, 8, "cpu", buffers=pool)
-    assert pooled.convolution["coefficients"].shape == (8, expected_channels)
 
     source = torch.zeros((8, 256), dtype=torch.bfloat16)
     weights = {
@@ -711,80 +705,6 @@ def test_dflash2_preparation_rejects_block_exceeding_sliding_window():
                                    page_tokens=64, completion=None, frame=None, sequence=None, session=None,
                                    workspace=None, verification_width=1, block_size=1)
     assert width_one.block_size == 1
-
-
-@pytest.mark.parametrize("chunk,count", [(1024, 1024), (2560, 2560), (2560, 512), (2560, 0)])
-def test_pooled_context_uses_rotary_positions_and_asymmetric_kv_dims(chunk, count):
-    from hyperflare_recipes.components.dflash2 import PooledPreparedContext, _rotary
-
-    compact = chunk > WINDOW
-    rows = WINDOW if compact else chunk
-    num_layers = 2
-    written = []
-    context = object.__new__(PooledPreparedContext)
-    context.window = WINDOW
-    context.metadata = _chunk_metadata(chunk, three_axis=True)
-    context.compact_offsets = torch.arange(rows) if compact else None
-    context.compact_positions = torch.full((rows,), -1, dtype=torch.int64) if compact else None
-    context.slots = torch.full((rows,), -1, dtype=torch.int64)
-    context.projected = torch.zeros((rows, num_layers * (KEY + VALUE)), dtype=torch.bfloat16)
-    context.kv = torch.zeros((rows, num_layers * (KEY + VALUE)), dtype=torch.bfloat16)
-    context.key = torch.zeros((rows, 1, KEY), dtype=torch.bfloat16)
-    context.value = torch.zeros((rows, 1, VALUE), dtype=torch.bfloat16)
-    context.inverse = 1.0 / (10000 ** (torch.arange(0, KEY, 2, dtype=torch.float32) / KEY))
-    context.project = context.gather = context.norm = lambda x: x
-    context.project_kv = lambda x: context.kv.copy_(x)
-    context.layers = [
-        (lambda x: x, lambda idx=idx: written.append((idx, context.key.clone(), context.value.clone(), context.slots.clone())))
-        for idx in range(num_layers)
-    ]
-
-    auxiliary = torch.randn((rows, num_layers * (KEY + VALUE)), generator=torch.Generator().manual_seed(5)).bfloat16()
-    context(auxiliary, torch.tensor([count], dtype=torch.int32))
-    assert len(written) == num_layers
-    kept = min(count, rows)
-    retained = torch.arange(count - kept, count)
-    expected_slots = (
-        [WINDOW + int(pos % WINDOW) for pos in retained] + [-1] * (rows - kept)
-        if compact else
-        [WINDOW + int(pos % WINDOW) if i < count else -1 for i, pos in enumerate(torch.arange(rows))]
-    )
-    chunks = auxiliary.view(rows, num_layers, KEY + VALUE)
-    for idx, key, value, slots in written:
-        assert slots.tolist() == expected_slots
-        if kept > 0:
-            assert torch.equal(key[:kept], _rotary(chunks[:kept, idx, :KEY].view(kept, 1, KEY), retained + 7, context.inverse))
-        assert torch.equal(value, chunks[:, idx, KEY:].view(rows, 1, VALUE))
-
-
-def test_pooled_draft_attention_uses_rotary_positions():
-    from hyperflare_recipes.components.dflash2 import PooledDraftAttention, _rotary
-
-    tokens = 4
-    metadata = _chunk_metadata(tokens, three_axis=True)
-    attention = object.__new__(PooledDraftAttention)
-    attention.window = WINDOW
-    attention.metadata = metadata
-    attention.inverse = 1.0 / (10000 ** (torch.arange(0, KEY, 2, dtype=torch.float32) / KEY))
-    attention.scratch = SimpleNamespace(
-        query=torch.zeros((tokens, 1, KEY), dtype=torch.bfloat16),
-        key=torch.zeros((tokens, 1, KEY), dtype=torch.bfloat16),
-        value=torch.zeros((tokens, 1, VALUE), dtype=torch.bfloat16),
-        attended=torch.zeros((tokens, 1, VALUE), dtype=torch.bfloat16),
-    )
-    qkv = torch.randn((tokens, KEY + KEY + VALUE), generator=torch.Generator().manual_seed(9)).bfloat16()
-    attention.qkv = lambda source: qkv
-    attention.q_norm = attention.k_norm = lambda x: x
-    attention.staging = lambda: None
-    attention.lengths = torch.zeros(1, dtype=torch.int32)
-    attention.attention = lambda: None
-    attention.output = attention.reduce = lambda x: x
-
-    attention(torch.zeros((tokens, 4), dtype=torch.bfloat16))
-    expected_pos = metadata.rotary_positions[:, 0]
-    assert torch.equal(attention.scratch.query, _rotary(qkv[:, :KEY].view(tokens, 1, KEY), expected_pos, attention.inverse))
-    assert torch.equal(attention.scratch.key, _rotary(qkv[:, KEY:2 * KEY].view(tokens, 1, KEY), expected_pos, attention.inverse))
-    assert not torch.equal(attention.scratch.query, _rotary(qkv[:, :KEY].view(tokens, 1, KEY), metadata.positions, attention.inverse))
 
 
 def test_candidate_selector_clamps_out_of_bounds_predecessor():

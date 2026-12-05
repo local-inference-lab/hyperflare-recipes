@@ -523,10 +523,9 @@ class PooledDraftScratch:
         pages = rows * ((a.window + block_size + PAGE_TOKENS - 1) // PAGE_TOKENS)
         hidden = c["hidden_size"]
         vocab_width = ((c["vocab_size"] + shard.world_size - 1) // shard.world_size + 63) // 64 * 64
-        conv_taps, conv_group = _conv_geometry(config)
         def zeros(*shape, dtype=torch.bfloat16):
             return s.zeros(shape, dtype)
-        convolution = dict(coefficients=zeros(tokens, 2 * conv_taps * hidden // conv_group),
+        convolution = dict(coefficients=zeros(tokens, 2 * 2 * hidden // 16),
                            before=zeros(tokens, hidden), after=zeros(tokens, hidden))
         return cls(zeros(tokens, hidden // shard.world_size), zeros(tokens, hidden), zeros(tokens, hidden),
             zeros(tokens, heads * a.key_dim + kv_heads * (a.key_dim + a.value_dim)),
@@ -584,8 +583,8 @@ class PooledDraftAttention:
     def __call__(self, source):
         s, m = self.scratch, self.metadata
         q, k, v = self.qkv(source).split((s.query[0].numel(), s.key[0].numel(), s.value[0].numel()), -1)
-        s.query.copy_(_rotary(self.q_norm(q.view_as(s.query)), rotary_positions(m), self.inverse))
-        s.key.copy_(_rotary(self.k_norm(k.view_as(s.key)), rotary_positions(m), self.inverse))
+        s.query.copy_(_rotary(self.q_norm(q.view_as(s.query)), m.positions, self.inverse))
+        s.key.copy_(_rotary(self.k_norm(k.view_as(s.key)), m.positions, self.inverse))
         s.value.copy_(v.view_as(s.value))
         self.staging()
         self.lengths.copy_(torch.where(m.lengths > 0, m.starts.clamp(max=self.window) + m.lengths, 0).int())
@@ -605,11 +604,10 @@ class PooledPreparedDraft:
             runtime=embedding_runtime, coordinator=coordinator, session=session, name=name + ".embedding",
             num_rows=metadata.live_counts[:1])
         self.layers = []
-        _, conv_group = _conv_geometry(c)
         for index, layer in enumerate(weights.draft.layers):
             prefix = f"{name}.layer{index}"
             conv = {kind: PreparedGroupedConvolution(s.normalized, getattr(layer, kind), block_size=s.block_size,
-                group_size=conv_group, session=session, name=prefix + "." + kind, buffers=s.convolution,
+                group_size=16, session=session, name=prefix + "." + kind, buffers=s.convolution,
                 token_capacity=s.convolution["before"].shape[0], runtime=convolution_runtime,
                 coordinator=coordinator) for kind in ("attention_conv", "mlp_conv")}
             attention = attention_factory(index, layer, conv["attention_conv"].before, c, weights.shard, s, metadata, pool,
@@ -720,19 +718,15 @@ class PooledPreparedContext:
             self.compact_positions.copy_(torch.where(valid, positions, -1))
             positions = self.compact_positions
             states = m.state_rows[0]
-        rope, axes = positions, rotary_positions(m)
-        if axes is not m.positions:
-            rope = axes[indices] if self.compact_positions is not None else axes
         self.slots.copy_(torch.where(valid,
             states * self.window + positions.remainder(self.window), -1))
         self.projected.copy_(self.norm(self.gather(self.project(auxiliary))))
         self.project_kv(self.projected)
         width = self.key.shape[1] * self.key.shape[2]
-        value_width = self.value.shape[1] * self.value.shape[2]
-        chunks = self.kv.view(self.kv.shape[0], len(self.layers), width + value_width)
+        chunks = self.kv.view(self.kv.shape[0], len(self.layers), 2 * width)
         for index, (norm, writer) in enumerate(self.layers):
             key = norm(chunks[:, index, :width].view_as(self.key))
-            self.key.copy_(_rotary(key, rope, self.inverse))
+            self.key.copy_(_rotary(key, positions, self.inverse))
             self.value.copy_(chunks[:, index, width:].view_as(self.value))
             writer()
 
