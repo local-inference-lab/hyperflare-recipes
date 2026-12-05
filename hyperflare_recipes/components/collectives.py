@@ -26,6 +26,38 @@ from ignition.preparation.tuning import declare, register_finalizer
 
 _OWNERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
+_ZERO_ADDENDS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_ZERO_ADDEND_MAX: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _zero_addend_scope(session, runtime):
+    """Scope shared zero-addend priming buffers to the active preparation session."""
+    return session if session is not None else runtime
+
+
+def _register_zero_addend(scope, source: torch.Tensor) -> None:
+    sizes = _ZERO_ADDEND_MAX.get(scope)
+    if sizes is None:
+        sizes = {}
+        _ZERO_ADDEND_MAX[scope] = sizes
+    key = (source.device, source.dtype)
+    sizes[key] = max(sizes.get(key, 0), source.numel())
+
+
+def _shared_zero_addend(scope, source: torch.Tensor) -> torch.Tensor:
+    """Return a shared read-only zero buffer per preparation session for addend priming."""
+    cache = _ZERO_ADDENDS.get(scope)
+    if cache is None:
+        cache = {}
+        _ZERO_ADDENDS[scope] = cache
+    key = (source.device, source.dtype)
+    buf = cache.get(key)
+    needed = source.numel()
+    target = max(needed, _ZERO_ADDEND_MAX.get(scope, {}).get(key, 0))
+    if buf is None or buf.numel() < needed:
+        buf = torch.zeros(target, dtype=source.dtype, device=source.device)
+        cache[key] = buf
+    return buf[:needed].view(source.shape)
 
 
 # Staging bank of one single-host variable-length gather (PreparedVarlenGather), in bytes.
@@ -428,10 +460,14 @@ class PreparedAllReduce:
             self.fused_addend = bool(has_addend and _roce_supports_addend(runtime, source))
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.all_reduce")
             group = runtime.group
-            zero_addend = torch.zeros_like(source) if self.fused_addend else None
+            fused_addend = self.fused_addend
+            zero_scope = _zero_addend_scope(session, runtime)
+            if fused_addend:
+                _register_zero_addend(zero_scope, source)
 
             def prepare(state):
-                if zero_addend is not None and _accepts_keyword(getattr(state, "all_reduce", None), "addend"):
+                if fused_addend and _accepts_keyword(getattr(state, "all_reduce", None), "addend"):
+                    zero_addend = _shared_zero_addend(zero_scope, source)
                     return PreparedCall(
                         run=lambda: state.all_reduce(source, out=output, addend=zero_addend),
                         output=output,
@@ -468,9 +504,13 @@ class PreparedAllReduce:
                 self.fused_addend = True
             self.plan = runtime.plan(source, out=output, **plan_options)
             group = runtime.exchange_group
-            zero_addend = torch.zeros_like(source) if self.fused_addend else None
+            fused_addend = self.fused_addend
+            zero_scope = _zero_addend_scope(session, runtime)
+            if fused_addend:
+                _register_zero_addend(zero_scope, source)
 
             def prepare(state):
+                zero_addend = _shared_zero_addend(zero_scope, source) if fused_addend else None
                 if state.query.surface == "PCIeTwoShotBF16.all_reduce":
                     if zero_addend is not None:
                         call = pcie.twoshot_prepared_call(
@@ -597,6 +637,30 @@ def _fake_reduce_scatter_dep(source, output, dependencies, handle):
     pass
 
 
+@torch.library.custom_op("flare::roce_reduce_scatter_addend", mutates_args=("output",))
+def _reduce_scatter_addend(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor, handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.reduce_scatter(source, out=output, addend=addend, plan=owner.plan)
+
+
+@_reduce_scatter_addend.register_fake
+def _fake_reduce_scatter_addend(source, addend, output, handle):
+    pass
+
+
+# `dependencies` is an unread graph-ordering operand that orders preceding writes before the collective.
+@torch.library.custom_op("flare::roce_reduce_scatter_addend_dep", mutates_args=("output",))
+def _reduce_scatter_addend_dep(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                               dependencies: list[torch.Tensor], handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.reduce_scatter(source, out=output, addend=addend, plan=owner.plan)
+
+
+@_reduce_scatter_addend_dep.register_fake
+def _fake_reduce_scatter_addend_dep(source, addend, output, dependencies, handle):
+    pass
+
+
 def _dma_reduce_scatter_exec(owner, source, output):
     owner.runtime.reduce_scatter(source, out=output, plan=owner.plan)
 
@@ -703,10 +767,11 @@ class PreparedReduceScatter:
     the same operation name and enters preparation together.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False, has_addend=False):
         import torch.distributed as dist
 
         self.runtime, self.output = runtime, output
+        self.fused_addend = False
         self.dma = False
         self.pcie = False
         self.concurrent_input = None
@@ -747,10 +812,24 @@ class PreparedReduceScatter:
             def prepare(state):
                 return pcie.owner_prepared_call(state, inp=source, out=output)
         else:
+            self.fused_addend = bool(
+                has_addend and _accepts_keyword(getattr(runtime, "reduce_scatter", None), "addend")
+            )
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.reduce_scatter")
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
+            fused_addend = self.fused_addend
+            zero_scope = _zero_addend_scope(session, runtime)
+            if fused_addend:
+                _register_zero_addend(zero_scope, source)
 
             def prepare(state):
+                if fused_addend and _accepts_keyword(getattr(state, "reduce_scatter", None), "addend"):
+                    zero_addend = _shared_zero_addend(zero_scope, source)
+                    return PreparedCall(
+                        run=lambda: state.reduce_scatter(source, out=output, addend=zero_addend),
+                        output=output,
+                        owners=(runtime, source, output, zero_addend),
+                    )
                 return PreparedCall(run=lambda: state.reduce_scatter(source, out=output), output=output,
                                     owners=(runtime, source, output))
         declare(session, (self.plan.request(name=name, prepare_call=prepare,
@@ -780,20 +859,32 @@ class PreparedReduceScatter:
             self.output = None
         return self
 
-    def __call__(self, source, output=None, *, dependencies=()):
+    def __call__(self, source, output=None, *, addend=None, dependencies=()):
         if output is None:
             output = self.output
         if output is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         if self.single:
-            output.copy_(source)
+            if addend is not None:
+                torch.add(source, addend, out=output)
+            else:
+                output.copy_(source)
+        elif addend is not None and self.fused_addend:
+            if dependencies:
+                _reduce_scatter_addend_dep(source, addend, output, list(dependencies), self.handle)
+            else:
+                _reduce_scatter_addend(source, addend, output, self.handle)
         elif self.pcie:
+            if addend is not None:
+                source = source + addend
             if dependencies:
                 _pcie_reduce_scatter_dep(source, output, list(dependencies), self.handle)
             else:
                 _pcie_reduce_scatter(source, output, self.handle)
         else:
+            if addend is not None:
+                source = source + addend
             if dependencies:
                 _reduce_scatter_dep(source, output, list(dependencies), self.handle)
             else:
@@ -2368,6 +2459,21 @@ def ordered_reduce_scatter(source: torch.Tensor, output: torch.Tensor, channel_t
 
 @ordered_reduce_scatter.register_fake
 def _fake_ordered_reduce_scatter(source, output, channel_token, dependencies, handle):
+    pass
+
+
+@torch.library.custom_op("flare::ordered_reduce_scatter_addend", mutates_args=("output", "channel_token"))
+def ordered_reduce_scatter_addend(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                                  channel_token: torch.Tensor, dependencies: list[torch.Tensor], handle: int) -> None:
+    op = _OWNERS[handle]
+    if op.single:
+        torch.add(source, addend, out=output)
+    else:
+        op.runtime.reduce_scatter(source, out=output, addend=addend, plan=op.plan)
+
+
+@ordered_reduce_scatter_addend.register_fake
+def _fake_ordered_reduce_scatter_addend(source, addend, output, channel_token, dependencies, handle):
     pass
 
 
