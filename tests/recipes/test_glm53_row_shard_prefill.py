@@ -718,3 +718,32 @@ def test_kda_split_mxfp8_zero_copy_segment_and_stride_contract(monkeypatch):
     }
     assert bf16_op.zero_copy_segment is True
     assert bf16_op.segment_projected_width == 24768
+
+
+@pytest.mark.parametrize("draft_head_quant", ["nvfp4", "mxfp8"])
+def test_glm53_dflash2_supports_draft_head_quantization(draft_head_quant, tmp_path):
+    from dataclasses import replace
+
+    from hyperflare_recipes.parameters import DraftQuantizationParameters, OnlineMXFP8Parameters
+    from hyperflare_recipes.recipes.glm53.bootstrap import PreparationConfig
+    from ignition.parameters import SpeculationParameters
+
+    params = replace(
+        recipe.RECIPE.parameters,
+        online_mxfp8=OnlineMXFP8Parameters(enabled=True),
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        speculation=SpeculationParameters(draft_tokens=7, method="dflash2"),
+        draft_quantization=DraftQuantizationParameters(draft_head_quantization=draft_head_quant),
+    )
+    cfg = PreparationConfig(
+        parameters=params,
+        devices=(0, 1),
+        draft_snapshot=tmp_path / "dflash2-draft",
+    )
+    assert cfg.speculative_method == "dflash2"
+    assert cfg.draft_head_quantization == draft_head_quant
+    assert draft_head_quant in recipe.RECIPE.parameters.draft_quantization.draft_head_choices
+    # TP2 vocabulary shard (77440, 4096) satisfies NVFP4/MXFP8 block alignment (64 rows, 128 cols).
+    tp2_vocab_rows = 154880 // 2
+    assert tp2_vocab_rows % 64 == 0 and 4096 % 128 == 0
