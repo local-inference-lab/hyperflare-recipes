@@ -190,3 +190,42 @@ def test_invalid_distribution_with_independent_framing_violation_reports_invalid
     assert state.status[1].item() == ERROR
     assert state.error_code[1].item() == INVALID_SPECULATION
     assert completion.records[0, 1, 5:7].tolist() == [ERROR, INVALID_SPECULATION]
+
+
+def test_logprobs_requested_short_circuits_during_dynamo_compile_and_proxy_tracing():
+    from torch.fx.experimental.proxy_tensor import make_fx
+
+    _, _, _, completion, _, commit, _ = _commit_fixture(width=4, slot=1, functional=False)
+    slots = commit.slots
+    live_rows = commit.live
+
+    # Eager execution skips logprobs when no active slot requests them, and enables them when requested.
+    completion.requested.zero_()
+    assert commit._logprobs_requested(slots, live_rows) is False
+    completion.requested[1] = 1
+    assert commit._logprobs_requested(slots, live_rows) is True
+    completion.requested.zero_()
+
+    # Under TorchDynamo fullgraph compilation, _logprobs_requested short-circuits to True
+    # instead of calling torch.cuda.is_current_stream_capturing() or host-syncing .item().
+    def check_under_compile(s, live):
+        if commit._logprobs_requested(s, live):
+            return s + 1
+        return s
+
+    compiled = torch.compile(check_under_compile, fullgraph=True, backend="eager")
+    assert compiled(slots, live_rows).tolist() == [2]
+
+    # Under make_fx proxy tracing (both real and fake modes), _logprobs_requested also short-circuits cleanly to True.
+    for tracing_mode in ("real", "fake"):
+        traced = make_fx(check_under_compile, tracing_mode=tracing_mode)(slots, live_rows)
+        assert traced(slots, live_rows).tolist() == [2]
+
+    # When completion.requested is absent (None), _logprobs_requested stays False in all modes.
+    commit.requested = None
+    assert commit._logprobs_requested(slots, live_rows) is False
+    compiled_none = torch.compile(check_under_compile, fullgraph=True, backend="eager")
+    assert compiled_none(slots, live_rows).tolist() == [1]
+    for tracing_mode in ("real", "fake"):
+        traced_none = make_fx(check_under_compile, tracing_mode=tracing_mode)(slots, live_rows)
+        assert traced_none(slots, live_rows).tolist() == [1]
