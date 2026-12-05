@@ -20,6 +20,10 @@ VARIABLE = "FLARE_TRELLISMX_RELEASE"
 def _release() -> Path:
     if VARIABLE in os.environ:
         return Path(os.environ[VARIABLE]).expanduser()
+    from hyperflare_recipes.components.trellismx_release import HAS_CHECKPOINT_OVERLAY
+
+    if not HAS_CHECKPOINT_OVERLAY:
+        return Path("/nonexistent/glm-5.3-flash-trellismx-requires-checkpoint-overlay")
     from hyperflare_recipes.recipes import resolve
 
     hub_cache = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache" / "huggingface" / "hub"))

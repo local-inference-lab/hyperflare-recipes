@@ -66,6 +66,10 @@ def _fake_attend_in_scratch(query, cache, selected, lengths, selected_lengths, s
     pass
 
 
+def _fits_in_scratch(offset: int, nbytes: int, scratch_nbytes: int) -> bool:
+    return 0 <= offset and offset + nbytes <= scratch_nbytes
+
+
 class PreparedLatentCacheWriter:
     """Write GLM_NEXT latent records into fixed paged storage.
 
@@ -153,11 +157,11 @@ class PreparedSparseMLA:
         self._scratch_output_view = None
         self._scratch_lse_view = None
         if len(self.scratch_layout) == 1 and self.scratch_layout[0][1] == torch.uint8:
-            from b12x.attention.sparse_mla._preparation import state as _mla_state
-
             try:
+                from b12x.attention.sparse_mla._preparation import state as _mla_state
+
                 prepared = _mla_state(self.plan, device=self.inputs["kv_cache"].device)
-            except Exception:
+            except (ImportError, KeyError, AttributeError):
                 prepared = None
             if prepared is not None:
                 caps = prepared.caps
@@ -173,7 +177,7 @@ class PreparedSparseMLA:
                     full_out_shape = (int(caps.max_q_rows), int(caps.num_q_heads), int(caps.v_head_dim))
                     out_off = int(layout.output_offset_bytes)
                     out_bytes = full_out_shape[0] * full_out_shape[1] * full_out_shape[2] * out_dtype.itemsize
-                    out_fits = 0 <= out_off and out_off + out_bytes <= scratch_nbytes
+                    out_fits = _fits_in_scratch(out_off, out_bytes, scratch_nbytes)
                     lse_view = None
                     if self.return_lse:
                         lse_shape, lse_stride = self.lse_layout
@@ -181,7 +185,7 @@ class PreparedSparseMLA:
                             full_lse_shape = (int(caps.max_q_rows), int(caps.num_q_heads))
                             lse_off = int(layout.final_lse_offset_bytes)
                             lse_bytes = full_lse_shape[0] * full_lse_shape[1] * 4
-                            if 0 <= lse_off and lse_off + lse_bytes <= scratch_nbytes:
+                            if _fits_in_scratch(lse_off, lse_bytes, scratch_nbytes):
                                 lse_view = (lse_off, lse_off + lse_bytes, full_lse_shape)
                     if out_fits and (not self.return_lse or lse_view is not None):
                         self._scratch_output_view = (out_off, out_off + out_bytes, full_out_shape, out_dtype)

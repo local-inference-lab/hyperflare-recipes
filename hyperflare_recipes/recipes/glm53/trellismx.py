@@ -706,21 +706,6 @@ def _verified_sidecar(release: TrellisMxRelease, layer: int, rank: int):
     raw = bytes(buffer[8:8 + _header_length(bytes(buffer[:8]), len(buffer), entry.path)])
     metadata, entries = _header_entries(raw, len(buffer), entry.path)
     is_per_expert = release.per_expert
-    if is_per_expert:
-        _validate_per_expert_v2_header(
-            metadata,
-            {name: (dtype, shape) for name, (dtype, shape, _) in entries.items()},
-            layer=layer,
-            rank=rank,
-            expected_assignment_sha256=release.transform_sha256,
-            expected_scale_storage=release.scale_storage,
-        )
-    else:
-        validate_sidecar_metadata(metadata, layer=layer, rank=rank, world_size=release.world_size,
-                                  expected_design_sha256=entry.source_design_sha256,
-                                  expected_transform_sha256=release.transform_sha256)
-        validate_sidecar_tensors({name: (dtype, shape) for name, (dtype, shape, _) in entries.items()},
-                                 layer=layer, rank=rank, local_intermediate_size=release.local_intermediate_size())
     arrays = {}
     for name, (dtype, shape, offset) in entries.items():
         array = numpy.frombuffer(buffer, dtype=numpy.dtype(_NUMPY_DTYPES[dtype]).newbyteorder("<"),

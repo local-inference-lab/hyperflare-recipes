@@ -387,10 +387,16 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         from .trellismx import p8_settings
 
         # Resolving b12x's in-tree P8 backend here fails before loading when this b12x lacks it.
-        report(
+        provenance = (
             f"TrellisMX release {release.manifest_sha256[:12]}"
-            f" · P8 settings {p8_settings(per_expert=release.per_expert)}"
+            f" · carrier {release.carrier_repository}@{release.carrier_revision[:12]}"
+            f" · {len(release.routed_layers)} routed layers"
         )
+        if release.per_expert:
+            rates = ",".join(release.rate_set)
+            bits = f"{release.achieved_bits:.3f} bpw" if release.achieved_bits is not None else "per-expert"
+            provenance += f" · {bits} ({rates})"
+        report(f"{provenance} · P8 settings {p8_settings(per_expert=release.per_expert)}")
     from hyperflare_recipes.components.sm103 import is_sm103
 
     expert_activation = config.expert_activation

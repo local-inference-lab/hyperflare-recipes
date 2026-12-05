@@ -587,6 +587,11 @@ class PreparedDecoder:
         from hyperflare_recipes.components.dflash2 import PreparedContextCapture
 
         self.context_layers = tuple(draft_config.target_layers)
+        if 0 in self.context_layers or (len(self.layers) - 1) in self.context_layers:
+            raise ValueError(
+                f"context_layers must select interior layers strictly inside (0, {len(self.layers) - 1}),"
+                f" got {self.context_layers}"
+            )
         self.context_capture = PreparedContextCapture(
             metadata, 4096 * len(self.context_layers), draft_config.attention.window,
             compact_prefill=compact_prefill,
@@ -640,15 +645,13 @@ class PreparedDecoder:
         rank_i = self._capture_rank_index[0]
         world = self.weights.shard.world_size
         if self.shard_rows is not None:
-            q, r = divmod(self.tokens, world)
-            starts = (rank_i * q + torch.clamp(rank_i, max=r),)
+            starts = (rank_i * (self.tokens // world),)
         elif self.contiguous_shards:
             base = rank_i * (self.tokens // world)
             step = parts[0].shape[0]
             starts = tuple(base + i * step for i in range(len(parts)))
         else:
-            q, r = divmod(self.half_tokens, world)
-            first = rank_i * q + torch.clamp(rank_i, max=r)
+            first = rank_i * (self.half_tokens // world)
             starts = (first, self.half_tokens + first)
         out = output[:, col_offset:col_offset + 4096]
         for i, (start, part) in enumerate(zip(starts, parts, strict=True)):
