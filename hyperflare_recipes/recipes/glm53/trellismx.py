@@ -738,29 +738,6 @@ def _verified_sidecar(release: TrellisMxRelease, layer: int, rank: int):
     return entry, metadata, arrays
 
 
-def load_sidecar_tensors(release: TrellisMxRelease, *, layer: int, rank: int, device,
-                         names: tuple[str, ...] | None = None) -> dict[str, "torch.Tensor"]:
-    """Read one sidecar's tensors after verifying the whole file against the release manifest."""
-    import torch
-
-    if not isinstance(release, TrellisMxRelease):
-        raise TypeError("trellismx sidecar loading requires a TrellisMxRelease")
-    if layer not in release.layers:
-        raise ValueError(f"trellismx release {release.root} has no sidecar for layer {layer}")
-    if type(rank) is not int or not 0 <= rank < release.world_size:
-        raise ValueError(f"trellismx sidecar rank must be in [0, {release.world_size}), got {rank!r}")
-    _, _, arrays = _verified_sidecar(release, layer, rank)
-    if release.per_expert:
-        selected = tuple(arrays) if names is None else tuple(names)
-        if not selected or any(name not in arrays for name in selected):
-            raise ValueError(f"trellismx per-expert sidecar tensors missing from {sorted(arrays)}: {names!r}")
-    else:
-        selected = tuple(TENSOR_DTYPES) if names is None else tuple(names)
-        if not selected or any(name not in TENSOR_DTYPES for name in selected):
-            raise ValueError(f"trellismx sidecar tensors must be drawn from {sorted(TENSOR_DTYPES)}, got {names!r}")
-    return {name: torch.from_numpy(arrays[name]).to(device) for name in selected}
-
-
 def prepared_metadata(
     metadata: dict[str, str], *, global_intermediate_size: int, world_size: int = WORLD_SIZE
 ) -> dict[str, str]:
@@ -1038,7 +1015,7 @@ __all__ = [
     "BITS", "CHECKPOINT_ID", "FIRST_ROUTED_LAYER", "GLOBAL_INTERMEDIATE", "HIDDEN_SIZE", "MANIFEST_NAME",
     "MANIFEST_SCHEMA", "MTP_LAYER", "NUM_EXPERTS", "SIDECAR_SCHEMA",
     "SWIGLU_LIMIT", "TOP_K", "TrellisMxRelease", "TrellisMxSidecar", "WORLD_SIZE", "agree_on_release", "attach_p8",
-    "attach_p8_runtime", "expected_tensor_shapes", "is_trellismx_overlay", "load_sidecar_tensors",
+    "attach_p8_runtime", "expected_tensor_shapes", "is_trellismx_overlay",
     "load_trellis_experts", "p8_attachments", "p8_runtime", "p8_settings", "prepare_trellismx_experts",
     "sidecar_header", "validate_sidecar_metadata", "validate_sidecar_tensors",
 ]

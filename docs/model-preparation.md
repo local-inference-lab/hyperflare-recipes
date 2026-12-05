@@ -719,14 +719,13 @@ size and whole-file SHA-256 against the release manifest, while per-expert
 releases (`trellismx-p8-per-expert-release.v2`) check the 168-file byte total
 and rate-assignment digest against the manifest and verify per-tensor
 `sha256_<name>` digests when present in the sidecar safetensors header. Its
-routed experts
-run on b12x's in-tree P8 runtime, which preparation builds with b12x's declared
-GLM-5.3 Flash serving configuration (the runtime reads no environment variables)
-and attaches under b12x's in-tree backend declaration. The launch geometry is a
-prepared choice: each capacity's plan races the launch configurations b12x
-compiles and fixes the winner before capture, and the plan declares the arena
-every P8 call carves its buffers out of. Qualify a release with every GPU and
-release test run, none skipped:
+routed experts run on b12x's in-tree P8 runtime, which preparation builds with
+b12x's declared GLM-5.3 Flash serving configuration (the runtime reads no
+environment variables) and attaches under b12x's in-tree backend declaration.
+The launch geometry is a prepared choice: each capacity's plan races the launch
+configurations b12x compiles and fixes the winner before capture, and the plan
+declares the arena every P8 call carves its buffers out of. Qualify a release
+with every GPU and release test run, none skipped:
 
 ```sh
 CUDA_VISIBLE_DEVICES=<assigned GPU> .venv/bin/python qualify/glm53_trellismx.py --release <release root>

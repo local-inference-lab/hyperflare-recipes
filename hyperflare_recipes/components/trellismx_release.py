@@ -98,9 +98,6 @@ def parse_trellismx_allocation(manifest: Mapping[str, object]) -> dict[int, int]
     return layers
 
 
-_allocation = parse_trellismx_allocation
-
-
 def validate_trellismx_manifest(manifest: Mapping[str, object]) -> None:
     """Validate that ``manifest['files']`` matches the canonical per-layer, per-rank sidecar inventory.
 
@@ -121,7 +118,7 @@ def validate_trellismx_manifest(manifest: Mapping[str, object]) -> None:
             raise ValueError(f"TrellisMX manifest file entry {entry!r} is invalid")
         entries.append((path, size))
     inventory = {sidecar_path(layer, rank, world_size)
-                 for layer, world_size in _allocation(manifest).items() for rank in range(world_size)}
+                 for layer, world_size in parse_trellismx_allocation(manifest).items() for rank in range(world_size)}
     listed = [path for path, _ in entries]
     if len(listed) != len(set(listed)) or set(listed) != inventory:
         missing, unexpected = sorted(inventory - set(listed)), sorted(set(listed) - inventory)

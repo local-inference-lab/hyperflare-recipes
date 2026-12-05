@@ -37,6 +37,8 @@ from hyperflare_recipes.components.trellismx_release import (
     TRELLISMX_OVERLAY,
     TRELLISMX_PER_EXPERT_OVERLAY,
     require_trellismx_mtp_support,
+    trellismx_files_present,
+    validate_per_expert_trellismx_manifest,
 )
 from hyperflare_recipes.parameters import (
     ContextParallelParameters,
@@ -251,10 +253,6 @@ def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint |
     if _TRELLISMX_PER_EXPERT_CHECKPOINT is None or getattr(replacement, "overlay", None) is not TRELLISMX_PER_EXPERT_OVERLAY:
         return None
     from ignition.preparation.checkpoint import read_overlay_manifest
-    from hyperflare_recipes.components.trellismx_release import (
-        trellismx_files_present,
-        validate_per_expert_trellismx_manifest,
-    )
 
     manifest = read_overlay_manifest(metadata, TRELLISMX_PER_EXPERT_OVERLAY)
     if manifest is None:
@@ -265,6 +263,7 @@ def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint |
             f"{metadata} lacks the complete 168-file per-expert TrellisMX sidecar set matching manifest total_sidecar_bytes"
         )
     sidecar_bytes = int(manifest["total_sidecar_bytes"])
+    # On entry, replacement.stored_bytes counts only the carrier shards, not the routed-expert sidecars.
     total_stored = replacement.stored_bytes + sidecar_bytes
     qualified = _TRELLISMX_PER_EXPERT_CHECKPOINT
     scale = total_stored / qualified.stored_bytes

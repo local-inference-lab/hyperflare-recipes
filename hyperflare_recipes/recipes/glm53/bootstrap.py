@@ -43,6 +43,10 @@ from hyperflare_recipes.components.head_exchange import create_head_exchange
 from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from hyperflare_recipes.components.image_specs import GLM53_IMAGE_SPEC
+from hyperflare_recipes.components.trellismx_release import (
+    require_trellismx_mtp_support,
+    trellismx_assets_root,
+)
 from ignition.preparation.frontend import prepare_frontend
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
@@ -71,8 +75,6 @@ _COMPILED_KINDS = (
     "prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision",
     "init", "restore", "snapshot",
 )
-# Prefill chunks of at least this many tokens all-reduce through the copy-engine ring.
-_DMA_PREFILL_TOKENS = DMA_PREFILL_TOKENS
 # Allocator granularity and fragmentation slack beyond the headroom kept after the final KV allocation.
 _KV_ALLOCATION_MARGIN = 64 << 20
 
@@ -80,7 +82,7 @@ _KV_ALLOCATION_MARGIN = 64 << 20
 def _pcie_reduce_tokens(config: "PreparationConfig", *, sample_rows: int, draft_rows: int) -> int:
     """Largest token count reduced through the PCIe all-reduce runtime.
 
-    Prefill chunks at or above ``_DMA_PREFILL_TOKENS`` use the copy-engine DMA
+    Prefill chunks at or above ``DMA_PREFILL_TOKENS`` use the copy-engine DMA
     ring instead, so sizing the PCIe runtime to the small-prefill and decode
     envelope avoids reserving unused multi-hundred-MiB IPC staging buffers.
     """
@@ -90,7 +92,7 @@ def _pcie_reduce_tokens(config: "PreparationConfig", *, sample_rows: int, draft_
             for _, mode, sizes in prefill_modes(config.prefill_capacities, (), config.prompt_logprobs)
             if mode == "prefill"
             for capacity in sizes
-            if capacity < _DMA_PREFILL_TOKENS
+            if capacity < DMA_PREFILL_TOKENS
         ),
         default=0,
     )
@@ -356,8 +358,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     # ranks share one host. Ranks on other hosts export weight-only bundles.
     template = None
     if rank == 0 or config.hosts is None:
-        from hyperflare_recipes.components.trellismx_release import trellismx_assets_root
-
         template = config.chat_template or chat_template_asset(trellismx_assets_root(snapshot))
     shard = TensorParallelShard(rank, len(config.devices))
     if (shard.world_size > 1) != (group is not None):
@@ -383,8 +383,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     has_dflash = config.mtp and config.speculative_method == "dflash2"
     if release is not None:
         if has_mtp:
-            from hyperflare_recipes.components.trellismx_release import require_trellismx_mtp_support
-
             require_trellismx_mtp_support(release.mtp_layer is not None, f"TrellisMX release {release.root}")
         from .trellismx import p8_settings
 
@@ -484,6 +482,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         hidden_gather_collective = result_collective = shortlist_gather_collective = None
         sample_rows = max(b * w for b, w in config.speculative_shapes) if config.mtp else config.request_capacity
         draft_rows = config.request_capacity * draft_config.block_size if has_dflash else 0
+        shortlist_top_k = draft_config.text["dflash_config"]["selector_top_k"] if has_dflash else None
         decode_tokens = max(config.request_capacity, sample_rows, draft_rows)
         hidden_rows = (max(sample_rows, draft_rows, min(config.token_capacity, draft_config.attention.window))
                        if has_dflash else 0)
@@ -543,7 +542,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             reduce_tokens = _pcie_reduce_tokens(config, sample_rows=sample_rows, draft_rows=draft_rows)
             collective = create_all_reduce_runtime(group, device, max_tokens=reduce_tokens,
                                                    hidden_size=4096, ipc=ipc)
-            if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS or config.row_shard_attention:
+            if config.prefill_chunk_size >= DMA_PREFILL_TOKENS or config.row_shard_attention:
                 from .stack import (
                     PIPELINED_PREFILL_TOKENS,
                     QUARTER_MLP_PREFILL_TOKENS,
@@ -576,7 +575,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             if has_dflash:
                 hidden_gather_collective = create_all_gather_runtime(group, device,
                     max_rows=hidden_rows, columns=4096, ipc=ipc)
-                shortlist_top_k = draft_config.text["dflash_config"]["selector_top_k"]
                 shortlist_cols = ((shortlist_top_k * 4 + 63) // 64) * 64
                 shortlist_gather_collective = create_all_gather_runtime(group, device,
                     max_rows=draft_rows, columns=shortlist_cols * shard.world_size, ipc=ipc)
@@ -677,7 +675,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         elif has_dflash:
             from .dflash import SpeculativePreparation
 
-            dflash_top_k = draft_config.text["dflash_config"]["selector_top_k"]
             speculation = SpeculativePreparation(
                 weights=weights, draft_weights=draft_weights, draft_config=draft_config,
                 draft_embedding=draft_embedding, pool=pool, requests=requests, inputs=inputs,
@@ -688,8 +685,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                 coordinator=coordinator, verification_width=max(config.speculative_widths),
                 gather_runtime=hidden_gather_collective, result_runtime=result_collective,
                 shortlist_runtime=shortlist_gather_collective, context=context,
-                block_proposal_broadcast=True, shortlist_only=True,
-                shortlist_top_k=dflash_top_k, examples=examples,
+                shortlist_top_k=shortlist_top_k, examples=examples,
             )
 
     scoring = PromptScoring.allocate(config, device, buffers, frame=frame, group=group,
@@ -756,7 +752,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                                     if enabled and has_mtp and graph_kind != "scored_prefill" else None)
                         decoders[name] = PreparedDecoder(weights, scratch[name], pool.decoder, metadata[name], mode=mode,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
-                            runtime=prefill_collective if mode == "prefill" and capacity >= _DMA_PREFILL_TOKENS else collective,
+                            runtime=prefill_collective if mode == "prefill" and capacity >= DMA_PREFILL_TOKENS else collective,
                             row_shard_prefill=mode == "prefill" and config.row_shard_prefill,
                             row_shard_attention=mode == "prefill" and config.row_shard_attention,
                             row_shard_exchange=row_shard_exchange if mode == "prefill" else None,

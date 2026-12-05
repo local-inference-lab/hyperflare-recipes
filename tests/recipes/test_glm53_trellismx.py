@@ -17,7 +17,7 @@ from hyperflare_recipes.components.trellismx_release import TRELLISMX_OVERLAY, t
 from hyperflare_recipes.recipes.glm53.trellismx import (
     BITS, CHECKPOINT_ID, GLOBAL_INTERMEDIATE, HIDDEN_SIZE, MANIFEST_SCHEMA, MTP_LAYER, NUM_EXPERTS,
     SIDECAR_CONTRACT, SIDECAR_IDENTITY, SWIGLU_LIMIT, TENSOR_DTYPES, TOP_K,
-    WORLD_SIZE, expected_tensor_shapes, is_trellismx_overlay, load_sidecar_tensors, load_trellis_experts,
+    WORLD_SIZE, _verified_sidecar, expected_tensor_shapes, is_trellismx_overlay, load_trellis_experts,
     prepare_trellismx_experts, sidecar_header, validate_sidecar_metadata, validate_sidecar_tensors,
 )
 from tests.recipes.glm53_trellismx_release import RELEASE, requires_cuda, requires_release
@@ -28,6 +28,15 @@ _LAYERS = tuple(range(3, MTP_LAYER + 1))
 # The synthetic releases' encoder transform, which every synthetic sidecar pins.
 _TRANSFORM = b"{}"
 _TRANSFORM_SHA256 = hashlib.sha256(_TRANSFORM).hexdigest()
+
+
+def load_sidecar_tensors(release, *, layer: int, rank: int, device, names: tuple[str, ...] | None = None):
+    """Read one sidecar's verified tensors into PyTorch tensors on ``device``."""
+    import torch
+
+    _, _, arrays = _verified_sidecar(release, layer, rank)
+    selected = tuple(arrays) if names is None else tuple(names)
+    return {name: torch.from_numpy(arrays[name]).to(device) for name in selected}
 
 
 def _sidecar_name(layer, rank):

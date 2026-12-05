@@ -650,14 +650,13 @@ class PreparedDecoder:
             q, r = divmod(self.half_tokens, world)
             first = rank_i * q + torch.clamp(rank_i, max=r)
             starts = (first, self.half_tokens + first)
-        accum = torch.zeros((indices.numel(), 4096), dtype=output.dtype, device=output.device)
-        for start, part in zip(starts, parts, strict=True):
+        out = output[:, col_offset:col_offset + 4096]
+        for i, (start, part) in enumerate(zip(starts, parts, strict=True)):
             n = part.shape[0]
             in_part = live & (indices >= start) & (indices < start + n)
             loc = (indices - start).clamp(0, n - 1)
             collapsed = language.hc_head(part[loc][:, None]).squeeze(1)
-            accum = torch.where(in_part[:, None], collapsed, accum)
-        output[:, col_offset:col_offset + 4096].copy_(accum)
+            out.copy_(torch.where(in_part[:, None], collapsed, 0 if i == 0 else out))
 
     def _finalize_sharded_capture(self, capture):
         if capture is None:

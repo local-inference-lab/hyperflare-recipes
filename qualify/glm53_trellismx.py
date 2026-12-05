@@ -23,10 +23,13 @@ import os
 from pathlib import Path
 import sys
 
+from hyperflare_recipes.components.trellismx_release import (
+    MANIFEST_NAME,
+    MANIFEST_SCHEMA,
+    PER_EXPERT_MANIFEST_SCHEMA,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
-MANIFEST_NAME = "trellismx-manifest.json"
-V1_SCHEMA = "trellismx.hf-overlay-release.v1"
-V2_SCHEMA = "trellismx-p8-per-expert-release.v2"
 V1_TESTS = (
     "tests/recipes/test_glm53_trellismx.py",
     "tests/recipes/test_glm53_bf16_carrier.py",
@@ -48,10 +51,10 @@ def detect_release_schema(release: Path) -> str:
     except (OSError, ValueError) as error:
         raise ValueError(f"--release {release} has an unreadable {MANIFEST_NAME}: {error}") from error
     schema = document.get("schema") if isinstance(document, dict) else None
-    if schema not in (V1_SCHEMA, V2_SCHEMA):
+    if schema not in (MANIFEST_SCHEMA, PER_EXPERT_MANIFEST_SCHEMA):
         raise ValueError(
             f"--release {release} declares unsupported TrellisMX manifest schema {schema!r};"
-            f" expected {V1_SCHEMA!r} or {V2_SCHEMA!r}"
+            f" expected {MANIFEST_SCHEMA!r} or {PER_EXPERT_MANIFEST_SCHEMA!r}"
         )
     return schema
 
@@ -74,7 +77,7 @@ def select_plan(release: Path, *, dflash2_snapshot: Path | None = None) -> tuple
         "FLARE_TRELLISMX_RELEASE": str(resolved_release),
         "FLARE_RUN_CUDA_TESTS": "1",
     }
-    if schema == V1_SCHEMA:
+    if schema == MANIFEST_SCHEMA:
         selected = list(V1_TESTS)
     else:
         selected = list(V2_TESTS)
