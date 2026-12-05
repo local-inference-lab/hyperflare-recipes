@@ -51,3 +51,46 @@ def test_validate_max_position_embeddings_enforces_checkpoint_limit(tmp_path):
 
     (tmp_path / "config.json").write_text(json.dumps({}))
     assert validate_max_position_embeddings(tmp_path, 1024, recipe="MiMo") is None
+
+
+def test_glm53_empty_scratch_allocations_preserve_layouts():
+    from dataclasses import fields
+    import torch
+
+    from hyperflare_recipes.recipes.glm53.indexer import IndexScratch
+    from hyperflare_recipes.recipes.glm53.kda import KDAScratch
+    from hyperflare_recipes.recipes.glm53.mla import MLAScratch
+
+    for tokens in (1, 16):
+        z = KDAScratch.allocate(tokens, 32, "cpu", empty=False)
+        e = KDAScratch.allocate(tokens, 32, "cpu", empty=True)
+        for f in fields(KDAScratch):
+            tz, te = getattr(z, f.name), getattr(e, f.name)
+            assert te.shape == tz.shape and te.dtype == tz.dtype and te.stride() == tz.stride()
+        # Preserve split views over projected_input.
+        assert e.projected_qkv.untyped_storage().data_ptr() == e.projected_input.untyped_storage().data_ptr()
+        assert e.raw_beta.untyped_storage().data_ptr() == e.projected_input.untyped_storage().data_ptr()
+        if tokens == 1:
+            assert e.forget_input.untyped_storage().data_ptr() == e.projected_input.untyped_storage().data_ptr()
+        else:
+            assert e.forget_input.untyped_storage().data_ptr() != e.projected_input.untyped_storage().data_ptr()
+
+    for mode, context_ranks in (("decode", 1), ("prefill", 2)):
+        z_idx = IndexScratch.allocate(16, 4, mode, "cpu", context_ranks=context_ranks, empty=False)
+        e_idx = IndexScratch.allocate(16, 4, mode, "cpu", context_ranks=context_ranks, empty=True)
+        if context_ranks > 1:
+            assert (z_idx.global_pools == -1).all()
+        for f in fields(IndexScratch):
+            tz, te = getattr(z_idx, f.name), getattr(e_idx, f.name)
+            if tz is None:
+                assert te is None
+            else:
+                assert te.shape == tz.shape and te.dtype == tz.dtype and te.stride() == tz.stride()
+
+        z_mla = MLAScratch.allocate(16, 32, 4, mode, "cpu", context_ranks=context_ranks, empty=False)
+        e_mla = MLAScratch.allocate(16, 32, 4, mode, "cpu", context_ranks=context_ranks, empty=True)
+        for f in fields(MLAScratch):
+            if f.name == "index":
+                continue
+            tz, te = getattr(z_mla, f.name), getattr(e_mla, f.name)
+            assert te.shape == tz.shape and te.dtype == tz.dtype and te.stride() == tz.stride()

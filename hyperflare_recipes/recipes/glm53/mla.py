@@ -109,14 +109,16 @@ class MLAScratch:
         )
 
     @classmethod
-    def allocate(cls, tokens, heads, blocks, mode, device, *, context_ranks=1, remote=False, gather_context=False):
+    def allocate(cls, tokens, heads, blocks, mode, device, *, context_ranks=1, remote=False,
+                 gather_context=False, empty=False):
         if heads not in (16, 32, 64):
             raise ValueError("GLM MLA scratch requires TP1, TP2 or TP4 head partitions")
         from .dcp import PREFILL_SLICE_ROWS, SLICE_ROWS
 
-        index = IndexScratch.allocate(tokens, blocks, mode, device, context_ranks=context_ranks)
+        index = IndexScratch.allocate(tokens, blocks, mode, device, context_ranks=context_ranks, empty=empty)
+        alloc = torch.empty if empty else torch.zeros
         def zeros(*shape, dtype=torch.bfloat16):
-            return torch.zeros(shape, dtype=dtype, device=device)
+            return alloc(shape, dtype=dtype, device=device)
         def buffer(*shape):
             return zeros(tokens, *shape)
         # Fused layer-input projection: query 1536, latent 512, index key 128 and index head weights 32.
@@ -799,7 +801,7 @@ class PreparedGlmMLA:
         gather = self.context_gather
         s = MLAScratch.allocate(source.shape[0], self.heads, self.blocks, self.mode, self.device,
             context_ranks=self.context_ranks, remote=self.remote,
-            gather_context=gather is not None and gather.uses_records)
+            gather_context=gather is not None and gather.uses_records, empty=True)
         p = self.projections
         projected = p["qkv_a_proj"](source)
         s.projected_input.copy_(projected)

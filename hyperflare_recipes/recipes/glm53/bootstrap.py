@@ -341,6 +341,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                                 language_model_only=config.language_model_only,
                                 tiered_packer=tiered.packer)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
+    torch.cuda.empty_cache()
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -650,9 +651,11 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     storage = vision_metadata = feedback = prefill_feedback = None
     if speculation is not None:
         speculation.release_examples()
+    torch.cuda.empty_cache()
     memory(f"after graph catalog (operator scratch {arena.nbytes >> 20} MiB)")
     with phase(progress, "Prepare and tune kernels") as stage, transient:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
+    torch.cuda.empty_cache()
     if context is not None and context.selection_tuning is not None:
         with phase(progress, "Tune prefill context transport"), (
                 contextlib.nullcontext() if core_storage is None else core_storage.transient()):
@@ -671,6 +674,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     trials, _ = capture_forwards(forwards, signatures, session=session, device=device,
         stream=stream, pool=graph_pool, collective=collective, coordinator=coordinator,
         compile_decoder=False, progress=progress, label="Measure graph memory", warmup_storage=core_storage)
+    torch.cuda.empty_cache()
     from ignition.preparation.host_memory import COMPILED_FORWARD_BYTES, device_memory_info
 
     # An integrated GPU's allocatable memory includes the reclaimable RAM CUDA's free memory excludes.
@@ -739,6 +743,7 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
             for graph in trials.values():
                 graph.reset()
             trials.clear()
+            torch.cuda.empty_cache()
         memory("after KV allocation")
 
     graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device,

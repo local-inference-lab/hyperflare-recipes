@@ -66,12 +66,13 @@ class KDAScratch:
     output: torch.Tensor
 
     @classmethod
-    def allocate(cls, tokens, heads, device):
+    def allocate(cls, tokens, heads, device, *, empty=False):
         if type(tokens) is not int or tokens <= 0 or heads not in (16, 32, 64):
             raise ValueError("GLM KDA scratch requires positive capacity and TP1/TP2/TP4 head counts")
         width = heads * 128
+        alloc = torch.empty if empty else torch.zeros
         def buffer(channels):
-            return torch.zeros((tokens, channels), dtype=torch.bfloat16, device=device)
+            return alloc((tokens, channels), dtype=torch.bfloat16, device=device)
         projected = buffer(3 * width + heads + 128)
         qkv, beta, forget = projected.split((3 * width, heads, 128), dim=-1)
         if tokens > 1:
@@ -371,7 +372,7 @@ class PreparedGlmKDA:
         if self.recording and records is None:
             raise ValueError("recording KDA execution requires invocation-local records")
         tokens = source.shape[0]
-        scratch = KDAScratch.allocate(tokens, self.heads, source.device)
+        scratch = KDAScratch.allocate(tokens, self.heads, source.device, empty=True)
         pending = None if self.gate_overlap is None else self.gate_overlap.start(source)
         projected = self.projections["input_proj"](source)
         projected_qkv = projected[:, :3 * self.width]
