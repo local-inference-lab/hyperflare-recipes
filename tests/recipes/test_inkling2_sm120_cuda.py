@@ -272,12 +272,14 @@ def test_vec_residual_mix_validates_session_and_alignment(monkeypatch):
             aligned_src, unaligned_q, norms, sources=2, eps=1e-6, addend=False, session=object(), name="bad_q",
         )
 
-    # Verify runtime guard catches wrong dtype, non-contiguity, and misalignment outside tracing.
+    # Verify runtime guard catches wrong source count, wrong dtype, non-contiguity, and misalignment outside tracing.
     op = object.__new__(vec_res_ops.PreparedVecResidualMix)
-    op.tokens, op.hidden = 4, 256
+    op.tokens, op.hidden, op.sources = 4, 256, 2
     op.weight = SimpleNamespace(device=torch.device("cpu"))
     good = torch.zeros((4, 256), dtype=torch.bfloat16)
     op._validate_runtime_tensor(good, "source")
+    with pytest.raises(ValueError, match="expected 2 sources"):
+        op((good,))
     with pytest.raises(ValueError, match="source"):
         op._validate_runtime_tensor(torch.zeros((4, 256), dtype=torch.float32), "source")
     with pytest.raises(ValueError, match="source"):

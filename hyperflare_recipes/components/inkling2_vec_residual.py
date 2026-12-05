@@ -284,6 +284,10 @@ class PreparedVecResidualMix:
 
     def __call__(self, sources, *, addend=None):
         if not torch.compiler.is_compiling() and get_proxy_mode() is None:
+            if len(sources) != self.sources:
+                raise ValueError(
+                    f"vectorized residual mix expected {self.sources} sources, got {len(sources)}"
+                )
             for tensor in sources:
                 self._validate_runtime_tensor(tensor, "source")
             if addend is not None:
