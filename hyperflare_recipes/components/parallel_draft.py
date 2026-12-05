@@ -16,6 +16,7 @@ from .draft_sampling import (
     PreparedDraftBlockBroadcast,
     PreparedDraftDistribution,
     can_fused_selector_draft_walk,
+    can_prepare_fused_selector_walk,
     fused_selector_draft_walk,
 )
 from .paged_batch import Metadata, prepare_batch, row_rotary_offsets
@@ -295,18 +296,20 @@ class PreparedParallelDraftRound:
             and self.selector is None and self.markov is not None
             and ((isinstance(head, torch.Tensor) and head.dtype == torch.bfloat16 and head.is_contiguous())
                  or isinstance(head, RowScaledFP8MarkovWeight)))
+        use_compact_walk = (
+            sparse_verification and not self.proposal_only and w > 1 and self.generate_proposals
+            and not fuse_markov and getattr(o, "block_proposal_broadcast", False)
+            and o.markov_runtime is None and self.markov is None and self.draft is not None
+            and getattr(self.draft, "shortlist_output", False)
+            and type(self.shortlisted_selector) is PreparedCandidateSelector
+            and can_prepare_fused_selector_walk(self.shortlisted_selector, b, w - 1, o.requests)
+        )
         proposals = tuple(
             PreparedDraftDistribution(
-                self.logits,
-                *args,
-                self.drafts,
-                prefix_offset=i,
-                seed=self.seed,
-                offset=self.offset,
-                sampled=self.sampled,
-                workspace=None,
+                self.logits, *args, self.drafts, prefix_offset=i,
+                seed=self.seed, offset=self.offset, sampled=self.sampled, workspace=None,
             )
-            for i in range(w - 1 if self.generate_proposals and not fuse_markov else 0)
+            for i in range(w - 1 if self.generate_proposals and not fuse_markov and not use_compact_walk else 0)
         )
         if target is not None:
             target.prepare()
@@ -371,19 +374,22 @@ class PreparedParallelDraftRound:
                 runtime=runtime, session=o.session, coordinator=o.collectives["coordinator"],
                 name=self.name + ".proposal_tokens")
         broadcast_proposals = proposals
-        if proposals and getattr(o, "block_proposal_broadcast", False):
+        if (proposals or use_compact_walk) and getattr(o, "block_proposal_broadcast", False):
             if o.markov_runtime is not None:
                 raise ValueError("block proposal broadcast requires replicated proposal work")
             runtime = getattr(o, "result_runtime", None)
             if runtime is None:
                 runtime = o.collectives["vocabulary_runtime"]
+            support_width = self.shortlisted_selector.top_k if use_compact_walk else DRAFT_CANDIDATES
             self.proposal_block = PreparedDraftBlockBroadcast(
                 proposals, self.drafts, self.probabilities, self.valid, self.sampled,
                 runtime=runtime, session=o.session, coordinator=o.collectives["coordinator"],
                 name=self.name + ".proposal_block",
-                write_dense=not sparse_verification)
+                write_dense=not sparse_verification,
+                support_width=support_width,
+                compact=use_compact_walk)
             broadcast_proposals = ()
-        elif proposals and sparse_verification:
+        elif (proposals or use_compact_walk) and sparse_verification:
             raise ValueError("vocabulary_top_k verification with proposals requires block_proposal_broadcast")
         if self.proposal_only:
             prepare_sampling_broadcasts(broadcast_proposals, None, collectives=o.collectives, session=o.session,
@@ -400,8 +406,11 @@ class PreparedParallelDraftRound:
             from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
             from .vocabulary_topk import PreparedSparseChainVerification
 
-            draft_support_ids_ex = torch.zeros((b, w - 1, DRAFT_CANDIDATES), dtype=torch.int64, device=device)
-            draft_support_probs_ex = torch.zeros((b, w - 1, DRAFT_CANDIDATES), dtype=torch.float32, device=device)
+            draft_support_width = (
+                self.proposal_block.support_width if self.proposal_block is not None else DRAFT_CANDIDATES
+            )
+            draft_support_ids_ex = torch.zeros((b, w - 1, draft_support_width), dtype=torch.int64, device=device)
+            draft_support_probs_ex = torch.zeros((b, w - 1, draft_support_width), dtype=torch.float32, device=device)
             verify = PreparedSparseChainVerification(
                 draft_support_ids_ex,
                 draft_support_probs_ex,
@@ -651,6 +660,7 @@ class PreparedParallelDraftRound:
             and o.requests.capacity <= 64
             and w <= 16
         )
+        compact_walk = bool(getattr(self.proposal_block, "compact", False))
         fused_draft_inputs = fused_draft_lengths = fused_markov_token = None
         if use_fused_setup:
             active = torch.empty((b,), dtype=torch.bool, device=device)
@@ -717,8 +727,9 @@ class PreparedParallelDraftRound:
             limits = torch.where(active, o.inputs.query_lengths[:b], 0)
             states = o.inputs.request_state_rows[safe, 0]
             candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
-            drafts = torch.zeros((b, w - 1), dtype=torch.int64, device=device)
-            valid = torch.zeros((b, w - 1), dtype=torch.bool, device=device)
+            alloc = torch.empty if compact_walk else torch.zeros
+            drafts = alloc((b, w - 1), dtype=torch.int64, device=device)
+            valid = alloc((b, w - 1), dtype=torch.bool, device=device)
             candidates[:, 0].copy_(o.requests.pending_token[safe])
             base_offset = torch.where(o.generation[safe] == o.requests.generation[safe], o.offset[safe], 0)
             seed = o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
@@ -821,46 +832,35 @@ class PreparedParallelDraftRound:
                 valid = valid & active[:, None] & (positions[None, :] < limits[:, None] - 1)
                 sampled = drafts[:, -1]
                 markov_token = sampled
-            elif self.proposal_block is not None:
-                block_state = self.proposal_block.begin(device)
+            if self.full_proposal is None and self.proposal_block is not None:
+                block_state = (
+                    self.proposal_block.begin(device, drafts=drafts, valid=valid)
+                    if compact_walk else self.proposal_block.begin(device)
+                )
             pre_sliced = bool(getattr(self.draft, "logit_pre_sliced", False))
             selector_pre_sliced = bool(getattr(self.draft, "selector_pre_sliced", False))
-            fused_walk = (
-                block_state is not None
-                and bool(proposals)
-                and self.markov is None
+            fused_walk = compact_walk or (
+                block_state is not None and bool(proposals) and self.markov is None
                 and type(self.shortlisted_selector) is PreparedCandidateSelector
-                and unary is not None
-                and shortlist_ids is not None
-                and selector_features is not None
+                and unary is not None and shortlist_ids is not None and selector_features is not None
                 and all(getattr(sampler, "has_shortlist_scores", False) for sampler in proposals)
             )
             if fused_walk:
-                step_features = (
-                    selector_features if selector_pre_sliced
-                    else selector_features[:, o.logit_offset:o.logit_offset + w - 1]
-                )
-                step_unary = (
-                    unary if selector_pre_sliced
-                    else unary[:, o.logit_offset:o.logit_offset + w - 1]
-                )
-                step_ids = (
-                    shortlist_ids if selector_pre_sliced
-                    else shortlist_ids[:, o.logit_offset:o.logit_offset + w - 1]
-                )
-                fused_walk = can_fused_selector_draft_walk(
-                    self.shortlisted_selector.weights,
-                    step_features, step_unary, step_ids, markov_token,
+                sl = slice(None) if selector_pre_sliced else slice(o.logit_offset, o.logit_offset + w - 1)
+                step_features = None if selector_features is None else selector_features[:, sl]
+                step_unary = None if unary is None else unary[:, sl]
+                step_ids = None if shortlist_ids is None else shortlist_ids[:, sl]
+                walk_kwargs = dict(active=active, limits=limits, compact=True) if compact_walk else {}
+                walk_args = (
+                    self.shortlisted_selector.weights, step_features, step_unary, step_ids, markov_token,
                     o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b],
                     o.inputs.live_rows, seed, base_offset, block_state,
                 )
+                fused_walk = can_fused_selector_draft_walk(*walk_args, **walk_kwargs)
+                if compact_walk and not fused_walk:
+                    raise ValueError("compact fused draft walk operands violate the prepared contract")
             if fused_walk:
-                fused_selector_draft_walk(
-                    self.shortlisted_selector.weights,
-                    step_features, step_unary, step_ids, markov_token,
-                    o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b],
-                    o.inputs.live_rows, seed, base_offset, block_state,
-                )
+                fused_selector_draft_walk(*walk_args, **walk_kwargs)
             else:
                 for i, sampler in enumerate(proposals):
                     position = i + o.logit_offset
