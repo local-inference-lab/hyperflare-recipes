@@ -8,6 +8,7 @@ import contextlib
 import ctypes
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -277,12 +278,18 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("reference SM103 draft head quantization must be None, 'nvfp4', or 'mxfp8'")
             if self.markov_head_quantization not in (None, "fp8"):
                 raise ValueError("reference SM103 Markov head quantization must be None or 'fp8'")
-        worlds = (1,) if self.sm103 is not None else ((2, 3, 4, 6) if self.tiered_moe_offload.enabled else (3, 4, 6))
+        worlds = (
+            (1,) if self.sm103 is not None
+            else (
+                (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+                else ((2, 3, 4, 6) if os.environ.get("DS41_TRELLISMX_SIDECAR_DIR") else (3, 4, 6))
+            )
+        )
         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
                 or len(set(placements)) != len(self.devices)
                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
                 or any(type(d) is not int or d < 0 for d in self.devices)):
-            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, TP2 with --tiered-moe-offload, or explicit SM103 TP1 preparation")
+            raise ValueError("DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, TP1/TP2 with --tiered-moe-offload, or explicit SM103 TP1 preparation")
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -1151,7 +1158,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "frontend": prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V41,
             image_spec=DEEPSEEK41_IMAGE_SPEC if vision_state is not None else None),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
-        "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
+        "model_contract": prepare_contract(signatures, buffers, pool,
+            image_slots=config.image_concurrency if vision_state is not None else 0,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None, rows=1,
             embedding_tables=range(delivery.num_tables))}
     staging_estimate = 0
@@ -1239,7 +1247,8 @@ def _kv_gather_runtime(config, group, device, *, coordinator, core_storage):
     DcpAllToAll channel covers both full layers ([st, 512]) and mla_wo layers
     ([st, 2560] viewed as [5*st, 512]) without extra IPC handles.
     """
-    if (coordinator.spans_hosts
+    if (coordinator is None
+            or coordinator.spans_hosts
             or not config.row_shard_attention
             or len(config.devices) < 2
             or config.prefill_chunk_size < 1024):
@@ -1276,17 +1285,28 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     metadata_path = manifest.metadata_path
     from hyperflare_recipes.components.model import validate_max_position_embeddings
     validate_max_position_embeddings(metadata_path, config.context, recipe="DeepSeek V4.1")
-    coordinator = CollectivePreparation(group)
+    coordinator = CollectivePreparation(group) if group is not None else None
     load_engram_full = (
         shard.world_size > 1
         and max(config.prefill_capacities, default=0) >= 512
-        and (not coordinator.spans_hosts or config.row_shard_prefill)
+        and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
     )
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    from .trellismx import resolve_sidecar_dir
 
+    offload_model_tag = (
+        "deepseek41-trellismx-2.35bpw"
+        if resolve_sidecar_dir(snapshot, world_size=shard.world_size) is not None
+        else "deepseek41"
+    )
+    offload_params = (
+        replace(config.tiered_moe_offload, default_predictor_model=offload_model_tag)
+        if config.tiered_moe_offload is not None and config.tiered_moe_offload.enabled
+        else config.tiered_moe_offload
+    )
     tiered = TieredMoeAttachment.configure(
-        config.tiered_moe_offload,
-        model_tag="deepseek41",
+        offload_params,
+        model_tag=offload_model_tag,
         num_layers=40,
         num_experts=384,
         hidden_size=5120,
@@ -1312,7 +1332,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
                                     engram_full_projection=load_engram_full,
                                     row_shard_attention=config.row_shard_attention,
-                                    tiered_packer=tiered.packer)
+                                    tiered_packer=tiered.packer,
+                                    load_vision=(config.image_concurrency > 0 and os.environ.get("DS41_DISABLE_VISION") != "1"))
         if config.is_dfly2:
             dfly_snapshot = Path(config.draft_checkpoint).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
@@ -1396,6 +1417,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         identity_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "deepseek41.graph-inputs.v1", **tiered.identity_fields()}
+        from .trellismx import resolve_sidecar_dir, sidecar_manifest_sha256
+        _tmx_dir = resolve_sidecar_dir(manifest.snapshot, world_size=shard.world_size)
+        if _tmx_dir is not None:
+            identity_payload["trellismx_manifest_sha256"] = sidecar_manifest_sha256(_tmx_dir)
         if dfly_identity is not None:
             identity_payload["speculative_method"] = "dfly2"
             identity_payload["dfly2"] = dfly_identity
@@ -1655,7 +1680,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "frontend": prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V41,
             image_spec=DEEPSEEK41_IMAGE_SPEC if vision_state is not None else None),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
-        "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
+        "model_contract": prepare_contract(signatures, buffers, pool,
+            image_slots=config.image_concurrency if vision_state is not None else 0,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
             embedding_tables=range(len(tables.sources)))}
     memory = {"rank": rank, "world_size": shard.world_size, "device": config.devices[rank],
