@@ -61,10 +61,11 @@ from .checkpoint_schema import (
     MODEL_ID,
     REVISION,
 )
-from .geometry import QWEN38_GEOMETRY, QwenGeometry
+from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, QwenGeometry
 from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 
+from .draft_config import draft_spec
 from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
 from .attention import QSAState, RotaryTables
 from .decoder import DecoderScratch, ModelWeights, PreparedDecoder
@@ -126,6 +127,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.draft_head_quantization
 
     @property
+    def mtp_expert_quantization(self) -> str | None:
+        return self.parameters.mtp_expert_quantization
+
+    @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
 
@@ -155,14 +160,16 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError("draft head quantization must be nvfp4 or mxfp8")
+        if self.mtp_expert_quantization not in (None, "nvfp4"):
+            raise ValueError("MTP expert quantization must be nvfp4")
+        if self.mtp_expert_quantization is not None and (not self.mtp or self.speculative_method != "mtp"):
+            raise ValueError("--mtp-expert-quantization requires MTP speculation")
         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
                 not self.mtp or self.speculative_method != "dflash2"):
             raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2")
         if self.speculative_method not in ("mtp", "dflash2"):
             raise ValueError("speculative method must be mtp or dflash2")
         if self.mtp and self.speculative_method == "dflash2":
-            if self.geometry is not QWEN38_GEOMETRY:
-                raise ValueError(f"DFlash2 preparation is not supported for {self.geometry.name}")
             if self.draft_snapshot is None:
                 raise ValueError("DFlash2 preparation requires its pinned draft checkpoint")
             if self.mixed_prefill:
@@ -196,12 +203,11 @@ class PreparationConfig(BasePreparationConfig):
         if self.device < 0 or not 64 <= self.context <= max_context or self.context % 64:
             raise ValueError(f"device must be nonnegative and context must be 64-aligned in [64,{max_context}]")
         if self.mtp and self.speculative_method == "dflash2":
-            from .draft_config import EXPECTED as DRAFT_EXPECTED
-
-            if self.context > DRAFT_EXPECTED["max_position_embeddings"]:
+            draft_limit = draft_spec(self.geometry).expected.get("max_position_embeddings")
+            if draft_limit is not None and self.context > draft_limit:
                 raise ValueError(
                     f"context {self.context:,} exceeds DFlash2 draft "
-                    f"max_position_embeddings {DRAFT_EXPECTED['max_position_embeddings']:,}"
+                    f"max_position_embeddings {draft_limit:,}"
                 )
         if not 64 <= self.prefill_chunk_size <= self.context or self.prefill_chunk_size % 64:
             raise ValueError("prefill chunk size must be 64-aligned in [64,context]")
@@ -212,7 +218,8 @@ class PreparationConfig(BasePreparationConfig):
         if type(self.mixed_prefill) is not bool:
             raise TypeError("mixed_prefill must be a boolean")
         world_size = 1 if self.devices is None else len(self.devices)
-        minimum_snapshot = (RECIPE.speculative_methods["dflash2"].ranks[world_size].state_row_bytes
+        active_recipe = QWEN4_35B_RECIPE if self.geometry is QWEN4_35B_GEOMETRY else RECIPE
+        minimum_snapshot = (active_recipe.speculative_methods["dflash2"].ranks[world_size].state_row_bytes
             if self.mtp and self.speculative_method == "dflash2" else
             HybridStateLayout.build(
                 speculative_tokens=7 if self.mtp else 0,
@@ -304,11 +311,11 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
         value["draft"] = None
         if config.mtp:
             value["draft"] = dict(method=config.speculative_method,
-                online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization)
+                online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization,
+                mtp_expert_quantization=config.mtp_expert_quantization)
             if draft_config is not None:
-                from .draft_config import REPOSITORY, REVISION as draft_revision
-
-                value["draft"].update(repository=REPOSITORY, revision=draft_revision, config=draft_config.text)
+                spec = draft_spec(geometry)
+                value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -401,10 +408,6 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_qwen38_checkpoint(snapshot)
     g = manifest.geometry
-    has_mtp = config.mtp and config.speculative_method == "mtp"
-    has_dflash = config.mtp and config.speculative_method == "dflash2"
-    if has_dflash and g is not QWEN38_GEOMETRY:
-        raise ValueError(f"DFlash2 preparation is not supported for {g.name}")
     # Loading, construction and tuning free most of what they allocate; a transient core pool returns
     # that memory to the device once tuning completes, before compiled forwards are bound.
     if core_storage is not None:
@@ -430,6 +433,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
 
         release_page_cache(manifest.shard_paths)
     mtp_weights = None
+    has_mtp = config.mtp and config.speculative_method == "mtp"
+    has_dflash = config.mtp and config.speculative_method == "dflash2"
     draft_config = draft_weights = draft_head = draft_embedding = None
     if has_mtp:
         from .mtp_weights import MTPWeights
@@ -437,12 +442,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         mtp_weights = MTPWeights.load(manifest, device,
             embedding_weight=weights.tree.model.language_model.embed_tokens.weight,
             lm_head_weight=weights.tree.lm_head.weight, progress=progress, shard=shard,
-            shard_hyperconnections=config.shard_hyperconnections)
+            shard_hyperconnections=config.shard_hyperconnections,
+            expert_quantization=config.mtp_expert_quantization)
     if has_dflash:
         from .draft_config import load as load_draft_config
         from hyperflare_recipes.components.dflash2_weights import DraftWeights
 
-        draft_config = load_draft_config(config.draft_snapshot)
+        draft_config = load_draft_config(config.draft_snapshot, geometry=g)
         draft_config.validate_context(config.context)
         draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
                                           progress=progress, online_mxfp8=config.online_mxfp8)

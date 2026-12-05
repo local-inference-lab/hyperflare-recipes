@@ -120,11 +120,14 @@ def expected_quantization(geometry: QwenGeometry = QWEN38_GEOMETRY):
     return entries
 
 
-def _linear(prefix, rows, columns, quant=None, *, quantization=None):
-    if quantization is not None and prefix in quantization:
-        from ignition.preparation.quantization import linear_format
+def _linear(prefix, rows, columns, quant=None, *, quantization=None, allow_unquantized=False):
+    if quantization is not None:
+        if prefix in quantization:
+            from ignition.preparation.quantization import linear_format
 
-        quant = {"mxfp8": "MXFP8", "mxfp4": "MXFP4", "nvfp4": quantization[prefix]["quant_algo"]}[linear_format(quantization, prefix)]
+            quant = {"mxfp8": "MXFP8", "mxfp4": "MXFP4", "nvfp4": quantization[prefix]["quant_algo"]}[linear_format(quantization, prefix)]
+        elif allow_unquantized:
+            quant = None
     if quant == "MXFP4":
         yield f"{prefix}.weight", "U8", (rows, columns // 2)
         yield f"{prefix}.weight_scale", "U8", (rows, columns // 32)
@@ -172,6 +175,7 @@ def _hyperconnection(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, block=
 
 def _sparse_attention(prefix, quant, geometry: QwenGeometry = QWEN38_GEOMETRY, *, quantization=None):
     hidden = geometry.hidden_size
+    allow_bf16 = not geometry.strict_frontend_hashes
     for proj, rows, cols in (
         ("q_proj", geometry.qsa_q_proj_width, hidden),
         ("k_proj", geometry.qsa_kv_proj_width, hidden),
@@ -179,7 +183,7 @@ def _sparse_attention(prefix, quant, geometry: QwenGeometry = QWEN38_GEOMETRY, *
         ("o_proj", hidden, geometry.qsa_o_proj_width),
         ("indexer.index_qk_proj", 640, hidden),
     ):
-        yield from _linear(f"{prefix}.{proj}", rows, cols, quant, quantization=quantization)
+        yield from _linear(f"{prefix}.{proj}", rows, cols, quant, quantization=quantization, allow_unquantized=allow_bf16)
     for norm in ("q_norm", "k_norm"):
         yield f"{prefix}.{norm}.weight", "BF16", (geometry.head_dim,)
     for norm in ("q_layernorm", "k_layernorm"):
@@ -192,8 +196,12 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
     shared_intermediate = geometry.shared_expert_intermediate_size
     yield from _linear(f"{prefix}.gate", geometry.num_experts, hidden)
     yield from _linear(f"{prefix}.shared_expert_gate", 1, hidden)
+    allow_bf16 = not geometry.strict_frontend_hashes
+    fused_bf16_mtp = (
+        mtp and allow_bf16 and quantization is not None and f"{prefix}.experts" not in quantization
+    )
     expert_quant = "W4A16_NVFP4" if mtp else "CSF"
-    if quantization is not None:
+    if quantization is not None and not fused_bf16_mtp:
         from ignition.preparation.quantization import expert_format
 
         fmt, mode = expert_format(quantization, f"{prefix}.experts")
@@ -204,14 +212,18 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
         ("down_proj", hidden, shared_intermediate),
     ):
         yield from _linear(f"{prefix}.shared_expert.{proj}", rows, columns, None if mtp else "MXFP8",
-                           quantization=quantization)
-    for proj, rows, columns in (
-        ("gate_proj", intermediate, hidden),
-        ("up_proj", intermediate, hidden),
-        ("down_proj", hidden, intermediate),
-    ):
-        for expert in range(geometry.num_experts):
-            yield from _linear(f"{prefix}.experts.{expert}.{proj}", rows, columns, expert_quant)
+                           quantization=quantization, allow_unquantized=allow_bf16)
+    if fused_bf16_mtp:
+        yield f"{prefix}.experts.gate_up_proj", "BF16", (geometry.num_experts, 2 * intermediate, hidden)
+        yield f"{prefix}.experts.down_proj", "BF16", (geometry.num_experts, hidden, intermediate)
+    else:
+        for proj, rows, columns in (
+            ("gate_proj", intermediate, hidden),
+            ("up_proj", intermediate, hidden),
+            ("down_proj", hidden, intermediate),
+        ):
+            for expert in range(geometry.num_experts):
+                yield from _linear(f"{prefix}.experts.{expert}.{proj}", rows, columns, expert_quant)
 
 
 def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY):
@@ -237,7 +249,8 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
                 ("in_proj_z", geometry.gdn_v_dim, hidden),
                 ("out_proj", hidden, geometry.gdn_v_dim),
             ):
-                yield from _linear(f"{prefix}.{proj}", rows, columns, "MXFP8", quantization=quantization)
+                yield from _linear(f"{prefix}.{proj}", rows, columns, "MXFP8", quantization=quantization,
+                                   allow_unquantized=not geometry.strict_frontend_hashes)
             for name in ("A_log", "dt_bias"):
                 yield f"{prefix}.{name}", "BF16", (geometry.linear_num_value_heads,)
             yield f"{prefix}.conv1d.weight", "BF16", (geometry.gdn_conv_dim, 1, 4)
@@ -252,12 +265,23 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
         yield f"{ple}.{norm}.weight", ple_norm, (residual,)
     for name, shape in (("layer_multipliers", (3,)), ("ngram_heads_offsets", (16,)), ("ngram_heads_vocab_sizes", (16,))):
         yield f"{PLE_PREFIX}.{name}", "I64", shape
-    yield f"{PLE_PREFIX}.ngram_embedding.weight_scale_2", "F32", (1,)
-    for i in range(geometry.ple_table_planes):
-        prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
-        yield f"{prefix}.weight", "U8", (geometry.ple_rows_per_plane, geometry.ple_packed_width)
-        yield f"{prefix}.weight_scale", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_scale_width)
+    ple_fp8 = (
+        quantization is not None
+        and quantization.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
+    )
+    if ple_fp8:
+        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale", "BF16", (1,)
+        for i in range(geometry.ple_table_planes):
+            prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
+            yield f"{prefix}.weight", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_embedding_width)
+    else:
+        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale_2", "F32", (1,)
+        for i in range(geometry.ple_table_planes):
+            prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
+            yield f"{prefix}.weight", "U8", (geometry.ple_rows_per_plane, geometry.ple_packed_width)
+            yield f"{prefix}.weight_scale", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_scale_width)
 
+    allow_bf16 = not geometry.strict_frontend_hashes
     for i in range(27):
         prefix = f"model.visual.blocks.{i}"
         for name, rows, columns, quant in (
@@ -265,13 +289,13 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
             ("mlp.linear_fc1", 4304, 1152, "W4A16_NVFP4"),
             ("mlp.linear_fc2", 1152, 4304, "W4A16_NVFP4"),
         ):
-            yield from _linear(f"{prefix}.{name}", rows, columns, quant, quantization=quantization)
+            yield from _linear(f"{prefix}.{name}", rows, columns, quant, quantization=quantization, allow_unquantized=allow_bf16)
             yield f"{prefix}.{name}.bias", "BF16", (rows,)
         for norm in ("norm1", "norm2"):
             for field in ("weight", "bias"):
                 yield f"{prefix}.{norm}.{field}", "BF16", (1152,)
     for name, rows in (("linear_fc1", 4608), ("linear_fc2", geometry.vision_out_hidden_size)):
-        yield from _linear(f"model.visual.merger.{name}", rows, 4608, "W4A16_NVFP4", quantization=quantization)
+        yield from _linear(f"model.visual.merger.{name}", rows, 4608, "W4A16_NVFP4", quantization=quantization, allow_unquantized=allow_bf16)
         yield f"model.visual.merger.{name}.bias", "BF16", (rows,)
     for field in ("weight", "bias"):
         yield f"model.visual.merger.norm.{field}", "BF16", (1152,)

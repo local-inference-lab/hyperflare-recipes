@@ -75,7 +75,8 @@ class PreparedTargetState:
         self.slot_ids = torch.arange(owner.requests.capacity, device=device)
 
     def prepare_hidden(self, hidden, sample):
-        if sample.shape != (self.metadata.sample_indices.numel(), 2560):
+        expected_hidden = self.owner.target_weights.geometry.hidden_size
+        if sample.shape != (self.metadata.sample_indices.numel(), expected_hidden):
             raise ValueError("Qwen DFlash2 sampling rows must match logical verification rows")
         self.hidden, self.sample = hidden, sample
 
@@ -161,18 +162,20 @@ class PreparedTarget:
             max_cache_pages=owner.max_cache_pages, verification=True,
             gdn_records=owner.records if wide else None, gdn_in_place=not wide,
             **qsa_shard, **collectives)
-        self.forward.capture_context(metadata, owner.weights.config.draft)
+        self.forward.capture_context(metadata, owner.weights.config.draft, examples=owner.examples)
         self.auxiliary = self.forward.auxiliary
         self.scratch = SimpleNamespace(logits=self.forward.scratch.logits,
             hidden=self.forward.scratch.sample_hidden)
         self.commit_counts = torch.zeros_like(metadata.lengths)
         self.replay = None
         if wide:
+            g = owner.target_weights.geometry
             heads = owner.records.delta.shape[2]
+            key_heads = g.linear_num_key_heads // owner.target_weights.shard.world_size
             self.replay = PreparedGDNCommit(owner.pool.backing,
                 {layer: state.recurrent for layer, state in owner.pool.gdn.items()},
                 owner.records, self.state.gdn, self.commit_counts,
-                key_heads=heads // 3, value_heads=heads)
+                key_heads=key_heads, value_heads=heads)
         owner.decoders.append(self.forward)
 
     def release_outputs(self):
@@ -230,11 +233,13 @@ class SpeculativePreparation(DFlash2Preparation):
         self.decoders, self.owners = [], []
         self.previous_accepted = torch.ones(requests.capacity, dtype=torch.int32, device=device)
         self.draft_tables = None
+        g = weights.geometry
         heads = next(iter(pool.gdn.values())).recurrent.shape[1]
+        key_heads = g.linear_num_key_heads // weights.shard.world_size
         self.records = GDNLayerRecords.allocate(pool.gdn, requests.capacity, device,
-            key_heads=heads // 3, value_heads=heads, width=verification_width)
+            key_heads=key_heads, value_heads=heads, width=verification_width)
         facade = SimpleNamespace(config=SimpleNamespace(
-            text={"hidden_size": 2560, "vocab_size": 248320}, draft=draft_config),
+            text={"hidden_size": g.hidden_size, "vocab_size": g.vocab_size}, draft=draft_config),
             draft=draft_weights, shard=weights.shard)
 
         def decoder(weights, tables, scratch, metadata, pool, **kwargs):
@@ -262,11 +267,11 @@ class SpeculativePreparation(DFlash2Preparation):
             query_start_loc=s.gdn.query_start_loc,
             rotary_positions=s.qsa.rope_positions)
         decoder.capture_context(metadata, self.weights.config.draft,
-            compact_prefill=True)
+            compact_prefill=True, examples=self.examples)
         context = PreparedContext(self.weights, decoder.auxiliary, metadata, self.pool,
             session=self.session, name=name + ".context", workspace=self.workspace,
             runtime=self.gather_runtime, coordinator=self.collectives["coordinator"],
-            compact_prefill=True)
+            compact_prefill=True, examples=self.examples)
         operation = PreparedQwenContextAbsorption(decoder, context, session=self.session)
         self.owners.append(operation)
         return operation

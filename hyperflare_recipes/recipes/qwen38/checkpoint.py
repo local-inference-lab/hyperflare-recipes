@@ -169,6 +169,13 @@ def _validate_config(config: dict) -> QwenGeometry:
         if not isinstance(actual, dict):
             raise CheckpointError(f"missing {section}")
         for field, value in expected.items():
+            if (
+                section == "text_config"
+                and field == "ple_embedding_dtype"
+                and not geometry.strict_frontend_hashes
+                and actual.get(field) in (None, "fp8", "nvfp4")
+            ):
+                continue
             if actual.get(field) != value:
                 raise CheckpointError(
                     f"{section}.{field}: expected {value!r}, got {actual.get(field)!r}"
@@ -183,18 +190,34 @@ def _validate_config(config: dict) -> QwenGeometry:
     try:
         actual = quantized_layers(config)
         expected = qwen38.expected_quantization(geometry)
+        ple_key = f"{qwen38.PLE_PREFIX}.ngram_embedding"
         for name, recipe in expected.items():
-            if name == geometry.excluded_quantization_alias and not geometry.strict_frontend_hashes and name not in actual:
+            if not geometry.strict_frontend_hashes and name not in actual:
+                if (name.endswith(".experts") and not name.startswith("mtp.")) or name == ple_key:
+                    raise CheckpointError(f"missing required quantization declaration for {name}")
                 continue
             if name.endswith(".experts"):
                 fmt, mode = expert_format(actual, name)
                 if name.startswith("mtp.") and fmt == "nvfp4_csf":
                     raise CheckpointError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
-            elif name == f"{qwen38.PLE_PREFIX}.ngram_embedding":
-                if actual.get(name) != recipe:
+            elif name == ple_key:
+                ple_entry = actual.get(name)
+                valid_fp8_ple = (
+                    not geometry.strict_frontend_hashes
+                    and ple_entry == {"quant_algo": "FP8"}
+                )
+                if ple_entry != recipe and not valid_fp8_ple:
                     raise CheckpointError(
-                        f"quantized_layers.{name}: expected {recipe!r}, got {actual.get(name)!r}"
+                        f"quantized_layers.{name}: expected {recipe!r}, got {ple_entry!r}"
                     )
+                declared_ple_dtype = config.get("text_config", {}).get("ple_embedding_dtype")
+                if declared_ple_dtype is not None:
+                    expected_algo = {"fp8": "FP8", "nvfp4": "NVFP4"}.get(declared_ple_dtype)
+                    if expected_algo is not None and ple_entry.get("quant_algo") != expected_algo:
+                        raise CheckpointError(
+                            f"text_config.ple_embedding_dtype={declared_ple_dtype!r} disagrees with "
+                            f"quantized_layers.{name}={ple_entry!r}"
+                        )
             else:
                 storage = linear_format(actual, name)
                 if storage not in ("mxfp8", "mxfp4", "nvfp4"):
@@ -232,6 +255,26 @@ def _validate_tensors(
         if shape == (None,) and tensor.shape[0] > max_csf_elements:
             raise CheckpointError(f"{name}: CSF exception count exceeds the scale element count")
         unmatched.remove(name)
+    qsa_kv_scale_pairs = (
+        () if geometry.strict_frontend_hashes else tuple(
+            (
+                f"{qwen38.TEXT_PREFIX}.layers.{layer}.self_attn.k_proj.k_scale",
+                f"{qwen38.TEXT_PREFIX}.layers.{layer}.self_attn.v_proj.v_scale",
+            )
+            for layer in geometry.qsa_layers
+        )
+    )
+    for k_name, v_name in qsa_kv_scale_pairs:
+        has_k, has_v = k_name in unmatched, v_name in unmatched
+        if has_k != has_v:
+            missing = v_name if has_k else k_name
+            raise CheckpointError(f"{missing}: unpaired KV cache scale")
+        if has_k:
+            for name in (k_name, v_name):
+                tensor = tensors[name]
+                if tensor.dtype != "F32" or tensor.shape not in ((), (1,)):
+                    raise CheckpointError(f"{name}: expected one F32 KV cache scale")
+                unmatched.remove(name)
     for name in tuple(unmatched):
         if not name.endswith(".input_scale") or quantization is None:
             continue

@@ -48,6 +48,10 @@ def _global_scales(sources, expert_ids):
 class MTPWeightLoader(QwenWeightLoader):
     """Reuse b12x direct transfers while selecting only stored ``mtp.*`` tensors."""
 
+    def __init__(self, *args, expert_quantization: str | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.expert_quantization = expert_quantization
+
     def _selected_names(self):
         return {name for name, tensor in self.manifest.tensors.items()
                 if tensor.component == "mtp"
@@ -65,6 +69,20 @@ class MTPWeightLoader(QwenWeightLoader):
         g = self.geometry
         ids = _expert_ids(0, expert_ids, geometry=g)
         prefix = "mtp.layers.0.mlp.experts"
+        if f"{prefix}.gate_up_proj" in self._sources and f"{prefix}.down_proj" in self._sources:
+            if self.expert_quantization != "nvfp4":
+                raise CheckpointError(
+                    "checkpoint stores fused BF16 MTP routed experts; pass "
+                    "--mtp-expert-quantization nvfp4 to quantize them online to NVFP4 W4A16"
+                )
+            return self.load_bf16_experts_as_nvfp4(
+                prefix,
+                num_experts=g.num_experts,
+                hidden_size=g.hidden_size,
+                intermediate_size=g.moe_intermediate_size,
+                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=16),
+                expert_ids=ids,
+            )
         fmt, mode = expert_format(self.quantization, prefix)
         if fmt == "nvfp4_csf":
             raise ValueError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
@@ -135,7 +153,8 @@ class MTPWeights:
     @classmethod
     def load(cls, manifest: CheckpointManifest, device, *, embedding_weight, lm_head_weight, progress=None,
              shard: TensorParallelShard = TensorParallelShard(0, 1),
-             shard_hyperconnections: bool = False):
+             shard_hyperconnections: bool = False,
+             expert_quantization: str | None = None):
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("MTP weights require a CUDA device")
@@ -149,7 +168,8 @@ class MTPWeights:
         stored = sum(t.nbytes for t in manifest.tensors.values() if t.component == "mtp")
         module = create_mtp_modules(manifest)
         before = allocated_tensor_bytes(device)
-        with MTPWeightLoader(manifest, device, progress=progress, progress_label="Load MTP weights", shard=shard) as loader:
+        with MTPWeightLoader(manifest, device, progress=progress, progress_label="Load MTP weights", shard=shard,
+                             expert_quantization=expert_quantization) as loader:
             names = tuple(name for name, _ in module.named_parameters())
             kv = tuple(head * g.head_dim for head in shard.replicated_partition(g.num_key_value_heads))
             extents = {

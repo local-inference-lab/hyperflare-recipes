@@ -663,8 +663,9 @@ class DirectWeightLoader:
         if prefix in self.quantization:
             return linear_format(self.quantization, prefix)
         weight = self._sources[f"{prefix}.weight"]
+        allowed_plain = (prefix + ".weight", prefix + ".bias", prefix + ".k_scale", prefix + ".v_scale")
         if (weight.dtype not in (torch.bfloat16, torch.float32) or weight.ndim != 2
-                or any(name.startswith(prefix + ".") and name not in (prefix + ".weight", prefix + ".bias")
+                or any(name.startswith(prefix + ".") and name not in allowed_plain
                        for name in self._sources)):
             raise ValueError(f"{prefix}: missing quantized_layers declaration for non-plain weight storage")
         return str(weight.dtype).removeprefix("torch.")
@@ -1197,14 +1198,17 @@ class DirectWeightLoader:
     def load_bf16_experts_as_nvfp4(
         self, prefix, *, num_experts, hidden_size, intermediate_size,
         intermediate_range=None, swiglu_limit=None, swiglu_clamp_after_silu=False,
-        scale_compression=None, scale_scratch=None,
+        scale_compression=None, scale_scratch=None, expert_ids=None,
     ):
         """Quantize stacked BF16 expert shards once for NVFP4 W4A16 execution.
 
-        Gate and up share one global scale per expert shard; down has its own.
-        Staging holds one expert. Zero intermediate channels align packed W4A16
-        tiles without changing the live channels or their TP partition.
-        CSF compression requires two caller-owned scale expansion buffers.
+        Supports both separate ``{up,gate,down}_proj.weight`` and fused
+        ``gate_up_proj`` (``[E, 2*I, H]`` with ``[gate, up]``) + ``down_proj``
+        (``[E, H, I]``) layouts. Gate and up share one global scale per expert
+        shard; down has its own. Staging holds one expert. Zero intermediate
+        channels align packed W4A16 tiles without changing the live channels or
+        their TP partition. CSF compression requires two caller-owned scale
+        expansion buffers.
         """
         import torch
         from flashinfer import fp4_quantize
@@ -1212,15 +1216,30 @@ class DirectWeightLoader:
         from ignition.preparation.tensor_metadata import record_numeric_tensor
 
         self._require_open()
+        ids = tuple(range(num_experts)) if expert_ids is None else tuple(expert_ids)
+        count = len(ids)
+        fused_gu_name = f"{prefix}.gate_up_proj"
+        fused_down_name = f"{prefix}.down_proj"
+        fused = fused_gu_name in self._sources and fused_down_name in self._sources
         sources = {}
-        for projection in ("up", "gate", "down"):
-            name = f"{prefix}.{projection}_proj.weight"
-            source = self._sources[name]
-            shape = ((num_experts, hidden_size, intermediate_size) if projection == "down"
-                     else (num_experts, intermediate_size, hidden_size))
-            if source.dtype != torch.bfloat16 or source.shape != shape:
-                raise ValueError(f"{name}: storage disagrees with BF16 expert geometry")
-            sources[projection] = source
+        if fused:
+            gu = self._sources[fused_gu_name]
+            dn = self._sources[fused_down_name]
+            if gu.dtype != torch.bfloat16 or gu.shape != (num_experts, 2 * intermediate_size, hidden_size):
+                raise ValueError(f"{fused_gu_name}: storage disagrees with fused BF16 expert geometry")
+            if dn.dtype != torch.bfloat16 or dn.shape != (num_experts, hidden_size, intermediate_size):
+                raise ValueError(f"{fused_down_name}: storage disagrees with fused BF16 expert geometry")
+            sources["gate_up"] = gu
+            sources["down"] = dn
+        else:
+            for projection in ("up", "gate", "down"):
+                name = f"{prefix}.{projection}_proj.weight"
+                source = self._sources[name]
+                shape = ((num_experts, hidden_size, intermediate_size) if projection == "down"
+                         else (num_experts, intermediate_size, hidden_size))
+                if source.dtype != torch.bfloat16 or source.shape != shape:
+                    raise ValueError(f"{name}: storage disagrees with BF16 expert geometry")
+                sources[projection] = source
         if hidden_size % 128:
             raise ValueError("NVFP4 W4A16 experts require hidden size divisible by 128")
         first, last = _aligned_range(intermediate_range, intermediate_size, 16)
@@ -1232,23 +1251,28 @@ class DirectWeightLoader:
             source=moe.PackedSource(format="modelopt_nvfp4", w13_layout="w13"),
             activation=moe.ActivationSpec(mode="a16", nonlinearity="silu", io_dtype=torch.bfloat16,
                 swiglu_limit=swiglu_limit, swiglu_clamp_after_silu=swiglu_clamp_after_silu),
-            geometry=moe.MoEGeometry(num_experts=num_experts, hidden_size=hidden_size,
+            geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size,
                                      intermediate_size=padded),
             constraints=moe.WeightPlanConstraints(scale_compression=scale_compression))
-        w13 = persistent_empty((num_experts, 2 * padded, hidden_size // 2), dtype=torch.uint8, device=self.device)
-        w2 = persistent_empty((num_experts, hidden_size, padded // 2), dtype=torch.uint8, device=self.device)
+        w13 = persistent_empty((count, 2 * padded, hidden_size // 2), dtype=torch.uint8, device=self.device)
+        w2 = persistent_empty((count, hidden_size, padded // 2), dtype=torch.uint8, device=self.device)
         scale_empty = persistent_empty if scale_compression is None and plan.prepared_format.packing.value == "source_native" else torch.empty
-        s13 = scale_empty((num_experts, 2 * padded, hidden_size // 16), dtype=torch.float8_e4m3fn, device=self.device)
-        s2 = scale_empty((num_experts, hidden_size, padded // 16), dtype=torch.float8_e4m3fn, device=self.device)
-        g13, g2 = (scale_empty((num_experts,), dtype=torch.float32, device=self.device) for _ in range(2))
+        s13 = scale_empty((count, 2 * padded, hidden_size // 16), dtype=torch.float8_e4m3fn, device=self.device)
+        s2 = scale_empty((count, hidden_size, padded // 16), dtype=torch.float8_e4m3fn, device=self.device)
+        g13, g2 = (scale_empty((count,), dtype=torch.float32, device=self.device) for _ in range(2))
         up_gate = torch.zeros((2 * padded, hidden_size), dtype=torch.bfloat16, device=self.device)
         down = torch.zeros((hidden_size, padded), dtype=torch.bfloat16, device=self.device)
         down_stage = torch.empty((hidden_size, local), dtype=torch.bfloat16, device=self.device)
         stream = torch.cuda.current_stream(self.device)
         stream.synchronize()
-        for expert in range(num_experts):
-            self._copy(up_gate[:local], sources["up"][expert, first:last])
-            self._copy(up_gate[padded:padded + local], sources["gate"][expert, first:last])
+        for out_index, expert in enumerate(ids):
+            if fused:
+                # Fused gate_up_proj stores [gate, up]; w13_layout="w13" expects [up, gate].
+                self._copy(up_gate[:local], sources["gate_up"][expert, intermediate_size + first:intermediate_size + last])
+                self._copy(up_gate[padded:padded + local], sources["gate_up"][expert, first:last])
+            else:
+                self._copy(up_gate[:local], sources["up"][expert, first:last])
+                self._copy(up_gate[padded:padded + local], sources["gate"][expert, first:last])
             self._copy(down_stage, sources["down"][expert, :, first:last])
             self._session.flush()
             down[:, :local].copy_(down_stage)
@@ -1260,9 +1284,9 @@ class DirectWeightLoader:
                 packed, blocks = fp4_quantize(source, gain.reciprocal().reshape(1),
                     sf_vec_size=16, sf_use_ue8m0=False, is_sf_swizzled_layout=True,
                     nvfp4_4over6=None)
-                values[expert].copy_(packed)
-                scales[expert].copy_(blocks.view(torch.float8_e4m3fn))
-                gains[expert].copy_(gain)
+                values[out_index].copy_(packed)
+                scales[out_index].copy_(blocks.view(torch.float8_e4m3fn))
+                gains[out_index].copy_(gain)
             # Direct transfers may use another stream; finish quantization before reusing staging.
             stream.synchronize()
         del up_gate, down, down_stage, source, packed, blocks
