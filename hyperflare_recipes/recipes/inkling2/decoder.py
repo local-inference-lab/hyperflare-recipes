@@ -67,7 +67,7 @@ class PreparedLayer(torch.nn.Module):
             return declaration_tensor(examples, "inkling.mlp." + role, shape, dtype, device)
         source = example("source", (tokens, text.hidden))
         routes = self._build_router(source, weights, text, metadata, tokens=tokens, session=session,
-            name=name, example=example)
+            name=name, example=example, examples=examples)
         self.experts = self._build_experts(source, weights, routes, tokens=tokens, mode=mode,
             session=session, workspace=workspace, name=name, example=example)
         self.attention_convolution = PreparedCausalConvolution(weights.attention_convolution,
@@ -84,7 +84,8 @@ class PreparedLayer(torch.nn.Module):
             sources=blocks + (2 if layer % text.residual_block == 0 else 1), eps=text.eps,
             session=session, name=name + ".mlp_input", addend=layer % text.residual_block != 0, examples=examples)
 
-    def _build_router(self, source, weights, text, metadata, *, tokens, session, name, example):
+    def _build_router(self, source, weights, text, metadata, *, tokens, session, name, example, examples=None):
+        del examples
         device = weights.router.device
         logits = example("router_logits", (tokens, text.experts), torch.float32)
         self.router_dtype = weights.router.dtype

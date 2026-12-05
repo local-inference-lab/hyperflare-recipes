@@ -9,12 +9,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle, require_prepared
 
+from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
@@ -166,20 +168,49 @@ def _fake_vec_residual_mix(blocks, last, addend, queries, weight, output, handle
 class PreparedVecResidualMix:
     """Single-pass SM120 vectorized residual mix with fused output RMSNorm."""
 
-    def __init__(self, source, queries, norms, *, sources, eps, addend, session, name):
+    def __init__(self, source, queries, norms, *, sources, eps, addend, session, name, examples=None):
+        if session is None:
+            raise ValueError("vectorized residual mix requires a preparation session")
         tokens, hidden = source.shape
+        norms = tuple(norms)
         streams = len(norms)
-        if not supports_vec_residual_mix(tokens, hidden, sources, source.device):
+        device = torch.device(source.device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        if not supports_vec_residual_mix(tokens, hidden, sources, device):
             raise ValueError("vectorized residual mix requires SM120 with tokens <= 32, hidden % 256 == 0, and 1 <= sources <= 8")
+        if (
+            source.dtype != torch.bfloat16
+            or not source.is_contiguous()
+            or source.data_ptr() % 16 != 0
+        ):
+            raise ValueError("vectorized residual mix requires contiguous 16-byte aligned BF16 source activations")
+        if (
+            queries.dtype != torch.float32
+            or not queries.is_contiguous()
+            or queries.data_ptr() % 16 != 0
+        ):
+            raise ValueError("vectorized residual mix requires contiguous 16-byte aligned FP32 queries")
         self.tokens = tokens
         self.hidden = hidden
         self.sources = sources
         self.streams = streams
         self.addend = bool(addend)
-        self.queries = queries.contiguous()
-        self.weight = persistent_copy(torch.stack([n.float() for n in norms], dim=0).contiguous())
+        self.queries = queries
         record_numeric_tensor(self.queries)
-        record_numeric_tensor(self.weight)
+        if examples is not None:
+            weight_key = ("inkling.vec_residual.weight", tuple(id(n) for n in norms), device)
+            cached = examples.get(weight_key)
+            if cached is None:
+                weight = persistent_copy(torch.stack([n.float() for n in norms], dim=0).contiguous())
+                record_numeric_tensor(weight)
+                examples[weight_key] = (norms, weight)
+            else:
+                _, weight = cached
+        else:
+            weight = persistent_copy(torch.stack([n.float() for n in norms], dim=0).contiguous())
+            record_numeric_tensor(weight)
+        self.weight = weight
 
         self.query = VecResidualMixQuery(
             hidden=hidden,
@@ -192,33 +223,39 @@ class PreparedVecResidualMix:
         payload = VEC_RESIDUAL_MIX_CONTRACT.encode_query(self.query)
 
         def materialize(tactic):
-            programs = compile_vec_residual_mix(payload, tactic, source.device.index)
+            programs = compile_vec_residual_mix(payload, tactic, device.index)
             load_programs(programs)
             return attach_programs(VecResidualMixState(self.query, programs), *programs.values())
 
-        if session is None:
-            self.plan = None
-            self._eager_state = materialize(("vec",))
-            return
-
-        self._eager_state = None
         self.plan = native_plan(
             contract=VEC_RESIDUAL_MIX_CONTRACT,
             query=self.query,
-            device=source.device,
+            device=device,
             scratch_bytes=lambda tactic: 0,
             materialize=materialize,
-            compile_jobs=lambda tactic, device: (
+            compile_jobs=lambda tactic, detected: (
                 CompileJob.create(
                     "hyperflare_recipes.components.inkling2_vec_residual:compile_vec_residual_mix",
                     payload,
                     tactic,
-                    device.ordinal,
+                    detected.ordinal,
                 ),
             ),
         )
-        blocks_ex = torch.zeros((max(1, sources - 1), tokens, hidden), dtype=torch.bfloat16, device=source.device)
-        out_ex = torch.empty((streams, tokens, hidden), dtype=torch.bfloat16, device=source.device)
+        blocks_ex = declaration_tensor(
+            examples,
+            "inkling.vec_residual.blocks",
+            (max(1, sources - 1), tokens, hidden),
+            torch.bfloat16,
+            device,
+        )
+        out_ex = declaration_tensor(
+            examples,
+            "inkling.vec_residual.output",
+            (streams, tokens, hidden),
+            torch.bfloat16,
+            device,
+        )
         declare(
             session,
             (
@@ -226,13 +263,31 @@ class PreparedVecResidualMix:
                     name=name,
                     prepare_call=lambda state: PreparedCall(
                         run=lambda: state.run(blocks_ex, source, source, self.queries, self.weight, out_ex),
-                        owners=(blocks_ex, source, self.queries, self.weight, out_ex),
+                        owners=(),
                     ),
                 ),
             ),
         )
 
+    def _validate_runtime_tensor(self, tensor: torch.Tensor, label: str) -> None:
+        if (
+            tensor.dtype != torch.bfloat16
+            or tensor.shape != (self.tokens, self.hidden)
+            or tensor.device != self.weight.device
+            or not tensor.is_contiguous()
+            or tensor.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                f"vectorized residual mix {label} must be contiguous 16-byte aligned BF16 "
+                f"[{self.tokens}, {self.hidden}] on {self.weight.device}"
+            )
+
     def __call__(self, sources, *, addend=None):
+        if not torch.compiler.is_compiling() and get_proxy_mode() is None:
+            for tensor in sources:
+                self._validate_runtime_tensor(tensor, "source")
+            if addend is not None:
+                self._validate_runtime_tensor(addend, "addend")
         last = sources[-1]
         if self.sources == 1:
             blocks = last.unsqueeze(0)
@@ -242,8 +297,5 @@ class PreparedVecResidualMix:
             blocks = torch.stack(sources[:-1], dim=0)
         extra = last if addend is None else addend
         output = torch.empty((self.streams, self.tokens, self.hidden), dtype=torch.bfloat16, device=last.device)
-        if self.plan is None:
-            self._eager_state.run(blocks, last, extra, self.queries, self.weight, output)
-        else:
-            _execute_vec_residual_mix(blocks, last, extra, self.queries, self.weight, output, self.plan.handle)
+        _execute_vec_residual_mix(blocks, last, extra, self.queries, self.weight, output, self.plan.handle)
         return tuple(output[i] for i in range(self.streams))

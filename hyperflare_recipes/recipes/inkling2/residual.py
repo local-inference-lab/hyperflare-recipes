@@ -160,12 +160,12 @@ def _is_aligned_bf16_row_tensor(tensor: torch.Tensor, tokens: int, hidden: int, 
 
 
 class PreparedResidualMix:
+    _session = None
     _vec_mix = None
 
     def __init__(self, source, queries, norms, *, sources, eps, session, name, addend=False, examples=None):
         self._session = session
         self._name = name
-        self._vec_mix = None
         if not 1 <= sources <= 9 or not 1 <= len(norms) <= 3:
             raise ValueError("attention-residual mixtures require one to nine sources and one to three output streams")
         if queries.dtype != torch.float32 or queries.shape != (len(norms), source.shape[1]):
@@ -236,15 +236,18 @@ class PreparedResidualMix:
         self._vec_mix = None
         self.fused_compiled = None
         if (
-            supports_vec_residual_mix(self.tokens, self.hidden, self.sources, source.device)
+            self._session is not None
+            and supports_vec_residual_mix(self.tokens, self.hidden, self.sources, source.device)
             and source.dtype == torch.bfloat16
             and source.is_contiguous()
+            and source.data_ptr() % 16 == 0
             and self.queries.is_contiguous()
             and self.queries.data_ptr() % 16 == 0
         ):
             self._vec_mix = PreparedVecResidualMix(
                 source, self.queries, self.norms, sources=self.sources, eps=self.eps,
                 addend=self.addend, session=self._session, name=self._name,
+                examples=self._examples,
             )
             self.triton_prepared = True
             return

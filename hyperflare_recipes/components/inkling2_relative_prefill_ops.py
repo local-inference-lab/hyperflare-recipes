@@ -11,10 +11,10 @@ from dataclasses import replace
 import torch
 from b12x.preparation import PreparedCall, plan_from_handle
 
-from ignition.preparation.scratch import planned_scratch, prime_owners
+from ignition.preparation.scratch import prime_owners
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
-from .native_operator import is_sm120
+from .native_operator import is_sm120, operand_aligned, persistent_zero_buffer, resolve_scratch
 
 _BOUND_OPERAND = object()
 
@@ -25,23 +25,6 @@ def _relative_prefill_module():
     except ImportError:
         return None
     return relative_prefill
-
-
-def _scratch(specs, workspace):
-    specs = tuple(specs)
-    if not specs:
-        return []
-    if workspace is None:
-        return [torch.empty(spec.shape, dtype=spec.dtype, device=spec.device) for spec in specs]
-    values = planned_scratch(specs, workspace)
-    return list(values) if isinstance(values, tuple) else [values]
-
-
-def _operand_aligned(tensor: torch.Tensor, align: int) -> bool:
-    if tensor.stride(-1) != 1 or tensor.data_ptr() % align:
-        return False
-    elem = tensor.element_size()
-    return all((stride * elem) % align == 0 for stride in tensor.stride()[:-1])
 
 
 @torch.library.custom_op(
@@ -106,13 +89,16 @@ def _fake_relative_prefill(
 def supports_relative_prefill(
     *,
     query,
-    key_cache,
-    value_cache,
-    relative_logits,
     gate,
-    sink,
     gated,
     window: int,
+    key_cache=None,
+    value_cache=None,
+    relative_logits=None,
+    sink=None,
+    rel_extent: int | None = None,
+    num_kv_heads: int | None = None,
+    staged_cap: int | None = None,
 ) -> bool:
     """Whether SM120 4D-TMA relative prefill attention supports this layer."""
     if not is_sm120(query.device) or query.dtype != torch.bfloat16:
@@ -120,39 +106,58 @@ def supports_relative_prefill(
     relative_prefill = _relative_prefill_module()
     if relative_prefill is None:
         return False
-    if key_cache.dtype != torch.float8_e4m3fn or value_cache.dtype != torch.float8_e4m3fn:
-        return False
-    if key_cache.ndim != 4 or value_cache.ndim != 4 or key_cache.shape != value_cache.shape:
-        return False
-    if relative_logits.dtype != torch.bfloat16 or relative_logits.stride(-1) != 1:
-        return False
-    if gate.dtype != torch.bfloat16 or sink.dtype != torch.bfloat16 or gated.dtype != torch.bfloat16:
-        return False
-    if sink.stride(-1) != 1:
+    if gate.dtype != torch.bfloat16 or gated.dtype != torch.bfloat16:
         return False
     if not (
-        _operand_aligned(query, 16)
-        and _operand_aligned(key_cache, 16)
-        and _operand_aligned(value_cache, 16)
-        and _operand_aligned(gate, 8)
-        and _operand_aligned(gated, 8)
+        operand_aligned(query, 16)
+        and operand_aligned(gate, 8)
+        and operand_aligned(gated, 8)
     ):
         return False
+    if relative_logits is not None:
+        if relative_logits.dtype != torch.bfloat16 or relative_logits.stride(-1) != 1:
+            return False
+        extent = int(relative_logits.shape[2])
+    elif rel_extent is not None and rel_extent > 0:
+        extent = int(rel_extent)
+    else:
+        return False
+    if sink is not None and (sink.dtype != torch.bfloat16 or sink.stride(-1) != 1):
+        return False
+    head_dim = int(query.shape[2])
     is_window = window > 0
+    if key_cache is not None or value_cache is not None:
+        if key_cache is None or value_cache is None:
+            return False
+        if key_cache.dtype != torch.float8_e4m3fn or value_cache.dtype != torch.float8_e4m3fn:
+            return False
+        if key_cache.ndim != 4 or value_cache.ndim != 4 or key_cache.shape != value_cache.shape:
+            return False
+        if not (operand_aligned(key_cache, 16) and operand_aligned(value_cache, 16)):
+            return False
+        kv_heads = int(key_cache.shape[2])
+        cache_len = int(key_cache.shape[1])
+    else:
+        if not is_window or num_kv_heads is None or staged_cap is None:
+            return False
+        if head_dim % 16 != 0 or (int(num_kv_heads) * head_dim) % 16 != 0:
+            return False
+        kv_heads = int(num_kv_heads)
+        cache_len = int(staged_cap)
     if is_window:
-        if key_cache.shape[1] < window + int(query.shape[0]) or key_cache.shape[1] % 64 != 0:
+        if cache_len < window + int(query.shape[0]) or cache_len % 64 != 0:
             return False
         page_size = 64
     else:
-        page_size = int(key_cache.shape[1])
+        page_size = cache_len
         if page_size <= 0 or page_size % 64 != 0:
             return False
     return relative_prefill.supports(
         num_q_heads=int(query.shape[1]),
-        num_kv_heads=int(key_cache.shape[2]),
-        head_dim=int(query.shape[2]),
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
         page_size=page_size,
-        rel_extent=int(relative_logits.shape[2]),
+        rel_extent=extent,
         max_total_q=int(query.shape[0]),
         window_left=(window - 1) if is_window else -1,
         device=query.device,
@@ -180,7 +185,9 @@ class PreparedRelativePrefillAttention:
         session,
         workspace,
         name: str,
+        examples=None,
     ):
+        del page_table, query_start_loc
         from b12x.attention import relative_prefill
 
         device = query.device
@@ -189,26 +196,12 @@ class PreparedRelativePrefillAttention:
         page_size = 64 if is_window else int(key_cache.shape[1])
         self.applies_gate_sink = True
         self.softmax_scale = float(softmax_scale)
-        self.workspace = workspace
         self.is_window = is_window
         self.window = int(window)
 
-        self.dummy_pt = torch.zeros((1, 1), dtype=torch.int32, device=device)
-        pt = self.dummy_pt if is_window else page_table
+        self.dummy_pt = persistent_zero_buffer(examples, (1, 1), torch.int32, device) if is_window else None
         sink_2d = sink.view(-1, int(query.shape[1])) if sink.ndim == 1 else sink
 
-        self.arguments = (
-            query,
-            key_cache,
-            value_cache,
-            pt,
-            lengths,
-            query_start_loc,
-            relative_logits,
-            gate,
-            sink_2d,
-            gated,
-        )
         self.cache = (key_cache, value_cache)
         self.output_layout = (tuple(gated.shape), tuple(gated.stride()), gated.dtype)
         self.scratch_layout = None
@@ -226,7 +219,6 @@ class PreparedRelativePrefillAttention:
                 window_left=(window - 1) if is_window else -1,
             )
         )
-        self.scratch = []
 
         def benchmark(state):
             from b12x.attention.relative_prefill._preparation import scratch_specs
@@ -289,7 +281,7 @@ class PreparedRelativePrefillAttention:
 
             operands = benchmark_resource(session, ("inkling2_relative_prefill", name), inputs)
             specs = scratch_specs(state.query, state.config, device)
-            sc = _scratch(specs, workspace)
+            sc = resolve_scratch(specs, workspace)
             binding = state.bind(
                 plan=self.plan, scratch=sc, softmax_scale=self.softmax_scale, **operands
             )
@@ -309,27 +301,22 @@ class PreparedRelativePrefillAttention:
                 ),
             ),
         )
-        register_finalizer(session, self.rebind, workspace=workspace)
+        register_finalizer(session, self._finalize_functional)
 
-    def rebind(self):
-        self.scratch = _scratch(self.plan.scratch_specs(), self.workspace)
-
-    def functional(self, *, session, k_cache=_BOUND_OPERAND, v_cache=_BOUND_OPERAND):
-        """Consume forward-local inputs and allocate output and split scratch locally."""
+    def functional(self, *, session=None, k_cache=_BOUND_OPERAND, v_cache=_BOUND_OPERAND):
+        """Return the functional callable allocating output and split scratch per forward."""
+        del session
         kc = self.cache[0] if k_cache is _BOUND_OPERAND else k_cache
         vc = self.cache[1] if v_cache is _BOUND_OPERAND else v_cache
         self.cache = (kc, vc)
-        register_finalizer(session, self._finalize_functional)
         return self
 
     def _finalize_functional(self):
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
-        self.arguments = None
-        self.scratch = []
 
     def __call__(
         self,
-        query=None,
+        query,
         *,
         key_cache=None,
         value_cache=None,
@@ -340,20 +327,8 @@ class PreparedRelativePrefillAttention:
         gate=None,
         sink=None,
     ):
-        if self.arguments is not None and query is None:
-            if not self.scratch and self.plan.scratch_specs():
-                self.rebind()
-            _execute_relative_prefill(
-                *self.arguments,
-                self.scratch,
-                self.softmax_scale,
-                self.plan.handle,
-            )
-            return self.arguments[9]
         if self.scratch_layout is None:
             raise RuntimeError("functional relative prefill attention requires finalized preparation")
-        if query is None:
-            raise ValueError("functional relative prefill attention requires query")
         kc = self.cache[0] if key_cache is None else key_cache
         vc = self.cache[1] if value_cache is None else value_cache
         if kc is None or vc is None:

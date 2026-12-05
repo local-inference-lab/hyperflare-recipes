@@ -18,6 +18,8 @@ from b12x._lib.program_cache import program_cache
 from b12x.preparation import PreparedCall
 from b12x.preparation.types import plan_from_handle, require_prepared
 
+from ignition.preparation.examples import declaration_tensor
+from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare
 
@@ -36,10 +38,28 @@ def _has_splitk_router_kernel() -> bool:
 def _splitk_router_splits(k: int) -> int:
     """Match ``TensorCoreGemvKernel`` warp count for deterministic split-K reduction."""
     chunks = k // 64
+    if chunks < 2:
+        return chunks
     splits = min(8, chunks)
     while chunks % splits:
         splits -= 1
     return splits
+
+
+def _persistent_scalar_i32(examples, value: int, device) -> torch.Tensor:
+    """Return a persistent 1-element int32 tensor holding ``value``, deduplicated in ``examples``."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    if examples is not None:
+        key = ("flare.persistent_scalar_i32", device, int(value))
+        tensor = examples.get(key)
+        if tensor is None:
+            tensor = examples[key] = persistent_copy(
+                torch.full((1,), int(value), dtype=torch.int32, device=device)
+            )
+        return tensor
+    return persistent_copy(torch.full((1,), int(value), dtype=torch.int32, device=device))
 
 
 @dataclass(frozen=True)
@@ -78,6 +98,13 @@ def _reduce_and_route(
     tl.store(Logits + token * logit_stride + experts, logits, valid)
     bias = tl.load(Bias + experts, valid, other=0.0)
     selection = tl.where(valid, tl.sigmoid(logits) + bias, -float("inf"))
+    # Pack order-preserving IEEE-754 score bits above the expert index so a
+    # single unsigned max reduction breaks score ties toward the highest expert
+    # index, matching PreparedRouter.
+    selection_norm = selection + 0.0
+    sel_bits = selection_norm.to(tl.uint32, bitcast=True)
+    sel_ordered = tl.where((sel_bits & 0x80000000) != 0, ~sel_bits, sel_bits ^ 0x80000000)
+    packed = tl.where(valid, (sel_ordered.to(tl.uint64) << 32) | experts.to(tl.uint64), 0)
     log_sig = tl.minimum(logits, 0.0) - libdevice.log1p(libdevice.exp(-tl.abs(logits)))
     slots = tl.arange(0, 8)
     ids_vec = tl.zeros((8,), dtype=tl.int32)
@@ -90,9 +117,9 @@ def _reduce_and_route(
     p6 = tl.full((), 0.0, tl.float32)
     p7 = tl.full((), 0.0, tl.float32)
     for slot in tl.static_range(8):
-        chosen = tl.argmax(selection, 0, tie_break_left=True)
+        chosen = (tl.max(packed, 0) & 0xFFFFFFFF).to(tl.int32)
         val = tl.sum(tl.where(experts == chosen, log_sig, 0.0), 0)
-        ids_vec = tl.where(slots == slot, chosen.to(tl.int32), ids_vec)
+        ids_vec = tl.where(slots == slot, chosen, ids_vec)
         if slot == 0:
             p0 = val
         if slot == 1:
@@ -109,7 +136,7 @@ def _reduce_and_route(
             p6 = val
         if slot == 7:
             p7 = val
-        selection = tl.where(experts == chosen, -float("inf"), selection)
+        packed = tl.where(experts == chosen, 0, packed)
     probabilities = tl.where(
         slots == 0,
         p0,
@@ -230,7 +257,6 @@ class SplitKRouterState:
     tactic: tuple
     programs: dict
     query: SplitKRouterQuery
-    dummy_valid_tokens: torch.Tensor
 
     def run(self, tensors):
         import cutlass.cute as cute
@@ -240,8 +266,6 @@ class SplitKRouterState:
         from b12x._lib.utils.pointers import make_ptr
 
         source, weight, bias, partials, logits, ids, weights, valid_tokens = tensors
-        if valid_tokens is None:
-            valid_tokens = self.dummy_valid_tokens
         run_compiled(
             self.programs["gemv"],
             (
@@ -281,7 +305,7 @@ def _execute_splitk_router(
     logits: torch.Tensor,
     ids: torch.Tensor,
     weights: torch.Tensor,
-    num_valid_tokens: torch.Tensor | None,
+    num_valid_tokens: torch.Tensor,
     handle: int,
 ) -> None:
     plan = plan_from_handle(handle)
@@ -295,18 +319,18 @@ def _fake_splitk_router(source, weight, bias, partials, logits, ids, weights, nu
     pass
 
 
-def splitk_router_eligible(source, weight, bias, logits, top_k) -> bool:
+def splitk_router_eligible(source, weight, bias, top_k) -> bool:
     """Whether SM120 split-K router projection and fused top-8 routing supports this layer."""
     if not is_sm120(source.device) or not _has_splitk_router_kernel():
         return False
     tokens, hidden = source.shape
     experts = weight.shape[0]
-    if logits is not None and (logits.dtype != torch.float32 or not logits.is_contiguous()):
-        return False
     return (
         top_k == 8
         and 1 <= tokens <= 8
+        and experts > 0
         and experts % 16 == 0
+        and hidden >= 128
         and hidden % 64 == 0
         and _splitk_router_splits(hidden) >= 2
         and source.dtype == torch.bfloat16
@@ -336,10 +360,13 @@ class PreparedInkling2SplitKRouter:
         name,
         route_scale,
         num_valid_tokens=None,
+        examples=None,
     ):
         tokens, hidden = source.shape
         experts = weight.shape[0]
         splits = _splitk_router_splits(hidden)
+        if hidden < 128 or hidden % 64 != 0 or splits < 2:
+            raise ValueError("split-K router requires hidden >= 128 divisible by 64 with at least 2 splits")
         if num_valid_tokens is not None and (
             num_valid_tokens.dtype != torch.int32
             or num_valid_tokens.numel() != 1
@@ -355,12 +382,20 @@ class PreparedInkling2SplitKRouter:
         self.splits = splits
         self.device = source.device
         self.has_valid_tokens = num_valid_tokens is not None
-        self.dummy_valid_tokens = torch.full((1,), tokens, dtype=torch.int32, device=source.device)
+        self.dummy_valid_tokens = (
+            None if self.has_valid_tokens else _persistent_scalar_i32(examples, tokens, source.device)
+        )
         valid_arg = self.dummy_valid_tokens if num_valid_tokens is None else num_valid_tokens
-        self.partials = torch.empty((splits, tokens, experts), dtype=torch.float32, device=source.device)
-        self.arguments = (source, weight, bias, self.partials, logits, ids, weights, valid_arg)
+        partials = declaration_tensor(
+            examples,
+            "inkling.splitk_router.partials",
+            (splits, tokens, experts),
+            torch.float32,
+            source.device,
+        )
+        declaration = (source, weight, bias, partials, logits, ids, weights, valid_arg)
         self.query = SplitKRouterQuery(
-            tuple(tensor_facts(t) for t in self.arguments),
+            tuple(tensor_facts(t) for t in declaration),
             tokens,
             experts,
             hidden,
@@ -373,8 +408,7 @@ class PreparedInkling2SplitKRouter:
         def materialize(tactic):
             programs = compile_splitk_router(payload, tactic, source.device.index)
             load_programs(programs)
-            dummy = torch.full((1,), tokens, dtype=torch.int32, device=source.device)
-            return attach_programs(SplitKRouterState(tactic, programs, self.query, dummy), *programs.values())
+            return attach_programs(SplitKRouterState(tactic, programs, self.query), *programs.values())
 
         self.plan = native_plan(
             contract=SPLITK_ROUTER_CONTRACT,
@@ -391,36 +425,29 @@ class PreparedInkling2SplitKRouter:
                 ),
             ),
         )
-        declaration = self.arguments
         declare(
             session,
             (
                 self.plan.request(
                     name=name,
                     prepare_call=lambda state: PreparedCall(
-                        run=lambda: state.run(declaration), owners=declaration
+                        run=lambda: state.run(declaration), owners=()
                     ),
                 ),
             ),
         )
 
     def functional(self, *, session=None):
-        """Consume forward-local inputs and allocate partials and route outputs locally."""
+        """Return the functional callable allocating partials and route outputs per forward."""
         del session
-        self.arguments = None
-        self.partials = None
         return self
 
-    def __call__(self, source=None, *, num_valid_tokens=None):
-        if self.arguments is not None and source is None:
-            _execute_splitk_router(*self.arguments, self.plan.handle)
-            return self.arguments[4], self.arguments[5], self.arguments[6]
-        if source is None:
-            raise ValueError("functional split-K router requires source activations")
+    def __call__(self, source, *, num_valid_tokens=None):
         if self.has_valid_tokens and num_valid_tokens is None:
             raise ValueError("functional split-K router requires num_valid_tokens")
         if not self.has_valid_tokens and num_valid_tokens is not None:
             raise ValueError("split-K router was prepared without num_valid_tokens")
+        valid_arg = self.dummy_valid_tokens if num_valid_tokens is None else num_valid_tokens
         partials = torch.empty((self.splits, self.tokens, self.experts), dtype=torch.float32, device=source.device)
         logits = torch.empty((self.tokens, self.experts), dtype=torch.float32, device=source.device)
         ids = torch.empty((self.tokens, 8), dtype=torch.int32, device=source.device)
@@ -433,7 +460,7 @@ class PreparedInkling2SplitKRouter:
             logits,
             ids,
             weights,
-            num_valid_tokens,
+            valid_arg,
             self.plan.handle,
         )
         return SplitKRouteOutput(logits=logits, ids=ids, weights=weights)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, fields
+from weakref import WeakKeyDictionary
 
 import torch
 from b12x.preparation import (
@@ -17,6 +18,10 @@ from b12x.preparation import (
     custom_plan,
     scratch_buffer_spec,
 )
+from ignition.preparation.persistent import persistent_zeros
+from ignition.preparation.scratch import planned_scratch
+
+_REGISTERED_TRITON_DEVICES: WeakKeyDictionary = WeakKeyDictionary()
 
 
 def is_sm120(device) -> bool:
@@ -28,14 +33,53 @@ def is_sm120(device) -> bool:
     return torch.cuda.get_device_capability(index) == (12, 0)
 
 
+def resolve_scratch(specs, workspace):
+    """Allocate or slice caller-owned scratch tensors matching ``specs``."""
+    specs = tuple(specs)
+    if not specs:
+        return []
+    if workspace is None:
+        return [torch.empty(spec.shape, dtype=spec.dtype, device=spec.device) for spec in specs]
+    values = planned_scratch(specs, workspace)
+    return list(values) if isinstance(values, tuple) else [values]
+
+
+def operand_aligned(tensor: torch.Tensor, align: int) -> bool:
+    """Whether ``tensor`` has unit inner stride and ``align``-byte aligned base and outer strides."""
+    if tensor.stride(-1) != 1 or tensor.data_ptr() % align:
+        return False
+    elem = tensor.element_size()
+    return all((stride * elem) % align == 0 for stride in tensor.stride()[:-1])
+
+
+def persistent_zero_buffer(examples, shape, dtype, device) -> torch.Tensor:
+    """Return a persistent zero tensor, deduplicated by ``(device, shape, dtype)`` in ``examples``."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    shape = tuple(shape)
+    if examples is not None:
+        key = ("flare.persistent_zeros", device, shape, dtype)
+        tensor = examples.get(key)
+        if tensor is None:
+            tensor = examples[key] = persistent_zeros(shape, dtype, device)
+        return tensor
+    return persistent_zeros(shape, dtype, device)
+
+
 def compile_triton(kernel, grid, *args, **kwargs):
-    """Register local Triton executable caches for reclamation during b12x preparation."""
+    """Register the active device's Triton executable cache for reclamation during b12x preparation."""
     from b12x._lib.compile_plan import launch_triton
     from b12x._lib.program_cache import register_program_cache
 
     program = launch_triton(kernel, grid, *args, **kwargs)
-    for executable_cache, *_ in kernel.device_caches.values():
-        register_program_cache(executable_cache)
+    ordinal = torch.cuda.current_device()
+    registered = _REGISTERED_TRITON_DEVICES.get(kernel)
+    if registered is None or ordinal not in registered:
+        entry = kernel.device_caches.get(ordinal)
+        if entry is not None:
+            register_program_cache(entry[0])
+            _REGISTERED_TRITON_DEVICES.setdefault(kernel, set()).add(ordinal)
     return program
 
 

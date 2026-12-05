@@ -45,8 +45,8 @@ class PreparedLoopLayer(PreparedLayer):
                     base_stream=base, num_streams=num_cross_pass_streams, tokens=tokens,
                     hidden=text.hidden, eps=text.eps, device=weights.router.device, examples=examples)
 
-    def _build_router(self, source, weights, text, metadata, *, tokens, session, name, example):
-        if splitk_router_eligible(source, weights.router, weights.correction, None, text.experts_per_token):
+    def _build_router(self, source, weights, text, metadata, *, tokens, session, name, example, examples=None):
+        if splitk_router_eligible(source, weights.router, weights.correction, text.experts_per_token):
             device = weights.router.device
             logits = example("router_logits", (tokens, text.experts), torch.float32)
             routes = RouterScratch.allocate(tokens, device, experts=text.experts, top_k=text.experts_per_token)
@@ -56,12 +56,12 @@ class PreparedLoopLayer(PreparedLayer):
             self.splitk_router = PreparedInkling2SplitKRouter(
                 source, weights.router, weights.correction, logits, routes.ids, routes.weights,
                 session=session, name=name + ".splitk_router", route_scale=text.route_scale,
-                num_valid_tokens=metadata.live_counts[:1],
+                num_valid_tokens=metadata.live_counts[:1], examples=examples,
             ).functional(session=session)
             return routes
         self.splitk_router = None
         return super()._build_router(source, weights, text, metadata, tokens=tokens, session=session,
-                                     name=name, example=example)
+                                     name=name, example=example, examples=examples)
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
         del source, routes, mode, session, workspace, name, example

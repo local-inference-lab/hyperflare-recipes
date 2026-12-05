@@ -23,7 +23,6 @@ import triton.language as tl
 from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
 from hyperflare_recipes.components.head_gate import PreparedHeadGate
 from hyperflare_recipes.components.inkling2_relative_decode_ops import (
-    PreparedLogScalingTau,
     PreparedRelativeDecodeAttention,
     supports_relative_decode,
 )
@@ -249,31 +248,16 @@ class PreparedAttention(torch.nn.Module):
         self._stage_compiled = self._retain_compiled = None
         self._stage_opts = self._retain_opts = None
         self._stage_grid = self._retain_grid = None
-        self._stage_right_compiled = self._stage_right_opts = self._stage_right_grid = None
         self.sm120_staged_cap = 0
         self.sm120 = is_sm120(device)
         self.use_sm120_decode = False
         self.use_sm120_prefill = False
         self.relative_projection = None
-        self.tau_op = None
         if self.sm120:
             requests = metadata.lengths.numel()
-            if not self.local and session is not None:
-                tau_ex = example("inkling.attention.tau", (tokens,), torch.float32)
-                self.tau_op = PreparedLogScalingTau(
-                    metadata.positions, tau_ex,
-                    floor=text.log_scaling_floor, alpha=text.log_scaling_alpha,
-                    session=session, name=f"{name}.tau",
-                ).functional(session=session)
             extent = weights.relative_projection.shape[1]
             gate_ex = projection[:, channels:2 * channels].view(tokens, self.heads, self.dim)
             if mode in ("decode", "verify"):
-                rel_ex = example("inkling.attention.relative_bias", (tokens, self.heads, extent))
-                rel_src = example("inkling.attention.relative_source", (tokens * self.heads, RELATIVE_RANK))
-                self.relative_projection = UnquantizedProjection(
-                    rel_src, weights.relative_rows, rel_ex.view(tokens * self.heads, extent),
-                    session=session, name=f"{name}.relative",
-                ).functional(session=session)
                 decode_max_q = metadata.max_query_tokens
                 decode_key_cache = _ring_4d(cache.key_rings, self.ring, self.kv_heads, self.dim) if self.local else cache.key
                 decode_val_cache = _ring_4d(cache.value_rings, self.ring, self.kv_heads, self.dim) if self.local else cache.value
@@ -295,33 +279,20 @@ class PreparedAttention(torch.nn.Module):
                         gated=output,
                     )
                 ):
+                    rel_ex = example("inkling.attention.relative_bias", (tokens, self.heads, extent))
+                    rel_src = example("inkling.attention.relative_source", (tokens * self.heads, RELATIVE_RANK))
+                    self.relative_projection = UnquantizedProjection(
+                        rel_src, weights.relative_rows, rel_ex.view(tokens * self.heads, extent),
+                        session=session, name=f"{name}.relative",
+                    ).functional(session=session)
                     sink_bf16_ex = example("inkling.attention.sink_bf16", (tokens, self.heads), torch.bfloat16)
                     self.use_sm120_decode = True
                     self.gate = None
                     staged_k_ex = staged_v_ex = None
                     if self.local and mode == "verify":
-                        row_elems = self.kv_heads * self.dim
-                        block_e = triton.next_power_of_2(row_elems)
-                        row_stride = cache.key_rings.stride(0)
-                        if (
-                            cache.value_rings.stride(0) != row_stride
-                            or cache.key_rings.stride(1) != 1
-                            or cache.value_rings.stride(1) != 1
-                        ):
-                            raise ValueError("ring staging requires matching row strides and contiguous ring elements")
-                        retain_w = min(metadata.max_query_tokens, self.ring)
-                        counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
-                        self._retain_opts = dict(
-                            RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, ROW_ELEMS=row_elems, MAX_TOKENS=tokens,
-                            BLOCK_E=block_e, num_warps=4,
+                        self._prepare_retain_kv(
+                            key, value, metadata, tokens=tokens, requests=requests, example=example,
                         )
-                        self._retain_grid = (requests, retain_w, 1)
-                        self._retain_compiled = prepare_triton(
-                            _retain_kv_kernel,
-                            (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
-                             metadata.state_rows, metadata.starts, counts_ex, metadata.query_start_loc),
-                            self._retain_grid, **self._retain_opts,
-                        ).compiled
                         staged_k_ex = example(
                             "inkling.attention.verify_staged_key",
                             (requests, self.ring + decode_max_q, self.kv_heads, self.dim),
@@ -353,16 +324,26 @@ class PreparedAttention(torch.nn.Module):
                         session=session,
                         workspace=workspace,
                         name=f"{name}.attention",
+                        examples=examples,
                     ).functional(session=session)
                     return
             elif mode == "prefill" and tokens * self.heads * extent * 2 <= _SM120_MAX_PREFILL_BIAS_BYTES:
-                from hyperflare_recipes.components.inkling2_relative_prefill_ops import _relative_prefill_module
-
-                if _relative_prefill_module() is not None:
+                staged_cap = -(-(self.window + max(metadata.max_query_tokens, tokens)) // 64) * 64 if self.local else 0
+                prefill_window = self.window if self.local else -1
+                if supports_relative_prefill(
+                    query=query,
+                    key_cache=None if self.local else cache.key,
+                    value_cache=None if self.local else cache.value,
+                    gate=gate_ex,
+                    gated=output,
+                    window=prefill_window,
+                    rel_extent=extent,
+                    num_kv_heads=self.kv_heads if self.local else None,
+                    staged_cap=staged_cap if self.local else None,
+                ):
                     rel_ex = example("inkling.attention.relative_bias", (tokens, self.heads, extent))
                     sink_bf16_ex = example("inkling.attention.sink_bf16", (tokens, self.heads), torch.bfloat16)
                     if self.local:
-                        staged_cap = -(-(self.window + max(metadata.max_query_tokens, tokens)) // 64) * 64
                         prefill_key_cache = example(
                             "inkling.attention.sm120_staged_key",
                             (requests, staged_cap, self.kv_heads, self.dim),
@@ -373,93 +354,54 @@ class PreparedAttention(torch.nn.Module):
                             (requests, staged_cap, self.kv_heads, self.dim),
                             KV_DTYPE,
                         )
-                        prefill_window = self.window
                     else:
-                        staged_cap = 0
                         prefill_key_cache, prefill_val_cache = cache.key, cache.value
-                        prefill_window = -1
-                    if supports_relative_prefill(
+                    self.use_sm120_prefill = True
+                    self.gate = None
+                    rel_src = example("inkling.attention.relative_source", (tokens * self.heads, RELATIVE_RANK))
+                    self.relative_projection = UnquantizedProjection(
+                        rel_src, weights.relative_rows, rel_ex.view(tokens * self.heads, extent),
+                        session=session, name=f"{name}.relative",
+                    ).functional(session=session)
+                    lengths = example("inkling.attention.lengths", (requests,), torch.int32)
+                    if self.local:
+                        self.sm120_staged_cap = staged_cap
+                        self._prepare_stage_kv(
+                            key, value, metadata, prefill_key_cache, prefill_val_cache, lengths,
+                            tokens=tokens, requests=requests, capacity=staged_cap, right_aligned=True,
+                        )
+                        self._prepare_retain_kv(
+                            key, value, metadata, tokens=tokens, requests=requests, example=example,
+                        )
+                    else:
+                        slots = example("inkling.attention.slots", (tokens,), torch.int64)
+                        self.writer = PreparedPagedKVWriter(
+                            key, value, cache.key, cache.value, slots,
+                            session=session, name=f"{name}.cache_write",
+                        ).functional()
+                    self.attention = PreparedRelativePrefillAttention(
                         query=query,
                         key_cache=prefill_key_cache,
                         value_cache=prefill_val_cache,
+                        page_table=None if self.local else metadata.page_table,
+                        lengths=lengths,
+                        query_start_loc=metadata.query_start_loc,
                         relative_logits=rel_ex,
                         gate=gate_ex,
                         sink=sink_bf16_ex,
                         gated=output,
                         window=prefill_window,
-                    ):
-                        self.use_sm120_prefill = True
-                        self.gate = None
-                        rel_src = example("inkling.attention.relative_source", (tokens * self.heads, RELATIVE_RANK))
-                        self.relative_projection = UnquantizedProjection(
-                            rel_src, weights.relative_rows, rel_ex.view(tokens * self.heads, extent),
-                            session=session, name=f"{name}.relative",
-                        ).functional(session=session)
-                        lengths = example("inkling.attention.lengths", (requests,), torch.int32)
-                        if self.local:
-                            self.sm120_staged_cap = staged_cap
-                            row_elems = self.kv_heads * self.dim
-                            block_e = triton.next_power_of_2(row_elems)
-                            row_stride = cache.key_rings.stride(0)
-                            if (
-                                cache.value_rings.stride(0) != row_stride
-                                or cache.key_rings.stride(1) != 1
-                                or cache.value_rings.stride(1) != 1
-                            ):
-                                raise ValueError("ring staging requires matching row strides and contiguous ring elements")
-                            self._stage_right_opts = dict(
-                                RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, WINDOW=self.window, CAPACITY=staged_cap,
-                                ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, num_warps=4,
-                            )
-                            self._stage_right_grid = (requests, staged_cap, 1)
-                            self._stage_right_compiled = prepare_triton(
-                                _stage_kv_right_aligned_kernel,
-                                (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
-                                 metadata.state_rows, metadata.starts, metadata.lengths, metadata.query_start_loc,
-                                 prefill_key_cache, prefill_val_cache, lengths),
-                                self._stage_right_grid, **self._stage_right_opts,
-                            ).compiled
-                            retain_w = min(metadata.max_query_tokens, self.ring)
-                            counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
-                            self._retain_opts = dict(
-                                RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, ROW_ELEMS=row_elems, MAX_TOKENS=tokens,
-                                BLOCK_E=block_e, num_warps=4,
-                            )
-                            self._retain_grid = (requests, retain_w, 1)
-                            self._retain_compiled = prepare_triton(
-                                _retain_kv_kernel,
-                                (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
-                                 metadata.state_rows, metadata.starts, counts_ex, metadata.query_start_loc),
-                                self._retain_grid, **self._retain_opts,
-                            ).compiled
-                        else:
-                            slots = example("inkling.attention.slots", (tokens,), torch.int64)
-                            self.writer = PreparedPagedKVWriter(
-                                key, value, cache.key, cache.value, slots,
-                                session=session, name=f"{name}.cache_write",
-                            ).functional()
-                        self.attention = PreparedRelativePrefillAttention(
-                            query=query,
-                            key_cache=prefill_key_cache,
-                            value_cache=prefill_val_cache,
-                            page_table=None if self.local else metadata.page_table,
-                            lengths=lengths,
-                            query_start_loc=metadata.query_start_loc,
-                            relative_logits=rel_ex,
-                            gate=gate_ex,
-                            sink=sink_bf16_ex,
-                            gated=output,
-                            window=prefill_window,
-                            softmax_scale=self.dim ** -0.5,
-                            session=session,
-                            workspace=workspace,
-                            name=f"{name}.attention",
-                        ).functional(
-                            session=session,
-                            k_cache=None if self.local else cache.key,
-                            v_cache=None if self.local else cache.value,
-                        )
-                        return
+                        softmax_scale=self.dim ** -0.5,
+                        session=session,
+                        workspace=workspace,
+                        name=f"{name}.attention",
+                        examples=examples,
+                    ).functional(
+                        session=session,
+                        k_cache=None if self.local else cache.key,
+                        v_cache=None if self.local else cache.value,
+                    )
+                    return
         self.gate = PreparedHeadGate(attended.view(tokens, channels, 1), projection[:, channels:2 * channels],
             session=session, name=f"{name}.gate").functional(session=session)
         slots = example("inkling.attention.slots", (tokens,), torch.int64)
@@ -472,37 +414,14 @@ class PreparedAttention(torch.nn.Module):
             pages = torch.arange(count, dtype=torch.int32, device=device).view(requests, self.staged_pages)
             self.staged_table = pages
             cap = self.staged_pages * PAGE_TOKENS
-            row_elems = self.kv_heads * self.dim
-            block_e = triton.next_power_of_2(row_elems)
             out_len = example("inkling.attention.staged_lengths", (requests,), torch.int32)
-            row_stride = cache.key_rings.stride(0)
-            if cache.value_rings.stride(0) != row_stride or cache.key_rings.stride(1) != 1 or cache.value_rings.stride(1) != 1:
-                raise ValueError("ring staging requires matching row strides and contiguous ring elements")
-            self._stage_opts = dict(
-                RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, WINDOW=self.window, CAPACITY=cap,
-                ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, num_warps=4,
+            self._prepare_stage_kv(
+                key, value, metadata, cache_key, cache_value, out_len,
+                tokens=tokens, requests=requests, capacity=cap, right_aligned=False,
             )
-            self._stage_grid = (requests, cap, 1)
-            self._stage_compiled = prepare_triton(
-                _stage_kv_kernel,
-                (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
-                 metadata.state_rows, metadata.starts, metadata.lengths, metadata.query_start_loc,
-                 cache_key, cache_value, out_len),
-                self._stage_grid, **self._stage_opts,
-            ).compiled
-            retain_w = min(metadata.max_query_tokens, self.ring)
-            counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
-            self._retain_opts = dict(
-                RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, ROW_ELEMS=row_elems, MAX_TOKENS=tokens,
-                BLOCK_E=block_e, num_warps=4,
+            self._prepare_retain_kv(
+                key, value, metadata, tokens=tokens, requests=requests, example=example,
             )
-            self._retain_grid = (requests, retain_w, 1)
-            self._retain_compiled = prepare_triton(
-                _retain_kv_kernel,
-                (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
-                 metadata.state_rows, metadata.starts, counts_ex, metadata.query_start_loc),
-                self._retain_grid, **self._retain_opts,
-            ).compiled
         else:
             cache_key, cache_value = cache.key, cache.value
             pages = (example("inkling.attention.ring_table", (requests, self.ring // PAGE_TOKENS), torch.int32)
@@ -528,6 +447,51 @@ class PreparedAttention(torch.nn.Module):
             **({"relative_bias_factors": None, "relative_bias_projection": None} if mode == "prefill"
                else {"relative_bias": None}))
 
+    def _ring_geometry(self):
+        row_elems = self.kv_heads * self.dim
+        block_e = triton.next_power_of_2(row_elems)
+        row_stride = self.cache.key_rings.stride(0)
+        if (
+            self.cache.value_rings.stride(0) != row_stride
+            or self.cache.key_rings.stride(1) != 1
+            or self.cache.value_rings.stride(1) != 1
+        ):
+            raise ValueError("ring staging requires matching row strides and contiguous ring elements")
+        return row_elems, block_e, row_stride
+
+    def _prepare_stage_kv(
+        self, key, value, metadata, cache_key, cache_value, out_len, *, tokens, requests, capacity, right_aligned
+    ):
+        row_elems, block_e, row_stride = self._ring_geometry()
+        self._stage_opts = dict(
+            RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, WINDOW=self.window, CAPACITY=capacity,
+            ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, RIGHT_ALIGNED=right_aligned, num_warps=4,
+        )
+        self._stage_grid = (requests, capacity, 1)
+        self._stage_compiled = prepare_triton(
+            _stage_kv_kernel,
+            (self.cache.key_rings.view(KV_DTYPE), self.cache.value_rings.view(KV_DTYPE), key, value,
+             metadata.state_rows, metadata.starts, metadata.lengths, metadata.query_start_loc,
+             cache_key, cache_value, out_len),
+            self._stage_grid, **self._stage_opts,
+        ).compiled
+
+    def _prepare_retain_kv(self, key, value, metadata, *, tokens, requests, example):
+        row_elems, block_e, row_stride = self._ring_geometry()
+        retain_w = min(metadata.max_query_tokens, self.ring)
+        counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
+        self._retain_opts = dict(
+            RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, ROW_ELEMS=row_elems, MAX_TOKENS=tokens,
+            BLOCK_E=block_e, num_warps=4,
+        )
+        self._retain_grid = (requests, retain_w, 1)
+        self._retain_compiled = prepare_triton(
+            _retain_kv_kernel,
+            (self.cache.key_rings.view(KV_DTYPE), self.cache.value_rings.view(KV_DTYPE), key, value,
+             metadata.state_rows, metadata.starts, counts_ex, metadata.query_start_loc),
+            self._retain_grid, **self._retain_opts,
+        ).compiled
+
     def project(self, streams, metadata):
         """Fused projections, convolved and clipped K/V and queries, sinks and gates of `streams`."""
         t, m = self.text, metadata
@@ -542,12 +506,7 @@ class PreparedAttention(torch.nn.Module):
             dynamic=None if self.local else parts["key_lags"].reshape(dynamic_shape))
         value, value_previous = self.value_convolution(value_raw, m,
             dynamic=None if self.local else parts["value_lags"].reshape(dynamic_shape))
-        if self.local:
-            tau = None
-        elif self.tau_op is not None:
-            tau = self.tau_op(m.positions)
-        else:
-            tau = log_scaling(m.positions, t.log_scaling_floor, t.log_scaling_alpha)
+        tau = None if self.local else log_scaling(m.positions, t.log_scaling_floor, t.log_scaling_alpha)
         if self.mode != "verify":
             self.key_convolution.commit(key_previous, key_raw, m)
             self.value_convolution.commit(value_previous, value_raw, m)
@@ -606,10 +565,10 @@ class PreparedAttention(torch.nn.Module):
         staged_value = torch.empty((requests, self.sm120_staged_cap, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
         lengths = torch.empty((requests,), dtype=torch.int32, device=key.device)
         launch_triton(
-            _stage_kv_right_aligned_kernel, self._stage_right_compiled,
+            _stage_kv_kernel, self._stage_compiled,
             (self.cache.key_rings.view(KV_DTYPE), self.cache.value_rings.view(KV_DTYPE), key, value,
              m.state_rows, m.starts, m.lengths, m.query_start_loc, staged_key, staged_value, lengths),
-            self._stage_right_grid, **self._stage_right_opts,
+            self._stage_grid, **self._stage_opts,
         )
         return staged_key, staged_value, lengths
 
@@ -721,71 +680,35 @@ def _stage_kv_kernel(
     RING_LEN: tl.constexpr, RING_ROW_STRIDE: tl.constexpr, WINDOW: tl.constexpr, CAPACITY: tl.constexpr,
     ROW_ELEMS: tl.constexpr, MAX_TOKENS: tl.constexpr,
     BLOCK_E: tl.constexpr,
+    RIGHT_ALIGNED: tl.constexpr = False,
 ):
     """Fused K/V sliding-window staging: copies raw FP8 ring bytes directly without BF16 round-trip."""
     b = tl.program_id(0).to(tl.int64)
     j = tl.program_id(1).to(tl.int64)
     start = tl.load(Starts + b).to(tl.int64)
     length = tl.load(Lengths + b).to(tl.int64)
-    first = tl.maximum(start - WINDOW + 1, 0)
-    if j == 0:
-        out_len = tl.where(length > 0, start - first + length, 0).to(tl.int32)
-        tl.store(OutLengths + b, out_len)
-
-    pos = first + j
-    out_offset = (b * CAPACITY + j) * ROW_ELEMS
-    cols = tl.arange(0, BLOCK_E)
-    mask = cols < ROW_ELEMS
-
-    if length <= 0 or pos >= start + length:
-        z = tl.zeros((BLOCK_E,), dtype=tl.float8e4nv)
-        tl.store(OutKey + out_offset + cols, z, mask=mask)
-        tl.store(OutVal + out_offset + cols, z, mask=mask)
-    elif pos < start:
-        srow = tl.load(StateRows + b).to(tl.int64)
-        slot = pos % RING_LEN
-        ring_offset = srow * RING_ROW_STRIDE + slot * ROW_ELEMS
-        k = tl.load(KeyRings + ring_offset + cols, mask=mask)
-        v = tl.load(ValRings + ring_offset + cols, mask=mask)
-        tl.store(OutKey + out_offset + cols, k, mask=mask)
-        tl.store(OutVal + out_offset + cols, v, mask=mask)
+    if RIGHT_ALIGNED:
+        if j == 0:
+            hist = tl.minimum(start, WINDOW)
+            out_len = tl.where(length > 0, hist + length, 0).to(tl.int32)
+            tl.store(OutLengths + b, out_len)
+        pos = start - WINDOW + j
     else:
-        qstart = tl.load(QueryStartLoc + b).to(tl.int64)
-        idx = tl.minimum(tl.maximum(qstart + pos - start, 0), MAX_TOKENS - 1)
-        val_offset = idx * ROW_ELEMS
-        k_bf = tl.load(KeyVals + val_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        v_bf = tl.load(ValVals + val_offset + cols, mask=mask, other=0.0).to(tl.float32)
-        k_fp8 = tl.minimum(tl.maximum(k_bf, -448.0), 448.0).to(tl.float8e4nv)
-        v_fp8 = tl.minimum(tl.maximum(v_bf, -448.0), 448.0).to(tl.float8e4nv)
-        tl.store(OutKey + out_offset + cols, k_fp8, mask=mask)
-        tl.store(OutVal + out_offset + cols, v_fp8, mask=mask)
+        first = tl.maximum(start - WINDOW + 1, 0)
+        if j == 0:
+            out_len = tl.where(length > 0, start - first + length, 0).to(tl.int32)
+            tl.store(OutLengths + b, out_len)
+        pos = first + j
 
-
-@triton.jit
-def _stage_kv_right_aligned_kernel(
-    KeyRings, ValRings, KeyVals, ValVals,
-    StateRows, Starts, Lengths, QueryStartLoc,
-    OutKey, OutVal, OutLengths,
-    RING_LEN: tl.constexpr, RING_ROW_STRIDE: tl.constexpr, WINDOW: tl.constexpr, CAPACITY: tl.constexpr,
-    ROW_ELEMS: tl.constexpr, MAX_TOKENS: tl.constexpr,
-    BLOCK_E: tl.constexpr,
-):
-    """Fused K/V right-aligned sliding-window staging for SM120 relative prefill attention."""
-    b = tl.program_id(0).to(tl.int64)
-    j = tl.program_id(1).to(tl.int64)
-    start = tl.load(Starts + b).to(tl.int64)
-    length = tl.load(Lengths + b).to(tl.int64)
-    if j == 0:
-        hist = tl.minimum(start, WINDOW)
-        out_len = tl.where(length > 0, hist + length, 0).to(tl.int32)
-        tl.store(OutLengths + b, out_len)
-
-    pos = start - WINDOW + j
     out_offset = (b * CAPACITY + j) * ROW_ELEMS
     cols = tl.arange(0, BLOCK_E)
     mask = cols < ROW_ELEMS
 
-    if length <= 0 or pos < 0 or pos >= start + length:
+    out_of_range = (length <= 0) | (pos >= start + length)
+    if RIGHT_ALIGNED:
+        out_of_range = out_of_range | (pos < 0)
+
+    if out_of_range:
         z = tl.zeros((BLOCK_E,), dtype=tl.float8e4nv)
         tl.store(OutKey + out_offset + cols, z, mask=mask)
         tl.store(OutVal + out_offset + cols, z, mask=mask)
