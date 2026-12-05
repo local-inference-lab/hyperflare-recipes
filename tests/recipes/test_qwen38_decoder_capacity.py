@@ -513,6 +513,7 @@ def test_context_capture_reduce_rejects_compressed_or_unfitted_dma_and_falls_bac
         dec._single_row_final_mixer = False
         dec._single_row_residual = False
         dec.context_layers = (1, 2, 3)
+        dec.capture_mixed_input = False
         dec.context_capture = SimpleNamespace(shape=(3, 2560 * 3), device=torch.device("meta"), functional=lambda: None)
         dec._runtime = rt
         dec._barrier_runtime = barrier_rt
