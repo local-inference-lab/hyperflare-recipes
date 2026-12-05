@@ -4,8 +4,11 @@
 """Paged attention over circular continuations and private candidate sequences."""
 
 from dataclasses import dataclass, replace
+import math
 
 import torch
+import triton
+import triton.language as tl
 from b12x.attention import paged
 from b12x.preparation import (
     CompileJob,
@@ -57,6 +60,87 @@ def commit_window(history, values, row, start, length):
     if history.dtype == torch.float8_e4m3fn:
         committed = committed.clamp(-448, 448)
     history[rows, offsets] = committed.to(history.dtype)
+
+
+@triton.jit
+def _commit_circular_kv(
+    Keys,
+    Values,
+    HistoryKeys,
+    HistoryValues,
+    Starts,
+    Begins,
+    Counts,
+    StateRows,
+    HKS: tl.constexpr,
+    HVS: tl.constexpr,
+    KS: tl.constexpr,
+    VS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    WINDOW: tl.constexpr,
+    CLAMP_FP8: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    request, distance = tl.program_id(0), tl.program_id(1)
+    dim = tl.program_id(2) * BLOCK + tl.arange(0, BLOCK)
+    start = tl.load(Starts + request).to(tl.int64)
+    count = tl.load(Counts + request).to(tl.int64)
+    begin = tl.load(Begins + request).to(tl.int64)
+    state = tl.load(StateRows + request).to(tl.int64)
+    end = start + count
+    absolute = end - 1 - distance
+    ring_slot = absolute % WINDOW
+    valid = (state > 0) & (count > 0) & (absolute >= start) & (dim < WIDTH)
+    src_row = begin + absolute - start
+    k_val = tl.load(Keys + src_row * KS + dim, valid, other=0.0)
+    v_val = tl.load(Values + src_row * VS + dim, valid, other=0.0)
+    if CLAMP_FP8:
+        k_val = tl.clamp(k_val.to(tl.float32), -448.0, 448.0)
+        v_val = tl.clamp(v_val.to(tl.float32), -448.0, 448.0)
+    tl.store(HistoryKeys + state * HKS + ring_slot * WIDTH + dim, k_val, valid)
+    tl.store(HistoryValues + state * HVS + ring_slot * WIDTH + dim, v_val, valid)
+
+
+def commit_circular_kv(key, value, history_key, history_value, metadata, counts=None):
+    """Batched circular KV commit for accepted prefixes across all active requests."""
+    if key.ndim != 3 or value.shape != key.shape or history_key.ndim != 4 or history_value.shape != history_key.shape:
+        raise ValueError("circular KV commit requires 3D candidate and 4D circular history tensors with matching shapes")
+    if history_key.shape[2:] != key.shape[1:] or history_key.dtype != history_value.dtype:
+        raise ValueError("circular KV commit requires matching head geometry and history dtypes")
+    counts = metadata.lengths if counts is None else counts
+    flat_k, flat_v = key.reshape(key.shape[0], -1), value.reshape(value.shape[0], -1)
+    width = flat_k.shape[1]
+    window = history_key.shape[1]
+    if (
+        history_key.stride(1) != width
+        or history_value.stride(1) != width
+        or history_key.stride(-1) != 1
+        or history_value.stride(-1) != 1
+    ):
+        raise ValueError("circular KV history slots must be contiguous along (kv_heads, head_dim)")
+    if flat_k.stride(-1) != 1 or flat_v.stride(-1) != 1:
+        raise ValueError("circular KV candidate rows must be contiguous")
+    clamp_fp8 = history_key.dtype == torch.float8_e4m3fn
+    torch.library.wrap_triton(_commit_circular_kv)[
+        (counts.numel(), min(window, key.shape[0]), triton.cdiv(width, 256))
+    ](
+        flat_k,
+        flat_v,
+        history_key,
+        history_value,
+        metadata.starts,
+        metadata.query_start_loc,
+        counts,
+        metadata.state_rows,
+        history_key.stride(0),
+        history_value.stride(0),
+        flat_k.stride(0),
+        flat_v.stride(0),
+        width,
+        window,
+        clamp_fp8,
+        256,
+    )
 
 
 @dataclass(frozen=True)
@@ -136,6 +220,13 @@ def _run(query, key, value, history_key, history_value, requests, positions, sta
     )
 
 
+def _query_scale_for(softmax_scale: float | None, dim: int) -> float | None:
+    if softmax_scale is None:
+        return None
+    scale = softmax_scale * math.sqrt(dim)
+    return None if math.isclose(scale, 1.0, rel_tol=0.0, abs_tol=1e-12) else scale
+
+
 @torch.library.custom_op("flare::window_gqa", mutates_args=("output", "scratch"))
 def _execute(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, history_key: torch.Tensor,
              history_value: torch.Tensor, requests: torch.Tensor, positions: torch.Tensor,
@@ -155,7 +246,8 @@ class PreparedWindowAttention:
     """Read circular KV and packed candidates through b12x's paged-forward engine."""
 
     def __init__(self, query, key, value, history_key, history_value, metadata, output, *,
-                 first_position=0, proposal=None, output_gate=None, session, workspace, name):
+                 first_position=0, proposal=None, output_gate=None, softmax_scale=None,
+                 session, workspace, name):
         self.key, self.value, self.proposal = key, value, proposal
         if (query.ndim != 3 or key.ndim != 3 or history_key.ndim != 4
                 or query.dtype != torch.bfloat16 or query.shape[-1] not in (192, 256)
@@ -169,6 +261,14 @@ class PreparedWindowAttention:
                 or any(not t.is_contiguous() for t in (query, key, value, output))
                 or any(t.dtype != history_key.dtype or t.stride(-1) != 1 for t in (history_key, history_value))):
             raise ValueError("circular GQA requires BF16 queries, BF16 candidates, matching BF16/FP8 history, and 192/256-dimensional heads")
+        if softmax_scale is not None:
+            if isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float)) or not math.isfinite(softmax_scale) or softmax_scale <= 0:
+                raise ValueError("circular GQA softmax_scale must be a positive finite float")
+            self.softmax_scale = float(softmax_scale)
+        else:
+            self.softmax_scale = None
+        self._is_functional = False
+        self._scaled_query = None
         m = metadata
         if proposal is not None:
             key, value = (t.flatten(0, 1) for t in proposal[:2])
@@ -227,8 +327,14 @@ class PreparedWindowAttention:
 
     def _bind(self, workspace):
         self.scratch = planned_scratch(self.plan.scratch_specs(), workspace)
+        if not getattr(self, "_is_functional", False):
+            query_scale = _query_scale_for(getattr(self, "softmax_scale", None), self.arguments[0].shape[-1])
+            if query_scale is not None and self._scaled_query is None:
+                self._scaled_query = persistent_empty(self.arguments[0].shape, self.arguments[0].dtype, self.arguments[0].device)
 
     def functional(self, *, session):
+        self._is_functional = True
+        self._scaled_query = None
         self.history = self.arguments[3:5]
         self.output_shape = tuple(self.arguments[-1].shape)
         register_finalizer(session, self._finalize_functional)
@@ -237,7 +343,7 @@ class PreparedWindowAttention:
     def _finalize_functional(self):
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
         self.arguments = self.output_gate = self.scratch = None
-        self.key = self.value = self.proposal = None
+        self.key = self.value = self.proposal = self._scaled_query = None
 
     def __call__(self, query=None, key=None, value=None, metadata=None, *, output_gate=None, proposal=None):
         if self.arguments is not None:
@@ -247,6 +353,9 @@ class PreparedWindowAttention:
             keys[:, step].copy_(key)
             values[:, step].copy_(value)
             key, value = keys.flatten(0, 1), values.flatten(0, 1)
+        query_scale = _query_scale_for(getattr(self, "softmax_scale", None), query.shape[-1])
+        if query_scale is not None:
+            query = query * query_scale
         m = metadata
         output = torch.zeros(self.output_shape, dtype=query.dtype, device=query.device)
         scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
@@ -259,7 +368,14 @@ class PreparedWindowAttention:
             key, value, step = self.proposal
             key[:, step].copy_(self.key)
             value[:, step].copy_(self.value)
-        _execute(*self.arguments, self.output_gate, self.descale, self.scratch, self.plan.handle)
+        query_scale = _query_scale_for(getattr(self, "softmax_scale", None), self.arguments[0].shape[-1])
+        args = self.arguments
+        if query_scale is not None:
+            if self._scaled_query is None:
+                self._scaled_query = persistent_empty(args[0].shape, args[0].dtype, args[0].device)
+            torch.mul(args[0], query_scale, out=self._scaled_query)
+            args = (self._scaled_query, *args[1:])
+        _execute(*args, self.output_gate, self.descale, self.scratch, self.plan.handle)
         return self.arguments[-1]
 
     def scratch_tensors(self):
