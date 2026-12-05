@@ -75,7 +75,8 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, mtp=False, expert_activation="a4",
-             expand_expert_scales=False, language_model_only=False, tiered_packer=None):
+             expand_expert_scales=False, nvfp4_draft_head=False, nvfp4_draft_proj=False,
+             language_model_only=False, tiered_packer=None):
         import torch
 
         from .model import create_model_tree
@@ -116,9 +117,36 @@ class ModelWeights:
                 ))
             draft = loader.load_mtp(scales) if mtp else None
             if draft is not None and isinstance(head, torch.Tensor):
-                from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
+                from hyperflare_recipes.components.vocabulary import nvfp4_draft_head as make_nvfp4_draft_head
 
-                draft = replace(draft, draft_head=nvfp4_draft_head(head))
+                draft = replace(draft, draft_head=make_nvfp4_draft_head(head))
+            elif draft is not None and nvfp4_draft_head:
+                from b12x.gemm.blockscaled import MXFP8LinearWeight
+                from hyperflare_recipes.components.vocabulary import nvfp4_draft_head_from_mxfp8
+
+                if isinstance(head, MXFP8LinearWeight):
+                    draft = replace(draft, draft_head=nvfp4_draft_head_from_mxfp8(head))
+            if draft is not None and nvfp4_draft_proj:
+                from b12x.gemm.blockscaled import MXFP8LinearWeight
+                from hyperflare_recipes.components.vocabulary import (
+                    nvfp4_draft_head as make_nvfp4_from_bf16,
+                    nvfp4_draft_head_from_mxfp8,
+                )
+
+                def quantize_draft_projection(weight):
+                    if isinstance(weight, torch.Tensor) and weight.dtype == torch.bfloat16:
+                        return make_nvfp4_from_bf16(weight)
+                    if isinstance(weight, MXFP8LinearWeight):
+                        return nvfp4_draft_head_from_mxfp8(weight)
+                    return weight
+
+                tensors = dict(draft.tensors)
+                if "eh_proj" in tensors:
+                    tensors["eh_proj"] = quantize_draft_projection(tensors["eh_proj"])
+                attn = dict(draft.attention)
+                if "o_proj" in attn:
+                    attn["o_proj"] = quantize_draft_projection(attn["o_proj"])
+                draft = replace(draft, tensors=tensors, attention=attn)
         vision = None
         if not language_model_only:
             from .vision import VisionWeights

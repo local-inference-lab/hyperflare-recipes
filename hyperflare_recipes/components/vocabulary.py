@@ -155,6 +155,54 @@ def nvfp4_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
 
 
 @torch.no_grad()
+def nvfp4_draft_head_from_mxfp8(weight, *, rows_per_chunk: int = 1024):
+    """Quantize an MXFP8 projection weight to NVFP4 for draft proposals without full BF16 materialization."""
+    from b12x.gemm.blockscaled import MXFP8LinearWeight, pack_weight
+    from b12x.quantization import swizzle_block_scale
+
+    if not isinstance(weight, MXFP8LinearWeight):
+        raise TypeError("MXFP8-to-NVFP4 draft quantization requires an MXFP8LinearWeight")
+    if rows_per_chunk < 1:
+        raise ValueError("NVFP4 draft conversion requires a positive chunk size")
+    vals_fp8 = weight.weight.values
+    if vals_fp8.ndim != 2:
+        raise ValueError("NVFP4 draft head requires 2D MXFP8 values")
+    rows, columns = vals_fp8.shape
+    device = vals_fp8.device
+    if (vals_fp8.dtype != torch.float8_e4m3fn or columns % 128 or rows % 64
+            or not vals_fp8.is_contiguous() or weight.padded_in_features != columns
+            or weight.in_features != columns):
+        raise ValueError("NVFP4 draft head requires contiguous MXFP8 storage of 64-aligned rows and 128-aligned columns")
+    scales_e8m0 = weight.weight.scale_rows.view(torch.uint8).reshape(rows, columns // 32)
+    max_abs = torch.zeros((), dtype=torch.float32, device=device)
+    for start in range(0, rows, rows_per_chunk):
+        end = min(start + rows_per_chunk, rows)
+        block = vals_fp8[start:end].float().view(-1, columns // 32, 32)
+        scale = torch.exp2(scales_e8m0[start:end].to(torch.float32) - 127.0)
+        max_abs = torch.maximum(max_abs, (block * scale.unsqueeze(-1)).abs().amax())
+    global_scale = (6.0 * 448.0) / max_abs.clamp_min(1e-8)
+    values = persistent_empty((rows, columns // 2), dtype=torch.uint8, device=device)
+    scales = torch.empty((rows, columns // 16), dtype=torch.float8_e4m3fn, device=device)
+    bounds = torch.tensor(_E2M1_BOUNDS, device=device)
+    for start in range(0, rows, rows_per_chunk):
+        end = min(start + rows_per_chunk, rows)
+        block32 = vals_fp8[start:end].float().view(-1, columns // 32, 32)
+        scale32 = torch.exp2(scales_e8m0[start:end].to(torch.float32) - 127.0)
+        block = (block32 * scale32.unsqueeze(-1)).view(-1, columns // 16, 16)
+        scale = (block.abs().amax(-1) / 6.0 * global_scale).clamp(max=448.0).to(torch.float8_e4m3fn)
+        effective = scale.float() / global_scale
+        quantized = block / torch.where(effective > 0, effective, torch.ones_like(effective)).unsqueeze(-1)
+        codes = (torch.bucketize(quantized.abs(), bounds) | ((quantized < 0).long() << 3)).to(torch.uint8)
+        codes = codes.view(-1, columns)
+        values[start:end] = codes[:, 0::2] | (codes[:, 1::2] << 4)
+        scales[start:end] = scale.view(-1, columns // 16)
+    gain = persistent_empty((1,), dtype=torch.float32, device=device)
+    gain.copy_((1.0 / global_scale).reshape(1).float())
+    return pack_weight(values, swizzle_block_scale(scales, allocate=persistent_empty), recipe="nvfp4",
+                       global_scale=gain, global_scale_kind="multiplier", allocate=persistent_empty)
+
+
+@torch.no_grad()
 def mxfp8_draft_head(weight: torch.Tensor, *, rows_per_chunk: int = 1024):
     """Prepare an MXFP8 proposal head while retaining the BF16 target weights.
 

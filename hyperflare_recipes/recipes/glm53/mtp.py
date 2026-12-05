@@ -256,8 +256,8 @@ class PreparedMTP:
         self.embedding = PreparedEmbedding(weights.tree.model.language_model.embed_tokens.weight,
             metadata.token_ids[:s_rows], self.embedded[:s_rows], num_rows=metadata.num_tokens,
             session=session, name=f"{name}.embedding")
-        self.projection = UnquantizedProjection(self.joined[:s_rows], weights.mtp.tensors["eh_proj"],
-            self.residual[:s_rows], session=session, name=f"{name}.eh_proj")
+        self.projection = prepare_projection(self.joined[:s_rows], weights.mtp.tensors["eh_proj"],
+            self.residual[:s_rows], session=session, name=f"{name}.eh_proj", workspace=workspace)
         if self.row_shard:
             self.shard_qkv_a_proj = prepare_projection(self.normalized[:s_rows],
                 weights.mtp.attention["qkv_a_proj"], scratch.attention.projected_input[:s_rows],

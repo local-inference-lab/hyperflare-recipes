@@ -338,6 +338,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
                                 expert_activation=expert_activation,
                                 expand_expert_scales=config.expand_expert_scales,
+                                nvfp4_draft_head=config.parameters.nvfp4_draft_head,
+                                nvfp4_draft_proj=config.parameters.nvfp4_draft_proj,
                                 language_model_only=config.language_model_only,
                                 tiered_packer=tiered.packer)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)

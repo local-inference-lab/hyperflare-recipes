@@ -80,6 +80,33 @@ class Glm53Parameters(RecipeParameters):
              " sharded attention weights on the fly with sequence-parallel KDA/MLA; requires --row-shard-prefill",
         status_label=lambda v: "row-sharded attention" if v else None,
     )
+    expand_expert_scales: bool = param(
+        False,
+        flag="--expand-expert-scales",
+        group="capacity and compression",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="auto (expanded at TP>=4)",
+        help="expand NVFP4-CSF routed expert block scales once at load instead of per-layer before each expert launch",
+        status_label=lambda v: "expanded expert scales" if v else None,
+    )
+    nvfp4_draft_head: bool = param(
+        False,
+        flag="--nvfp4-draft-head",
+        group="speculative decoding",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="auto (enabled for BF16 lm_head)",
+        help="quantize an MXFP8 target vocabulary head to NVFP4 for MTP draft proposals while keeping exact target verification",
+        status_label=lambda v: "NVFP4 draft head" if v else None,
+    )
+    nvfp4_draft_proj: bool = param(
+        False,
+        flag="--nvfp4-draft-proj",
+        group="speculative decoding",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="quantize MTP draft-only eh_proj and attention o_proj weights to NVFP4 while keeping exact target verification",
+        status_label=lambda v: "NVFP4 draft projections" if v else None,
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
 
@@ -88,6 +115,12 @@ class Glm53Parameters(RecipeParameters):
             raise TypeError("row_shard_prefill must be a boolean")
         if type(self.row_shard_attention) is not bool:
             raise TypeError("row_shard_attention must be a boolean")
+        if type(self.expand_expert_scales) is not bool:
+            raise TypeError("expand_expert_scales must be a boolean")
+        if type(self.nvfp4_draft_head) is not bool:
+            raise TypeError("nvfp4_draft_head must be a boolean")
+        if type(self.nvfp4_draft_proj) is not bool:
+            raise TypeError("nvfp4_draft_proj must be a boolean")
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
@@ -142,9 +175,13 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         minimum_pages=plan.minimum_pages,
         # SM103 runs routed experts through trtllm-gen with NVFP4 activations at every size.
         expert_activation="a4" if any(gpu.capability == (10, 3) for gpu in plan.gpus) else "a16",
-        # Expanded scales take 2 x 288 x 4096 x 2048 / 16 bytes per routed layer over the ranks: about
-        # 4.9 GB per rank at TP4, which GB10 holds beside its weights, but 9.7 GB at TP2, which it does not.
-        expand_expert_scales=plan.world_size >= 4 or plan.parameters.tiered_moe_offload.enabled,
+        # Expanded scales take 8.86 GiB/rank at TP2 while freeing 4.81 GiB/rank of CSF tables and
+        # 0.21 GiB of scratch (+3.84 GiB/rank net). Default stays off below TP4 unless requested.
+        expand_expert_scales=(
+            plan.parameters.expand_expert_scales
+            or plan.world_size >= 4
+            or plan.parameters.tiered_moe_offload.enabled
+        ),
     )
     # A refusal or a failed template download is reported here, before any rank starts, so that its guidance
     # reaches the command line at every rank count; a rank that fails during preparation prints a traceback.
