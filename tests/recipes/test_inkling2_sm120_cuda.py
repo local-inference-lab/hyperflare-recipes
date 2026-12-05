@@ -402,6 +402,198 @@ def test_persistent_zero_buffer_deduplicates_in_examples():
     assert s3.dtype == torch.int32 and s3.shape == (1,) and s3.item() == 4
 
 
+@pytest.mark.parametrize(
+    "is_window,commit_ring,expected_dtype",
+    [
+        (True, True, torch.uint8),
+        (False, False, torch.uint8),
+        (True, False, torch.float8_e4m3fn),
+    ],
+)
+def test_relative_decode_staging_placeholders_are_distinct_temporaries(
+    monkeypatch, is_window, commit_ring, expected_dtype
+):
+    """PreparedRelativeDecodeAttention never shares a persistent buffer across mutated staging args."""
+    import sys
+    from types import ModuleType
+
+    import b12x.attention
+
+    batch, max_q, q_heads, kv_heads, head_dim = 2, 1 if commit_ring else 4, 24, 4, 128
+    tokens = batch * max_q
+    page_or_window = 1152 if is_window else 64
+    rel_extent = 1024
+
+    captured_requests = []
+    finalizers = []
+    executed_calls = []
+
+    class FakePlan:
+        handle = 17
+
+        def request(self, *, name, prepare_call, benchmark_call):
+            req = SimpleNamespace(name=name, prepare_call=prepare_call, benchmark_call=benchmark_call)
+            captured_requests.append(req)
+            return req
+
+        def scratch_specs(self):
+            return ()
+
+    fake_prep_mod = ModuleType("b12x.attention.relative_decode._preparation")
+    fake_prep_mod.scratch_specs = lambda _query, _config, _device: ()
+
+    fake_rel_mod = ModuleType("b12x.attention.relative_decode")
+    fake_rel_mod.Caps = lambda **kwargs: SimpleNamespace(**kwargs)
+    fake_rel_mod.plan = lambda _caps: FakePlan()
+    fake_rel_mod._preparation = fake_prep_mod
+
+    # Patch the attribute on b12x.attention before inserting into sys.modules so
+    # monkeypatch snapshots the real module (or absent attribute) rather than
+    # resolving fake_rel_mod via lazy __getattr__ and restoring it on teardown.
+    monkeypatch.setattr(b12x.attention, "relative_decode", fake_rel_mod, raising=False)
+    monkeypatch.setitem(sys.modules, "b12x.attention.relative_decode", fake_rel_mod)
+    monkeypatch.setitem(sys.modules, "b12x.attention.relative_decode._preparation", fake_prep_mod)
+    monkeypatch.setattr(decode_ops, "declare", lambda _session, _reqs: None)
+    monkeypatch.setattr(decode_ops, "register_finalizer", lambda _session, fn: finalizers.append(fn))
+    monkeypatch.setattr(decode_ops, "benchmark_resource", lambda _session, _key, fn: fn())
+    monkeypatch.setattr(decode_ops, "prime_owners", lambda _ws, _sc, _binding: ())
+    monkeypatch.setattr(decode_ops, "resolve_scratch", lambda _specs, _ws: [])
+    monkeypatch.setattr(decode_ops, "_execute_relative_decode", lambda *args: executed_calls.append(args))
+
+    device = torch.device("cpu")
+    query = torch.zeros((tokens, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    new_k = torch.zeros((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    new_v = torch.zeros((tokens, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+    key_cache = torch.zeros((2, page_or_window, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+    value_cache = torch.zeros_like(key_cache)
+    metadata = SimpleNamespace(starts=torch.zeros((batch,), dtype=torch.int64, device=device))
+    relative_logits = torch.zeros((tokens, q_heads, rel_extent), dtype=torch.bfloat16, device=device)
+    gate = torch.zeros((tokens, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    sink = torch.zeros((q_heads,), dtype=torch.bfloat16, device=device)
+    gated = torch.zeros((tokens, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+    examples = {}
+
+    op = decode_ops.PreparedRelativeDecodeAttention(
+        query=query,
+        new_key=new_k,
+        new_value=new_v,
+        key_cache=key_cache,
+        value_cache=value_cache,
+        metadata=metadata,
+        relative_logits=relative_logits,
+        gate=gate,
+        sink=sink,
+        gated=gated,
+        is_window=is_window,
+        commit_ring=commit_ring,
+        window=1024,
+        softmax_scale=head_dim ** -0.5,
+        max_q_per_req=max_q,
+        session=object(),
+        workspace=object(),
+        name="test_rel_decode",
+        examples=examples,
+    )
+
+    assert not hasattr(op, "dummy_u8")
+    assert all(tensor.dtype != torch.uint8 for tensor in examples.values())
+    assert len(finalizers) == 1
+    finalizers[0]()
+
+    expected_shape = (
+        (batch, page_or_window + max_q, kv_heads, head_dim)
+        if (is_window and not commit_ring)
+        else (1, 1, kv_heads, head_dim)
+    )
+
+    # Verify benchmark inputs allocate distinct staged_k/staged_v buffers.
+    assert len(captured_requests) == 1
+    bench_bindings = []
+    fake_state = SimpleNamespace(
+        query=None,
+        config=None,
+        bind=lambda **kwargs: bench_bindings.append(kwargs) or kwargs,
+        run=lambda _binding: None,
+    )
+    captured_requests[0].benchmark_call(fake_state)
+    assert len(bench_bindings) == 1
+    b_sk, b_sv = bench_bindings[0]["staged_k"], bench_bindings[0]["staged_v"]
+    assert b_sk is not b_sv
+    assert b_sk.data_ptr() != b_sv.data_ptr()
+    assert tuple(b_sk.shape) == expected_shape and b_sk.dtype == expected_dtype
+    assert tuple(b_sv.shape) == expected_shape and b_sv.dtype == expected_dtype
+
+    # Verify runtime __call__ passes distinct invocation-local temporaries.
+    page_table = torch.zeros((batch, 2), dtype=torch.int32, device=device)
+    state_rows = torch.zeros((batch,), dtype=torch.int64, device=device)
+    cu_seqlens_q = torch.arange(0, tokens + 1, max_q, dtype=torch.int32, device=device)
+    op(
+        query,
+        new_key=new_k,
+        new_value=new_v,
+        page_table=page_table,
+        state_rows=state_rows,
+        starts=metadata.starts,
+        cu_seqlens_q=cu_seqlens_q,
+        relative_logits=relative_logits,
+        gate=gate,
+        sink=sink,
+    )
+    assert len(executed_calls) == 1
+    call_sk, call_sv = executed_calls[0][5], executed_calls[0][6]
+    assert call_sk is not call_sv
+    assert call_sk.data_ptr() != call_sv.data_ptr()
+    assert tuple(call_sk.shape) == expected_shape and call_sk.dtype == expected_dtype
+    assert tuple(call_sv.shape) == expected_shape and call_sv.dtype == expected_dtype
+    persistent_ptrs = {tensor.data_ptr() for tensor in examples.values()}
+    assert call_sk.data_ptr() not in persistent_ptrs
+    assert call_sv.data_ptr() not in persistent_ptrs
+
+
+def test_prepared_residual_mix_skips_triton_output_declarations_for_vec_mix(monkeypatch):
+    """Selecting PreparedVecResidualMix avoids declaring unused inkling.residual.output entries."""
+    import hyperflare_recipes.recipes.inkling2.residual as residual_mod
+
+    monkeypatch.setattr(residual_mod, "is_sm103", lambda _device: False)
+    monkeypatch.setattr(
+        residual_mod,
+        "prepare_triton",
+        lambda *_args, **_kwargs: SimpleNamespace(compiled="compiled_triton"),
+    )
+
+    class FakeVecMix:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+    monkeypatch.setattr(residual_mod, "PreparedVecResidualMix", FakeVecMix)
+
+    device = torch.device("cpu")
+    source = torch.zeros((4, 256), dtype=torch.bfloat16, device=device)
+    queries = torch.zeros((3, 256), dtype=torch.float32, device=device)
+    norms = tuple(torch.ones((256,), dtype=torch.bfloat16, device=device) for _ in range(3))
+
+    monkeypatch.setattr(residual_mod, "supports_vec_residual_mix", lambda *_args: True)
+    vec_examples = {}
+    vec_op = residual_mod.PreparedResidualMix(
+        source, queries, norms, sources=4, eps=1e-6, session=object(), name="vec_mix", examples=vec_examples,
+    )
+    assert isinstance(vec_op._vec_mix, FakeVecMix)
+    assert vec_op.fused_compiled is None
+    vec_roles = {key[0] for key in vec_examples if isinstance(key, tuple) and key}
+    assert {"inkling.residual.mixture0", "inkling.residual.mixture1", "inkling.residual.mixture2"} <= vec_roles
+    assert vec_roles.isdisjoint({"inkling.residual.output0", "inkling.residual.output1", "inkling.residual.output2"})
+
+    monkeypatch.setattr(residual_mod, "supports_vec_residual_mix", lambda *_args: False)
+    triton_examples = {}
+    triton_op = residual_mod.PreparedResidualMix(
+        source, queries, norms, sources=4, eps=1e-6, session=object(), name="triton_mix", examples=triton_examples,
+    )
+    assert triton_op._vec_mix is None
+    assert triton_op.fused_compiled == "compiled_triton"
+    triton_roles = {key[0] for key in triton_examples if isinstance(key, tuple) and key}
+    assert {"inkling.residual.output0", "inkling.residual.output1", "inkling.residual.output2"} <= triton_roles
+
+
 # ---------------------------------------------------------------------------
 # SM120 CUDA operator integration tests.
 

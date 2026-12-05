@@ -197,11 +197,6 @@ class PreparedRelativeDecodeAttention:
         self.kv_heads = int(key_cache.shape[2])
         self.head_dim = int(key_cache.shape[3])
 
-        self.dummy_u8 = (
-            None
-            if (self.is_window and not self.commit_ring)
-            else persistent_zero_buffer(examples, (1, 1, self.kv_heads, self.head_dim), torch.uint8, device)
-        )
         self.dummy_pt = persistent_zero_buffer(examples, (1, 1), torch.int32, device) if self.is_window else None
         self.dummy_sr = None if self.is_window else persistent_zero_buffer(examples, (1,), torch.int64, device)
 
@@ -241,16 +236,13 @@ class PreparedRelativeDecodeAttention:
                     device=device,
                 )
                 b_vc = torch.zeros_like(b_kc)
-                b_sk = (
-                    torch.zeros(
-                        (batch, page_or_window + self.max_q_per_req, self.kv_heads, self.head_dim),
-                        dtype=torch.float8_e4m3fn,
-                        device=device,
-                    )
-                    if (self.is_window and not self.commit_ring)
-                    else self.dummy_u8
-                )
-                b_sv = torch.zeros_like(b_sk) if (self.is_window and not self.commit_ring) else self.dummy_u8
+                if self.is_window and not self.commit_ring:
+                    stage_shape = (batch, page_or_window + self.max_q_per_req, self.kv_heads, self.head_dim)
+                    b_sk = torch.zeros(stage_shape, dtype=torch.float8_e4m3fn, device=device)
+                    b_sv = torch.zeros(stage_shape, dtype=torch.float8_e4m3fn, device=device)
+                else:
+                    b_sk = torch.zeros((1, 1, self.kv_heads, self.head_dim), dtype=torch.uint8, device=device)
+                    b_sv = torch.zeros((1, 1, self.kv_heads, self.head_dim), dtype=torch.uint8, device=device)
                 b_pt = self.dummy_pt if self.is_window else torch.zeros((batch, 2), dtype=torch.int32, device=device)
                 b_sr = (
                     torch.arange(1, batch + 1, dtype=torch.int64, device=device)
@@ -337,7 +329,8 @@ class PreparedRelativeDecodeAttention:
             sk = torch.empty(stage_shape, dtype=torch.float8_e4m3fn, device=query.device)
             sv = torch.empty(stage_shape, dtype=torch.float8_e4m3fn, device=query.device)
         else:
-            sk, sv = self.dummy_u8, self.dummy_u8
+            sk = torch.empty((1, 1, self.kv_heads, self.head_dim), dtype=torch.uint8, device=query.device)
+            sv = torch.empty((1, 1, self.kv_heads, self.head_dim), dtype=torch.uint8, device=query.device)
         pt = self.dummy_pt if self.is_window else page_table
         sr = state_rows if self.is_window else self.dummy_sr
         sink_2d = sink.view(-1, int(query.shape[1])) if sink.ndim == 1 else sink

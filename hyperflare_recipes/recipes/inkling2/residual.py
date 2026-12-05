@@ -225,12 +225,6 @@ class PreparedResidualMix:
             )
             for index in range(self.streams)
         )
-        outputs = tuple(
-            declaration_tensor(
-                declarations, f"inkling.residual.output{index}", tuple(source.shape), torch.bfloat16, source.device
-            )
-            for index in range(self.streams)
-        )
         arguments = (source,) * 9 + (self.queries,) + mixtures + (mixtures[0],) * (3 - self.streams) + (source,)
         self.compiled = prepare_triton(_mixture, arguments, (self.tokens, 1, 1), **self.options).compiled
         self._vec_mix = None
@@ -251,6 +245,12 @@ class PreparedResidualMix:
             )
             self.triton_prepared = True
             return
+        outputs = tuple(
+            declaration_tensor(
+                declarations, f"inkling.residual.output{index}", tuple(source.shape), torch.bfloat16, source.device
+            )
+            for index in range(self.streams)
+        )
         norm_args = self.norms + (self.norms[0],) * (3 - self.streams)
         out_args = outputs + (outputs[0],) * (3 - self.streams)
         fused_args = (source,) * 9 + (self.queries,) + norm_args + out_args + (source,)
