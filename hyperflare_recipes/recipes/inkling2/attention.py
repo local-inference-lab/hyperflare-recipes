@@ -27,6 +27,7 @@ from hyperflare_recipes.components.inkling2_relative_decode_ops import (
     supports_relative_decode,
 )
 from hyperflare_recipes.components.inkling2_relative_prefill_ops import (
+    PREFILL_BLOCK_ALIGN,
     PreparedRelativePrefillAttention,
     supports_relative_prefill,
 )
@@ -248,7 +249,7 @@ class PreparedAttention(torch.nn.Module):
         self._stage_compiled = self._retain_compiled = None
         self._stage_opts = self._retain_opts = None
         self._stage_grid = self._retain_grid = None
-        self.sm120_staged_cap = 0
+        self._stage_shape = None
         self.sm120 = is_sm120(device)
         self.use_sm120_decode = False
         self.use_sm120_prefill = False
@@ -288,20 +289,9 @@ class PreparedAttention(torch.nn.Module):
                     sink_bf16_ex = example("inkling.attention.sink_bf16", (tokens, self.heads), torch.bfloat16)
                     self.use_sm120_decode = True
                     self.gate = None
-                    staged_k_ex = staged_v_ex = None
                     if self.local and mode == "verify":
                         self._prepare_retain_kv(
                             key, value, metadata, tokens=tokens, requests=requests, example=example,
-                        )
-                        staged_k_ex = example(
-                            "inkling.attention.verify_staged_key",
-                            (requests, self.ring + decode_max_q, self.kv_heads, self.dim),
-                            KV_DTYPE,
-                        )
-                        staged_v_ex = example(
-                            "inkling.attention.verify_staged_value",
-                            (requests, self.ring + decode_max_q, self.kv_heads, self.dim),
-                            KV_DTYPE,
                         )
                     self.attention = PreparedRelativeDecodeAttention(
                         query=query,
@@ -319,8 +309,6 @@ class PreparedAttention(torch.nn.Module):
                         window=self.window,
                         softmax_scale=self.dim ** -0.5,
                         max_q_per_req=decode_max_q,
-                        staged_key=staged_k_ex,
-                        staged_value=staged_v_ex,
                         session=session,
                         workspace=workspace,
                         name=f"{name}.attention",
@@ -328,7 +316,12 @@ class PreparedAttention(torch.nn.Module):
                     ).functional(session=session)
                     return
             elif mode == "prefill" and tokens * self.heads * extent * 2 <= _SM120_MAX_PREFILL_BIAS_BYTES:
-                staged_cap = -(-(self.window + max(metadata.max_query_tokens, tokens)) // 64) * 64 if self.local else 0
+                staged_cap = (
+                    -(-(self.window + max(metadata.max_query_tokens, tokens)) // PREFILL_BLOCK_ALIGN)
+                    * PREFILL_BLOCK_ALIGN
+                    if self.local
+                    else 0
+                )
                 prefill_window = self.window if self.local else -1
                 if supports_relative_prefill(
                     query=query,
@@ -365,7 +358,6 @@ class PreparedAttention(torch.nn.Module):
                     ).functional(session=session)
                     lengths = example("inkling.attention.lengths", (requests,), torch.int32)
                     if self.local:
-                        self.sm120_staged_cap = staged_cap
                         self._prepare_stage_kv(
                             key, value, metadata, prefill_key_cache, prefill_val_cache, lengths,
                             tokens=tokens, requests=requests, capacity=staged_cap, right_aligned=True,
@@ -383,9 +375,7 @@ class PreparedAttention(torch.nn.Module):
                         query=query,
                         key_cache=prefill_key_cache,
                         value_cache=prefill_val_cache,
-                        page_table=None if self.local else metadata.page_table,
                         lengths=lengths,
-                        query_start_loc=metadata.query_start_loc,
                         relative_logits=rel_ex,
                         gate=gate_ex,
                         sink=sink_bf16_ex,
@@ -468,6 +458,7 @@ class PreparedAttention(torch.nn.Module):
             ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, RIGHT_ALIGNED=right_aligned, num_warps=4,
         )
         self._stage_grid = (requests, capacity, 1)
+        self._stage_shape = tuple(cache_key.shape)
         self._stage_compiled = prepare_triton(
             _stage_kv_kernel,
             (self.cache.key_rings.view(KV_DTYPE), self.cache.value_rings.view(KV_DTYPE), key, value,
@@ -546,24 +537,9 @@ class PreparedAttention(torch.nn.Module):
         return self.attend(streams, metadata)[1]
 
     def _stage_kv(self, key, value, m):
-        requests = m.lengths.numel()
-        count = requests * self.staged_pages
-        staged_key = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-        staged_value = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-        lengths = torch.empty((requests,), dtype=torch.int32, device=key.device)
-        launch_triton(
-            _stage_kv_kernel, self._stage_compiled,
-            (self.cache.key_rings.view(KV_DTYPE), self.cache.value_rings.view(KV_DTYPE), key, value,
-             m.state_rows, m.starts, m.lengths, m.query_start_loc, staged_key, staged_value, lengths),
-            self._stage_grid, **self._stage_opts,
-        )
-        return staged_key, staged_value, lengths
-
-    def _stage_kv_right_aligned(self, key, value, m):
-        requests = m.lengths.numel()
-        staged_key = torch.empty((requests, self.sm120_staged_cap, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-        staged_value = torch.empty((requests, self.sm120_staged_cap, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-        lengths = torch.empty((requests,), dtype=torch.int32, device=key.device)
+        staged_key = torch.empty(self._stage_shape, dtype=KV_DTYPE, device=key.device)
+        staged_value = torch.empty(self._stage_shape, dtype=KV_DTYPE, device=key.device)
+        lengths = torch.empty((m.lengths.numel(),), dtype=torch.int32, device=key.device)
         launch_triton(
             _stage_kv_kernel, self._stage_compiled,
             (self.cache.key_rings.view(KV_DTYPE), self.cache.value_rings.view(KV_DTYPE), key, value,
@@ -593,7 +569,7 @@ class PreparedAttention(torch.nn.Module):
         if self.use_sm120_prefill:
             bias = self._relative_bias(v["relative"])
             if self.local:
-                staged_key, staged_value, staged = self._stage_kv_right_aligned(key, value, m)
+                staged_key, staged_value, staged = self._stage_kv(key, value, m)
                 self._retain_kv(key, value, m.lengths, m)
                 return self.attention(
                     v["query"], key_cache=staged_key, value_cache=staged_value,

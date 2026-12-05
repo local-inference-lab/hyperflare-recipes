@@ -17,6 +17,7 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 from .native_operator import is_sm120, operand_aligned, persistent_zero_buffer, resolve_scratch
 
 _BOUND_OPERAND = object()
+PREFILL_BLOCK_ALIGN = 64
 
 
 def _relative_prefill_module():
@@ -145,12 +146,12 @@ def supports_relative_prefill(
         kv_heads = int(num_kv_heads)
         cache_len = int(staged_cap)
     if is_window:
-        if cache_len < window + int(query.shape[0]) or cache_len % 64 != 0:
+        if cache_len < window + int(query.shape[0]) or cache_len % PREFILL_BLOCK_ALIGN != 0:
             return False
-        page_size = 64
+        page_size = PREFILL_BLOCK_ALIGN
     else:
         page_size = cache_len
-        if page_size <= 0 or page_size % 64 != 0:
+        if page_size <= 0 or page_size % PREFILL_BLOCK_ALIGN != 0:
             return False
     return relative_prefill.supports(
         num_q_heads=int(query.shape[1]),
@@ -173,9 +174,7 @@ class PreparedRelativePrefillAttention:
         query,
         key_cache,
         value_cache,
-        page_table,
         lengths,
-        query_start_loc,
         relative_logits,
         gate,
         sink,
@@ -187,14 +186,12 @@ class PreparedRelativePrefillAttention:
         name: str,
         examples=None,
     ):
-        del page_table, query_start_loc
         from b12x.attention import relative_prefill
 
         device = query.device
         batch = int(lengths.numel())
         is_window = window > 0
-        page_size = 64 if is_window else int(key_cache.shape[1])
-        self.applies_gate_sink = True
+        page_size = PREFILL_BLOCK_ALIGN if is_window else int(key_cache.shape[1])
         self.softmax_scale = float(softmax_scale)
         self.is_window = is_window
         self.window = int(window)

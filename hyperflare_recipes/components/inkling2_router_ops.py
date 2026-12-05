@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
@@ -64,9 +65,8 @@ def _persistent_scalar_i32(examples, value: int, device) -> torch.Tensor:
 
 @dataclass(frozen=True)
 class SplitKRouteOutput:
-    """Router outputs matching ``RouterScratch`` fields plus FP32 logits."""
+    """Router outputs matching ``RouterScratch`` fields."""
 
-    logits: torch.Tensor
     ids: torch.Tensor
     weights: torch.Tensor
 
@@ -74,12 +74,10 @@ class SplitKRouteOutput:
 @triton.jit
 def _reduce_and_route(
     Partials,
-    Logits,
     Bias,
     Ids,
     Weights,
     NumValidTokens,
-    logit_stride,
     id_stride,
     weight_stride,
     route_scale,
@@ -95,7 +93,6 @@ def _reduce_and_route(
     logits = tl.zeros((BLOCK_E,), dtype=tl.float32)
     for s in tl.static_range(SPLITS):
         logits = logits + tl.load(Partials + (s * T + token) * E + experts, valid, other=0.0)
-    tl.store(Logits + token * logit_stride + experts, logits, valid)
     bias = tl.load(Bias + experts, valid, other=0.0)
     selection = tl.where(valid, tl.sigmoid(logits) + bias, -float("inf"))
     # Pack order-preserving IEEE-754 score bits above the expert index so a
@@ -190,7 +187,7 @@ SPLITK_ROUTER_CONTRACT = native_contract(
     component_id="flare.inkling2_splitk_router",
     query_type=SplitKRouterQuery,
     tactics=lambda q: ((triton.next_power_of_2(q.experts), 1 if q.experts <= 256 else 4),),
-    semantic_version=2,
+    semantic_version=3,
 )
 
 
@@ -198,7 +195,7 @@ SPLITK_ROUTER_CONTRACT = native_contract(
 def compile_splitk_router(payload, tactic, ordinal):
     query = SplitKRouterQuery(**dict(payload))
     tensors = tuple(map(metadata_tensor, query.operands))
-    _source, _weight, bias, partials, logits, ids, weights, valid_tokens = tensors
+    _source, _weight, bias, partials, ids, weights, valid_tokens = tensors
     block, warps = tactic
 
     import cutlass.cute as cute
@@ -232,12 +229,10 @@ def compile_splitk_router(payload, tactic, ordinal):
             _reduce_and_route,
             (query.tokens, 1, 1),
             partials,
-            logits,
             bias,
             ids,
             weights,
             valid_tokens,
-            logits.stride(0),
             ids.stride(0),
             weights.stride(0),
             query.route_scale,
@@ -265,7 +260,7 @@ class SplitKRouterState:
         from b12x._lib.utils.device import current_cuda_stream
         from b12x._lib.utils.pointers import make_ptr
 
-        source, weight, bias, partials, logits, ids, weights, valid_tokens = tensors
+        source, weight, bias, partials, ids, weights, valid_tokens = tensors
         run_compiled(
             self.programs["gemv"],
             (
@@ -280,12 +275,10 @@ class SplitKRouterState:
         )
         self.programs["reduce"][(self.query.tokens, 1, 1)](
             partials,
-            logits,
             bias,
             ids,
             weights,
             valid_tokens,
-            logits.stride(0),
             ids.stride(0),
             weights.stride(0),
             self.query.route_scale,
@@ -295,14 +288,13 @@ class SplitKRouterState:
 
 @torch.library.custom_op(
     "flare::inkling2_splitk_router",
-    mutates_args=("partials", "logits", "ids", "weights"),
+    mutates_args=("partials", "ids", "weights"),
 )
 def _execute_splitk_router(
     source: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor,
     partials: torch.Tensor,
-    logits: torch.Tensor,
     ids: torch.Tensor,
     weights: torch.Tensor,
     num_valid_tokens: torch.Tensor,
@@ -310,12 +302,12 @@ def _execute_splitk_router(
 ) -> None:
     plan = plan_from_handle(handle)
     require_prepared(plan, plan.component_id, weights.device).run(
-        (source, weight, bias, partials, logits, ids, weights, num_valid_tokens)
+        (source, weight, bias, partials, ids, weights, num_valid_tokens)
     )
 
 
 @_execute_splitk_router.register_fake
-def _fake_splitk_router(source, weight, bias, partials, logits, ids, weights, num_valid_tokens, handle):
+def _fake_splitk_router(source, weight, bias, partials, ids, weights, num_valid_tokens, handle):
     pass
 
 
@@ -352,7 +344,6 @@ class PreparedInkling2SplitKRouter:
         source,
         weight,
         bias,
-        logits,
         ids,
         weights,
         *,
@@ -378,6 +369,7 @@ class PreparedInkling2SplitKRouter:
         self.weight = weight
         self.bias = bias
         self.tokens = tokens
+        self.hidden = hidden
         self.experts = experts
         self.splits = splits
         self.device = source.device
@@ -393,7 +385,7 @@ class PreparedInkling2SplitKRouter:
             torch.float32,
             source.device,
         )
-        declaration = (source, weight, bias, partials, logits, ids, weights, valid_arg)
+        declaration = (source, weight, bias, partials, ids, weights, valid_arg)
         self.query = SplitKRouterQuery(
             tuple(tensor_facts(t) for t in declaration),
             tokens,
@@ -442,14 +434,28 @@ class PreparedInkling2SplitKRouter:
         del session
         return self
 
+    def _validate_runtime_source(self, source: torch.Tensor) -> None:
+        if (
+            source.dtype != torch.bfloat16
+            or source.shape != (self.tokens, self.hidden)
+            or source.device != self.device
+            or not source.is_contiguous()
+            or source.data_ptr() % 16 != 0
+        ):
+            raise ValueError(
+                f"split-K router source must be contiguous 16-byte aligned BF16 "
+                f"[{self.tokens}, {self.hidden}] on {self.device}"
+            )
+
     def __call__(self, source, *, num_valid_tokens=None):
+        if not torch.compiler.is_compiling() and get_proxy_mode() is None:
+            self._validate_runtime_source(source)
         if self.has_valid_tokens and num_valid_tokens is None:
             raise ValueError("functional split-K router requires num_valid_tokens")
         if not self.has_valid_tokens and num_valid_tokens is not None:
             raise ValueError("split-K router was prepared without num_valid_tokens")
         valid_arg = self.dummy_valid_tokens if num_valid_tokens is None else num_valid_tokens
         partials = torch.empty((self.splits, self.tokens, self.experts), dtype=torch.float32, device=source.device)
-        logits = torch.empty((self.tokens, self.experts), dtype=torch.float32, device=source.device)
         ids = torch.empty((self.tokens, 8), dtype=torch.int32, device=source.device)
         weights = torch.empty((self.tokens, 8), dtype=torch.float32, device=source.device)
         _execute_splitk_router(
@@ -457,10 +463,9 @@ class PreparedInkling2SplitKRouter:
             self.weight,
             self.bias,
             partials,
-            logits,
             ids,
             weights,
             valid_arg,
             self.plan.handle,
         )
-        return SplitKRouteOutput(logits=logits, ids=ids, weights=weights)
+        return SplitKRouteOutput(ids=ids, weights=weights)

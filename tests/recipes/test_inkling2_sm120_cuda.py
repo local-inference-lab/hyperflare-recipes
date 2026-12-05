@@ -32,7 +32,7 @@ def test_sm120_capability_gating_rejects_non_sm120(monkeypatch):
         def __init__(self, shape, dtype, stride=None, ptr=256):
             self.shape = shape
             self.dtype = dtype
-            self._stride = stride or (shape[-1], 1) if len(shape) == 2 else (1,)
+            self._stride = stride if stride is not None else ((shape[-1], 1) if len(shape) == 2 else (1,) * len(shape))
             self._ptr = ptr
             self.device = torch.device("cuda:0")
             self.ndim = len(shape)
@@ -134,9 +134,32 @@ def test_splitk_router_rejects_zero_and_single_split_hidden(monkeypatch):
         assert not router_ops.splitk_router_eligible(src, weight, bias, top_k=8)
         with pytest.raises(ValueError, match="splits"):
             router_ops.PreparedInkling2SplitKRouter(
-                src, weight, bias, None, None, None,
+                src, weight, bias, None, None,
                 session=None, name="invalid_hidden", route_scale=2.5,
             )
+
+
+def test_splitk_router_validates_runtime_source():
+    op = object.__new__(router_ops.PreparedInkling2SplitKRouter)
+    op.tokens, op.hidden = 4, 256
+    op.device = torch.device("cpu")
+    op.has_valid_tokens = False
+
+    good = torch.zeros((4, 256), dtype=torch.bfloat16)
+    op._validate_runtime_source(good)
+
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        op(torch.zeros((4, 256), dtype=torch.float32))
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        op(torch.zeros((2, 256), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        op(torch.zeros((256, 4), dtype=torch.bfloat16).t())
+    flat = torch.zeros((4 * 256 + 1,), dtype=torch.bfloat16)
+    misaligned = flat[1:].view(4, 256)
+    assert misaligned.is_contiguous()
+    assert misaligned.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        op(misaligned)
 
 
 def test_vec_residual_mix_validates_session_and_alignment(monkeypatch):
@@ -293,7 +316,7 @@ def test_splitk_router_matches_prepared_router_and_masks_padding(tokens, valid_c
 
     with _make_session(device) as session:
         splitk = router_ops.PreparedInkling2SplitKRouter(
-            source, weight, bias, logits_ex, routes_ex.ids, routes_ex.weights,
+            source, weight, bias, routes_ex.ids, routes_ex.weights,
             session=session, name="splitk", route_scale=route_scale, num_valid_tokens=valid_tokens,
         ).functional(session=session)
         ref_proj = UnquantizedProjection(
@@ -349,7 +372,7 @@ def test_splitk_router_tied_inputs_match_prepared_router(case):
 
     with _make_session(device) as session:
         splitk = router_ops.PreparedInkling2SplitKRouter(
-            source, weight, bias, logits_ex, routes_ex.ids, routes_ex.weights,
+            source, weight, bias, routes_ex.ids, routes_ex.weights,
             session=session, name="splitk_tied", route_scale=route_scale, num_valid_tokens=valid_tokens,
         ).functional(session=session)
         ref_proj = UnquantizedProjection(
@@ -888,8 +911,6 @@ def test_sm121_parity_zero_extra_examples_and_single_router_scratch(monkeypatch,
         sm120_only_roles = {
             "inkling.attention.sink_bf16",
             "inkling.attention.relative_source",
-            "inkling.attention.verify_staged_key",
-            "inkling.attention.verify_staged_value",
             "inkling.attention.sm120_staged_key",
             "inkling.attention.sm120_staged_value",
         }

@@ -176,20 +176,16 @@ class PreparedRelativeDecodeAttention:
         window: int,
         softmax_scale: float,
         max_q_per_req: int,
-        staged_key=None,
-        staged_value=None,
         session,
         workspace,
         name: str,
         examples=None,
     ):
-        del staged_key, staged_value
         from b12x.attention import relative_decode
 
         device = query.device
         batch = int(metadata.starts.numel())
         page_or_window = int(key_cache.shape[1])
-        self.applies_gate_sink = True
         self.softmax_scale = float(softmax_scale)
         self.is_window = bool(is_window)
         self.commit_ring = bool(commit_ring)
