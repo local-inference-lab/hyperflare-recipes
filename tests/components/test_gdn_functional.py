@@ -248,3 +248,15 @@ def test_functional_gated_norm_uses_each_runtime_live_count(monkeypatch):
         output = norm(hidden, gate, live=torch.tensor([count], dtype=torch.int32))
         assert torch.equal(output[:count], hidden[:count])
         assert not output[count:].any()
+
+
+def test_commit_wave_schedule_preserves_request_boundaries_and_wave_bounds():
+    schedule = gdn_recovery._commit_wave_schedule(batch=32, req_lh=36 * 24, tiles=4, wave_ctas=940)
+    assert len(schedule) == 128
+    assert sum(count for _, count in schedule) == 32 * 36 * 24
+    for start, count in schedule:
+        assert count * 4 <= 940
+        assert start // (36 * 24) == (start + count - 1) // (36 * 24)
+
+    packed = gdn_recovery._commit_wave_schedule(batch=8, req_lh=48, tiles=4, wave_ctas=940)
+    assert packed == ((0, 192), (192, 192))

@@ -46,6 +46,8 @@ ROWS = 16
 # rides on the kernels so whole-forward compilation, which drops launch keywords, keeps it.
 _CONFIG = triton.Config({}, num_warps=1, num_stages=2)
 _CONV_CONFIG = triton.Config({}, num_warps=4, num_stages=2)
+_COMMIT_ROWS = 32
+_COMMIT_CONFIG = triton.Config({}, num_warps=4, num_stages=1)
 
 
 @triton.autotune(configs=[_CONFIG], key=[])
@@ -201,36 +203,124 @@ def _verify(Mixed, A, B, ALog, DtBias, State, Starts, Slots, NumSeqs, Output, De
                 tl.store(State + offsets, state)
 
 
-@triton.autotune(configs=[_CONFIG], key=[])
+@triton.jit
+def _commit_tile(State, LayerOffsets, Delta, KeyRecords, Decay, Slots, Counts, NumSeqs, state_stride, slot_stride,
+                 tile, layer_head, request,
+                 ROWS_CAPACITY: tl.constexpr, KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr,
+                 WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr, ROWS: tl.constexpr, STATE_ALIGNMENT: tl.constexpr):
+    layer = layer_head // VALUE_HEADS
+    head = layer_head - layer * VALUE_HEADS
+    key_head = head // (VALUE_HEADS // KEY_HEADS)
+    if request < tl.load(NumSeqs):
+        slot = tl.load(Slots + request * slot_stride).to(tl.int64)
+        count = tl.load(Counts + request)
+        if (slot != 0) & (count > 0) & (WINDOW > 0):
+            row_offs = tl.arange(0, ROWS)
+            rows = tile * ROWS + row_offs
+            keys = tl.arange(0, 128)
+            base = tl.multiple_of(tl.load(LayerOffsets + layer) + slot * state_stride, STATE_ALIGNMENT)
+            tile_base = tl.multiple_of(base + head * (128 * 128) + (tile * ROWS) * 128, STATE_ALIGNMENT)
+            # Streaming load keeps shared records resident in L2; default write-back store retains
+            # freshly committed state for L2-resident small batches.
+            state = tl.load(State + tile_base + row_offs[:, None] * 128 + keys[None, :],
+                            eviction_policy="evict_first")
+            # Records are stacked [layer, request row, head, position, 128].
+            owner = layer * ROWS_CAPACITY + request
+            k_base = (owner * KEY_HEADS + key_head) * RECORD_WIDTH
+            d_base = (owner * VALUE_HEADS + head) * RECORD_WIDTH
+            limit = tl.minimum(count, WINDOW)
+            k0 = tl.load(KeyRecords + k_base * 128 + keys, eviction_policy="evict_last")
+            delta0 = tl.load(Delta + d_base * 128 + rows, eviction_policy="evict_last")
+            decay0 = tl.load(Decay + d_base, eviction_policy="evict_last")
+            state = state * decay0
+            state = state + delta0[:, None] * k0[None, :]
+            position = 1
+            while position + 1 < limit:
+                ka = tl.load(KeyRecords + (k_base + position) * 128 + keys, eviction_policy="evict_last")
+                da = tl.load(Delta + (d_base + position) * 128 + rows, eviction_policy="evict_last")
+                ga = tl.load(Decay + d_base + position, eviction_policy="evict_last")
+                kb = tl.load(KeyRecords + (k_base + position + 1) * 128 + keys, eviction_policy="evict_last")
+                db = tl.load(Delta + (d_base + position + 1) * 128 + rows, eviction_policy="evict_last")
+                gb = tl.load(Decay + d_base + position + 1, eviction_policy="evict_last")
+                state = state * ga
+                state = state + da[:, None] * ka[None, :]
+                state = state * gb
+                state = state + db[:, None] * kb[None, :]
+                position += 2
+            if position < limit:
+                k = tl.load(KeyRecords + (k_base + position) * 128 + keys, eviction_policy="evict_last")
+                delta = tl.load(Delta + (d_base + position) * 128 + rows, eviction_policy="evict_last")
+                decay = tl.load(Decay + d_base + position, eviction_policy="evict_last")
+                state = state * decay
+                state = state + delta[:, None] * k[None, :]
+            tl.store(State + tile_base + row_offs[:, None] * 128 + keys[None, :], state)
+
+
+@triton.autotune(configs=[_COMMIT_CONFIG], key=[])
 @triton.jit
 def _commit(State, LayerOffsets, Delta, KeyRecords, Decay, Slots, Counts, NumSeqs, state_stride, slot_stride,
             ROWS_CAPACITY: tl.constexpr, KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr, WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr,
             ROWS: tl.constexpr, STATE_ALIGNMENT: tl.constexpr):
     # Every argument a store reaches is a kernel operand, so whole-forward compilation sees the
     # mutation of the state backing: each layer's recurrent region sits at its offset in a row.
-    tile, request, layer_head = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    layer = layer_head // VALUE_HEADS
-    head = layer_head % VALUE_HEADS
-    key_head = head // (VALUE_HEADS // KEY_HEADS)
-    if request < tl.load(NumSeqs):
-        slot = tl.load(Slots + request * slot_stride).to(tl.int64)
-        count = tl.load(Counts + request)
-        if (slot != 0) & (count > 0):
-            rows = tile * ROWS + tl.arange(0, ROWS)
-            keys = tl.arange(0, 128)
-            base = tl.multiple_of(tl.load(LayerOffsets + layer) + slot * state_stride, STATE_ALIGNMENT)
-            offsets = base + head * (128 * 128) + rows[:, None] * 128 + keys[None, :]
-            state = tl.load(State + offsets)
-            # Records are stacked [layer, request row, head, position, 128].
-            owner = layer * ROWS_CAPACITY + request
-            for position in tl.range(0, WINDOW, loop_unroll_factor=1):
-                if position < count:
-                    k = tl.load(KeyRecords + ((owner * KEY_HEADS + key_head) * RECORD_WIDTH + position) * 128 + keys)
-                    delta = tl.load(Delta + ((owner * VALUE_HEADS + head) * RECORD_WIDTH + position) * 128 + rows)
-                    decay = tl.load(Decay + (owner * VALUE_HEADS + head) * RECORD_WIDTH + position)
-                    state = state * decay
-                    state = state + delta[:, None] * k[None, :]
-            tl.store(State + offsets, state)
+    tile, layer_head, request = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    _commit_tile(State, LayerOffsets, Delta, KeyRecords, Decay, Slots, Counts, NumSeqs, state_stride, slot_stride,
+                 tile, layer_head, request, ROWS_CAPACITY, KEY_HEADS, VALUE_HEADS, WINDOW, RECORD_WIDTH,
+                 ROWS, STATE_ALIGNMENT)
+
+
+@triton.autotune(configs=[_COMMIT_CONFIG], key=[])
+@triton.jit(do_not_specialize=("lh_start",))
+def _commit_chunk(State, LayerOffsets, Delta, KeyRecords, Decay, Slots, Counts, NumSeqs, state_stride, slot_stride,
+                  lh_start,
+                  ROWS_CAPACITY: tl.constexpr, KEY_HEADS: tl.constexpr, VALUE_HEADS: tl.constexpr,
+                  WINDOW: tl.constexpr, RECORD_WIDTH: tl.constexpr, ROWS: tl.constexpr,
+                  STATE_ALIGNMENT: tl.constexpr, NUM_LAYERS: tl.constexpr):
+    # Wave-sized launches keep each request's reads and L2 write-backs separated across DRAM bursts.
+    tile = tl.program_id(0)
+    global_lh = lh_start + tl.program_id(1)
+    REQ_LH: tl.constexpr = NUM_LAYERS * VALUE_HEADS
+    request = global_lh // REQ_LH
+    layer_head = global_lh - request * REQ_LH
+    _commit_tile(State, LayerOffsets, Delta, KeyRecords, Decay, Slots, Counts, NumSeqs, state_stride, slot_stride,
+                 tile, layer_head, request, ROWS_CAPACITY, KEY_HEADS, VALUE_HEADS, WINDOW, RECORD_WIDTH,
+                 ROWS, STATE_ALIGNMENT)
+
+
+def _commit_wave_ctas(compiled, device: torch.device, num_warps: int) -> int:
+    """Estimate single-wave resident CTA capacity for ``compiled`` on ``device``."""
+    props = torch.cuda.get_device_properties(device)
+    init_handles = getattr(compiled, "_init_handles", None)
+    if callable(init_handles):
+        init_handles()
+    warps_per_sm = max(num_warps, props.max_threads_per_multi_processor // 32)
+    limit = warps_per_sm // num_warps
+    regs = getattr(compiled, "n_regs", None)
+    if regs:
+        reg_unit = ((regs + 7) // 8) * 8
+        limit = min(limit, props.regs_per_multiprocessor // (reg_unit * num_warps * 32))
+    smem = getattr(getattr(compiled, "metadata", None), "shared", 0) or 0
+    if smem > 0:
+        limit = min(limit, props.shared_memory_per_multiprocessor // smem)
+    return props.multi_processor_count * max(1, limit)
+
+
+def _commit_wave_schedule(batch: int, req_lh: int, tiles: int, wave_ctas: int) -> tuple[tuple[int, int], ...]:
+    """Partition ``batch * req_lh`` layer-heads into request-aligned launches fitting in one wave."""
+    max_lh = max(1, wave_ctas // tiles)
+    if req_lh > max_lh:
+        chunks_per_req = math.ceil(req_lh / max_lh)
+        chunk_lh = math.ceil(req_lh / chunks_per_req)
+        launches = []
+        for req in range(batch):
+            base = req * req_lh
+            for off in range(0, req_lh, chunk_lh):
+                launches.append((base + off, min(chunk_lh, req_lh - off)))
+        return tuple(launches)
+    reqs_per_chunk = max(1, max_lh // req_lh)
+    chunk_lh = reqs_per_chunk * req_lh
+    total_lh = batch * req_lh
+    return tuple((off, min(chunk_lh, total_lh - off)) for off in range(0, total_lh, chunk_lh))
 
 
 @dataclass(frozen=True)
@@ -469,10 +559,26 @@ class PreparedGDNCommit:
         self.args = (floats, offsets, records.delta, records.keys, records.decay, metadata.state_indices[:, 0],
                      counts, metadata.num_seqs, floats.stride(0), metadata.state_indices.stride(0))
         self.options = {"ROWS_CAPACITY": records.delta.shape[1], "KEY_HEADS": key_heads, "VALUE_HEADS": value_heads,
-                        "WINDOW": metadata.state_indices.shape[1], "RECORD_WIDTH": records.delta.shape[3], "ROWS": ROWS, "STATE_ALIGNMENT": state_alignment}
-        self.grid = (128 // ROWS, counts.numel(), len(records.layers) * value_heads)
-        self.compiled = warmup_triton(_commit.fn, self.args, self.grid, num_warps=_CONFIG.num_warps,
-                                      num_stages=_CONFIG.num_stages, **self.options)
+                        "WINDOW": metadata.state_indices.shape[1], "RECORD_WIDTH": records.delta.shape[3],
+                        "ROWS": _COMMIT_ROWS, "STATE_ALIGNMENT": state_alignment}
+        tiles = 128 // _COMMIT_ROWS
+        req_lh = len(records.layers) * value_heads
+        state_bytes = counts.numel() * req_lh * (128 * 128 * 4)
+        use_waves = (backing.device.type == "cuda"
+                     and state_bytes > torch.cuda.get_device_properties(backing.device).L2_cache_size)
+        if use_waves:
+            self.options["NUM_LAYERS"] = len(records.layers)
+            self.compiled = warmup_triton(_commit_chunk.fn, (*self.args, 0), (tiles, req_lh, 1),
+                                          num_warps=_COMMIT_CONFIG.num_warps, num_stages=_COMMIT_CONFIG.num_stages,
+                                          **self.options)
+            wave_ctas = _commit_wave_ctas(self.compiled, backing.device, _COMMIT_CONFIG.num_warps)
+            self.launches = _commit_wave_schedule(counts.numel(), req_lh, tiles, wave_ctas)
+            self.grid = (tiles, self.launches[0][1], 1)
+        else:
+            self.launches = None
+            self.grid = (tiles, req_lh, counts.numel())
+            self.compiled = warmup_triton(_commit.fn, self.args, self.grid, num_warps=_COMMIT_CONFIG.num_warps,
+                                          num_stages=_COMMIT_CONFIG.num_stages, **self.options)
 
     def functional(self, *, session=None, dynamic_metadata=False):
         """Keep state and layer indexing while consuming round-local records and counts."""
@@ -509,4 +615,9 @@ class PreparedGDNCommit:
             args = (state, offsets, delta, keys, decay, slots, counts, num_seqs, state_stride, slot_stride)
         elif counts is not None or records is not None:
             raise ValueError("runtime GDN commit operands require functional execution")
-        launch_triton(_commit, self.compiled, args, self.grid, **self.options)
+        if self.launches is None:
+            launch_triton(_commit, self.compiled, args, self.grid, **self.options)
+        else:
+            tiles = self.grid[0]
+            for lh_start, lh_count in self.launches:
+                launch_triton(_commit_chunk, self.compiled, (*args, lh_start), (tiles, lh_count, 1), **self.options)
