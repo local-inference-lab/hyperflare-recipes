@@ -233,7 +233,7 @@ _TRELLISMX_PER_EXPERT_CHECKPOINT = (
     Checkpoint(
         alias="glm-5.3-flash-trellismx-2375-qec",
         repository="brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC",
-        revision="e39ed747eea5bad1dda04c46e39c568afaa96eef",
+        revision="0a3a30c41414ffdf7b88635d6adbd0976d5d1c8d",
         architecture="Glm5NextForConditionalGeneration",
         stored_bytes=_TRELLISMX_V2_CARRIER_BYTES + _TRELLISMX_V2_SIDECAR_BYTES,
         device_bytes=_TRELLISMX_V2_CARRIER_BYTES + _TRELLISMX_V2_SIDECAR_BYTES,

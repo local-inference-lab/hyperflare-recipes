@@ -35,6 +35,7 @@ import json
 import math
 import os
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -192,11 +193,15 @@ class TrellisMxRelease:
             return (2, 4)
         return (self.world_size,)
 
+    @cached_property
+    def _sidecars_by_layer_rank(self) -> dict[tuple[int, int], TrellisMxSidecar]:
+        return {(entry.layer, entry.rank): entry for entry in self.files}
+
     def sidecar(self, layer: int, rank: int) -> TrellisMxSidecar:
-        for entry in self.files:
-            if entry.layer == layer and entry.rank == rank:
-                return entry
-        raise ValueError(f"trellismx release {self.root} has no sidecar for layer {layer} rank {rank}")
+        entry = self._sidecars_by_layer_rank.get((layer, rank))
+        if entry is None:
+            raise ValueError(f"trellismx release {self.root} has no sidecar for layer {layer} rank {rank}")
+        return entry
 
     def local_intermediate_size(self, world_size: int | None = None) -> int:
         """Intermediate channels one rank holds; the intermediate axis is cut into 32-channel slots."""
@@ -253,8 +258,6 @@ def _manifest_files(manifest: dict, root: Path, layers: tuple[int, ...], world_s
         if entry.get("path") != expected_path:
             raise _gate(4, f"sidecar path {entry.get('path')!r} does not name layer {layer} rank {rank}"
                            f" ({expected_path})")
-        if layer not in layers or not 0 <= rank < world_size:
-            raise _gate(4, f"sidecar for layer {layer} rank {rank} is outside the declared allocation")
         if entry.get("bits") != BITS:
             raise _gate(4, f"{expected_path}: bits must be {BITS}, got {entry.get('bits')!r}")
         size = entry["bytes"]
@@ -478,6 +481,13 @@ def _validate_per_expert_v2_header(
     if scale_storage == "csf" and metadata.get("csf_encoding") not in PER_EXPERT_CSF_ENCODINGS:
         raise _gate(5, f"layer {layer} rank {rank}: unsupported csf_encoding {metadata.get('csf_encoding')!r}")
     local = GLOBAL_INTERMEDIATE // WORLD_SIZE
+    expected_atom_begin = str((rank * local) // SLOT_CHANNELS)
+    if "local_atom_begin" in metadata and metadata["local_atom_begin"] != expected_atom_begin:
+        raise _gate(
+            5,
+            f"layer {layer} rank {rank}: local_atom_begin is {metadata['local_atom_begin']!r}, "
+            f"expected {expected_atom_begin!r}",
+        )
     h_tiles, l_tiles = HIDDEN_SIZE // 16, local // 16
     counts: dict[str, int] = {}
     for rate in PER_EXPERT_RATES:
@@ -728,8 +738,14 @@ def prepared_metadata(
 ) -> dict[str, str]:
     """The sidecar metadata with its rank slice in the source format's units."""
     local = global_intermediate_size // world_size
+    rank_begin = int(metadata["rank"]) * local if "rank" in metadata else None
     if "local_atom_begin" in metadata:
         begin = int(metadata["local_atom_begin"]) * SLOT_CHANNELS
+        if rank_begin is not None and begin != rank_begin:
+            raise ValueError(
+                f"trellismx sidecar metadata local_atom_begin={metadata['local_atom_begin']!r} implies"
+                f" slice_begin={begin}, disagreeing with rank={metadata['rank']!r} ({rank_begin})"
+            )
     else:
         begin = int(metadata["rank"]) * local
     derived = {"slice_begin": str(begin), "slice_end": str(begin + local)}

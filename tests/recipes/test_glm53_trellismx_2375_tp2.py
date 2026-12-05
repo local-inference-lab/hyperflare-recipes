@@ -255,6 +255,15 @@ def test_prepared_metadata_tp2_slices():
     m1 = prepared_metadata({"rank": "1", "tp_size": "2"}, global_intermediate_size=2048, world_size=2)
     assert (m0["slice_begin"], m0["slice_end"]) == ("0", "1024")
     assert (m1["slice_begin"], m1["slice_end"]) == ("1024", "2048")
+    # Matching optional local_atom_begin passes; mismatched local_atom_begin vs rank is rejected.
+    m1_atom = prepared_metadata(
+        {"rank": "1", "tp_size": "2", "local_atom_begin": "32"}, global_intermediate_size=2048, world_size=2
+    )
+    assert (m1_atom["slice_begin"], m1_atom["slice_end"]) == ("1024", "2048")
+    with pytest.raises(ValueError, match="local_atom_begin"):
+        prepared_metadata(
+            {"rank": "2", "tp_size": "4", "local_atom_begin": "0"}, global_intermediate_size=2048, world_size=4
+        )
 
 
 @requires_2375_checkpoint
@@ -739,6 +748,16 @@ def test_per_expert_v2_scale_storage_and_csf_encoding_validation():
         valid_meta, valid_tensors, layer=3, rank=0,
         expected_assignment_sha256="a" * 64, expected_scale_storage="csf",
     ) == {"k2": 288, "p25": 0, "k3": 0, "k4": 0}
+    # Optional local_atom_begin must match the rank's 32-channel slot offset when present.
+    assert _validate_per_expert_v2_header(
+        {**valid_meta, "rank": "2", "local_atom_begin": "32"}, valid_tensors, layer=3, rank=2,
+        expected_assignment_sha256="a" * 64, expected_scale_storage="csf",
+    ) == {"k2": 288, "p25": 0, "k3": 0, "k4": 0}
+    with pytest.raises(ValueError, match="local_atom_begin"):
+        _validate_per_expert_v2_header(
+            {**valid_meta, "rank": "2", "local_atom_begin": "0"}, valid_tensors, layer=3, rank=2,
+            expected_assignment_sha256="a" * 64, expected_scale_storage="csf",
+        )
     plain_meta = {k: v for k, v in valid_meta.items() if k != "csf_encoding"}
     plain_meta["scale_storage"] = "plain"
     assert _validate_per_expert_v2_header(
