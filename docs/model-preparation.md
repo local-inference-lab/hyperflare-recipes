@@ -541,7 +541,9 @@ serving configuration from the native core at short prompts as well. The
 recipe refuses a `rope_type` other than `default` or `yarn`, an
 `original_max_position_embeddings` other than 262144, and a `factor` whose
 context is not 64-aligned or exceeds 1048576. A scaled context is not
-measured on SM103 and planning rejects it there.
+measured on SM103 and planning rejects it there; DFlash2 speculation also
+rejects contexts above the pinned draft's 262144-token
+`max_position_embeddings`.
 
 Qwen defaults to 32 concurrent requests, five MTP draft tokens, and 128 target-token
 rows, with explicit flags and configuration taking precedence. Verification is
@@ -557,8 +559,9 @@ captures completed zero-based layers 5, 15, 25, 35, and 45 after averaging its f
 hyperconnection streams. Five independent draft attention layers retain the last
 2,048 accepted target positions. These rings are included in continuation
 snapshots and restored with the target's GDN, QSA, PLE, and position state.
-Mixed prefill is rejected; separate prefill and verification graphs retain the
-same target arithmetic. `--online-mxfp8` converts the draft's eligible BF16
+Mixed prefill and YaRN contexts above the pinned draft's 262,144-token
+`max_position_embeddings` are rejected; separate prefill and verification graphs
+retain the same target arithmetic. `--online-mxfp8` converts the draft's eligible BF16
 projections, and `--draft-head-quantization nvfp4` or `mxfp8` prepares a separate
 proposal vocabulary head. Target weights retain checkpoint precision.
 

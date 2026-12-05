@@ -244,7 +244,6 @@ def test_dflash_rejects_context_above_draft_limit_and_qwen4_geometry(tmp_path):
     import json
     from ignition import planning
     from ignition.errors import UsageError
-    from hyperflare_recipes.recipes.qwen38.bootstrap import _validate_rotary_context
     from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
     from hyperflare_recipes.recipes.qwen38.recipe import inspect_replacement
 
@@ -274,9 +273,8 @@ def test_dflash_rejects_context_above_draft_limit_and_qwen4_geometry(tmp_path):
                use_sliding_window=True, is_causal=False, layer_types=["sliding_attention"] * 5) | copy.deepcopy(EXPECTED)
     draft_config = DFlash2Config.from_dict(raw, target_hidden=2560, target_vocabulary=248320,
                                            target_layers=48, expected=EXPECTED)
-    text_config = SimpleNamespace(rope_parameters=yarn)
     with pytest.raises(ValueError, match="max_position_embeddings 262,144"):
-        _validate_rotary_context(text_config, 524288, torch.device("cpu"), draft_config=draft_config)
+        draft_config.validate_context(524288)
 
 
 def test_pinned_flash_next_dflash2_config_parses_with_expected_profile(tmp_path):

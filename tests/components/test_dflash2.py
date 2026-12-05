@@ -18,7 +18,8 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 @pytest.mark.parametrize('world', [1, 2, 4, 8])
 def test_non_square_attention_scratch_and_proposal_views(world):
     config = SimpleNamespace(block_size=8,
-        text=dict(hidden_size=5120, intermediate_size=12288, vocab_size=128),
+        text=dict(hidden_size=5120, intermediate_size=12288, vocab_size=128,
+                  dflash_config=dict(conv_kernel_size=2, conv_group_size=16)),
         attention=DraftAttentionGeometry(32, 8, 128, 128, 128, 10000000., 2048))
     shard = TensorParallelShard(0, world)
     scratch = DraftScratch.allocate(config, shard, 32, 'meta')
@@ -49,7 +50,8 @@ def test_non_square_attention_scratch_and_proposal_views(world):
 @pytest.mark.parametrize("width", [8, 13, 16])
 def test_effective_block_preserves_checkpoint_and_scratch_fields(width):
     config = SimpleNamespace(block_size=8,
-        text=dict(hidden_size=5120, intermediate_size=17408, vocab_size=128),
+        text=dict(hidden_size=5120, intermediate_size=17408, vocab_size=128,
+                  dflash_config=dict(conv_kernel_size=2, conv_group_size=16)),
         attention=DraftAttentionGeometry(32, 8, 128, 128, 128, 10000000., 2048))
     shard = TensorParallelShard(0, 1)
     scratch = DraftScratch.allocate(config, shard, width, "meta", block_size=width)
@@ -571,12 +573,17 @@ def _valid_dflash2_dict():
 
 
 @pytest.mark.parametrize("mutate,match", [
+    (lambda d: d.__setitem__("is_causal", 0), "decoder arithmetic"),
+    (lambda d: d.__setitem__("use_sliding_window", 1), "decoder arithmetic"),
+    (lambda d: d.__setitem__("attention_bias", 0), "decoder arithmetic"),
+    (lambda d: d.__setitem__("attention_dropout", False), "decoder arithmetic"),
     (lambda d: d.__setitem__("dflash_config", None), "dflash_config mapping"),
     (lambda d: d.__setitem__("max_position_embeddings", 0), "max_position_embeddings"),
     (lambda d: d.__setitem__("max_position_embeddings", True), "max_position_embeddings"),
     (lambda d: d.__setitem__("sliding_window", 4), "block_size must not exceed sliding_window"),
     (lambda d: d["dflash_config"].__setitem__("conv_kernel_size", 9), "conv_kernel_size must not exceed block_size"),
     (lambda d: d["dflash_config"].__setitem__("conv_kernel_size", 0), "positive conv_kernel_size"),
+    (lambda d: d["dflash_config"].__setitem__("conv_kernel_size", 2.0), "positive conv_kernel_size"),
     (lambda d: d["dflash_config"].__setitem__("conv_group_size", 3), "conv_group_size must divide hidden_size"),
     (lambda d: d["dflash_config"].__setitem__("selector_rank", 0), "positive selector_rank"),
     (lambda d: d["dflash_config"].__setitem__("selector_top_k", 0), "positive selector_top_k"),
@@ -603,6 +610,7 @@ def test_dflash2_config_exposes_conv_and_validates_context():
     config = DFlash2Config.from_dict(raw, target_hidden=2560, target_vocabulary=248320,
                                      target_layers=48, expected={})
     assert (config.conv_kernel_size, config.conv_group_size) == (2, 16)
+    assert config.conv_channels == 2 * 2 * 2560 // 16
     assert config.max_position_embeddings == 262144
     config.validate_context(262144)
     with pytest.raises(ValueError, match="max_position_embeddings 262,144"):
@@ -624,7 +632,20 @@ def test_draft_convolution_geometry_follows_config():
     scratch = DraftScratch.allocate(config, shard, 8, "cpu")
     templates = _draft_templates(config, shard, scratch, "cpu")
     expected_channels = 2 * 3 * 256 // 32
+    assert expected_channels != 4 * 256 // 16
     assert templates.convolution["coefficients"].shape == (8, expected_channels)
+
+    # Missing or non-positive dflash_config convolution keys fail fast without default substitution.
+    for bad_text, match in (
+        (dict(hidden_size=256, intermediate_size=512, vocab_size=128), "dflash_config mapping"),
+        (dict(hidden_size=256, intermediate_size=512, vocab_size=128,
+              dflash_config=dict(conv_group_size=32)), "positive conv_kernel_size"),
+        (dict(hidden_size=256, intermediate_size=512, vocab_size=128,
+              dflash_config=dict(conv_kernel_size=3)), "positive conv_group_size"),
+    ):
+        bad_cfg = SimpleNamespace(block_size=8, text=bad_text, attention=config.attention)
+        with pytest.raises(ValueError, match=match):
+            _draft_templates(bad_cfg, shard, scratch, "cpu")
 
     source = torch.zeros((8, 256), dtype=torch.bfloat16)
     weights = {
@@ -654,16 +675,17 @@ def test_draft_convolution_geometry_follows_config():
             PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
                                        session=None, name="conv", buffers=buffers)
 
-    # Distributed convolution checks divisibility and local_coefficients shape.
+    # Distributed convolution checks divisibility against the configured 48-channel width and local buffer shape.
     valid_buffers = {
         "coefficients": torch.zeros((8, expected_channels), dtype=torch.bfloat16),
         "before": torch.zeros((8, 256), dtype=torch.bfloat16),
         "after": torch.zeros((8, 256), dtype=torch.bfloat16),
     }
-    with pytest.raises(ValueError, match="divisible by tensor-parallel world size"):
-        PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
-                                   session=None, name="conv", buffers=dict(valid_buffers),
-                                   runtime=SimpleNamespace(world_size=5))
+    for world_size in (5, 32):
+        with pytest.raises(ValueError, match="divisible by tensor-parallel world size"):
+            PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
+                                       session=None, name="conv", buffers=dict(valid_buffers),
+                                       runtime=SimpleNamespace(world_size=world_size))
     bad_local = dict(valid_buffers, local_coefficients=torch.zeros((8, expected_channels // 2 - 1), dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="dynamic convolution buffer local_coefficients"):
         PreparedGroupedConvolution(source, weights, block_size=8, group_size=32,
@@ -705,6 +727,17 @@ def test_dflash2_preparation_rejects_block_exceeding_sliding_window():
                                    page_tokens=64, completion=None, frame=None, sequence=None, session=None,
                                    workspace=None, verification_width=1, block_size=1)
     assert width_one.block_size == 1
+
+    missing_conv = SimpleNamespace(
+        block_size=4,
+        text=dict(hidden_size=64, intermediate_size=128, vocab_size=128),
+        attention=DraftAttentionGeometry(2, 1, 32, 32, 32, 10000., 64),
+    )
+    missing_weights = SimpleNamespace(config=SimpleNamespace(draft=missing_conv), shard=TensorParallelShard(0, 1))
+    with pytest.raises(ValueError, match="dflash_config mapping"):
+        DFlash2Preparation(missing_weights, pool, requests, None, None, decoder=None, embedding=None, head=None,
+                           page_tokens=64, completion=None, frame=None, sequence=None, session=None,
+                           workspace=None, verification_width=2, block_size=4)
 
 
 def test_candidate_selector_clamps_out_of_bounds_predecessor():

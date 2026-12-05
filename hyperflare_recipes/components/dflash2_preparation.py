@@ -8,7 +8,8 @@ from types import SimpleNamespace
 
 import torch
 
-from .dflash2 import DraftScratch, PreparedContext, PreparedDraft, _conv_geometry
+from .dflash2 import DraftScratch, PreparedContext, PreparedDraft
+from .dflash2_geometry import conv_geometry
 from .speculation import SpeculativeRngState
 
 
@@ -47,7 +48,7 @@ class DFlash2Preparation:
             raise ValueError("DFlash2 proposal block must cover the verification width through sixteen tokens")
         if block_size > weights.config.draft.attention.window:
             raise ValueError("DFlash2 proposal block must not exceed the draft sliding window")
-        conv_kernel_size, _ = _conv_geometry(weights.config.draft)
+        conv_kernel_size, _ = conv_geometry(weights.config.draft)
         if width > 1 and block_size < conv_kernel_size:
             raise ValueError("DFlash2 proposal block must cover the draft convolution kernel size")
         self.block_size, self.logit_offset = block_size, 1

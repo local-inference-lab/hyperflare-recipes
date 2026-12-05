@@ -257,8 +257,6 @@ def prepare(snapshot, config, *, progress=None, core_storage):
         draft_snapshot=config.draft_snapshot, online_mxfp8=config.online_mxfp8,
         draft_head_quantization=config.draft_head_quantization,
         vision=config.image_concurrency > 0)
-    if weights.config.draft is not None:
-        weights.config.draft.validate_context(config.context)
     release_unused()
     study_widths = (() if config.benchmark_selection is None
                     else config.benchmark_selection.selected_study_widths)

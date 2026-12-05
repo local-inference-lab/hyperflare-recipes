@@ -19,7 +19,6 @@ class PreparedCandidateSelector:
         self.ids = torch.empty(self.unary.shape, dtype=torch.int64, device=hidden.device)
         self.projection = UnquantizedProjection(hidden.flatten(0, -2), weights["projection"],
             self.projected.flatten(0, -2), session=session, name=name + ".hidden")
-        self.functional_mode = False
 
     def functional(self, *, session):
         """Project selector features and shortlist candidates into forward-local tensors."""
@@ -54,7 +53,7 @@ class PreparedCandidateSelector:
         unary, ids = logits.topk(self.top_k, dim=-1, sorted=False)
         self._correct(logits, predecessor, position, unary, ids)
 
-    def _score_and_scatter(self, logits, predecessor, selector_features, unary, ids, *, in_place):
+    def _score(self, predecessor, selector_features, unary, ids):
         pred_vocab = self.weights["predecessor"].shape[0]
         pred_valid = (predecessor >= 0) & (predecessor < pred_vocab)
         coded = self.weights["predecessor"][predecessor.clamp(0, pred_vocab - 1)] * selector_features
@@ -64,6 +63,10 @@ class PreparedCandidateSelector:
         successors = self.weights["successor"][safe_ids]
         correction = torch.bmm(successors, coded.unsqueeze(-1)).squeeze(-1)
         scores = torch.where(valid, unary + correction.float(), -torch.inf)
+        return scores, valid, safe_ids
+
+    def _score_and_scatter(self, logits, predecessor, selector_features, unary, ids, *, in_place):
+        scores, valid, safe_ids = self._score(predecessor, selector_features, unary, ids)
         # Route out-of-range entries to column 0 so they never collide with valid tokens in
         # columns 1..vocab-1, then restore column 0 deterministically from any valid entry for 0.
         target_ids = torch.where(valid, safe_ids, 0)
@@ -98,15 +101,7 @@ class PreparedCandidateSelector:
         return self._functional_correct(logits, predecessor, position, selector_features[:, position], unary, ids)
 
     def score_shortlist(self, predecessor, position, selector_features, unary, ids):
-        pred_vocab = self.weights["predecessor"].shape[0]
-        pred_valid = (predecessor >= 0) & (predecessor < pred_vocab)
-        coded = self.weights["predecessor"][predecessor.clamp(0, pred_vocab - 1)] * selector_features[:, position]
-        row_ids = ids[:, position]
-        vocab = self.weights["successor"].shape[0]
-        valid = pred_valid[:, None] & (row_ids >= 0) & (row_ids < vocab)
-        successors = self.weights["successor"][row_ids.clamp(0, vocab - 1)]
-        correction = torch.bmm(successors, coded.unsqueeze(-1)).squeeze(-1)
-        return torch.where(valid, unary[:, position] + correction.float(), -torch.inf)
+        return self._score(predecessor, selector_features[:, position], unary[:, position], ids[:, position])[0]
 
     def _functional_correct(self, logits, predecessor, position, selector_features, unary, ids):
         return self._score_and_scatter(logits, predecessor, selector_features, unary, ids, in_place=False)
