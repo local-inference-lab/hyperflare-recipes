@@ -9,8 +9,15 @@ import inspect
 
 import torch
 
+from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
 from hyperflare_recipes.components.collectives import PreparedAllReduce
-from .draft_sampling import DRAFT_CANDIDATES, PreparedDraftDistribution, PreparedDraftBlockBroadcast
+from .draft_sampling import (
+    DRAFT_CANDIDATES,
+    PreparedDraftBlockBroadcast,
+    PreparedDraftDistribution,
+    can_fused_selector_draft_walk,
+    fused_selector_draft_walk,
+)
 from .paged_batch import Metadata, prepare_batch, row_rotary_offsets
 from .speculation import (
     DRAFT_RNG_DOMAIN,
@@ -60,6 +67,8 @@ class DraftProposalState:
     rotary_offsets: torch.Tensor | None = None
     tile_masses: torch.Tensor | None = None
     confidence: torch.Tensor | None = None
+    support_ids: torch.Tensor | None = None
+    support_probabilities: torch.Tensor | None = None
 
 
 class PreparedParallelDraftRound:
@@ -74,6 +83,14 @@ class PreparedParallelDraftRound:
                  reported_verification_width=None):
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
+        vocabulary_top_k = getattr(owner, "vocabulary_top_k", None)
+        if vocabulary_top_k is not None:
+            if self.vocabulary_parallel:
+                raise ValueError("vocabulary_top_k and vocabulary_parallel_sampling are mutually exclusive")
+            if type(vocabulary_top_k) is not int or not 1 <= vocabulary_top_k <= 64:
+                raise ValueError("vocabulary_top_k must be an integer in [1, 64]")
+        self.vocabulary_top_k = vocabulary_top_k
+        self.sparse_verification = vocabulary_top_k is not None
         self.name = name
         self.verification_dummy = verification_dummy
         tokens = batch * width if target_token_capacity is None else target_token_capacity
@@ -132,7 +149,7 @@ class PreparedParallelDraftRound:
             name=name + ".target",
             workspace=o.workspace,
             **o.collectives,
-            **({"vocabulary_parallel": True} if self.vocabulary_parallel else {}),
+            **({"vocabulary_parallel": True} if (self.vocabulary_parallel or self.sparse_verification) else {}),
             **({"compact_logits": True} if self.use_compact_target_logits else {}),
         )
         self.context = None if proposal_only else forwards.context(
@@ -191,10 +208,16 @@ class PreparedParallelDraftRound:
                                                   session=o.session, name=name + ".markov")
         self.shortlisted_selector = (self.selector if self.markov is None
             and callable(getattr(self.selector, "prepare_shortlists", None)) else None)
-        if (getattr(self.draft, "logit_pre_sliced", False)
-                and (self.selector is not None or self.shortlisted_selector is not None
-                     or getattr(self.draft, "shortlist_output", False))):
-            raise ValueError("pre-sliced draft logits cannot be combined with proposal selectors or shortlists")
+        pre_sliced = bool(getattr(self.draft, "logit_pre_sliced", False))
+        selector_pre_sliced = bool(getattr(self.draft, "selector_pre_sliced", False))
+        if selector_pre_sliced and not pre_sliced:
+            raise ValueError("pre-sliced selector features require pre-sliced draft logits")
+        if pre_sliced and (
+            ((self.selector is not None or self.shortlisted_selector is not None) and not selector_pre_sliced)
+            or (getattr(self.draft, "shortlist_output", False)
+                and (self.shortlisted_selector is None or not selector_pre_sliced))
+        ):
+            raise ValueError("pre-sliced draft logits cannot be combined with unsliced proposal selectors or shortlists")
         self.before = torch.zeros(b, dtype=torch.int64, device=device)
         self.active = torch.zeros(b, dtype=torch.bool, device=device)
         self.candidates = torch.zeros((b, w), dtype=torch.int64, device=device)
@@ -206,7 +229,8 @@ class PreparedParallelDraftRound:
         self.target_mass_shape = (b, w, (local_vocab + 255) // 256)
         self.logits = (torch.zeros((b, 1, local_vocab), dtype=torch.float32, device=device)
                        if generate_proposals and not self.vocabulary_parallel else None)
-        self.probabilities = torch.zeros(self.probability_shape, dtype=torch.float32, device=device)
+        self.probabilities = (None if self.sparse_verification
+                              else torch.zeros(self.probability_shape, dtype=torch.float32, device=device))
         self.draft_tile_masses = (torch.zeros(self.draft_mass_shape, dtype=torch.float32, device=device)
                                   if self.vocabulary_parallel else None)
         self.distribution_confidence = (self.vocabulary_parallel and self.draft is not None
@@ -229,16 +253,44 @@ class PreparedParallelDraftRound:
             self._prepare_vocabulary_parallel()
             return
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
-        target = None if self.proposal_only else PreparedSpeculativeDistributions(
-            self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
-            token_limits=o.inputs.query_lengths[:b],
-            workspace=None
-        )
+        device = o.requests.histogram.device
+        sparse_verification = getattr(self, "sparse_verification", False)
+        if self.proposal_only:
+            target = None
+        elif sparse_verification:
+            from .vocabulary_topk import PreparedVocabularyTopKDistributions
+
+            target_local_logits = self.decoder.local_logits.view(b, w, -1)
+            local_v = target_local_logits.shape[-1]
+            start = o.weights.shard.rank * local_v
+            topk_runtime = getattr(o, "target_topk_runtime", None)
+            if o.weights.shard.world_size > 1 and topk_runtime is None:
+                raise ValueError("distributed vocabulary_top_k verification requires target_topk_runtime")
+            target = PreparedVocabularyTopKDistributions(
+                target_local_logits,
+                *args,
+                self.drafts,
+                start=start,
+                runtime=topk_runtime,
+                session=o.session,
+                coordinator=o.collectives["coordinator"],
+                name=self.name + ".target",
+                max_top_k=self.vocabulary_top_k,
+                token_limits=o.inputs.query_lengths[:b],
+                workspace=None,
+            )
+        else:
+            target = PreparedSpeculativeDistributions(
+                self.decoder.scratch.logits.view(b, w, -1), *args, self.drafts,
+                token_limits=o.inputs.query_lengths[:b],
+                workspace=None
+            )
         head = getattr(getattr(o.weights, "draft", None), "markov_head", None)
         from .markov_sampling import RowScaledFP8MarkovWeight
 
         # Full-vocabulary transition fusion shares transition weight loads across b=1,2,4 and 8-row batches.
-        fuse_markov = ((b in (1, 2, 4) or (b >= 8 and b % 8 == 0)) and w > 1 and self.generate_proposals
+        fuse_markov = (not sparse_verification and (b in (1, 2, 4) or (b >= 8 and b % 8 == 0))
+            and w > 1 and self.generate_proposals
             and getattr(o, "block_proposal_broadcast", False) and o.markov_runtime is None
             and self.selector is None and self.markov is not None
             and ((isinstance(head, torch.Tensor) and head.dtype == torch.bfloat16 and head.is_contiguous())
@@ -264,6 +316,7 @@ class PreparedParallelDraftRound:
         direct_shortlist = (self.shortlisted_selector is not None
                             and self.shortlisted_selector.top_k <= DRAFT_CANDIDATES
                             and callable(getattr(self.shortlisted_selector, "score_shortlist", None)))
+        pre_sliced = bool(getattr(self.draft, "logit_pre_sliced", False))
         if self.draft is not None and (proposals or fuse_markov):
             if getattr(self.draft, "shortlist_output", False):
                 if not direct_shortlist or fuse_markov:
@@ -273,7 +326,8 @@ class PreparedParallelDraftRound:
                                                    device=self.owner.requests.histogram.device)
             if self.shortlisted_selector is not None:
                 device = self.owner.requests.histogram.device
-                shortlist_example = torch.empty((b, self.draft_inputs.shape[1], self.shortlisted_selector.top_k),
+                shortlist_positions = w - 1 if pre_sliced else self.draft_inputs.shape[1]
+                shortlist_example = torch.empty((b, shortlist_positions, self.shortlisted_selector.top_k),
                                                 dtype=torch.int64, device=device)
                 if direct_shortlist:
                     shortlist_scores_example = torch.empty(
@@ -282,14 +336,15 @@ class PreparedParallelDraftRound:
         for index, proposal in enumerate(proposals):
             bias = (None if self.markov is None else torch.empty((b, o.requests.vocab_size),
                 dtype=torch.float32, device=self.owner.requests.histogram.device))
+            step_index = index if pre_sliced else index + o.logit_offset
             if direct_shortlist:
                 proposal.bind_shortlist_scores(shortlist_scores_example,
-                                               shortlist_example[:, index + o.logit_offset])
+                                               shortlist_example[:, step_index])
             elif self.shortlisted_selector is not None and self.shortlisted_selector.top_k <= DRAFT_CANDIDATES:
-                proposal.bind_shortlist(shortlist_example[:, index + o.logit_offset])
+                proposal.bind_shortlist(shortlist_example[:, step_index])
             elif (self.draft is not None and self.selector is None
                     and (self.markov is None or bias is not None)):
-                if getattr(self.draft, "logit_pre_sliced", False):
+                if pre_sliced:
                     proposal.bind_logits(draft_logits_example.view(b, w - 1, -1)[:, index], bias)
                 else:
                     block = self.draft_inputs.shape[1]
@@ -325,8 +380,11 @@ class PreparedParallelDraftRound:
             self.proposal_block = PreparedDraftBlockBroadcast(
                 proposals, self.drafts, self.probabilities, self.valid, self.sampled,
                 runtime=runtime, session=o.session, coordinator=o.collectives["coordinator"],
-                name=self.name + ".proposal_block")
+                name=self.name + ".proposal_block",
+                write_dense=not sparse_verification)
             broadcast_proposals = ()
+        elif proposals and sparse_verification:
+            raise ValueError("vocabulary_top_k verification with proposals requires block_proposal_broadcast")
         if self.proposal_only:
             prepare_sampling_broadcasts(broadcast_proposals, None, collectives=o.collectives, session=o.session,
                                         name=self.name,
@@ -334,43 +392,101 @@ class PreparedParallelDraftRound:
             self.operations = None, proposals, None, None
             self._release_examples()
             return
-        verify = PreparedStochasticVerification(
-            self.probabilities,
-            self.drafts,
-            target.probabilities,
-            *args,
-            rng=o.rng,
-            draft_valid=self.valid,
-            target_valid=target.valid,
-            token_limits=o.inputs.query_lengths[:b],
-            workspace=None,
-            dummy=self.verification_dummy,
-        )
-        verify.prepare()
-        prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,
-            name=self.name, result_runtime=getattr(o, "result_runtime", None))
         from .speculation import PreparedSpeculativeStateCommit
 
         private = getattr(o, "study_width", None) is not None
         commit_type = PreparedSpeculativeStateCommit if private else PreparedSpeculativeCommit
-        commit = commit_type(
-            o.requests,
-            verify.output,
-            self.candidates,
-            o.inputs.row_slot_ids[:b],
-            o.inputs.row_generations[:b],
-            o.inputs.live_rows,
-            None if private else o.completion,
-            o.frame,
-            o.sequence,
-            logits=None if private else self.decoder.scratch.logits.view(b, w, -1), rng=o.rng,
-            draft_context_lag=0,
-            token_limits=o.inputs.query_lengths[:b],
-            verification_width=None if private else self.reported_verification_width,
-        )
-        commit.prepare()
-        if commit.logprobs is not None:
-            commit.logprobs.release_logits()
+        if sparse_verification:
+            from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
+            from .vocabulary_topk import PreparedSparseChainVerification
+
+            draft_support_ids_ex = torch.zeros((b, w - 1, DRAFT_CANDIDATES), dtype=torch.int64, device=device)
+            draft_support_probs_ex = torch.zeros((b, w - 1, DRAFT_CANDIDATES), dtype=torch.float32, device=device)
+            verify = PreparedSparseChainVerification(
+                draft_support_ids_ex,
+                draft_support_probs_ex,
+                self.drafts,
+                target.ids,
+                target.probabilities,
+                *args,
+                rng=o.rng,
+                draft_valid=self.valid,
+                target_valid=target.valid,
+                token_limits=o.inputs.query_lengths[:b],
+                workspace=None,
+            )
+            verify.prepare()
+            logprobs = None
+            if not private:
+                logprob_runtime = getattr(o, "logprob_runtime", None)
+                if o.weights.shard.world_size > 1 and logprob_runtime is None:
+                    raise ValueError("distributed vocabulary_top_k verification requires logprob_runtime")
+                logprobs = PreparedVocabularyParallelLogprobs(
+                    target_local_logits,
+                    o.completion,
+                    o.inputs.row_slot_ids[:b],
+                    o.inputs.row_generations[:b],
+                    o.inputs.live_rows,
+                    o.frame,
+                    vocabulary=o.requests.vocab_size,
+                    offset=start,
+                    runtime=logprob_runtime,
+                    session=o.session,
+                    coordinator=o.collectives["coordinator"],
+                    name=self.name + ".logprobs",
+                )
+            commit = commit_type(
+                o.requests,
+                verify.output,
+                self.candidates,
+                o.inputs.row_slot_ids[:b],
+                o.inputs.row_generations[:b],
+                o.inputs.live_rows,
+                None if private else o.completion,
+                o.frame,
+                o.sequence,
+                logits=None,
+                logprobs=logprobs,
+                rng=o.rng,
+                draft_context_lag=0,
+                token_limits=o.inputs.query_lengths[:b],
+                verification_width=None if private else self.reported_verification_width,
+            )
+            commit.prepare()
+        else:
+            verify = PreparedStochasticVerification(
+                self.probabilities,
+                self.drafts,
+                target.probabilities,
+                *args,
+                rng=o.rng,
+                draft_valid=self.valid,
+                target_valid=target.valid,
+                token_limits=o.inputs.query_lengths[:b],
+                workspace=None,
+                dummy=self.verification_dummy,
+            )
+            verify.prepare()
+            prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,
+                name=self.name, result_runtime=getattr(o, "result_runtime", None))
+            commit = commit_type(
+                o.requests,
+                verify.output,
+                self.candidates,
+                o.inputs.row_slot_ids[:b],
+                o.inputs.row_generations[:b],
+                o.inputs.live_rows,
+                None if private else o.completion,
+                o.frame,
+                o.sequence,
+                logits=None if private else self.decoder.scratch.logits.view(b, w, -1), rng=o.rng,
+                draft_context_lag=0,
+                token_limits=o.inputs.query_lengths[:b],
+                verification_width=None if private else self.reported_verification_width,
+            )
+            commit.prepare()
+            if commit.logprobs is not None:
+                commit.logprobs.release_logits()
         self.decoder.release_outputs()
         self.operations = target, proposals, verify, commit
         self._release_examples()
@@ -485,8 +601,15 @@ class PreparedParallelDraftRound:
         self._release_examples()
 
     def _round(self):
-        probabilities = torch.empty(self.probability_shape, dtype=torch.float32,
-                                    device=self.owner.requests.histogram.device)
+        probabilities = (
+            None
+            if getattr(self, "sparse_verification", False)
+            else torch.empty(
+                self.probability_shape,
+                dtype=torch.float32,
+                device=self.owner.requests.histogram.device,
+            )
+        )
         proposal = self.propose(probabilities=probabilities)
         result = self.verify(probabilities=probabilities, proposal=proposal)
         return proposal, result
@@ -601,6 +724,7 @@ class PreparedParallelDraftRound:
             seed = o.requests.seed.view(torch.int64)[safe] ^ DRAFT_RNG_DOMAIN
             sampled = torch.zeros(b, dtype=torch.int64, device=device)
         draft_metadata = features = None
+        draft_support_ids = draft_support_probs = None
         draft_tile_masses = (torch.empty(self.draft_mass_shape, dtype=torch.float32, device=device)
                              if self.vocabulary_parallel else None)
         draft_confidence = (torch.zeros((b, w - 1), dtype=torch.float32, device=device)
@@ -699,51 +823,94 @@ class PreparedParallelDraftRound:
                 markov_token = sampled
             elif self.proposal_block is not None:
                 block_state = self.proposal_block.begin(device)
-            pre_sliced = getattr(self.draft, "logit_pre_sliced", False)
-            for i, sampler in enumerate(proposals):
-                position = i + o.logit_offset
-                bias = self.markov(markov_token) if self.markov is not None else None
-                shortlist_scores = None
-                source_logits = None if draft_logits is None else draft_logits[:, i if pre_sliced else position]
-                if getattr(sampler, "has_shortlist_scores", False):
-                    proposal_logits = None
-                    shortlist_scores = self.shortlisted_selector.score_shortlist(
-                        markov_token, position, selector_features, unary, shortlist_ids)
-                elif sampler.has_source_logits:
-                    proposal_logits = torch.empty((b, 1, o.requests.vocab_size), dtype=torch.float32, device=device)
-                else:
-                    proposal_logits = source_logits.float()
-                    if bias is not None:
-                        proposal_logits = proposal_logits + bias
-                    if self.shortlisted_selector is not None:
-                        proposal_logits = self.shortlisted_selector.apply_shortlist(
-                            proposal_logits, markov_token, position, selector_features, unary, shortlist_ids)
-                    elif self.selector is not None:
-                        proposal_logits = self.selector.apply(proposal_logits, markov_token, position, selector_features)
-                    proposal_logits = proposal_logits.contiguous().view(b, 1, -1)
-                scratch = {name: torch.empty(shape, dtype=dtype, device=device)
-                           for name, (shape, dtype) in sampler.layout.items()}
-                if block_state is not None:
-                    scratch["support_ids"] = block_state["support_ids"][i]
-                    scratch["support_probabilities"] = block_state["support_probabilities"][i]
-                proposal_probabilities = sampler.run(scratch, proposal_logits,
-                    source_logits=source_logits if sampler.has_source_logits else None,
-                    shortlist_ids=None if shortlist_ids is None else shortlist_ids[:, position],
-                    candidates=drafts, seed=seed, offset=base_offset + 4 * i, sampled=sampled,
-                    **({"shortlist_scores": shortlist_scores} if shortlist_scores is not None else {}),
-                    **({"source_bias": bias} if sampler.has_source_logits and bias is not None else {}))
-                drafts[:, i].copy_(sampled)
-                if block_state is None:
-                    probabilities[:, i].copy_(proposal_probabilities[:, 0])
-                    valid[:, i].copy_(scratch["valid"][:, 0] & active & (i < limits - 1))
-                else:
-                    self.proposal_block.retain(block_state, i, scratch, sampled)
-                markov_token = sampled.clone()
+            pre_sliced = bool(getattr(self.draft, "logit_pre_sliced", False))
+            selector_pre_sliced = bool(getattr(self.draft, "selector_pre_sliced", False))
+            fused_walk = (
+                block_state is not None
+                and bool(proposals)
+                and self.markov is None
+                and type(self.shortlisted_selector) is PreparedCandidateSelector
+                and unary is not None
+                and shortlist_ids is not None
+                and selector_features is not None
+                and all(getattr(sampler, "has_shortlist_scores", False) for sampler in proposals)
+            )
+            if fused_walk:
+                step_features = (
+                    selector_features if selector_pre_sliced
+                    else selector_features[:, o.logit_offset:o.logit_offset + w - 1]
+                )
+                step_unary = (
+                    unary if selector_pre_sliced
+                    else unary[:, o.logit_offset:o.logit_offset + w - 1]
+                )
+                step_ids = (
+                    shortlist_ids if selector_pre_sliced
+                    else shortlist_ids[:, o.logit_offset:o.logit_offset + w - 1]
+                )
+                fused_walk = can_fused_selector_draft_walk(
+                    self.shortlisted_selector.weights,
+                    step_features, step_unary, step_ids, markov_token,
+                    o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b],
+                    o.inputs.live_rows, seed, base_offset, block_state,
+                )
+            if fused_walk:
+                fused_selector_draft_walk(
+                    self.shortlisted_selector.weights,
+                    step_features, step_unary, step_ids, markov_token,
+                    o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b],
+                    o.inputs.live_rows, seed, base_offset, block_state,
+                )
+            else:
+                for i, sampler in enumerate(proposals):
+                    position = i + o.logit_offset
+                    step_position = i if selector_pre_sliced else position
+                    bias = self.markov(markov_token) if self.markov is not None else None
+                    shortlist_scores = None
+                    source_logits = None if draft_logits is None else draft_logits[:, i if pre_sliced else position]
+                    if getattr(sampler, "has_shortlist_scores", False):
+                        proposal_logits = None
+                        shortlist_scores = self.shortlisted_selector.score_shortlist(
+                            markov_token, step_position, selector_features, unary, shortlist_ids)
+                    elif sampler.has_source_logits:
+                        proposal_logits = torch.empty((b, 1, o.requests.vocab_size), dtype=torch.float32, device=device)
+                    else:
+                        proposal_logits = source_logits.float()
+                        if bias is not None:
+                            proposal_logits = proposal_logits + bias
+                        if self.shortlisted_selector is not None:
+                            proposal_logits = self.shortlisted_selector.apply_shortlist(
+                                proposal_logits, markov_token, step_position, selector_features, unary, shortlist_ids)
+                        elif self.selector is not None:
+                            proposal_logits = self.selector.apply(proposal_logits, markov_token, step_position, selector_features)
+                        proposal_logits = proposal_logits.contiguous().view(b, 1, -1)
+                    scratch = {name: torch.empty(shape, dtype=dtype, device=device)
+                               for name, (shape, dtype) in sampler.layout.items()}
+                    if block_state is not None:
+                        scratch["support_ids"] = block_state["support_ids"][i]
+                        scratch["support_probabilities"] = block_state["support_probabilities"][i]
+                    proposal_probabilities = sampler.run(scratch, proposal_logits,
+                        source_logits=source_logits if sampler.has_source_logits else None,
+                        shortlist_ids=None if shortlist_ids is None else shortlist_ids[:, step_position],
+                        candidates=drafts, seed=seed, offset=base_offset + 4 * i, sampled=sampled,
+                        **({"shortlist_scores": shortlist_scores} if shortlist_scores is not None else {}),
+                        **({"source_bias": bias} if sampler.has_source_logits and bias is not None else {}))
+                    drafts[:, i].copy_(sampled)
+                    if block_state is None:
+                        probabilities[:, i].copy_(proposal_probabilities[:, 0])
+                        valid[:, i].copy_(scratch["valid"][:, 0] & active & (i < limits - 1))
+                    else:
+                        self.proposal_block.retain(block_state, i, scratch, sampled)
+                    markov_token = sampled.clone()
             if self.proposal_block is not None:
                 if self.full_proposal is not None:
                     drafts, valid, sampled = self.proposal_block.finish(drafts, valid, active, limits)
                 else:
-                    self.proposal_block.finish(block_state, drafts, probabilities, valid, sampled, active, limits)
+                    sparse_support = self.proposal_block.finish(
+                        block_state, drafts, probabilities, valid, sampled, active, limits
+                    )
+                    if sparse_support is not None:
+                        draft_support_ids, draft_support_probs = sparse_support
         if advance_rng and self.draft is not None and seams is not None and b <= 64 and o.requests.capacity <= 64:
             seams.launch_fused_commit_draft_rng_pdl(
                 o.inputs.row_slot_ids[:b].contiguous(),
@@ -757,11 +924,13 @@ class PreparedParallelDraftRound:
                 int(w - 1),
             )
             proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
-                offsets, draft_tile_masses, confidence=draft_confidence)
+                offsets, draft_tile_masses, confidence=draft_confidence,
+                support_ids=draft_support_ids, support_probabilities=draft_support_probs)
             return proposal
         candidates[:, 1:].copy_(drafts)
         proposal = DraftProposalState(before, active, candidates, drafts, valid, base_offset, draft_metadata, features,
-            offsets, draft_tile_masses, confidence=draft_confidence)
+            offsets, draft_tile_masses, confidence=draft_confidence,
+            support_ids=draft_support_ids, support_probabilities=draft_support_probs)
         if advance_rng and self.draft is not None:
             self.commit_draft_rng(proposal=proposal)
         return proposal
@@ -836,6 +1005,20 @@ class PreparedParallelDraftRound:
             else:
                 acceptance = verify.run(probabilities, proposal.drafts, target_probabilities, proposal.valid, target_valid,
                     token_limits=query_limits, draft_tile_masses=draft_masses, target_tile_masses=target_tile_masses)
+        elif getattr(self, "sparse_verification", False):
+            target_ids, target_probs, target_valid = target.run(
+                logits.view(b, w, -1), proposal.drafts, **limit_kwargs
+            )
+            acceptance = verify.run(
+                proposal.support_ids,
+                proposal.support_probabilities,
+                proposal.drafts,
+                target_ids,
+                target_probs,
+                draft_valid=proposal.valid,
+                target_valid=target_valid,
+                **limit_kwargs,
+            )
         else:
             target_scratch = {name: torch.empty(shape, dtype=dtype, device=logits.device)
                               for name, (shape, dtype) in target.layout.items()}
