@@ -443,6 +443,8 @@ def test_local_v2_resolution_accounts_for_sidecar_bytes_and_rejects_missing_side
     assert resolved.checkpoint.device_bytes == 111_306_433_098
     assert resolved.checkpoint.expansion_bytes == 17_826_328_030
     assert trellismx_files_present(root) is True
+    assert trellismx_files_present(root, manifest={"total_sidecar_bytes": sidecar_bytes}) is True
+    assert trellismx_files_present(root, manifest={"total_sidecar_bytes": sidecar_bytes - 1}) is False
 
     # A zero-byte sidecar file inside the 168-file set must be rejected even if total bytes match.
     first_size = created_168[0].stat().st_size

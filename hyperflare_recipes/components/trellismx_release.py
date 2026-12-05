@@ -191,13 +191,19 @@ def trellismx_assets_root(root: str | Path) -> Path:
     return checkpoint_assets_root(resolved, TRELLISMX_OVERLAY)
 
 
-def trellismx_files_present(root: str | Path) -> bool:
-    """Report whether all 168 v2 per-expert sidecar files exist with positive sizes summing to total_sidecar_bytes."""
-    _require_checkpoint_overlay()
-    per_expert = read_overlay_manifest(root, TRELLISMX_PER_EXPERT_OVERLAY)
-    if per_expert is None:
-        return False
-    validate_per_expert_trellismx_manifest(per_expert)
+def trellismx_files_present(root: str | Path, *, manifest: dict | None = None) -> bool:
+    """Report whether all 168 v2 per-expert sidecar files exist with positive sizes summing to total_sidecar_bytes.
+
+    When ``manifest`` is provided, use that already-validated manifest instead of re-reading it from disk.
+    """
+    if manifest is None:
+        _require_checkpoint_overlay()
+        per_expert = read_overlay_manifest(root, TRELLISMX_PER_EXPERT_OVERLAY)
+        if per_expert is None:
+            return False
+        validate_per_expert_trellismx_manifest(per_expert)
+    else:
+        per_expert = manifest
     sidecars_dir = Path(root).expanduser() / SIDECAR_DIRECTORY
     if not sidecars_dir.is_dir():
         return False

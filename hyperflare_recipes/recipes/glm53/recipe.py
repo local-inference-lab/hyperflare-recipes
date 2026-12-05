@@ -258,7 +258,7 @@ def inspect_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint |
     if manifest is None:
         return None
     validate_per_expert_trellismx_manifest(manifest)
-    if Path(replacement.repository).is_absolute() and not trellismx_files_present(metadata):
+    if Path(replacement.repository).is_absolute() and not trellismx_files_present(metadata, manifest=manifest):
         raise UsageError(
             f"{metadata} lacks the complete 168-file per-expert TrellisMX sidecar set matching manifest total_sidecar_bytes"
         )
