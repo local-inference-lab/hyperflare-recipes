@@ -115,7 +115,7 @@ def supports_relative_decode(
     gated=None,
 ) -> bool:
     """Whether SM120 TMA direct relative decode/verify attention supports this layer."""
-    if not is_sm120(query.device):
+    if not is_sm120(query.device) or query.dtype != torch.bfloat16:
         return False
     relative_decode = _relative_decode_module()
     if relative_decode is None:
@@ -132,13 +132,13 @@ def supports_relative_decode(
         and operand_aligned(value_cache, 16)
     ):
         return False
-    if new_key is not None and not operand_aligned(new_key, 16):
+    if new_key is not None and (new_key.dtype != torch.bfloat16 or not operand_aligned(new_key, 16)):
         return False
-    if new_value is not None and not operand_aligned(new_value, 16):
+    if new_value is not None and (new_value.dtype != torch.bfloat16 or not operand_aligned(new_value, 16)):
         return False
-    if gate is not None and not operand_aligned(gate, 8):
+    if gate is not None and (gate.dtype != torch.bfloat16 or not operand_aligned(gate, 8)):
         return False
-    if gated is not None and not operand_aligned(gated, 8):
+    if gated is not None and (gated.dtype != torch.bfloat16 or not operand_aligned(gated, 8)):
         return False
     page_or_window = int(key_cache.shape[1])
     if is_window and (page_or_window < window or page_or_window % 16 != 0):

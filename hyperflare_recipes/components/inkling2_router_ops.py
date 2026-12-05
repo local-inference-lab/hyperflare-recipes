@@ -303,7 +303,7 @@ def splitk_router_eligible(source, weight, bias, top_k) -> bool:
     return (
         top_k == 8
         and 1 <= tokens <= 8
-        and experts > 0
+        and 16 <= experts <= 1024
         and experts % 16 == 0
         and hidden >= 128
         and hidden % 64 == 0
@@ -337,8 +337,8 @@ class PreparedInkling2SplitKRouter:
         tokens, hidden = source.shape
         experts = weight.shape[0]
         splits = _splitk_router_splits(hidden)
-        if experts < 16 or experts % 16 != 0:
-            raise ValueError("split-K router requires experts >= 16 divisible by 16")
+        if not 16 <= experts <= 1024 or experts % 16 != 0:
+            raise ValueError("split-K router requires 16 <= experts <= 1024 divisible by 16")
         if hidden < 128 or hidden % 64 != 0 or splits < 2:
             raise ValueError("split-K router requires hidden >= 128 divisible by 64 with at least 2 splits")
         if num_valid_tokens is not None and (

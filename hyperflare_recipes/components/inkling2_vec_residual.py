@@ -288,6 +288,12 @@ class PreparedVecResidualMix:
                 raise ValueError(
                     f"vectorized residual mix expected {self.sources} sources, got {len(sources)}"
                 )
+            if (addend is not None) != self.addend:
+                raise ValueError(
+                    "vectorized residual mix expected an addend tensor"
+                    if self.addend
+                    else "vectorized residual mix does not accept an addend tensor"
+                )
             for tensor in sources:
                 self._validate_runtime_tensor(tensor, "source")
             if addend is not None:

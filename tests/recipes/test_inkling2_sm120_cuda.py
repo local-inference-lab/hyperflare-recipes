@@ -151,7 +151,7 @@ def test_splitk_router_rejects_invalid_experts(monkeypatch):
         is_contiguous=lambda: True,
         data_ptr=lambda: 256,
     )
-    for experts in (0, 8, 20):
+    for experts in (0, 8, 20, 1040):
         weight = SimpleNamespace(
             device=torch.device("cuda:0"),
             shape=(experts, hidden),
@@ -172,6 +172,22 @@ def test_splitk_router_rejects_invalid_experts(monkeypatch):
                 src, weight, bias,
                 session=None, name="invalid_experts", route_scale=2.5,
             )
+
+    max_weight = SimpleNamespace(
+        device=torch.device("cuda:0"),
+        shape=(1024, hidden),
+        dtype=torch.bfloat16,
+        is_contiguous=lambda: True,
+        data_ptr=lambda: 256,
+    )
+    max_bias = SimpleNamespace(
+        device=torch.device("cuda:0"),
+        shape=(1024,),
+        dtype=torch.float32,
+        is_contiguous=lambda: True,
+        data_ptr=lambda: 256,
+    )
+    assert router_ops.splitk_router_eligible(src, max_weight, max_bias, top_k=8)
 
 
 def test_splitk_router_branch_skips_router_scratch_allocation(monkeypatch):
@@ -272,14 +288,19 @@ def test_vec_residual_mix_validates_session_and_alignment(monkeypatch):
             aligned_src, unaligned_q, norms, sources=2, eps=1e-6, addend=False, session=object(), name="bad_q",
         )
 
-    # Verify runtime guard catches wrong source count, wrong dtype, non-contiguity, and misalignment outside tracing.
+    # Verify runtime guard catches wrong source count, addend mismatch, wrong dtype, non-contiguity, and misalignment outside tracing.
     op = object.__new__(vec_res_ops.PreparedVecResidualMix)
-    op.tokens, op.hidden, op.sources = 4, 256, 2
+    op.tokens, op.hidden, op.sources, op.addend = 4, 256, 2, False
     op.weight = SimpleNamespace(device=torch.device("cpu"))
     good = torch.zeros((4, 256), dtype=torch.bfloat16)
     op._validate_runtime_tensor(good, "source")
     with pytest.raises(ValueError, match="expected 2 sources"):
         op((good,))
+    with pytest.raises(ValueError, match="does not accept an addend"):
+        op((good, good), addend=good)
+    op.addend = True
+    with pytest.raises(ValueError, match="expected an addend"):
+        op((good, good), addend=None)
     with pytest.raises(ValueError, match="source"):
         op._validate_runtime_tensor(torch.zeros((4, 256), dtype=torch.float32), "source")
     with pytest.raises(ValueError, match="source"):
@@ -376,6 +397,71 @@ def test_supports_relative_decode_rejects_head_dim_mismatch(monkeypatch):
         query=q, key_cache=kc_mismatch, value_cache=kc_mismatch,
         is_window=True, commit_ring=True, window=1024, rel_extent=1024, max_q_per_req=1,
     )
+    assert len(calls) == 1
+
+
+def test_supports_relative_decode_rejects_non_bf16_operands(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _index=None: (12, 0))
+    calls = []
+
+    class FakeDecodeMod:
+        @staticmethod
+        def supports(**kwargs):
+            calls.append(kwargs)
+            return True
+
+    monkeypatch.setattr(decode_ops, "_relative_decode_module", lambda: FakeDecodeMod)
+
+    class FakeTensor:
+        def __init__(self, shape, dtype, stride, ptr=256):
+            self.shape = shape
+            self.dtype = dtype
+            self._stride = stride
+            self._ptr = ptr
+            self.device = torch.device("cuda:0")
+            self.ndim = len(shape)
+
+        def stride(self, dim=None):
+            return self._stride if dim is None else self._stride[dim]
+
+        def data_ptr(self):
+            return self._ptr
+
+        def element_size(self):
+            return 2 if self.dtype in (torch.bfloat16, torch.float16) else (4 if self.dtype == torch.float32 else 1)
+
+    q_bf16 = FakeTensor((4, 24, 128), torch.bfloat16, (24 * 128, 128, 1))
+    kv_bf16 = FakeTensor((4, 4, 128), torch.bfloat16, (4 * 128, 128, 1))
+    kc = FakeTensor((2, 1152, 4, 128), torch.float8_e4m3fn, (1152 * 4 * 128, 4 * 128, 128, 1))
+    base_kwargs = dict(
+        query=q_bf16,
+        key_cache=kc,
+        value_cache=kc,
+        is_window=True,
+        commit_ring=True,
+        window=1024,
+        rel_extent=1024,
+        max_q_per_req=1,
+        new_key=kv_bf16,
+        new_value=kv_bf16,
+        gate=q_bf16,
+        gated=q_bf16,
+    )
+    assert decode_ops.supports_relative_decode(**base_kwargs)
+    assert len(calls) == 1
+
+    bad_q = FakeTensor((4, 24, 128), torch.float16, (24 * 128, 128, 1))
+    bad_kv = FakeTensor((4, 4, 128), torch.float16, (4 * 128, 128, 1))
+    for field, bad_tensor in (
+        ("query", bad_q),
+        ("new_key", bad_kv),
+        ("new_value", bad_kv),
+        ("gate", bad_q),
+        ("gated", bad_q),
+    ):
+        kwargs = dict(base_kwargs)
+        kwargs[field] = bad_tensor
+        assert not decode_ops.supports_relative_decode(**kwargs), f"expected {field} float16 rejection"
     assert len(calls) == 1
 
 
