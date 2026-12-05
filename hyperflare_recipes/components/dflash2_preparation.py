@@ -9,7 +9,20 @@ from types import SimpleNamespace
 import torch
 
 from .dflash2 import DraftScratch, PreparedContext, PreparedDraft
+from .parallel_draft import PreparedParallelDraftRound
 from .speculation import SpeculativeRngState
+
+
+class PreparedDFlash2Round(PreparedParallelDraftRound):
+    """Prepared parallel-draft round that forwards page rebinding to its target decoder."""
+
+    def rebind_pages(self, _pages=None):
+        """Rebind KV page storage on the target decoder when it implements ``rebind_pages``."""
+        if self.decoder is None:
+            return
+        rebind = getattr(self.decoder, "rebind_pages", None)
+        if rebind is not None:
+            rebind()
 
 
 class DFlash2Preparation:
@@ -18,6 +31,7 @@ class DFlash2Preparation:
                  verification_width=8, study_width=None, runtime=None,
                  vocabulary_runtime=None, coordinator=None, block_size=None, gather_runtime=None, examples=None,
                  result_runtime=None, shortlist_runtime=None, block_proposal_broadcast=False, shortlist_only=False,
+                 shortlist_top_k=None,
                  ):
         width = verification_width if study_width is None else study_width
         if type(width) is not int or not 1 <= width <= 16:
@@ -39,20 +53,20 @@ class DFlash2Preparation:
             draft=partial(PreparedDraft, embedding=embedding, head=head,
                 output_multiplier=1., final_logit_softcapping=None,
                 embedding_runtime=gather_runtime, examples=self.examples,
-                shortlist_only=shortlist_only, shortlist_runtime=shortlist_runtime), markov=None)
-        self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
+                shortlist_only=shortlist_only, shortlist_runtime=shortlist_runtime,
+                shortlist_top_k=shortlist_top_k), markov=None)
+        device = pool.backing.device
+        self.rng = SpeculativeRngState.allocate(device, capacity=requests.capacity)
         self.generation, self.offset = torch.zeros_like(requests.generation), torch.zeros_like(requests.generation)
         block_size = width if block_size is None else block_size
         if type(block_size) is not int or not width <= block_size <= 16:
             raise ValueError("DFlash2 proposal block must cover the verification width through sixteen tokens")
         self.block_size, self.logit_offset = block_size, 1
         self.draft_scratch = DraftScratch.allocate(weights.config.draft, weights.shard,
-            requests.capacity * block_size, pool.backing.device, block_size=block_size)
+            requests.capacity * block_size, device, block_size=block_size)
 
     def round(self, batch, width, name, *, target_token_capacity=None):
-        from .parallel_draft import PreparedParallelDraftRound
-
-        operation = PreparedParallelDraftRound(self, batch, width, name,
+        operation = PreparedDFlash2Round(self, batch, width, name,
             target_token_capacity=target_token_capacity, forwards=self.forwards)
         operation.prepare()
         self.owners.append(operation)

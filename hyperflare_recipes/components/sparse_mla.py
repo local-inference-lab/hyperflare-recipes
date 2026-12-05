@@ -4,6 +4,8 @@
 
 """Prepared paged latent-cache writes and sparse attention with shared scratch."""
 
+import math
+
 import torch
 from b12x.attention import sparse_mla
 from b12x.preparation import PreparedCall, plan_from_handle
@@ -47,6 +49,20 @@ def _attend_and_expand(query: torch.Tensor, cache: torch.Tensor, selected: torch
 @_attend_and_expand.register_fake
 def _fake_attend_and_expand(query, cache, selected, lengths, selected_lengths, sink,
                             expand_weight, expanded, scratch, handle):
+    pass
+
+
+@torch.library.custom_op("flare::sparse_mla_in_scratch", mutates_args=("scratch",))
+def _attend_in_scratch(query: torch.Tensor, cache: torch.Tensor, selected: torch.Tensor,
+                       lengths: torch.Tensor, selected_lengths: torch.Tensor, sink: torch.Tensor | None,
+                       scratch: torch.Tensor, handle: int) -> None:
+    binding = sparse_mla.bind(plan_from_handle(handle), scratch=scratch, q=query, kv_cache=cache,
+        selected_indices=selected, cache_lengths=lengths, selected_lengths=selected_lengths, attention_sink=sink)
+    sparse_mla.run(binding)
+
+
+@_attend_in_scratch.register_fake
+def _fake_attend_in_scratch(query, cache, selected, lengths, selected_lengths, sink, scratch, handle):
     pass
 
 
@@ -134,16 +150,64 @@ class PreparedSparseMLA:
 
     def _finalize_functional(self):
         self.scratch_layout = tuple((tuple(spec.shape), spec.dtype) for spec in self.plan.scratch_specs())
+        self._scratch_output_view = None
+        self._scratch_lse_view = None
+        if len(self.scratch_layout) == 1 and self.scratch_layout[0][1] == torch.uint8:
+            from b12x.attention.sparse_mla._preparation import state as _mla_state
+
+            try:
+                prepared = _mla_state(self.plan, device=self.inputs["kv_cache"].device)
+            except Exception:
+                prepared = None
+            if prepared is not None:
+                caps = prepared.caps
+                layout = prepared.layout.layout
+                scratch_nbytes = math.prod(self.scratch_layout[0][0])
+                out_shape, out_stride, out_dtype = self.output_layout
+                # Non-split plans place contiguous output_buffer and final_lse inside scratch
+                # with negligible extra storage (~256 B), so returning views avoids both
+                # zero-filling and copying 67+ MB per prefill attention slice.
+                expected_stride = (out_shape[1] * out_shape[2], out_shape[2], 1)
+                if (not layout.split and not caps.head_major_output
+                        and out_dtype == caps.dtype and out_stride == expected_stride):
+                    full_out_shape = (int(caps.max_q_rows), int(caps.num_q_heads), int(caps.v_head_dim))
+                    out_off = int(layout.output_offset_bytes)
+                    out_bytes = full_out_shape[0] * full_out_shape[1] * full_out_shape[2] * out_dtype.itemsize
+                    out_fits = 0 <= out_off and out_off + out_bytes <= scratch_nbytes
+                    lse_view = None
+                    if self.return_lse:
+                        lse_shape, lse_stride = self.lse_layout
+                        if lse_stride == (lse_shape[1], 1):
+                            full_lse_shape = (int(caps.max_q_rows), int(caps.num_q_heads))
+                            lse_off = int(layout.final_lse_offset_bytes)
+                            lse_bytes = full_lse_shape[0] * full_lse_shape[1] * 4
+                            if 0 <= lse_off and lse_off + lse_bytes <= scratch_nbytes:
+                                lse_view = (lse_off, lse_off + lse_bytes, full_lse_shape)
+                    if out_fits and (not self.return_lse or lse_view is not None):
+                        self._scratch_output_view = (out_off, out_off + out_bytes, full_out_shape, out_dtype)
+                        self._scratch_lse_view = lse_view
         self.inputs = {key: value for key, value in self.inputs.items() if key in ("kv_cache", "attention_sink")}
         self.output = self.lse = self.binding = self._finalize = None
 
     def __call__(self, query=None, selected=None, cache_lengths=None, selected_lengths=None, *, cache=None):
         if self.output is None:
-            shape, stride, dtype = self.output_layout
-            output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device).zero_()
-            lse = torch.empty_strided(*self.lse_layout, dtype=torch.float32, device=query.device).zero_() if self.return_lse else None
             scratch, = (torch.empty(shape, dtype=dtype, device=query.device) for shape, dtype in self.scratch_layout)
-            _attend(query, self.inputs["kv_cache"] if cache is None else cache, selected, cache_lengths,
+            kv_cache = self.inputs["kv_cache"] if cache is None else cache
+            if self._scratch_output_view is not None:
+                _attend_in_scratch(query, kv_cache, selected, cache_lengths, selected_lengths,
+                                   self.inputs["attention_sink"], scratch, self.plan.handle)
+                rows, heads = query.shape[:2]
+                out_off, out_end, out_shape, out_dtype = self._scratch_output_view
+                output = scratch[out_off:out_end].view(out_dtype).view(out_shape)[:rows, :heads]
+                if self.return_lse:
+                    lse_off, lse_end, lse_shape = self._scratch_lse_view
+                    lse = scratch[lse_off:lse_end].view(torch.float32).view(lse_shape)[:rows, :heads]
+                    return output, lse
+                return output
+            shape, stride, dtype = self.output_layout
+            output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
+            lse = torch.empty_strided(*self.lse_layout, dtype=torch.float32, device=query.device) if self.return_lse else None
+            _attend(query, kv_cache, selected, cache_lengths,
                     selected_lengths, self.inputs["attention_sink"], output, lse, scratch, self.plan.handle)
             return (output, lse) if self.return_lse else output
         result = sparse_mla.run(self.binding)

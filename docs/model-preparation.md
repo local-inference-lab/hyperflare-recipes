@@ -684,6 +684,63 @@ captured capacities from 64 through 32,768 patches. Each feature slot holds an
 advance. `--image-concurrency` defaults to the smaller of four and text
 concurrency. `--language-model-only` omits image weights and graphs.
 
+The `glm-5.3-flash-trellismx` alias selects `brandonmusic/glm-5.3-flash-tr3-fp8`,
+a TrellisMX release quantized from `zai-org/GLM-5.3-Flash-BF16`. It overlays
+per-layer, per-rank routed-expert sidecars on a `carrier/` directory that holds
+every other tensor as stored, BF16 projections and head included. The sidecars
+partition the experts for TP4, so only four GPUs can load it.
+
+The `glm-5.3-flash-trellismx-2375-qec` alias selects
+`brandonmusic/GLM-5.3-Flash-TrellisMX-2.375bpw-QEC`, a four-rate per-expert
+compressed scale-factor TrellisMX release (`trellismx-p8-per-expert-release.v2`)
+with carrier tensors at the checkpoint root. Preparation loads its TP4 sidecars
+directly on four GPUs or merges adjacent TP4 rank pairs (`(0, 1)` and `(2, 3)`)
+losslessly onto two GPUs. Passing `--online-mxfp8` quantizes eligible BF16
+dense MLP, shared-expert, MLA attention, and KDA QKV and output projections to
+MXFP8 during preparation while retaining BF16 KDA gate/beta projections, router
+weights, and target `lm_head` in the grouped row-shard layout. When paired with
+`--speculative-method dflash2` on a BF16 DFlash2 checkpoint (such as the pinned
+`incoai/GLM-5.3-Flash-DFlash2` drafter), `--online-mxfp8` also quantizes BF16
+DFlash2 linear projections (`fc`, `qkv`, `o_proj`, `mlp`, and `context_kv`)
+during `DraftWeights.load` while keeping convolution kernels and candidate
+selector tensors in BF16. Because the target `lm_head` remains BF16 under
+`--online-mxfp8`, `--draft-head-quantization` (`nvfp4` or `mxfp8`) independently
+quantizes the target vocabulary head for draft logit projection without altering
+the target head. This checkpoint ships no MTP layer-45 sidecar; prepare it
+with `--speculative-method dflash2` or `--no-mtp`. Both `glm-5.3-flash-trellismx`
+and `glm-5.3-flash-trellismx-2375-qec` register in the catalog only when the
+installed `ignition` package provides `CheckpointOverlay` (pending
+`NVIDIA/hyperflare-inference#475` and the companion `local-inference-lab/flashinfer#69`
+`uv.lock` update).
+
+Preparation reads each sidecar once and builds its tensors from those bytes:
+uniform K4 releases (`trellismx.hf-overlay-release.v1`) check each sidecar's
+size and whole-file SHA-256 against the release manifest, while per-expert
+releases (`trellismx-p8-per-expert-release.v2`) check the 168-file byte total
+and rate-assignment digest against the manifest and verify per-tensor
+`sha256_<name>` digests when present in the sidecar safetensors header. Its
+routed experts
+run on b12x's in-tree P8 runtime, which preparation builds with b12x's declared
+GLM-5.3 Flash serving configuration (the runtime reads no environment variables)
+and attaches under b12x's in-tree backend declaration. The launch geometry is a
+prepared choice: each capacity's plan races the launch configurations b12x
+compiles and fixes the winner before capture, and the plan declares the arena
+every P8 call carves its buffers out of. Qualify a release with every GPU and
+release test run, none skipped:
+
+```sh
+CUDA_VISIBLE_DEVICES=<assigned GPU> .venv/bin/python qualify/glm53_trellismx.py --release <release root>
+```
+
+The qualification driver inspects `<release root>/trellismx-manifest.json` to
+select the v1 (`trellismx.hf-overlay-release.v1`) or v2
+(`trellismx-p8-per-expert-release.v2`) release test suite alongside
+`tests/recipes/test_glm53_bf16_carrier.py`, exporting `FLARE_TRELLISMX_RELEASE`,
+`FLARE_RUN_CUDA_TESTS=1`, and (for v2 releases) `FLARE_GLM53_2375_SNAPSHOT`.
+Pass `--dflash2-snapshot <dflash2 checkpoint root>` to export
+`FLARE_GLM53_DFLASH2_SNAPSHOT` and append
+`tests/recipes/test_glm53_dflash2_and_pipelining.py`.
+
 ### Prefill context transport
 
 Context-parallel prefill builds each layer's global latent slab from every rank's

@@ -1,4 +1,4 @@
-"""Prepared paired circular KV staging into caller-owned FP8 buffers."""
+"""Prepared paired circular KV staging into caller-owned FP8 or BF16 buffers."""
 
 from dataclasses import dataclass
 
@@ -26,32 +26,200 @@ class Query:
     window: int
     history_dtype: str
     first_position: int
+    output_dtype: str = "float8_e4m3fn"
 
 
 CONTRACT = native_contract(component_id="flare.window_stage", query_type=Query, tactics=lambda q: (0,))
 
 
-def _operands(history_dtype):
+def _operands(history_dtype, output_dtype="float8_e4m3fn"):
     import cutlass
 
     history = cutlass.Float8E4M3FN if history_dtype == "float8_e4m3fn" else cutlass.BFloat16
+    output = cutlass.Uint8 if output_dtype == "float8_e4m3fn" else cutlass.BFloat16
     return ((4, history), (4, history), (3, cutlass.BFloat16), (3, cutlass.BFloat16),
-            (4, cutlass.Uint8), (4, cutlass.Uint8), (1, cutlass.Int64), (1, cutlass.Int64),
+            (4, output), (4, output), (1, cutlass.Int64), (1, cutlass.Int64),
             (1, cutlass.Int32), (1, cutlass.Int32), (1, cutlass.Int32))
+
+
+def _make_bf16_staging_kernel(*, heads, dim, capacity, window, first_position, history_is_bf16):
+    import cuda.bindings.driver as cuda
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass import BFloat16, Int32, Int64, Uint32
+    from b12x._lib.intrinsics.memory import get_ptr_as_int64, ld_global_v2_u32, st_global_v2_u32
+    from b12x.attention._window_stage import _invalid_row_trap
+
+    class WindowStageBF16Kernel:
+        def __init__(self):
+            self.heads, self.dim = heads, dim
+            self.capacity, self.window = capacity, window
+            self.first_position = first_position
+            self.history_is_bf16 = history_is_bf16
+
+        @cute.jit
+        def __call__(
+            self,
+            hk: cute.Tensor,
+            hv: cute.Tensor,
+            key: cute.Tensor,
+            value: cute.Tensor,
+            ok: cute.Tensor,
+            ov: cute.Tensor,
+            starts: cute.Tensor,
+            states: cute.Tensor,
+            offsets: cute.Tensor,
+            lengths: cute.Tensor,
+            counts: cute.Tensor,
+            rows: Int32,
+            stream: cuda.CUstream,
+        ):
+            vectors = rows * self.capacity * self.heads * (self.dim // 4)
+            self.kernel(
+                hk, hv, key, value, ok, ov, starts, states, offsets, lengths, counts, rows
+            ).launch(
+                grid=(cute.ceil_div(vectors, 128), 1, 1), block=(128, 1, 1), stream=stream
+            )
+
+        @cute.kernel
+        def kernel(
+            self,
+            hk: cute.Tensor,
+            hv: cute.Tensor,
+            key: cute.Tensor,
+            value: cute.Tensor,
+            ok: cute.Tensor,
+            ov: cute.Tensor,
+            starts: cute.Tensor,
+            states: cute.Tensor,
+            offsets: cute.Tensor,
+            lengths: cute.Tensor,
+            counts: cute.Tensor,
+            rows: Int32,
+        ):
+            tx, _, _ = cute.arch.thread_idx()
+            bx, _, _ = cute.arch.block_idx()
+            vector = Int64(bx) * 128 + Int64(tx)
+            width = self.heads * self.dim
+            element = vector * 4
+            row = element // (self.capacity * width)
+            if row < Int64(rows):
+                position = (element // width) % self.capacity
+                channel = element % width
+                head = channel // self.dim
+                col = channel % self.dim
+                start = Int64(starts[row])
+                state = Int64(states[row])
+                state = cutlass.select_(state < 0, state + Int64(hk.shape[0]), state)
+                if (state < 0) | (state >= Int64(hk.shape[0])):
+                    _invalid_row_trap()
+                first = cutlass.max(start - self.window, Int64(self.first_position))
+                absolute = first + position
+                ring = absolute % self.window
+                ring = cutlass.select_(ring < 0, ring + self.window, ring)
+                current = cutlass.min(
+                    cutlass.max(Int64(offsets[row]) + absolute - start, Int64(0)),
+                    Int64(key.shape[0]) - 1,
+                )
+                valid = (lengths[row] > 0) & (absolute < start + Int64(counts[row]))
+                if cutlass.const_expr(self.history_is_bf16):
+                    k0 = Uint32(0)
+                    k1 = Uint32(0)
+                    v0 = Uint32(0)
+                    v1 = Uint32(0)
+                    if valid:
+                        if absolute < start:
+                            hk_off = (
+                                state * Int64(hk.stride[0])
+                                + ring * Int64(hk.stride[1])
+                                + head * Int64(hk.stride[2])
+                                + col
+                            ) * 2
+                            hv_off = (
+                                state * Int64(hv.stride[0])
+                                + ring * Int64(hv.stride[1])
+                                + head * Int64(hv.stride[2])
+                                + col
+                            ) * 2
+                            k0, k1 = ld_global_v2_u32(get_ptr_as_int64(hk, 0) + hk_off)
+                            v0, v1 = ld_global_v2_u32(get_ptr_as_int64(hv, 0) + hv_off)
+                        else:
+                            ck_off = (
+                                current * Int64(key.stride[0])
+                                + head * Int64(key.stride[1])
+                                + col
+                            ) * 2
+                            cv_off = (
+                                current * Int64(value.stride[0])
+                                + head * Int64(value.stride[1])
+                                + col
+                            ) * 2
+                            k0, k1 = ld_global_v2_u32(get_ptr_as_int64(key, 0) + ck_off)
+                            v0, v1 = ld_global_v2_u32(get_ptr_as_int64(value, 0) + cv_off)
+                    ok_off = (
+                        row * Int64(ok.stride[0])
+                        + position * Int64(ok.stride[1])
+                        + head * Int64(ok.stride[2])
+                        + col
+                    ) * 2
+                    ov_off = (
+                        row * Int64(ov.stride[0])
+                        + position * Int64(ov.stride[1])
+                        + head * Int64(ov.stride[2])
+                        + col
+                    ) * 2
+                    st_global_v2_u32(get_ptr_as_int64(ok, 0) + ok_off, k0, k1)
+                    st_global_v2_u32(get_ptr_as_int64(ov, 0) + ov_off, v0, v1)
+                else:
+                    for i in cutlass.range_constexpr(4):
+                        k = BFloat16(0.0)
+                        v = BFloat16(0.0)
+                        if valid:
+                            if absolute < start:
+                                k = BFloat16(hk[state, ring, head, col + i])
+                                v = BFloat16(hv[state, ring, head, col + i])
+                            else:
+                                k = key[current, head, col + i]
+                                v = value[current, head, col + i]
+                        ok[row, position, head, col + i] = k
+                        ov[row, position, head, col + i] = v
+
+    return WindowStageBF16Kernel()
 
 
 @program_cache(scope="preparation")
 def compile_staging(payload, ordinal):
     q = Query(**dict(payload))
-    return paged.compile_window_stage(
-        heads=q.heads,
-        dim=q.dim,
-        capacity=q.capacity,
-        window=q.window,
-        history_dtype=q.history_dtype,
-        first_position=q.first_position,
-        device_ordinal=ordinal,
-    )
+    if q.output_dtype != "bfloat16":
+        return paged.compile_window_stage(
+            heads=q.heads,
+            dim=q.dim,
+            capacity=q.capacity,
+            window=q.window,
+            history_dtype=q.history_dtype,
+            first_position=q.first_position,
+            device_ordinal=ordinal,
+        )
+    import cutlass
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_tensor
+    from b12x._lib.compiler import KernelCompileSpec, compile as compile_kernel
+    from b12x._lib.utils.device import current_cuda_stream
+
+    operands = tuple(make_fake_tensor(dtype, tuple(cute.sym_int(32) for _ in range(rank)),
+        tuple(cute.sym_int(64) for _ in range(rank - 1)) + (1,),
+        assumed_align=8 if index < 6 and dtype == cutlass.BFloat16 else 4)
+        for index, (rank, dtype) in enumerate(_operands(q.history_dtype, q.output_dtype)))
+    with torch.cuda.device(ordinal):
+        kernel = _make_bf16_staging_kernel(
+            heads=q.heads, dim=q.dim, capacity=q.capacity, window=q.window,
+            first_position=q.first_position, history_is_bf16=q.history_dtype == "bfloat16",
+        )
+        spec = KernelCompileSpec.from_key(
+            "hyperflare_recipes.attention.window_stage_bf16", 1,
+            (q.heads, q.dim, q.capacity, q.window, q.history_dtype, q.output_dtype, q.first_position),
+        )
+        return compile_kernel(kernel, *operands, cutlass.Int32(1), current_cuda_stream(), compile_spec=spec)
 
 
 @dataclass(frozen=True)
@@ -61,9 +229,25 @@ class State:
 
 
 def _run(arguments, state):
-    paged.run_window_stage(
-        state.program, arguments, history_dtype=state.query.history_dtype
-    )
+    if state.query.output_dtype != "bfloat16":
+        paged.run_window_stage(
+            state.program, arguments, history_dtype=state.query.history_dtype
+        )
+        return
+    import cutlass
+    from cutlass.cute.runtime import from_dlpack
+    from b12x._lib.compiler import run_compiled
+    from b12x._lib.utils.device import current_cuda_stream
+
+    converted = []
+    for index, (tensor, (_, dtype)) in enumerate(
+        zip(arguments, _operands(state.query.history_dtype, state.query.output_dtype), strict=True)
+    ):
+        storage = tensor.view(torch.uint8) if tensor.dtype == torch.float8_e4m3fn else tensor
+        value = from_dlpack(storage, assumed_align=8 if index < 6 and tensor.dtype == torch.bfloat16 else 4)
+        value.element_type = dtype
+        converted.append(value.mark_layout_dynamic(leading_dim=tensor.ndim - 1))
+    run_compiled(state.program, (*converted, cutlass.Int32(arguments[6].numel()), current_cuda_stream()))
 
 
 @torch.library.custom_op("flare::window_stage", mutates_args=("output_key", "output_value"))
@@ -102,7 +286,7 @@ def _overlap(left, right):
 
 
 class PreparedWindowStaging:
-    """Gather paired history and candidates with BF16 selection and FP8 saturation."""
+    """Gather paired history and candidates into BF16 or FP8 staged windows."""
 
     def __init__(self, history_key, history_value, key, value, output_key, output_value, metadata, *,
                  counts=None, first_position=0, session, name):
@@ -118,19 +302,23 @@ class PreparedWindowStaging:
                 or history_key.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
                 or history_value.dtype != history_key.dtype or output_key.shape != output_value.shape
                 or output_key.ndim != 4 or output_key.shape[2:] != key.shape[1:]
-                or output_key.dtype != torch.float8_e4m3fn or output_value.dtype != output_key.dtype
+                or output_key.dtype not in (torch.float8_e4m3fn, torch.bfloat16)
+                or output_value.dtype != output_key.dtype
                 or output_key.shape[0] * output_key.shape[1] % rows or output_key.numel() == 0
                 or type(first_position) is not int):
-            raise ValueError("window staging requires matching positive BF16 candidates, BF16/FP8 history and FP8 output geometry")
+            raise ValueError("window staging requires matching positive BF16 candidates and BF16/FP8 history/output geometry")
         capacity = output_key.shape[0] * output_key.shape[1] // rows
         self.page_shapes = tuple(output_key.shape), tuple(output_value.shape)
         outputs = tuple(t.view(rows, capacity, *key.shape[1:]) for t in (output_key, output_value))
         counts = m.lengths if counts is None else counts
         self.arguments = (history_key, history_value, key, value, *outputs,
                           m.starts, m.state_rows, m.query_start_loc, m.lengths, counts)
+        history_dtype = str(history_key.dtype).removeprefix("torch.")
+        output_dtype = str(output_key.dtype).removeprefix("torch.")
         for index, tensor in enumerate(self.arguments):
-            rank, _ = _operands(str(history_key.dtype).removeprefix("torch."))[index]
-            _check_layout(f"window staging operand {index}", tensor, device=key.device, rank=rank, align=4)
+            rank, _ = _operands(history_dtype, output_dtype)[index]
+            align = 8 if index < 6 and tensor.dtype == torch.bfloat16 else 4
+            _check_layout(f"window staging operand {index}", tensor, device=key.device, rank=rank, align=align)
         for tensor, dtype, size in ((m.starts, torch.int64, rows), (m.state_rows, torch.int64, rows),
                 (m.query_start_loc, torch.int32, rows + 1), (m.lengths, torch.int32, rows), (counts, torch.int32, rows)):
             if tensor.dtype != dtype or tensor.numel() != size:
@@ -141,7 +329,7 @@ class PreparedWindowStaging:
         if _overlap(*outputs):
             raise ValueError("window staging outputs must not overlap")
         q = Query(key.shape[1], key.shape[2], capacity, history_key.shape[1],
-                  str(history_key.dtype).removeprefix("torch."), first_position)
+                  history_dtype, first_position, output_dtype)
         payload = CONTRACT.encode_query(q)
         arguments = self.arguments
         device_index = key.device.index

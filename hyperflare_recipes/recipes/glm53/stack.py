@@ -30,6 +30,7 @@ from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjectio
 from .weight_gather import (
     AttentionWeightGatherer, full_kda_template, full_mla_template,
 )
+from ignition.preparation.examples import declaration_tensor
 
 from .decoder import LayerScratch, PreparedGlmLayer
 from .kda import (
@@ -131,21 +132,33 @@ class DecoderScratch:
 
     @classmethod
     def allocate(cls, tokens, blocks, mode, device, *, shard: TensorParallelShard, sample_rows, context_ranks=1,
-                 remote=False, gather_context=False):
+                 remote=False, gather_context=False, examples=None):
         """Allocate declaration examples for each operator's layouts and tuning."""
         if type(sample_rows) is not int or not 0 < sample_rows <= tokens:
             raise ValueError("GLM sampling capacity must be positive and fit the token capacity")
-        def buffer(*shape):
+
+        def buffer(role, *shape):
+            if examples is not None:
+                return declaration_tensor(examples, f"glm53.{mode}.{role}", shape, torch.bfloat16, device)
             return torch.zeros(shape, dtype=torch.bfloat16, device=device)
+
         layers = (KDAScratch.allocate(tokens, 64 // shard.world_size, device),
             MLAScratch.allocate(tokens, 64 // shard.world_size, blocks, mode, device, context_ranks=context_ranks,
                                 remote=remote, gather_context=gather_context),
             MLPScratch.allocate(tokens, 4096, 12288 // shard.world_size, device),
             MoeScratch.allocate(tokens, shard.world_size, device))
-        return cls(buffer(tokens, 4096), buffer(tokens, 4, 4096), buffer(sample_rows, 4, 4096),
-            buffer(sample_rows, 4096), buffer(sample_rows, 154880 // shard.world_size), buffer(sample_rows, 154880),
+        return cls(
+            buffer("embedding", tokens, 4096),
+            buffer("residual", tokens, 4, 4096),
+            buffer("selected_residual", sample_rows, 4, 4096),
+            buffer("hidden", sample_rows, 4096),
+            buffer("local_logits", sample_rows, 154880 // shard.world_size),
+            buffer("logits", sample_rows, 154880),
             MHCScratch.allocate(tokens, 4096, device), MHCScratch.allocate(tokens, 4096, device),
-            *layers, buffer(tokens, 4096), buffer(tokens, 4096))
+            *layers,
+            buffer("attention_output", tokens, 4096),
+            buffer("mlp_output", tokens, 4096),
+        )
 
     def rows(self, tokens, mode, *, sample_rows):
         """Select declaration examples with the graph variant's shapes and strides."""
@@ -285,13 +298,17 @@ class PreparedDecoder:
 
     sample: bool = True
     need_final_norm: bool = True
+    _tiered_moe = None
+    context_capture = None
+    context_layers: tuple[int, ...] = ()
+    mode: str = "prefill"
 
     def __init__(self, weights: ModelWeights, scratch: DecoderScratch, state: DecoderState,
                  metadata: DecoderMetadata, *, mode, runtime, vocabulary_runtime, coordinator, session, name,
                  workspace, progress=None, feedback=None, max_cache_pages=None, context=None, kda_records=None,
                  scoring=None, vision=None, row_shard_prefill=False, row_shard_attention=False, row_shard_exchange=None,
                  kda_templates=None, mla_templates=None,
-                 boundary_runtime=None, sharded_feedback=False, sample=True):
+                 boundary_runtime=None, sharded_feedback=False, sample: bool = True):
         if not sample and mode != "prefill":
             raise ValueError("GLM non-sampling decoder requires prefill mode")
         language = weights.tree.model.language_model
@@ -301,6 +318,8 @@ class PreparedDecoder:
             raise ValueError("GLM token metadata and scratch capacities differ")
         if metadata.sample_indices.shape != scratch.hidden.shape[:1]:
             raise ValueError("GLM sample indices and hidden-output capacities differ")
+        if not sample and (mode != "prefill" or scoring is not None):
+            raise ValueError("non-sampling GLM decoders require unscored prefill execution")
         self.weights, self.scratch, self.state, self.metadata = weights, scratch, state, metadata
         from hyperflare_recipes.components.tiered_moe_offload import TieredMoeRuntime
 
@@ -316,6 +335,9 @@ class PreparedDecoder:
         self.scoring = None if scoring is None else scoring.prepare(scratch.embedding, weights.head,
             vocabulary=154880, session=session, coordinator=coordinator, name=name + ".prompt")
         self.feedback = feedback
+        self.context_capture, self.context_layers, self.auxiliary = None, (), None
+        self.context_reduce = None
+        self._context_reduce_args = (runtime, boundary_runtime, coordinator, session, name)
         self.embedding = PreparedEmbedding(language.embed_tokens.weight, metadata.token_ids, scratch.embedding,
             num_rows=metadata.recurrent.num_tokens, session=session, name=f"{name}.embedding")
 
@@ -365,6 +387,9 @@ class PreparedDecoder:
         self.final_boundary_reduce = None
         self.sharded_final_norm = False
         self.rank_index = None
+        self._capture_rank_index = persistent_copy(
+            torch.tensor([weights.shard.rank], dtype=torch.int64, device=self.device)
+        )
         gathered_input = None
         full_attention_input = None
         mla_row_shard_scratch = None
@@ -554,9 +579,32 @@ class PreparedDecoder:
             PreparedVocabularyProjection(scratch.hidden, weights.head,
                 scratch.local_logits, scratch.logits, runtime=vocabulary_runtime, coordinator=coordinator,
                 session=session, name=f"{name}.lm_head", workspace=workspace)
-            if self.sample
-            else None
+            if self.sample else None
         )
+
+    def capture_context(self, metadata, draft_config, *, compact_prefill=False):
+        """Configure target feature capture for DFlash2 context injection."""
+        from hyperflare_recipes.components.dflash2 import PreparedContextCapture
+
+        self.context_layers = tuple(draft_config.target_layers)
+        self.context_capture = PreparedContextCapture(
+            metadata, 4096 * len(self.context_layers), draft_config.attention.window,
+            compact_prefill=compact_prefill,
+        )
+        self.auxiliary = torch.empty(self.context_capture.shape, dtype=torch.bfloat16,
+                                     device=self.context_capture.device)
+        if (self.pipelined or self.shard_rows is not None) and self.weights.shard.world_size > 1:
+            runtime, boundary_runtime, coordinator, session, name = self._context_reduce_args
+            slice_buf = torch.zeros((self.context_capture.shape[0], 4096), dtype=torch.bfloat16, device=self.device)
+            rt = (
+                runtime
+                if (runtime is not None and (not hasattr(runtime, "should_allreduce") or runtime.should_allreduce(slice_buf)))
+                else boundary_runtime
+            )
+            self.context_reduce = PreparedAllReduce(
+                slice_buf, torch.zeros_like(slice_buf), runtime=rt,
+                coordinator=coordinator, session=session, name=f"{name}.context_reduce",
+            )
 
     def functional(self, *, session):
         self.embedding.functional(session=session, dynamic_inputs=True)
@@ -572,10 +620,56 @@ class PreparedDecoder:
             self.final_gather_b.functional(session=session)
         if self.final_boundary_reduce is not None:
             self.final_boundary_reduce.functional(session=session)
+        if self.context_reduce is not None:
+            self.context_reduce.functional(session=session)
         if self.lm_head is not None:
             self.lm_head.functional(session=session)
+        if self.context_capture is not None:
+            self.context_capture = self.context_capture.functional()
         self.scratch = self.metadata = self.feedback = self.kda_records = None
+        self.auxiliary = None
+        self._context_reduce_args = None
         return self
+
+    def _capture_sharded_parts(self, language, capture, parts, col_offset):
+        """Extract this rank's owned subset of DFlash2 capture rows from row-sharded residuals."""
+        output, indices, live = capture
+        if indices is None:
+            indices = torch.arange(self.tokens, device=output.device)
+            live = torch.ones(self.tokens, dtype=torch.bool, device=output.device)
+        rank_i = self._capture_rank_index[0]
+        world = self.weights.shard.world_size
+        if self.shard_rows is not None:
+            q, r = divmod(self.tokens, world)
+            starts = (rank_i * q + torch.clamp(rank_i, max=r),)
+        elif self.contiguous_shards:
+            base = rank_i * (self.tokens // world)
+            step = parts[0].shape[0]
+            starts = tuple(base + i * step for i in range(len(parts)))
+        else:
+            q, r = divmod(self.half_tokens, world)
+            first = rank_i * q + torch.clamp(rank_i, max=r)
+            starts = (first, self.half_tokens + first)
+        accum = torch.zeros((indices.numel(), 4096), dtype=output.dtype, device=output.device)
+        for start, part in zip(starts, parts, strict=True):
+            n = part.shape[0]
+            in_part = live & (indices >= start) & (indices < start + n)
+            loc = (indices - start).clamp(0, n - 1)
+            collapsed = language.hc_head(part[loc][:, None]).squeeze(1)
+            accum = torch.where(in_part[:, None], collapsed, accum)
+        output[:, col_offset:col_offset + 4096].copy_(accum)
+
+    def _finalize_sharded_capture(self, capture):
+        if capture is None:
+            return None
+        output = capture[0]
+        if self.context_reduce is None:
+            return output
+        cols = [
+            self.context_reduce(output[:, i * 4096:(i + 1) * 4096].contiguous())
+            for i in range(len(self.context_layers))
+        ]
+        return torch.cat(cols, dim=1)
 
     def rebind_pages(self):
         """Rebind every sparse-attention layer to the continuation pool's current page pools."""
@@ -583,7 +677,7 @@ class PreparedDecoder:
             if hasattr(layer.attention, "rebind_pages"):
                 layer.attention.rebind_pages()
 
-    def __call__(self, metadata, *, records=None):
+    def __call__(self, metadata, *, records=None, capture_metadata=None):
         language = self.weights.tree.model.language_model
         embedded = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.recurrent.num_tokens)
         if self._tiered_moe is not None and self.mode == "decode":
@@ -591,13 +685,15 @@ class PreparedDecoder:
         if self.vision is not None:
             self.vision.inject(metadata, embedded)
         if self.pipelined:
-            return self._call_pipelined(language, embedded, metadata, records=records)
+            return self._call_pipelined(language, embedded, metadata, records=records,
+                                        capture_metadata=capture_metadata)
         pos_sh = None
         if self.shard_rows is not None:
             embedded = torch.index_select(embedded, 0, self.shard_rows)
             if metadata.indexed is not None:
                 pos_sh = torch.index_select(metadata.indexed.positions, 0, self.shard_rows)
         value, carry = embedded[:, None, :].expand(-1, 4, -1).contiguous(), None
+        capture = None if self.context_capture is None else self.context_capture.begin(capture_metadata)
         use_channel_order = self.weight_gather is not None
         channel_token = torch.empty(1, dtype=torch.int32, device=self.device) if use_channel_order else None
         if channel_token is not None:
@@ -615,6 +711,7 @@ class PreparedDecoder:
             indexed = layer.module.block_type == "indexed_attention"
             attention_metadata = metadata.indexed if indexed else metadata.recurrent
             layer_needs_w = getattr(layer, "row_shard_kda", False) or getattr(layer, "row_shard_mla", False)
+            capture_prev = capture is not None and index > 0 and (index - 1) in self.context_layers
             if use_async_roce:
                 if pending_roce_w is not None:
                     cur_roce_w = self.weight_gather.finish_input(pending_roce_w, dependencies=(value,))
@@ -630,7 +727,11 @@ class PreparedDecoder:
                             pos_sh=pos_sh if indexed else None, attn_weights=attn_w,
                             weight_gather=self.weight_gather, layer_index=index,
                             next_layer_index=next_idx, channel_token=channel_token,
-                            num_valid_tokens=metadata.recurrent.num_tokens)
+                            num_valid_tokens=metadata.recurrent.num_tokens,
+                            return_residual=capture_prev)
+                if capture_prev:
+                    prev_residual = res[-1]
+                    res = res[:-1]
                 if len(res) == 3:
                     value, carry, pending_roce_w = res
                 else:
@@ -638,17 +739,46 @@ class PreparedDecoder:
             else:
                 attn_w = (self.weight_gather.gather_sync(index, channel_token=channel_token)
                           if self.weight_gather is not None and layer_needs_w else None)
-                value, carry = layer(value, attention_metadata, carry, records=layer_records,
-                                     pos_sh=pos_sh if indexed else None, attn_weights=attn_w,
-                                     channel_token=channel_token,
-                                     num_valid_tokens=metadata.recurrent.num_tokens)
+                res = layer(value, attention_metadata, carry, records=layer_records,
+                            pos_sh=pos_sh if indexed else None, attn_weights=attn_w,
+                            channel_token=channel_token,
+                            num_valid_tokens=metadata.recurrent.num_tokens,
+                            return_residual=capture_prev)
+                if capture_prev:
+                    value, carry, prev_residual = res
+                else:
+                    value, carry = res
+            if capture_prev:
+                col = self.context_layers.index(index - 1) * 4096
+                if self.shard_rows is not None:
+                    self._capture_sharded_parts(language, capture, (prev_residual,), col)
+                else:
+                    self.context_capture(
+                        capture,
+                        language.hc_head(prev_residual[:, None]).squeeze(1),
+                        col,
+                    )
         if channel_token is not None:
             order_barrier(value, [channel_token])
+        if capture is not None and (n_layers - 1) in self.context_layers:
+            col = self.context_layers.index(n_layers - 1) * 4096
+            if self.shard_rows is not None:
+                self._capture_sharded_parts(language, capture, (value,), col)
+            else:
+                self.context_capture(
+                    capture,
+                    language.hc_head(value[:, None]).squeeze(1),
+                    col,
+                )
+        capture_aux = (
+            self._finalize_sharded_capture(capture)
+            if self.shard_rows is not None else (None if capture is None else capture[0])
+        )
         if not self.need_final_norm:
-            return None, None, None, records
+            return None, None, capture_aux, records
         if self.sharded_final_norm:
-            return self._finish_sharded_final_norm(language, value, metadata, records)
-        auxiliary = None
+            return self._finish_sharded_final_norm(language, value, metadata, records, capture_aux=capture_aux)
+        auxiliary = capture_aux
         if self.final_gather is None and not self.full_feedback and self.scoring is None:
             selected = value[metadata.sample_indices]
             collapsed = language.hc_head(selected[:, None]).squeeze(1)
@@ -662,7 +792,8 @@ class PreparedDecoder:
                 round_before_weight=True)
             if self.final_gather is not None:
                 normalized = self.final_gather(normalized)
-            auxiliary = normalized if self.full_feedback or self.scoring is not None else None
+            if auxiliary is None and (self.full_feedback or self.scoring is not None):
+                auxiliary = normalized
             hidden = normalized[metadata.sample_indices]
         if self.scoring is not None:
             self.scoring(auxiliary)
@@ -673,7 +804,7 @@ class PreparedDecoder:
             order_barrier(auxiliary, [logits])
         return hidden, logits, auxiliary, records
 
-    def _call_pipelined(self, language, embedded, metadata, *, records=None):
+    def _call_pipelined(self, language, embedded, metadata, *, records=None, capture_metadata=None):
         emb_a = torch.index_select(embedded, 0, self.shard_rows_a)
         emb_b = torch.index_select(embedded, 0, self.shard_rows_b)
         if self.mlp_quarters:
@@ -691,6 +822,7 @@ class PreparedDecoder:
         if metadata.indexed is not None:
             pos_a = torch.index_select(metadata.indexed.positions, 0, self.shard_rows_a)
             pos_b = torch.index_select(metadata.indexed.positions, 0, self.shard_rows_b)
+        capture = None if self.context_capture is None else self.context_capture.begin(capture_metadata)
         channel_token = torch.empty(1, dtype=torch.int32, device=self.device)
         order_barrier(channel_token, [embedded])
         pending_mlp_b = None
@@ -715,6 +847,10 @@ class PreparedDecoder:
                     and (getattr(self.layers[index + 1], "row_shard_kda", False) or getattr(self.layers[index + 1], "row_shard_mla", False)))
                 else None
             )
+            on_residual = None
+            if capture is not None and index > 0 and (index - 1) in self.context_layers:
+                col = self.context_layers.index(index - 1) * 4096
+                on_residual = lambda parts, _col=col: self._capture_sharded_parts(language, capture, parts, _col)
             result = layer.forward_pipelined(
                 incoming,
                 metadata.indexed if indexed else metadata.recurrent,
@@ -729,16 +865,22 @@ class PreparedDecoder:
                 next_layer_index=next_idx,
                 pending_cur_o=cur_pending_o,
                 channel_token=channel_token,
+                on_residual=on_residual,
             )
             if len(result) == 3:
                 incoming, pending_mlp_b, pending_weights = result
             else:
                 incoming, pending_mlp_b = result
         order_barrier(incoming[0], [channel_token])
+        if capture is not None and (n_layers - 1) in self.context_layers:
+            col = self.context_layers.index(n_layers - 1) * 4096
+            self._capture_sharded_parts(language, capture, incoming, col)
+        capture_aux = self._finalize_sharded_capture(capture)
         if not self.need_final_norm:
-            return None, None, None, records
+            return None, None, capture_aux, records
         if self.sharded_final_norm:
-            return self._finish_sharded_final_norm(language, torch.cat(incoming, dim=0), metadata, records)
+            return self._finish_sharded_final_norm(
+                language, torch.cat(incoming, dim=0), metadata, records, capture_aux=capture_aux)
         if self.mlp_quarters:
             out_0, out_1, out_2, out_3 = incoming
             out_a = torch.cat((out_0, out_1), dim=0)
@@ -763,7 +905,9 @@ class PreparedDecoder:
             ).reshape(self.tokens, -1)
         else:
             normalized = torch.cat((norm_a, norm_b), dim=0)
-        auxiliary = normalized if self.full_feedback or self.scoring is not None else None
+        auxiliary = capture_aux if capture_aux is not None else (
+            normalized if self.full_feedback or self.scoring is not None else None
+        )
         hidden = normalized[metadata.sample_indices]
         if self.scoring is not None:
             self.scoring(auxiliary)
@@ -774,7 +918,7 @@ class PreparedDecoder:
             order_barrier(auxiliary, [logits])
         return hidden, logits, auxiliary, records
 
-    def _finish_sharded_final_norm(self, language, out_sh, metadata, records):
+    def _finish_sharded_final_norm(self, language, out_sh, metadata, records, *, capture_aux=None):
         collapsed = language.hc_head(out_sh[:, None]).squeeze(1)
         norm_sh = torch.empty_like(collapsed)
         rms_norm(collapsed, language.norm.weight, norm_sh, language.norm.variance_epsilon,
@@ -793,7 +937,9 @@ class PreparedDecoder:
         reduced = self.final_boundary_reduce(boundary)
         rank_tails = reduced[:world]
         hidden = reduced[world:world + 1]
-        auxiliary = (norm_sh, rank_tails) if self.full_feedback else None
+        auxiliary = capture_aux if capture_aux is not None else (
+            (norm_sh, rank_tails) if self.full_feedback else None
+        )
         if not self.sample:
             return hidden, None, auxiliary, records
         logits = self.lm_head(hidden)

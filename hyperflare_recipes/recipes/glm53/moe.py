@@ -51,6 +51,13 @@ class PreparedGlmMoe:
         if (weights.experts.num_experts != 288 or weights.experts.hidden_size != 4096
                 or weights.experts.intermediate_size not in (512, 1024, 2048)):
             raise ValueError("GLM MoE requires all 288 experts with a TP1/TP2/TP4 intermediate partition")
+        if weights.trellismx_release is not None and (
+                weights.experts_a4_prefill
+                or weights.experts.intermediate_size != scratch.shared.intermediate.shape[1]):
+            # A TrellisMX sidecar is one rank's contiguous slice of the checkpoint-global
+            # intermediate axis, so it must cover this rank's whole routed slice in BF16.
+            raise ValueError("GLM TrellisMX experts must cover this rank's intermediate slice with BF16"
+                             " activations")
         if source.dtype != torch.bfloat16 or source.shape != scratch.output.shape or source.shape[1] != 4096:
             raise ValueError("GLM MoE input must match BF16 [tokens,4096] scratch")
         self.source, self.scratch, self.output = source, scratch, scratch.output
@@ -86,15 +93,19 @@ class PreparedGlmMoe:
         self.source = self.scratch = self.output = None
         return self
 
-    def __call__(self, source, *, num_valid_tokens=None, combine_output=True):
+    def __call__(self, source, *, num_valid_tokens=None, combine_output=True, return_routes: bool = False):
         logits = self.router_projection(source)
         pending = None if self.concurrent_shared is None else self.concurrent_shared.start(source)
         routes = (self.routing(logits) if num_valid_tokens is None
                   else self.routing(logits, num_valid_tokens=num_valid_tokens))
         routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
         if combine_output and pending is None and getattr(self.shared, "supports_residual", False):
-            return self.shared(source, residual=routed)
+            out = self.shared(source, residual=routed)
+            return (out, routes) if return_routes else out
         shared = self.shared(source) if pending is None else self.concurrent_shared.finish(pending, routed)
         if not combine_output:
-            return routed, shared
-        return torch.add(routed, shared)
+            return (routed, shared, routes) if return_routes else (routed, shared)
+        out = torch.add(routed, shared)
+        if return_routes:
+            return out, routes
+        return out

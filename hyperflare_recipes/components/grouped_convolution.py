@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
-from .linear import UnquantizedProjection
+from .linear import prepare_projection
 
 
 @triton.jit
@@ -37,7 +37,7 @@ def _convolve(X, Delta, Base, Y, N: tl.constexpr, H: tl.constexpr, GROUP: tl.con
 
 class PreparedGroupedConvolution:
     def __init__(self, source, weights, *, block_size, group_size, session, name, buffers, token_capacity=None,
-                 runtime=None, coordinator=None):
+                 runtime=None, coordinator=None, workspace=None):
         self.block_size, self.group_size = block_size, group_size
         self.base, self.tokens, self.hidden = weights["base"], *source.shape
         capacity = self.tokens if token_capacity is None else token_capacity
@@ -64,8 +64,8 @@ class PreparedGroupedConvolution:
             local = buffers["local_coefficients"][:self.tokens]
             self.gather = PreparedChunkedAllGather(local, self.coefficients, runtime=runtime,
                 session=session, coordinator=coordinator, name=name + ".gather")
-        self.project = UnquantizedProjection(source, weights["projection"], local,
-                                             session=session, name=name + ".coefficients")
+        self.project = prepare_projection(source, weights["projection"], local,
+                                          session=session, name=name + ".coefficients", workspace=workspace)
         self._functional_layout = None
 
     def functional(self, *, session):
