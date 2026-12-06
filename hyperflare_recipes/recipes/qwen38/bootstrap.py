@@ -649,7 +649,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         expert_scale_compression=config.expert_scale_compression,
         tiered_packer=tiered.packer,
         include_replicated_row_shard=include_replicated_row_shard,
-        steering_sidecar=config.steering_sidecar)
+        steering_sidecar=config.steering_sidecar,
+        online_mxfp8=config.online_mxfp8)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     has_steering = getattr(weights, "steering", None) is not None
     steering_hex = weights.steering.sha256.hex() if has_steering else None
@@ -688,6 +689,29 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
             converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
             draft_head = converters[config.draft_head_quantization](head)
+    if config.online_mxfp8 and weights.tree.lm_head.weight.dtype == torch.bfloat16:
+        from dataclasses import replace as _replace
+        from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
+
+        bf16_head = weights.tree.lm_head.weight
+        bf16_head_bytes = bf16_head.nbytes
+        reused_draft_head = config.draft_head_quantization == "mxfp8" and draft_head is not None
+        target_head = draft_head if reused_draft_head else mxfp8_draft_head(bf16_head)
+        if has_dflash and draft_head is None:
+            draft_head = target_head
+        delta_bytes = 0 if reused_draft_head else (
+            target_head.weight.values.nbytes + target_head.weight.scale_rows.nbytes
+        )
+        if not has_mtp:
+            weights.tree.lm_head.weight = torch.nn.Parameter(
+                torch.empty(0, dtype=torch.bfloat16, device="meta"), requires_grad=False,
+            )
+            delta_bytes -= bf16_head_bytes
+        weights = _replace(
+            weights,
+            lm_head=target_head,
+            allocated_bytes=max(0, weights.allocated_bytes + delta_bytes),
+        )
     host_storage = {} if core_storage is None else {"host_allocator": core_storage.host_allocate}
     table = PLETable.load(manifest, device, tokens=config.token_capacity, progress=progress, **host_storage)
     if config.mtp:
@@ -983,11 +1007,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 for capacity in reversed(config.batch_capacities):
                     name = f"resume{capacity}" + suffix
                     resume = PreparedResume(inputs, requests, state, scratch.sample_hidden[:capacity],
-                        scratch.logits[:capacity], weights.tree.lm_head.weight, completion, frame, sequence,
+                        scratch.logits[:capacity], weights.target_lm_head, completion, frame, sequence,
                         session=session, name=name, vocabulary_runtime=vocabulary_collective,
                         result_runtime=result_collective,
                         local_logits=None if scratch.local_logits is None else scratch.local_logits[:capacity],
-                        coordinator=coordinator, sampling_workspace=sampling_workspace)
+                        coordinator=coordinator, sampling_workspace=sampling_workspace, workspace=workspaces)
                     resume.functional(session=session)
                     forward = speculation.resume(resume) if enabled else resume
                     add(name, forward, "resume", capacity, 1, forward_fields, enabled=enabled)
@@ -1146,6 +1170,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         'tree.model.language_model.embed_tokens': 'embedding',
         'tree.model.language_model.hyper_connection_mixer': 'hyper-connection',
         'tree.lm_head': 'head',
+        'lm_head': 'head',
         'vision': 'vision',
         'mtp': 'mtp',
         'draft': 'draft',

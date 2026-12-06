@@ -89,6 +89,11 @@ class ModelWeights:
     shard: TensorParallelShard = TensorParallelShard(0, 1)
     geometry: QwenGeometry = QWEN38_GEOMETRY
     steering: SteeringSidecar | None = None
+    lm_head: object | None = None
+
+    @property
+    def target_lm_head(self):
+        return self.tree.lm_head.weight if self.lm_head is None else self.lm_head
 
     @classmethod
     def load(cls, manifest: CheckpointManifest, device: torch.device,
@@ -97,7 +102,8 @@ class ModelWeights:
              shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
              expert_scale_compression: str | None = None,
              tiered_packer=None, include_replicated_row_shard: bool | None = None,
-             steering_sidecar: str | None = None) -> ModelWeights:
+             steering_sidecar: str | None = None,
+             online_mxfp8: bool = False) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
@@ -140,7 +146,8 @@ class ModelWeights:
         )
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
                               force_moe_decode_a16=force_moe_decode_a16,
-                              expert_scale_compression=expert_scale_compression) as loader:
+                              expert_scale_compression=expert_scale_compression,
+                              online_mxfp8=online_mxfp8) as loader:
             def parameters(paths, extents=None, *, temporary=False):
                 for path, value in zip(paths, loader.load_tensors(paths, extents=extents, temporary=temporary), strict=True):
                     parent, _, attribute = path.rpartition(".")
@@ -381,7 +388,7 @@ def _moe_shard_plans(moe) -> tuple:
     return _non_none(
         moe.router_projection.plan,
         moe.routing.plan,
-        moe.shared.gate_projection.plan,
+        getattr(moe.shared.gate_projection, "plan", None),
     )
 
 
@@ -394,7 +401,7 @@ def _shared_expert_plans(shared, *, include_gate: bool = False) -> tuple:
         shared.activation_plan,
         shared.down_projection.plan,
         getattr(shared.down_projection, "quantizer_plan", None),
-        shared.gate_projection.plan if include_gate else None,
+        getattr(shared.gate_projection, "plan", None) if include_gate else None,
     )
 
 
@@ -1290,18 +1297,27 @@ class PreparedDecoder:
             state.prepare_residual(scratch.residual[:1], single_row=True)
         else:
             state.prepare_residual(scratch.residual)
+        lm_head_weight = getattr(weights, "target_lm_head", weights.tree.lm_head.weight)
         if not self.sample:
             self.lm_head = None
         elif vocabulary_runtime is None:
-            self.lm_head = UnquantizedProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
-                scratch.logits, session=session, name=f"{name}.lm_head")
+            if isinstance(lm_head_weight, torch.Tensor):
+                self.lm_head = UnquantizedProjection(scratch.sample_hidden, lm_head_weight,
+                    scratch.logits, session=session, name=f"{name}.lm_head")
+            else:
+                from hyperflare_recipes.components.linear import QuantizedProjection
+
+                self.lm_head = QuantizedProjection(scratch.sample_hidden, lm_head_weight,
+                    scratch.logits, session=session, name=f"{name}.lm_head",
+                    activation_mode="auto", workspace=workspaces)
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
-            self.lm_head = PreparedVocabularyProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
+            self.lm_head = PreparedVocabularyProjection(scratch.sample_hidden, lm_head_weight,
                 scratch.local_logits, scratch.logits, runtime=vocabulary_runtime, session=session,
-                coordinator=coordinator, name=f"{name}.lm_head")
-        self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, weights.tree.lm_head.weight,
+                coordinator=coordinator, name=f"{name}.lm_head",
+                activation_mode="auto", workspace=workspaces)
+        self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, lm_head_weight,
             vocabulary=g.vocab_size, session=session, coordinator=coordinator, name=name + ".prompt")
         self.sampler = None
         self.completion_recorder = None

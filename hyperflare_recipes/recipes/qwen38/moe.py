@@ -19,11 +19,37 @@ from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.weights import MLPWeights
 from .checkpoint_schema import TEXT_PREFIX
+from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
 
 from .weights import QwenWeightLoader
 from ignition.preparation.rebuild_manifest import weight_container
+
+
+def _load_shared_projections(
+    loader: QwenWeightLoader, prefix: str, extent: tuple[int, int]
+) -> tuple[blockscaled.Weight | torch.Tensor, blockscaled.Weight | torch.Tensor]:
+    gu_names = tuple(f"{prefix}.shared_expert.{name}" for name in ("gate_proj", "up_proj"))
+    down_name = f"{prefix}.shared_expert.down_proj"
+    use_online_mxfp8 = getattr(loader, "online_mxfp8", False)
+    if use_online_mxfp8 and all(loader.linear_format(n) == "bfloat16" for n in gu_names):
+        from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
+
+        gate_up = quantize_bf16_linear_as_mxfp8(
+            loader.load_linear_group(gu_names, row_ranges=(extent, extent), temporary=True)
+        )
+    else:
+        gate_up = loader.load_linear_group(gu_names, row_ranges=(extent, extent))
+    if use_online_mxfp8 and loader.linear_format(down_name) == "bfloat16":
+        from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
+
+        down = quantize_bf16_linear_as_mxfp8(
+            loader.load_linear(down_name, columns=extent, temporary=True)
+        )
+    else:
+        down = loader.load_linear(down_name, columns=extent)
+    return gate_up, down
 
 
 @weight_container(('gate_up', 'down', 'gate'))
@@ -34,17 +60,23 @@ class SharedExpertWeights:
     gate: torch.Tensor
 
     @classmethod
-    def load(cls, loader: QwenWeightLoader, layer: int) -> SharedExpertWeights:
+    def load(
+        cls,
+        loader: QwenWeightLoader,
+        layer: int,
+        *,
+        gate: torch.Tensor | None = None,
+    ) -> SharedExpertWeights:
         g = loader.geometry
         if type(layer) is not int or not 0 <= layer < g.num_hidden_layers:
             raise ValueError(f"decoder layer must be an integer in [0, {g.num_hidden_layers})")
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp"
         extent = loader.shard.partition(g.shared_expert_intermediate_size, alignment=32)
+        gate_up, down = _load_shared_projections(loader, prefix, extent)
         return cls(
-            loader.load_linear_group(tuple(f"{prefix}.shared_expert.{name}" for name in ("gate_proj", "up_proj")),
-                                    row_ranges=(extent, extent)),
-            loader.load_linear(f"{prefix}.shared_expert.down_proj", columns=extent),
-            loader.load_tensor(f"{prefix}.shared_expert_gate.weight"),
+            gate_up,
+            down,
+            loader.load_tensor(f"{prefix}.shared_expert_gate.weight") if gate is None else gate,
         )
 
     @classmethod
@@ -61,15 +93,15 @@ class SharedExpertWeights:
             raise ValueError(f"decoder layer must be an integer in [0, {g.num_hidden_layers})")
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp"
         full = (0, g.shared_expert_intermediate_size)
+        gate_up, down = _load_shared_projections(loader, prefix, full)
         return cls(
-            loader.load_linear_group(tuple(f"{prefix}.shared_expert.{name}" for name in ("gate_proj", "up_proj")),
-                                    row_ranges=(full, full)),
-            loader.load_linear(f"{prefix}.shared_expert.down_proj", columns=full),
+            gate_up,
+            down,
             loader.load_tensor(f"{prefix}.shared_expert_gate.weight") if gate is None else gate,
         )
 
 
-@weight_container(('router', 'experts', 'shared', 'shared_replicated'))
+@weight_container(('router', 'experts', 'shared', 'shared_replicated', 'router_and_gate'))
 @dataclass(frozen=True)
 class QwenMoeWeights:
     router: torch.Tensor
@@ -77,6 +109,7 @@ class QwenMoeWeights:
     shared: SharedExpertWeights
     experts_a4_prefill: bool = False
     shared_replicated: SharedExpertWeights | None = None
+    router_and_gate: torch.Tensor | None = None
 
     @classmethod
     def load(
@@ -88,8 +121,30 @@ class QwenMoeWeights:
         tiered_packer=None,
         include_replicated_shared: bool = True,
     ) -> QwenMoeWeights:
-        shared = SharedExpertWeights.load(loader, layer)
-        router = loader.load_tensor(f"{TEXT_PREFIX}.layers.{layer}.mlp.gate.weight")
+        prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp"
+        router_tmp = loader.load_tensor(f"{prefix}.gate.weight", temporary=True)
+        gate_tmp = loader.load_tensor(f"{prefix}.shared_expert_gate.weight", temporary=True)
+        router_and_gate = None
+        if (
+            isinstance(router_tmp, torch.Tensor)
+            and isinstance(gate_tmp, torch.Tensor)
+            and router_tmp.dtype == torch.bfloat16
+            and gate_tmp.dtype == torch.bfloat16
+            and router_tmp.ndim == 2
+            and gate_tmp.shape == (1, router_tmp.shape[1])
+            and router_tmp.device == gate_tmp.device
+        ):
+            num_experts = router_tmp.shape[0]
+            pad = torch.zeros((15, router_tmp.shape[1]), dtype=router_tmp.dtype, device=router_tmp.device)
+            router_and_gate = persistent_copy(torch.cat((router_tmp, gate_tmp, pad), dim=0))
+            del router_tmp, gate_tmp, pad
+            router = router_and_gate[:num_experts]
+            shared_gate = router_and_gate[num_experts:num_experts + 1]
+        else:
+            router = persistent_copy(router_tmp)
+            shared_gate = persistent_copy(gate_tmp)
+            del router_tmp, gate_tmp
+        shared = SharedExpertWeights.load(loader, layer, gate=shared_gate)
         experts = (
             tiered_packer.load_or_ingest(
                 layer, lambda: loader.load_experts(layer, scale_scratch=scale_scratch), device=loader.device,
@@ -117,6 +172,7 @@ class QwenMoeWeights:
             shared,
             experts_a4_prefill=loader.force_moe_decode_a16,
             shared_replicated=shared_replicated,
+            router_and_gate=router_and_gate,
         )
 
 
@@ -175,7 +231,7 @@ class PreparedSharedExpert(PreparedMLP):
 
     def __init__(self, source, weights: SharedExpertWeights, *, session: PreparationSession, name: str,
                  scratch: SharedExpertScratch | None = None, projection_workspace: ScratchArena | torch.Tensor | None = None,
-                 gate_source: torch.Tensor | None = None):
+                 gate_source: torch.Tensor | None = None, include_gate: bool = True):
         if source.ndim != 2 or source.shape[1] not in (2048, 2560) or source.dtype != torch.bfloat16:
             raise ValueError("shared expert input must be BF16 [tokens, hidden_size]")
         hidden_size = source.shape[1]
@@ -206,12 +262,17 @@ class PreparedSharedExpert(PreparedMLP):
                 or gate_input.device != device or not gate_input.is_contiguous()
                 or not 0 < gate_input.shape[0] <= tokens):
             raise ValueError(f"shared expert gate input must be contiguous BF16 [<=tokens, {hidden_size}]")
-        self.gate_projection = UnquantizedProjection(gate_input, weights.gate, self.gate_logits[:gate_input.shape[0]],
-            session=session, name=f"{name}.shared_gate")
+        self.gate_projection = (
+            UnquantizedProjection(gate_input, weights.gate, self.gate_logits[:gate_input.shape[0]],
+                session=session, name=f"{name}.shared_gate")
+            if include_gate
+            else None
+        )
 
     def functional(self, *, session):
         super().functional(session=session)
-        self.gate_projection.functional(session=session)
+        if self.gate_projection is not None:
+            self.gate_projection.functional(session=session)
         self.scratch = self.gate_logits = self.projected = None
         return self
 
@@ -234,6 +295,8 @@ class PreparedQwenMoe:
     allocate local outputs and workspaces before CUDA graph capture. Native
     replay executes the captured nodes without calling this Python object.
     """
+
+    _packed_router_gate: bool = False
 
     def __init__(self, source, weights: QwenMoeWeights, *, session: PreparationSession, name: str,
                  scratch: QwenMoeScratch | None = None, workspace: ScratchArena | torch.Tensor | None = None,
@@ -273,12 +336,30 @@ class PreparedQwenMoe:
                 or not 0 < route_in.shape[0] <= source.shape[0]):
             raise ValueError(f"Qwen MoE shard source must be contiguous BF16 [<=tokens, {hidden_size}]")
         route_tokens = route_in.shape[0]
-        self.router_projection = UnquantizedProjection(route_in, weights.router, self.router_logits[:route_tokens],
-            session=session, name=f"{name}.router")
-        self.routing = PreparedRouter(self.router_logits[:route_tokens], self.router.rows(route_tokens),
-            session=session, name=f"{name}.route_topk", num_valid_tokens=num_valid_tokens)
-        self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
-            scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source)
+        self.num_experts = num_experts
+        router_and_gate = getattr(weights, "router_and_gate", None)
+        self._packed_router_gate = (
+            router_and_gate is not None
+            and tuple(router_and_gate.shape) == (num_experts + 16, hidden_size)
+        )
+        if self._packed_router_gate:
+            combined_logits = torch.zeros(
+                (route_tokens, num_experts + 16), dtype=torch.bfloat16, device=source.device
+            )
+            self.router_projection = UnquantizedProjection(route_in, weights.router_and_gate, combined_logits,
+                session=session, name=f"{name}.router_and_gate")
+            self.routing = PreparedRouter(combined_logits[:, :num_experts], self.router.rows(route_tokens),
+                session=session, name=f"{name}.route_topk", num_valid_tokens=num_valid_tokens)
+            self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
+                scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source,
+                include_gate=False)
+        else:
+            self.router_projection = UnquantizedProjection(route_in, weights.router, self.router_logits[:route_tokens],
+                session=session, name=f"{name}.router")
+            self.routing = PreparedRouter(self.router_logits[:route_tokens], self.router.rows(route_tokens),
+                session=session, name=f"{name}.route_topk", num_valid_tokens=num_valid_tokens)
+            self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
+                scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source)
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill,
@@ -345,6 +426,15 @@ class PreparedQwenMoe:
         return self
 
     def route_shard_runtime(self, shard_source: torch.Tensor, *, include_shared_gate: bool = True):
+        if self._packed_router_gate:
+            combined = self.router_projection(shard_source)
+            routes = self.routing(combined[:, :self.num_experts])
+            gate = (
+                combined[:, self.num_experts:self.num_experts + 1].contiguous()
+                if include_shared_gate
+                else None
+            )
+            return routes.ids, routes.weights, gate
         logits = self.router_projection(shard_source)
         routes = self.routing(logits)
         gate = self.shared.gate_projection(shard_source) if include_shared_gate else None
@@ -392,10 +482,18 @@ class PreparedQwenMoe:
         if getattr(self.experts, "reduces_into_shared", False):
             raise ValueError("parts_runtime requires separate routed and shared expert outputs")
         if self.concurrent_shared is None:
-            projected, gate = self.shared.project_runtime(source)
+            if self._packed_router_gate:
+                projected = self.shared.project_mlp_runtime(source)
+            else:
+                projected, gate = self.shared.project_runtime(source)
         else:
             pending = self.concurrent_shared.start(source)
-        logits = self.router_projection(source)
+        if self._packed_router_gate:
+            combined = self.router_projection(source)
+            logits = combined[:, :self.num_experts]
+            gate = combined[:, self.num_experts:self.num_experts + 1]
+        else:
+            logits = self.router_projection(source)
         routes = (self.routing(logits) if num_valid_tokens is None
                   else self.routing(logits, num_valid_tokens=num_valid_tokens))
         if pending_pred_out is not None and getattr(self.experts, "_supports_defer_join", False):
@@ -408,22 +506,32 @@ class PreparedQwenMoe:
             routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
-            gate = pending.gate
+            if not self._packed_router_gate:
+                gate = pending.gate
         return routed, projected, gate
 
     def _functional(self, source, *, num_valid_tokens=None, combine_output=True, pending_pred_out=None):
         if self.concurrent_shared is None:
-            projected, gate = self.shared.project_runtime(source)
+            if self._packed_router_gate:
+                projected = self.shared.project_mlp_runtime(source)
+            else:
+                projected, gate = self.shared.project_runtime(source)
         else:
             pending = self.concurrent_shared.start(source)
-        logits = self.router_projection(source)
+        if self._packed_router_gate:
+            combined = self.router_projection(source)
+            logits = combined[:, :self.num_experts]
+            gate = combined[:, self.num_experts:self.num_experts + 1]
+        else:
+            logits = self.router_projection(source)
         routes = (self.routing(logits) if num_valid_tokens is None
                   else self.routing(logits, num_valid_tokens=num_valid_tokens))
         if getattr(self.experts, "reduces_into_shared", False):
             staged = self.experts.stage_rows(source, routes.ids, routes.weights)
             if self.concurrent_shared is not None:
                 projected = self.concurrent_shared.finish(pending, staged.rows)
-                gate = pending.gate
+                if not self._packed_router_gate:
+                    gate = pending.gate
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
         if pending_pred_out is not None and getattr(self.experts, "_supports_defer_join", False):
@@ -436,7 +544,8 @@ class PreparedQwenMoe:
             routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
         if self.concurrent_shared is not None:
             projected = self.concurrent_shared.finish(pending, routed)
-            gate = pending.gate
+            if not self._packed_router_gate:
+                gate = pending.gate
         if not combine_output:
             return routed, self.shared.finish_runtime(projected, gate)
         return self.shared.finish_runtime(projected, gate, routed)

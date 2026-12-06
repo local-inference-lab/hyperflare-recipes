@@ -690,9 +690,11 @@ def test_fused_ple_sm120_and_prefill_gating(monkeypatch):
     from hyperflare_recipes.recipes.qwen38.ple import _supports_fused_ple_triton
 
     device = torch.device("cuda:0")
-    for cap in ((10, 3), (12, 1)):
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
-        assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2560) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2560) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2560) is True
+    assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2048) is True
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
     with pytest.raises(TypeError):
         _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True)
