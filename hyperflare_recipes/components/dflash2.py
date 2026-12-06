@@ -350,7 +350,7 @@ class DraftAttention:
         count = (a.window + self.block_size + PAGE_TOKENS - 1) // PAGE_TOKENS
         self.staging = PreparedWindowStaging(self.history_key, self.history_value, scratch.key, scratch.value,
             scratch.window_key[:rows * count], scratch.window_value[:rows * count], metadata,
-            session=session, name=name + ".staging").functional(session=session)
+            zero_pad=False, session=session, name=name + ".staging").functional(session=session)
         self.pages = persistent_copy(
             torch.arange(rows * count, device=source.device, dtype=torch.int32).view(rows, count))
         staged_key = scratch.window_key[:rows * count]
@@ -795,7 +795,7 @@ class PooledDraftAttention:
         count = (a.window + block_size + PAGE_TOKENS - 1) // PAGE_TOKENS
         self.staged_key, self.staged_value = scratch.window_key[:rows * count], scratch.window_value[:rows * count]
         self.staging = PreparedWindowStaging(self.history_key, self.history_value, scratch.key, scratch.value,
-            self.staged_key, self.staged_value, metadata, session=session, name=name + ".staging")
+            self.staged_key, self.staged_value, metadata, zero_pad=False, session=session, name=name + ".staging")
         self.pages = torch.arange(rows * count, device=source.device, dtype=torch.int32).view(rows, count)
         self.lengths = buffers.zeros(metadata.lengths.shape, metadata.lengths.dtype)
         self.attention = PreparedPagedAttention(scratch.query, self.staged_key, self.staged_value,
