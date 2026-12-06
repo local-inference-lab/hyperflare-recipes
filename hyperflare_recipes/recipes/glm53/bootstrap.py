@@ -578,6 +578,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                                   blocks=blocks, context=context, shared_slab=prefill_storage.mla.slab,
                                   single_segment=remote)
                               if config.row_shard_attention and shard.world_size > 1 else None)
+        shared_kda_templates: dict[object, dict[str, object]] = {}
+        shared_mla_templates: dict[object, dict[str, object]] = {}
         for enabled in graph_modes:
             suffix = "-no-mtp" if config.mtp and not enabled else ""
             mode_inputs = tuple(field for field in forward_inputs if enabled or field != "draft_page_tables")
@@ -598,6 +600,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                             row_shard_prefill=mode == "prefill" and config.row_shard_prefill,
                             row_shard_attention=mode == "prefill" and config.row_shard_attention,
                             row_shard_exchange=row_shard_exchange if mode == "prefill" else None,
+                            kda_templates=shared_kda_templates if mode == "prefill" else None,
+                            mla_templates=shared_mla_templates if mode == "prefill" else None,
                             vocabulary_runtime=vocabulary_collective, coordinator=coordinator,
                             session=session, name=name, workspace=arena, feedback=feedback,
                             max_cache_pages=max_cache_pages, context=context, vision=vision_state,
@@ -646,6 +650,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                     add(name, operation, mode, capacity, 1, (*fields, "page_tables", *(("draft_page_tables",) if enabled else ()), *commands.buffers()), enabled=enabled)
     scratch.clear()
     metadata.clear()
+    shared_kda_templates.clear()
+    shared_mla_templates.clear()
     decoder_storage = prefill_storage = vision_storage = row_shard_exchange = None
     storage = vision_metadata = feedback = prefill_feedback = None
     if speculation is not None:

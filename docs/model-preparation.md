@@ -575,6 +575,14 @@ retain their declared precision. Preparation records the resolved option in the
 plan and `PreparationManifest`; compatible weight reuse requires the packed
 layouts and activation scales prepared for that option.
 
+`ignition export qwen3.8-flash --expert-scale-compression csf` (or `qwen4-35b-a3b`)
+losslessly compresses NVFP4 routed-expert block scales on SM120/121 GPUs and
+retains compressed CSF scales during loading with one shared per-rank scratch
+buffer instead of expanding them into GPU memory. The option defaults to native
+uncompressed scale loading, requires SM120/121 GPUs and NVFP4 routed experts,
+cannot accompany `--tiered-moe-offload`, and is recorded in the plan,
+`PreparationManifest`, and cache identity.
+
 `ignition export qwen3.8-flash --gpus 0,1 --shard-hyperconnections` partitions
 the 320-wide hyperconnection bottleneck across ranks, including target and MTP
 final mixers. Each rank loads its down-projection rows and up-projection columns;

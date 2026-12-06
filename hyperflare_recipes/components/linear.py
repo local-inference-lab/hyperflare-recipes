@@ -49,6 +49,27 @@ def prepare_projection(source, weight, output, *, session, name, workspace, acti
                                compute_sms=compute_sms)
 
 
+def _resolve_projection_output(
+    bound_output: torch.Tensor | None,
+    output_layout: tuple[tuple[int, ...], tuple[int, ...], torch.dtype] | None,
+    output: torch.Tensor | None,
+    device: torch.device,
+) -> torch.Tensor:
+    """Validate an optional caller-owned projection output or return the bound/allocated tensor."""
+    if bound_output is None:
+        shape, stride, dtype = output_layout
+    else:
+        shape, stride, dtype = tuple(bound_output.shape), bound_output.stride(), bound_output.dtype
+    if output is not None:
+        if (tuple(output.shape) != shape or output.stride() != stride
+                or output.dtype != dtype or output.device != device):
+            raise ValueError("projection output must preserve the prepared shape, strides, dtype, and device")
+        return output
+    if bound_output is not None:
+        return bound_output
+    return torch.empty_strided(shape, stride, dtype=dtype, device=device)
+
+
 class PreparedProjectionGroup:
     """Project one source into ordered output slices with compatible weights fused."""
 
@@ -83,19 +104,21 @@ class PreparedProjectionGroup:
     def __call__(self, source, output=None, *, weight=None):
         parts = None if weight is None else (weight.parts if hasattr(weight, "parts") else weight)
         if self.output is None:
-            shape, stride, dtype = self.output_layout
-            if output is not None:
-                if (tuple(output.shape) != shape or output.stride() != stride
-                        or output.dtype != dtype or output.device != source.device):
-                    raise ValueError("projection output must preserve the prepared shape, strides, dtype, and device")
-            else:
-                output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
-            if parts is None:
-                for projection, target in zip(self.projections, output.split(self.widths, dim=-1), strict=True):
-                    target.copy_(projection(source))
-            else:
-                for projection, part, target in zip(self.projections, parts, output.split(self.widths, dim=-1), strict=True):
-                    target.copy_(projection(source, weight=part))
+            output = _resolve_projection_output(None, self.output_layout, output, source.device)
+            part_iter = (None,) * len(self.projections) if parts is None else parts
+            for projection, part, target in zip(
+                self.projections, part_iter, output.split(self.widths, dim=-1), strict=True
+            ):
+                if (
+                    isinstance(projection, (UnquantizedProjection, QuantizedProjection))
+                    and getattr(projection, "output_layout", None) == (tuple(target.shape), target.stride(), target.dtype)
+                ):
+                    if part is None:
+                        projection(source, output=target)
+                    else:
+                        projection(source, output=target, weight=part)
+                else:
+                    target.copy_(projection(source) if part is None else projection(source, weight=part))
             return output
         if output is not None and output is not self.output:
             raise ValueError("bound projection group output cannot be overridden")
@@ -225,18 +248,9 @@ class UnquantizedProjection:
 
     def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None,
                  *, weight: torch.Tensor | None = None) -> torch.Tensor:
-        if output is not None:
-            template = self.output
-            shape, stride, dtype = (self.output_layout if template is None else
-                (tuple(template.shape), template.stride(), template.dtype))
-            if (tuple(output.shape) != shape or output.stride() != stride
-                    or output.dtype != dtype or output.device != source.device):
-                raise ValueError("projection output must preserve the prepared shape, strides, dtype, and device")
-        else:
-            output = self.output
-        if output is None:
-            shape, stride, dtype = self.output_layout
-            output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
+        output = _resolve_projection_output(
+            self.output, getattr(self, "output_layout", None), output, source.device
+        )
         rhs = self.weight if weight is None else weight
         if self.dense:
             sm103_projection.bf16_out(source, rhs, output, self.plan.handle)
@@ -498,14 +512,24 @@ class QuantizedProjection:
             self.weight = None
             self.parts = None
 
-    def __call__(self, source: torch.Tensor, *, encoded_bases=None, weight=None) -> torch.Tensor:
-        output, workspace = self.output, self.workspace
-        if output is None:
+    def __call__(self, source: torch.Tensor, output: torch.Tensor | None = None,
+                 *, encoded_bases=None, weight=None) -> torch.Tensor:
+        if self.output is None:
             if self.workspace_nbytes is None:
                 raise RuntimeError("functional projection requires preparation before execution")
-            shape, stride, dtype = self.output_layout
-            output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
             workspace = torch.empty(self.workspace_nbytes, dtype=torch.uint8, device=source.device)
+        else:
+            workspace = self.workspace
+        caller_output = output is not None
+        output = _resolve_projection_output(
+            self.output, getattr(self, "output_layout", None), output, source.device
+        )
+        if (caller_output and self.bias is not None
+                and type(output) in (torch.Tensor, torch.nn.Parameter)
+                and type(self.bias) in (torch.Tensor, torch.nn.Parameter)
+                and output.device.type != "meta" and self.bias.device.type != "meta"
+                and blockscaled.overlap(output, self.bias)):
+            raise ValueError("projection output must not overlap bias")
         if self.encoded is not None or self.encoded_layout is not None:
             from b12x import gemm
             from b12x.quantization import mxfp8

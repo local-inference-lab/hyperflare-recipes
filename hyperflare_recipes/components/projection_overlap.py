@@ -106,25 +106,29 @@ def run_mxfp8_projection_rope(projection: QuantizedProjection, source: torch.Ten
 @torch.library.custom_op("flare::start_projection_chain", mutates_args=("outputs", "workspace"))
 def _start(source: torch.Tensor, weights: list[torch.Tensor], scales: list[torch.Tensor | None],
            gains: list[torch.Tensor | None], activation_scales: list[torch.Tensor | None], scale_kinds: list[int],
+           input_indices: list[int], slice_starts: list[int],
            outputs: list[torch.Tensor], workspace: torch.Tensor, plans: list[int], stream: int) -> None:
     from hyperflare_recipes.components.sm103_projection import bf16_out, packed_out_workspace
 
     auxiliary = torch.cuda.ExternalStream(stream, device=source.device)
     auxiliary.wait_stream(torch.cuda.current_stream(source.device))
     with torch.cuda.stream(auxiliary):
-        value = source
-        for weight, scale, gain, activation_scale, kind, output, plan in zip(
-                weights, scales, gains, activation_scales, scale_kinds, outputs, plans, strict=True):
+        for weight, scale, gain, activation_scale, kind, input_idx, slice_start, output, plan in zip(
+                weights, scales, gains, activation_scales, scale_kinds,
+                input_indices, slice_starts, outputs, plans, strict=True):
+            value = source if input_idx < 0 else (
+                outputs[input_idx] if slice_start == 0 else outputs[input_idx][:, slice_start:].contiguous()
+            )
             if scale is None:
                 bf16_out(value, weight, output, plan)
             else:
                 packed_out_workspace(value, weight, scale, gain, activation_scale, output, workspace,
                                       ("none", "multiplier", "reciprocal")[kind], None, plan, "any")
-            value = output
 
 
 @_start.register_fake
-def _fake_start(source, weights, scales, gains, activation_scales, scale_kinds, outputs, workspace, plans, stream):
+def _fake_start(source, weights, scales, gains, activation_scales, scale_kinds,
+                input_indices, slice_starts, outputs, workspace, plans, stream):
     pass
 
 
@@ -197,21 +201,37 @@ def _fake_join_encoded(source, dependency, output, values_base, row_base, mma_ba
 
 
 class ConcurrentProjectionChain:
-    """Run dependent projections on an auxiliary stream with one scratch suffix.
+    """Run dependent or branching projections on an auxiliary stream with one scratch suffix.
 
-    Each projection consumes its predecessor's complete output. The recipe
-    declares every concurrent main-stream plan, starts the chain, and joins
-    before consuming its output or reusing source and scratch storage.
+    By default each projection consumes its predecessor's complete output. When
+    ``edges`` is provided as ``(input_idx, slice_start)`` pairs (with ``-1``
+    selecting ``source``, which requires ``slice_start == 0``), multiple chains
+    or sliced stages execute under one fork before the main-stream work and one
+    join after it.
     """
 
-    def __init__(self, projections, *, parallel_plans, session, workspace: ScratchArena):
+    return_all: bool = False
+
+    def __init__(self, projections, *, parallel_plans, session, workspace: ScratchArena,
+                 edges=None, return_all: bool = False):
         from b12x.gemm.blockscaled import weight_parts as _weight_parts
 
         self.projections, self.parallel_plans = tuple(projections), tuple(parallel_plans)
         if not isinstance(workspace, ScratchArena) or not self.projections or not self.parallel_plans:
             raise ValueError("projection overlap requires an arena, a projection chain, and concurrent plans")
+        if edges is None:
+            self.input_indices = list(range(-1, len(self.projections) - 1))
+            self.slice_starts = [0] * len(self.projections)
+        else:
+            edge_list = tuple(edges)
+            if len(edge_list) != len(self.projections):
+                raise ValueError("projection overlap edges must match projections length")
+            self.input_indices = [int(edge[0]) for edge in edge_list]
+            self.slice_starts = [int(edge[1]) for edge in edge_list]
+        self.return_all = bool(return_all)
         self.arena = workspace
         self.encoded_projection = (self.projections[0] if len(self.projections) == 1
+            and edges is None and not self.return_all
             and isinstance(self.projections[0], QuantizedProjection)
             and self.projections[0].encoded is not None else None)
         if self.encoded_projection is not None:
@@ -228,9 +248,14 @@ class ConcurrentProjectionChain:
             return
         self.weights, self.scales, self.outputs, self.plans = [], [], [], []
         self.gains, self.activation_scales, self.scale_kinds = [], [], []
-        for projection in self.projections:
+        for idx, (projection, input_idx, slice_start) in enumerate(zip(
+                self.projections, self.input_indices, self.slice_starts, strict=True)):
             if not isinstance(projection, (QuantizedProjection, UnquantizedProjection)) or projection.bias is not None:
                 raise ValueError("projection overlap requires unbiased BF16 or blockscaled projections")
+            if input_idx < -1 or input_idx >= idx or slice_start < 0:
+                raise ValueError("projection overlap input index must refer to source or an earlier step")
+            if input_idx < 0 and slice_start != 0:
+                raise ValueError("projection overlap source input does not support a non-zero slice_start")
             if isinstance(projection, QuantizedProjection):
                 values, scales, gain, fp4 = _weight_parts(projection.weight)
                 if scales.dtype == torch.float8_e8m0fnu:
@@ -241,7 +266,7 @@ class ConcurrentProjectionChain:
             else:
                 values, scales, gain = projection.weight, None, None
                 width, activation_scale, kind = values.shape[1], None, "none"
-            if self.outputs and self.outputs[-1].shape[1] != width:
+            if input_idx >= 0 and self.outputs[input_idx].shape[1] - slice_start != width:
                 raise ValueError("projection chain output width must match the following input width")
             self.weights.append(values)
             self.scales.append(scales)
@@ -296,6 +321,9 @@ class ConcurrentProjectionChain:
                 self.side_plans += (projection.quantizer_plan,)
         else:
             self.plans = [p.plan.handle for p in self.plan_owners]
+            if not hasattr(self, "input_indices"):
+                self.input_indices = list(range(-1, len(self.plan_owners) - 1))
+                self.slice_starts = [0] * len(self.plan_owners)
         self.workspace_nbytes = max(plan.memory_requirements().scratch_nbytes for plan in self.side_plans)
         self.projections = self.parallel_plans = self.encoded_projection = self.arena = self.workspace = None
         self.outputs = None
@@ -318,7 +346,8 @@ class ConcurrentProjectionChain:
                                    self.quantizer_handle, self.dense_handle, self.stream_handle)
             else:
                 _start(source, self.weights, self.scales, self.gains, self.activation_scales,
-                       self.scale_kinds, outputs, workspace, self.plans, self.stream_handle)
+                       self.scale_kinds, self.input_indices, self.slice_starts,
+                       outputs, workspace, self.plans, self.stream_handle)
             return source, outputs, workspace, encoded_bases
         if self.encoded_projection is not None:
             projection = self.encoded_projection
@@ -329,25 +358,26 @@ class ConcurrentProjectionChain:
                 _start_encoded(source, projection.parts[0], projection.parts[1], projection.output,
                     *projection.encoded_bases, self.workspace, projection.quantizer_plan.handle,
                     projection.plan.handle, self.stream_handle)
-            return
+            return source
         _start(source, self.weights, self.scales, self.gains, self.activation_scales, self.scale_kinds,
-               self.outputs, self.workspace, self.plans, self.stream_handle)
+               self.input_indices, self.slice_starts, self.outputs, self.workspace, self.plans, self.stream_handle)
+        return source
 
     def finish(self, source, dependency):
         if self.projections is None:
             source, outputs, workspace, bases = source
             if bases is not None:
                 _join_encoded(source, dependency, outputs[0], *bases, workspace, self.stream_handle)
-            else:
-                _join(source, dependency, outputs, workspace, self.stream_handle)
-            return outputs[-1]
+                return outputs[0]
+            _join(source, dependency, outputs, workspace, self.stream_handle)
+            return tuple(outputs) if self.return_all else outputs[-1]
         if self.encoded_projection is not None:
             projection = self.encoded_projection
             _join_encoded(source, dependency, projection.output, *projection.encoded_bases,
                           self.workspace, self.stream_handle)
             return projection.output
-        _join(source, dependency, self.outputs, self.workspace, self.stream_handle)
-        return self.outputs[-1]
+        _join(dependency if source is None else source, dependency, self.outputs, self.workspace, self.stream_handle)
+        return tuple(self.outputs) if self.return_all else self.outputs[-1]
 
 
 def _run_encoded_with_rope(values_base, mma_base, weight_values, weight_mma_base,

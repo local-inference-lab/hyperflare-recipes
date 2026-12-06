@@ -122,11 +122,19 @@ class QwenGeometry:
     def valid_hc_lowranks(self) -> tuple[int, ...]:
         return tuple(self.hc_lowrank // ws for ws in (4, 2, 1))
 
-    def expert_scale_scratch_bytes_per_expert(self, world_size: int = 1) -> int:
+    def expert_scale_scratch_shapes(self, world_size: int = 1) -> tuple[tuple[int, int], tuple[int, int]]:
         w13_rows = ((2 * self.moe_intermediate_size // world_size + 127) // 128) * 128
         w13_cols = self.hidden_size // 16
         w2_cols = ((self.moe_intermediate_size // (16 * world_size) + 3) // 4) * 4
-        return w13_rows * w13_cols + self.hidden_size * w2_cols
+        return (w13_rows, w13_cols), (self.hidden_size, w2_cols)
+
+    def expert_scale_scratch_bytes_per_expert(self, world_size: int = 1) -> int:
+        (w13_rows, w13_cols), (w2_rows, w2_cols) = self.expert_scale_scratch_shapes(world_size)
+        return w13_rows * w13_cols + w2_rows * w2_cols
+
+    @property
+    def routed_expert_scale_bytes(self) -> int:
+        return self.num_hidden_layers * self.num_experts * self.expert_scale_scratch_bytes_per_expert()
 
     @property
     def text_geometry(self) -> dict[str, object]:

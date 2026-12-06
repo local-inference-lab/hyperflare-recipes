@@ -276,3 +276,132 @@ def test_cross_pass_router_and_fused_message_gates_match_reference(tokens):
         rel_l2 = (outs[idx].float() - ref.float()).norm() / ref.float().norm()
         assert cos.item() >= 0.9999, f"shared tokens={tokens} stream={idx} cos={cos.item()}"
         assert rel_l2.item() <= 1.5e-2, f"shared tokens={tokens} stream={idx} rel_l2={rel_l2.item()}"
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("tokens", [1, 2, 4, 7, 8, 16, 32, 64])
+@pytest.mark.parametrize(("hidden", "rank", "base_stream"), [(2304, 64, 0), (2304, 64, 4), (160, 16, 0)])
+def test_loop_tc_splitk_qkv_and_single_stream_match_reference(tokens, hidden, rank, base_stream):
+    """Tensor-Core Split-K QKV and single-stream decode gates match FP32 reference, torch.compile, and compile_forward."""
+    from ignition.preparation.compilation import compile_forward
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(600 + tokens + hidden + rank + base_stream)
+    eps = 1e-6
+    num_streams = 8
+
+    s0 = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16)
+    s1 = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16)
+    queries = torch.randn(num_streams, hidden, device=device, dtype=torch.float32) * (hidden ** -0.5)
+    dest = torch.randn(tokens, hidden, device=device, dtype=torch.float32)
+    norm_w = torch.randn(hidden, device=device, dtype=torch.bfloat16)
+
+    raw_weights = []
+    gws = []
+    for _ in range(4):
+        down = (torch.randn(rank, 2 * hidden, device=device) * 0.02).to(torch.bfloat16)
+        gain = (torch.randn(hidden, rank, device=device) * 0.02).to(torch.bfloat16)
+        forget = (torch.randn(hidden, rank, device=device) * 0.02).to(torch.bfloat16)
+        raw_weights.append((down, gain, forget))
+        gws.append(GateWeights(
+            down=down,
+            forget_gain=torch.cat((forget, gain), dim=0).contiguous(),
+            forget_t=forget.t().contiguous(),
+            gain_t=gain.t().contiguous(),
+        ))
+
+    router = PreparedCrossPassRouter(queries, tokens=tokens, hidden=hidden, eps=eps)
+    n0, n1, probs = router(s0, s1)
+
+    qkv = PreparedSharedQKVNormCat(
+        norm_w, base_stream=base_stream, num_streams=num_streams,
+        tokens=tokens, hidden=hidden, eps=eps, device=device, gates=tuple(gws[:3]),
+    )
+    assert qkv.use_fused_decode
+    outs = qkv.forward_fused(dest, n0, n1, probs)
+    for s in range(3):
+        ref = _reference_controller(dest, s0, s1, queries[base_stream + s], *raw_weights[s], norm_w, eps)
+        cos = torch.nn.functional.cosine_similarity(outs[s].float().flatten(), ref.float().flatten(), dim=0)
+        rel_l2 = (outs[s].float() - ref.float()).norm() / ref.float().norm()
+        assert cos.item() >= 0.9999, f"qkv T={tokens} H={hidden} R={rank} s={s} cos={cos.item()}"
+        assert rel_l2.item() <= 1.5e-2, f"qkv T={tokens} H={hidden} R={rank} s={s} rel_l2={rel_l2.item()}"
+
+    single_gate = PreparedMessageGate(
+        gws[3], norm_w, stream_idx=base_stream + 3, num_streams=num_streams,
+        tokens=tokens, hidden=hidden, eps=eps,
+    )
+    assert single_gate.use_single_tc == (2 <= tokens <= 7)
+    out_single = single_gate(dest, n0, n1, probs)
+    ref_single = _reference_controller(dest, s0, s1, queries[base_stream + 3], *raw_weights[3], norm_w, eps)
+    cos = torch.nn.functional.cosine_similarity(out_single.float().flatten(), ref_single.float().flatten(), dim=0)
+    rel_l2 = (out_single.float() - ref_single.float()).norm() / ref_single.float().norm()
+    assert cos.item() >= 0.9999, f"single T={tokens} H={hidden} R={rank} cos={cos.item()}"
+    assert rel_l2.item() <= 1.5e-2, f"single T={tokens} H={hidden} R={rank} rel_l2={rel_l2.item()}"
+
+    if tokens in (4, 64) and hidden == 2304 and base_stream == 0:
+        compiled_qkv = torch.compile(qkv.forward_fused, fullgraph=True)
+        c_outs = compiled_qkv(dest, n0, n1, probs)
+        for s in range(3):
+            assert torch.equal(c_outs[s], outs[s])
+        aot_qkv = compile_forward(lambda: qkv.forward_fused(dest, n0, n1, probs))
+        a_outs = aot_qkv()
+        for s in range(3):
+            assert torch.equal(a_outs[s], outs[s])
+        if single_gate.use_single_tc:
+            compiled_single = torch.compile(single_gate, fullgraph=True)
+            assert torch.equal(compiled_single(dest, n0, n1, probs), out_single)
+            aot_single = compile_forward(lambda: single_gate(dest, n0, n1, probs))
+            assert torch.equal(aot_single(), out_single)
+
+
+@torch.no_grad()
+def test_loop_non_power_of_two_rank_falls_back_cleanly():
+    """Non-power-of-two gate rank falls back to F.linear + Triton mix without Tensor-Core Split-K."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(707)
+    tokens, hidden, rank, eps, num_streams = 4, 256, 24, 1e-6, 4
+    s0 = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16)
+    s1 = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16)
+    queries = torch.randn(num_streams, hidden, device=device, dtype=torch.float32) * (hidden ** -0.5)
+    dest = torch.randn(tokens, hidden, device=device, dtype=torch.float32)
+    norm_w = torch.randn(hidden, device=device, dtype=torch.bfloat16)
+
+    gws, raws = [], []
+    for _ in range(3):
+        down = (torch.randn(rank, 2 * hidden, device=device) * 0.02).to(torch.bfloat16)
+        gain = (torch.randn(hidden, rank, device=device) * 0.02).to(torch.bfloat16)
+        forget = (torch.randn(hidden, rank, device=device) * 0.02).to(torch.bfloat16)
+        raws.append((down, gain, forget))
+        gws.append(GateWeights(
+            down=down,
+            forget_gain=torch.cat((forget, gain), dim=0).contiguous(),
+            forget_t=forget.t().contiguous(),
+            gain_t=gain.t().contiguous(),
+        ))
+    router = PreparedCrossPassRouter(queries, tokens=tokens, hidden=hidden, eps=eps)
+    n0, n1, probs = router(s0, s1)
+
+    qkv = PreparedSharedQKVNormCat(
+        norm_w, base_stream=0, num_streams=num_streams,
+        tokens=tokens, hidden=hidden, eps=eps, device=device, gates=tuple(gws),
+    )
+    assert not qkv.use_fused_decode
+    assert qkv.use_fused_mix
+    gates_fb = [PreparedMessageGate(gws[i], norm_w, stream_idx=i, num_streams=num_streams,
+                                    tokens=tokens, hidden=hidden, eps=eps) for i in range(3)]
+    for g in gates_fb:
+        assert not g.use_single_tc
+    cq, ck, cv = qkv(dest, n0, n1, probs)
+    outs_fb = qkv.mix_qkv(dest, n0, n1, probs,
+                          gates_fb[0].compute_fg(cq), gates_fb[1].compute_fg(ck), gates_fb[2].compute_fg(cv))
+    for i in range(3):
+        ref = _reference_controller(dest, s0, s1, queries[i], *raws[i], norm_w, eps)
+        assert torch.nn.functional.cosine_similarity(outs_fb[i].float().flatten(), ref.float().flatten(), dim=0).item() >= 0.9999
+    got = gates_fb[0](dest, n0, n1, probs)
+    ref0 = _reference_controller(dest, s0, s1, queries[0], *raws[0], norm_w, eps)
+    assert torch.nn.functional.cosine_similarity(got.float().flatten(), ref0.float().flatten(), dim=0).item() >= 0.9999
+
+    # Verify GateWeights @weight_container registration and non-specialized stream_idx=1 path.
+    from ignition.preparation.rebuild_manifest import CONTAINER_FIELDS
+    assert f"{GateWeights.__module__}.{GateWeights.__qualname__}" in CONTAINER_FIELDS
+    assert not any("_norm_cat_qkv_packed" in k for k in CONTAINER_FIELDS)

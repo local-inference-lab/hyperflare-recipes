@@ -36,6 +36,7 @@ from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
+    ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
     OnlineMXFP8Parameters,
     StreamOverlapParameters,
@@ -50,6 +51,10 @@ _TARGET_PAGE_LAYERS = 12
 # Rough estimates of what a rank holds beyond stored weights, state rows, and
 # pages: prepared weight layouts, replicated tensors, operator scratch, graphs, and
 # the CUDA context. They serve every speculation setting.
+# Conservative 40% estimate of NVFP4 routed-expert block-scale bytes saved by CSF; loading measures actual CSF size.
+_CSF_ESTIMATED_SCALE_SAVING_NUM = 2
+_CSF_ESTIMATED_SCALE_SAVING_DEN = 5
+
 _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
 # TP1 reserve reflects measured SM120 Qwen4-35B capture pool (~710 MiB); TP2/TP4 retain conservative defaults.
 _GRAPH_BYTES_QWEN4_35B = {1: 2560 << 20, 2: 5632 << 20, 4: 6144 << 20}
@@ -82,6 +87,7 @@ class Qwen38Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(requires_speculation=True)
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
@@ -138,6 +144,11 @@ class Qwen38Parameters(RecipeParameters):
                 f"context {context.checkpoint.context:,} exceeds DFlash2 draft "
                 f"max_position_embeddings {draft_limit:,}"
             )
+        if self.expert_scale_compression.encoding is not None:
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
+            if self.tiered_moe_offload.enabled:
+                raise UsageError("--expert-scale-compression cannot accompany tiered MoE offload")
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")
@@ -264,17 +275,46 @@ def inspect_replacement(metadata, replacement):
         values["context"] = context
     # Host-RAM FP8 PLE tables inflate total checkpoint file size without consuming GPU VRAM,
     # and non-CSF NVFP4 checkpoints need no scale expansion buffer.
+    has_qcfg = isinstance(raw.get("quantization_config"), dict)
     qcfg = raw.get("quantization_config") or {}
     qlayers = qcfg.get("quantized_layers") or {}
     ple_fp8 = qlayers.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
-    l0_exp = qlayers.get("model.language_model.layers.0.mlp.experts") or {}
-    is_csf = l0_exp.get("weight_scale_encoding") in ("csf", "csf_32x2_v1")
+    layer_experts = tuple(
+        qlayers.get(f"model.language_model.layers.{layer}.mlp.experts") or {}
+        for layer in range(geometry.num_hidden_layers)
+    )
+    all_nvfp4 = all(entry.get("quant_algo") in ("NVFP4", "W4A16_NVFP4") for entry in layer_experts)
+    is_csf = all(
+        entry.get("quant_algo") in ("NVFP4", "W4A16_NVFP4")
+        and entry.get("weight_scale_encoding") in ("csf", "csf_32x2_v1")
+        for entry in layer_experts
+    )
+    all_plain_nvfp4 = all_nvfp4 and all(
+        entry.get("weight_scale_encoding") not in ("csf", "csf_32x2_v1")
+        for entry in layer_experts
+    )
     bf16_mtp_experts = geometry is QWEN4_35B_GEOMETRY and bool(qlayers) and "mtp.layers.0.mlp.experts" not in qlayers
-    if geometry is QWEN4_35B_GEOMETRY and (ple_fp8 or not is_csf):
-        ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes
-        values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
+    if has_qcfg or geometry is QWEN4_35B_GEOMETRY:
+        if ple_fp8 or not is_csf:
+            ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes
+            values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
         if not is_csf:
             values["expansion_bytes"] = 0
+        if is_csf:
+            values["scale_compressed_device_bytes"] = MappingProxyType({
+                "csf": max(1, values["device_bytes"] - values["expansion_bytes"]),
+            })
+        elif all_plain_nvfp4:
+            csf_saving = (
+                geometry.routed_expert_scale_bytes
+                * _CSF_ESTIMATED_SCALE_SAVING_NUM
+                // _CSF_ESTIMATED_SCALE_SAVING_DEN
+            )
+            values["scale_compressed_device_bytes"] = MappingProxyType({
+                "csf": max(1, values["device_bytes"] - csf_saving),
+            })
+        else:
+            values["scale_compressed_device_bytes"] = MappingProxyType({})
     if values == original and not bf16_mtp_experts:
         return None
     return Qwen38Checkpoint(
@@ -312,6 +352,8 @@ RECIPE = Recipe(
             # Routed-expert block scales expand at load from 4,156,604,564 CSF bytes to
             # 48 layers x 512 experts x 307,200 bytes.
             expansion_bytes=3_393_142_636,
+            # Keeping CSF scales compressed avoids the load-time scale expansion.
+            scale_compressed_device_bytes={"csf": 73_529_505_900 - 3_393_142_636},
         ),
     ),
     context=262144,
@@ -374,6 +416,7 @@ QWEN4_35B_RECIPE = Recipe(
             device_bytes=23_475_959_640,
             draft_bytes=559_624_704,
             expansion_bytes=904_761_704,
+            scale_compressed_device_bytes={"csf": 23_475_959_640 - 904_761_704},
         ),
     ),
     context=QWEN4_35B_GEOMETRY.max_position_embeddings,
