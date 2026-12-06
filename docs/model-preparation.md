@@ -137,14 +137,18 @@ frontend/protocol tests and build Flare and Heliopause against the pinned
 revision. Compare rendered prompts and token
 IDs with upstream when changing encoder behavior.
 
-The preparation dependency tracks the `main` branch of
-`local-inference-lab/flashinfer` in `pyproject.toml`; `uv.lock` records the
-resolved commit. `.github/workflows/track-flashinfer-main.yml` checks
-`local-inference-lab/flashinfer` `main` every 15 minutes and updates `uv.lock`
-on `main` when it advances, so `uv sync --locked --extra prepare --extra test`
-tracks `main` without manual pin edits. To pull an unmerged commit ahead of the
-scheduled refresh, run `uv lock --upgrade-package flashinfer-python` or
-`python scripts/setup_preparation.py`.
+The preparation dependencies track the `main` branches of
+`local-inference-lab/flashinfer` (`flashinfer-python`) and
+`NVIDIA/hyperflare-inference` (`ignition` and `flare-heliopause`) in
+`pyproject.toml`; `uv.lock` records the resolved commits.
+`.github/workflows/track-flashinfer-main.yml` checks both upstream `main`
+branches every 15 minutes and updates `uv.lock` on `main` when either advances,
+so `uv sync --locked --extra test` tracks upstream `main` without manual pin
+edits. To pull a `main` commit ahead of the scheduled
+refresh, run `uv lock --upgrade-package flashinfer-python` or
+`uv lock --upgrade-package ignition --upgrade-package flare-heliopause`
+(both `NVIDIA/hyperflare-inference` packages must be upgraded together so `uv`
+advances their shared Git revision).
 For local FlashInfer development, install the sibling
 checkout explicitly with `uv pip install --python .venv/bin/python --no-deps -e ../flashinfer`;
 `uv sync --locked --extra prepare --extra test` restores the Git dependency.
@@ -547,8 +551,9 @@ rejects contexts above the pinned draft's 262144-token
 
 Qwen defaults to 32 concurrent requests, five MTP draft tokens, and 128 target-token
 rows, with explicit flags and configuration taking precedence. Verification is
-rectangular: the default catalog covers five drafts per request through batch 16
-and three drafts at batch 32. A core's capacities are fixed at export.
+packed: concurrent requests share the physical target-token budget across
+ragged draft prefixes, with 21 packed graphs and 7 width-one graphs at the
+default concurrency. A core's capacities are fixed at export.
 
 `ignition export qwen3.8-flash --speculative-method dflash2` selects
 [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)
@@ -1929,15 +1934,16 @@ selected GPUs.
 
 | Recipe | Draft tokens | Verification layout | Speculative graphs at default concurrency | Maximum drafts at batch 32 |
 |---|---:|---|---:|---:|
-| Qwen3.8 Flash, GLM 5.3 | 5 | Rectangular | 34 | 3 |
-| Step-5 | 3 | Rectangular | 24 | 3 |
+| Qwen3.8 Flash | 5 | Packed | 21 packed + 7 width-one | Up to 5, sharing 128 rows across requests |
+| GLM 5.3 | 5 | Rectangular | 27 | 3 |
+| Step-5 | 3 | Rectangular | 21 | 3 |
 | DeepSeek V4, MiniMax M3.1 | 5 | Packed | 64 packed + 6 width-one | Up to 5, sharing 128 rows across requests |
 | DeepSeek V4.1, MiMo V2.6 Pro, Kimi K3, Kimi K3.1 Pro, Nemotron Bolt, Qwen3.8 27B | 7 | Packed | 64 packed + 6 width-one | Up to 7, sharing 128 rows across requests |
-| Gemma 4 | 5 | Rectangular | 10 at concurrency 4 | Not prepared at default concurrency |
+| Gemma 4 | 5 | Rectangular | 7 at concurrency 4 | Not prepared at default concurrency |
 | Muse Spark | 7 | Packed | 49 packed + 3 width-one at concurrency 4 | Not prepared above concurrency 4 |
 
 The 128-row rectangular catalogs cover full draft depth through batch 16.
-Gemma 4's six-row default covers five drafts at batch 1 and two at batch 2,
+Gemma 4's six-row default covers five drafts at batch 1 and one at batch 2,
 with width-one execution at batch 4. The counts include
 width-one speculative graphs and exclude ordinary decode, prefill, maintenance,
 and vision graphs. Capturing full rectangular depth at batch 32 requires 192 rows
@@ -2031,11 +2037,12 @@ Select a subset of a core's captured execution capacities:
 
 `--mtp-draft-tokens N` limits each round to N drafts plus its pending input.
 `--mtp-draft-tokens 0` selects ordinary prefill, decode, and prefix-cache graphs
-without draft execution or draft-state updates. Speculative exports contain
-these ordinary graphs by default. Ignition's `--mtp-only` omits their construction,
-tuning, compilation, and capture, reducing preparation resources and core graph
-count. It requires positive draft depth and rejects `--no-mtp`; cores exported
-with it reject native `--mtp-draft-tokens 0`. Adaptive width-one rounds retain draft state so
+without draft execution or draft-state updates. Speculative exports omit these
+ordinary graphs by default to reduce preparation resources and core graph count;
+cores exported without `--include-no-mtp` reject native `--mtp-draft-tokens 0`.
+Ignition's `--include-no-mtp` additionally constructs, tunes, compiles, and
+captures the MTP-disabled execution mode; it requires positive draft depth and
+rejects `--no-mtp`. Adaptive width-one rounds retain draft state so
 later rounds can resume speculation. Ignition's `--no-mtp` excludes the draft model
 during preparation. `--mtp-adaptive-verification` selects among the loaded
 widths; `--no-mtp-adaptive-verification` selects the fixed width where captured,

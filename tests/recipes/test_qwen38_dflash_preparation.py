@@ -910,4 +910,3 @@ def test_parallel_draft_round_vocabulary_topk_wires_sharded_target_sparse_verify
     else:
         assert round_op.proposal_block is None
         assert proposals == ()
-

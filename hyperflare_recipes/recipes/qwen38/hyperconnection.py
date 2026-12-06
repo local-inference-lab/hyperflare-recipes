@@ -21,6 +21,11 @@ from hyperflare_recipes.components.hyperconnection_combine import (
     warmup_combine_norm,
     warmup_tiled_combine_down,
 )
+from hyperflare_recipes.components.hyperconnection_decode_pdl import (
+    launch_decode_combine_mix_pdl,
+    supports_decode_combine_mix_pdl,
+    warmup_decode_combine_mix_pdl,
+)
 from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate, PreparedShardedHyperconnectionGate
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.fixtures import hyperconnection as hc_fixtures
@@ -241,6 +246,36 @@ class PreparedHyperconnection:
         self._triton_combine_norm_mlp = None
         self._triton_tiled_combine_down = None
         self._triton_tiled_combine_down_mlp = None
+        self._pdl_decode_combine_mix = None
+        self._pdl_decode_combine_mix_mlp = None
+        if (
+            allow_combine_mix
+            and isinstance(following.gate, PreparedHyperconnectionGate)
+            and supports_decode_combine_mix_pdl(
+                self.tokens,
+                following.tokens,
+                self.hidden_size,
+                following.lowrank,
+                following.down.weight,
+                following.gate.weight,
+                device,
+                has_next_injection=following.injection is not None,
+            )
+        ):
+            spec = warmup_decode_combine_mix_pdl(
+                tokens=combine_tokens,
+                hidden_size=self.hidden_size,
+                lowrank=following.lowrank,
+                has_next_injection=following.injection is not None,
+                fuse_mlp=fuse_mlp,
+                eps=following.eps,
+                device=device,
+            )
+            if fuse_mlp:
+                self._pdl_decode_combine_mix_mlp = spec
+            else:
+                self._pdl_decode_combine_mix = spec
+            return
         if (
             allow_combine_mix
             and supports_tiled_combine_down(
@@ -356,37 +391,58 @@ class PreparedHyperconnection:
         combined = torch.empty_like(residual)
         return hc.run_combine(residual, block_output, injection, plan=self.plans["combine"], out=combined)
 
-    def combine_norm_runtime(self, residual, block_output, injection):
+    def combine_norm_runtime(self, residual, block_output, injection, *,
+                             out_combined=None, out_normalized=None):
         triton_cn = getattr(self, "_triton_combine_norm", None)
         if triton_cn is not None:
             grid, options = triton_cn
             return launch_combine_norm(
                 residual, block_output, injection, self.following.norm_gain,
                 grid=grid, options=options,
+                out_combined=out_combined, out_normalized=out_normalized,
             )
-        combined = torch.empty_like(residual)
-        normalized = torch.empty_like(residual)
+        combined = torch.empty_like(residual) if out_combined is None else out_combined
+        normalized = torch.empty_like(residual) if out_normalized is None else out_normalized
         return hc.run_combine_norm(residual, block_output, injection, self.following.norm_gain,
             eps=self.following.eps, zero_centered=False, plan=self.plans["combine_norm"],
             out=(combined, normalized))
 
-    def combine_norm_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
+    def combine_norm_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection, *,
+                                 out_combined=None, out_normalized=None):
         grid, options = self._triton_combine_norm_mlp
         return launch_combine_norm(
             residual, routed, injection, self.following.norm_gain,
             grid=grid, options=options,
             shared_projected=shared_projected, shared_gate=shared_gate,
+            out_combined=out_combined, out_normalized=out_normalized,
         )
 
     @property
     def has_combine_mix(self) -> bool:
-        return getattr(self, "_triton_tiled_combine_down", None) is not None
+        return (
+            getattr(self, "_triton_tiled_combine_down", None) is not None
+            or getattr(self, "_pdl_decode_combine_mix", None) is not None
+        )
 
     @property
     def has_combine_mix_mlp(self) -> bool:
-        return getattr(self, "_triton_tiled_combine_down_mlp", None) is not None
+        return (
+            getattr(self, "_triton_tiled_combine_down_mlp", None) is not None
+            or getattr(self, "_pdl_decode_combine_mix_mlp", None) is not None
+        )
 
     def combine_mix_runtime(self, residual, block_output, injection):
+        pdl_spec = getattr(self, "_pdl_decode_combine_mix", None)
+        if pdl_spec is not None:
+            return launch_decode_combine_mix_pdl(
+                residual,
+                block_output,
+                injection,
+                self.following.norm_gain,
+                self.following.down.weight,
+                self.following.gate.weight,
+                spec=pdl_spec,
+            )
         combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
             residual,
             block_output,
@@ -398,6 +454,19 @@ class PreparedHyperconnection:
         return combined, self.following.gate(bottleneck, normalized), next_injection
 
     def combine_mix_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
+        pdl_spec = getattr(self, "_pdl_decode_combine_mix_mlp", None)
+        if pdl_spec is not None:
+            return launch_decode_combine_mix_pdl(
+                residual,
+                routed,
+                injection,
+                self.following.norm_gain,
+                self.following.down.weight,
+                self.following.gate.weight,
+                spec=pdl_spec,
+                shared_projected=shared_projected,
+                shared_gate=shared_gate,
+            )
         combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
             residual,
             routed,

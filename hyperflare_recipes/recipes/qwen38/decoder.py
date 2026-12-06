@@ -48,6 +48,18 @@ class PreparedDecoderForward:
     def __init__(self, decoder):
         self.decoder = decoder
 
+    def _compiled_stages_with_pre_begin(self, pre_begin=None):
+        from .staged import build_decoder_stages
+
+        return build_decoder_stages(
+            self.decoder,
+            pre_begin=pre_begin,
+            variant=getattr(self, "compilation_variant", "shared"),
+        )
+
+    def compiled_stages(self):
+        return self._compiled_stages_with_pre_begin()
+
     def __call__(self):
         decoder = self.decoder
         errors = None if decoder.embedding_injection is None else decoder.embedding_injection.validate()
@@ -180,6 +192,7 @@ class ModelWeights:
                     attention = loader.load_gdn_projections(
                         attention_prefix,
                         include_replicated_ba=(layer >= 1 and load_replicated_row_shard),
+                        pack_ba=True,
                     )
                 moe = QwenMoeWeights.load(
                     loader,
@@ -222,7 +235,8 @@ class DecoderScratch:
     @classmethod
     def allocate(cls, tokens: int, device, *, sample_rows: int = 4, world_size: int = 1,
                  hyperconnection_lowrank: int | None = None,
-                 geometry: QwenGeometry = QWEN38_GEOMETRY):
+                 geometry: QwenGeometry = QWEN38_GEOMETRY,
+                 pack_gdn_ba: bool = False):
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("decoder token capacity must be a positive integer")
         if type(sample_rows) is not int or sample_rows <= 0:
@@ -250,6 +264,7 @@ class DecoderScratch:
         gdn = GDNScratch.allocate(
             tokens, device, world_size=world_size, output=block_output,
             hidden_size=g.hidden_size, key_heads=g.linear_num_key_heads, value_heads=g.linear_num_value_heads,
+            pack_ba=pack_gdn_ba,
         )
         qsa = QSAScratch.allocate(
             tokens, device, world_size=world_size, output=block_output,
@@ -933,15 +948,18 @@ class PreparedDecoder:
                     workspace=workspaces, projection_workspace=workspaces, prefill=False,
                     num_valid_tokens=None)
             else:
-                # Pipelined DMA prefill overlaps cooperative routed experts on the main
-                # stream with auxiliary-stream DMA flag kernels; reserving two SMs keeps
-                # the cooperative grid below the device SM count so concurrent flag
-                # publishers can dispatch without deadlocking the hardware scheduler.
+                # Pipelined prefill overlaps cooperative routed experts on the main
+                # stream with auxiliary-stream collectives; reserving SMs keeps the
+                # cooperative grid below the active SM count so concurrent collective
+                # CTAs can dispatch without deadlocking the hardware scheduler.
+                from hyperflare_recipes.components.collectives import _collective_reserve_sms
+
+                moe_reserve_sms = _collective_reserve_sms(runtime) if self.pipelined_prefill else 0
                 moe = PreparedQwenMoe(source, layer_weights.moe, session=session, name=f"{prefix}.moe",
                     scratch=layer_scratch.moe, workspace=workspaces,
                     projection_workspace=workspaces, prefill=state.mode == "prefill",
                     num_valid_tokens=None if self.pipelined_prefill else state.gdn.num_tokens,
-                    reserve_sms=2 if self.pipelined_prefill else 0,
+                    reserve_sms=moe_reserve_sms,
                     shard_source=shard_scratch.hyperconnection.block_input if layer_sharded else None,
                     allow_row_shard_a4=bool(layer_sharded and allow_triton_gate and ffn_a4_buffers is not None),
                     local_shared_scratch=local_shared_scratch if layer_sharded else None)
@@ -1163,7 +1181,17 @@ class PreparedDecoder:
                     shard_scratch.residual, layer_scratch.residual, runtime=runtime, session=session,
                     coordinator=coordinator, name=f"{name}.final_res_gather.b")
         allow_triton_combine_norm = state.mode == "prefill" and not verification
-        allow_combine_mix = allow_triton_combine_norm and not self.pipelined_prefill and not self.row_shard_dma
+        allow_decode_combine_mix = (
+            state.mode == "decode"
+            and not self.pipelined_prefill
+            and not self.row_shard_dma
+            and self.tokens <= 32
+        )
+        allow_combine_mix = (
+            (allow_triton_combine_norm or allow_decode_combine_mix)
+            and not self.pipelined_prefill
+            and not self.row_shard_dma
+        )
         for index, (attn_hc, _, mlp_hc, moe) in enumerate(self.layers):
             if mlp_hc is None:
                 continue
@@ -1180,7 +1208,7 @@ class PreparedDecoder:
             if index != 0 and ((self.sample and not self._single_row_final_mixer) or index + 1 < len(self.layers)):
                 following = self.layers[index + 1][0] if index + 1 < len(self.layers) else self.final_mixer
                 fuse_mlp = (
-                    allow_triton_combine_norm
+                    (allow_triton_combine_norm or allow_decode_combine_mix)
                     and not self.pipelined_prefill
                     and not self.row_shard_dma
                     and not self.reductions
@@ -1191,52 +1219,59 @@ class PreparedDecoder:
                     session=session, name=f"{name}.layer{index}.mlp_combine_norm",
                     fuse_mlp=fuse_mlp, allow_triton_combine_norm=allow_triton_combine_norm,
                     allow_combine_mix=allow_combine_mix)
+        if self.row_shard_dma or self.pipelined_prefill:
+            from hyperflare_recipes.components.collectives import _collective_reserve_sms
+
+            def _register_collective_parallel(op, *plans):
+                required_sms = _collective_reserve_sms(getattr(op, "runtime", None))
+                for plan in plans:
+                    workspaces.register_parallel(op.plan, plan, reserve_sms=required_sms)
+
         if self.row_shard_dma:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 if index == 0:
                     _, cr_att_1, cr_mlp_0, _ = self.pipelined_reductions[0]
                     if mlp_hc is not None and "combine_norm" in attn_hc.plans:
                         attn_cn = attn_hc.plans["combine_norm"]
-                        workspaces.register_parallel(cr_att_1.reduce.plan, attn_cn)
-                        workspaces.register_parallel(cr_mlp_0.reduce.plan, attn_cn)
+                        _register_collective_parallel(cr_att_1.reduce, attn_cn)
+                        _register_collective_parallel(cr_mlp_0.reduce, attn_cn)
                     continue
                 (cr_ag_0, _, _, _, cr_ffn_0, cr_ffn_1, cr_mlp_0, cr_mlp_1) = self.pipelined_reductions[index]
                 if mlp_hc is not None and cr_mlp_0 is not None:
                     if "combine_norm" in attn_hc.plans:
                         attn_cn = attn_hc.plans["combine_norm"]
-                        workspaces.register_parallel(cr_mlp_0.reduce.plan, attn_cn)
-                        workspaces.register_parallel(cr_ffn_0.gather.plan, attn_cn)
+                        _register_collective_parallel(cr_mlp_0.reduce, attn_cn)
+                        _register_collective_parallel(cr_ffn_0.gather, attn_cn)
                     if "combine_norm" in mlp_hc.plans:
-                        workspaces.register_parallel(cr_ffn_1.gather.plan, mlp_hc.plans["combine_norm"])
-                        workspaces.register_parallel(cr_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
+                        _register_collective_parallel(cr_ffn_1.gather, mlp_hc.plans["combine_norm"])
+                        _register_collective_parallel(cr_mlp_1.reduce, mlp_hc.plans["combine_norm"])
                 if index >= 2:
                     prev_cr_ffn_1 = self.pipelined_reductions[index - 1][5]
                     prev_cr_mlp_1 = self.pipelined_reductions[index - 1][7]
                     prev_moe = self.layers[index - 1][3]
                     ba_shard_plan = getattr(getattr(attention, "ba_shard_projection", None), "plan", None)
-                    for plan in _hc_plans(attn_hc) + _non_none(ba_shard_plan):
-                        workspaces.register_parallel(prev_cr_ffn_1.gather.plan, plan)
-                    for plan in _moe_compute_plans(prev_moe):
-                        workspaces.register_parallel(cr_ag_0.gather.plan, plan)
-                    for plan in _attention_plans(attention, is_qsa=index % 4 == 3):
-                        workspaces.register_parallel(prev_cr_mlp_1.reduce.plan, plan)
+                    _register_collective_parallel(prev_cr_ffn_1.gather, *(_hc_plans(attn_hc) + _non_none(ba_shard_plan)))
+                    _register_collective_parallel(cr_ag_0.gather, *_moe_compute_plans(prev_moe))
+                    _register_collective_parallel(prev_cr_mlp_1.reduce, *_attention_plans(attention, is_qsa=index % 4 == 3))
         elif self.pipelined_prefill:
             for index, (attn_hc, attention, mlp_hc, _) in enumerate(self.layers):
                 cr_att_0, cr_att_1, cr_mlp_0, cr_mlp_1 = self.pipelined_reductions[index]
                 if mlp_hc is not None and cr_att_1 is not None:
                     attn_cn = attn_hc.plans.get("combine_norm")
                     if attn_cn is not None:
-                        workspaces.register_parallel(cr_att_1.reduce.plan, attn_cn)
-                        workspaces.register_parallel(cr_mlp_0.reduce.plan, attn_cn)
+                        _register_collective_parallel(cr_att_1.reduce, attn_cn)
+                        _register_collective_parallel(cr_mlp_0.reduce, attn_cn)
                     if index > 0 and "combine_norm" in mlp_hc.plans:
-                        workspaces.register_parallel(cr_mlp_1.reduce.plan, mlp_hc.plans["combine_norm"])
+                        _register_collective_parallel(cr_mlp_1.reduce, mlp_hc.plans["combine_norm"])
                 if index >= 2:
                     prev_cr_mlp_1 = self.pipelined_reductions[index - 1][3]
                     prev_mlp_cn = self.layers[index - 1][2].plans.get("combine_norm")
                     if cr_att_0 is not None and prev_mlp_cn is not None:
-                        workspaces.register_parallel(cr_att_0.reduce.plan, prev_mlp_cn)
-                    for plan in _hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3):
-                        workspaces.register_parallel(prev_cr_mlp_1.reduce.plan, plan)
+                        _register_collective_parallel(cr_att_0.reduce, prev_mlp_cn)
+                    _register_collective_parallel(
+                        prev_cr_mlp_1.reduce,
+                        *(_hc_plans(attn_hc) + _attention_plans(attention, is_qsa=index % 4 == 3)),
+                    )
         if self.sample:
             if self._single_row_final_mixer:
                 state.prepare_hidden(scratch.hidden[:1], scratch.sample_hidden, single_row=True)
@@ -2224,6 +2259,8 @@ class PreparedDecoder:
         else:
             normalized = None
             prefetched_mix = None
+            pending_pred = [None]
+            defer_pred = pending_pred if self._tiered_moe is not None else None
             for index, (attn_hc, attention, mlp_hc, moe) in enumerate(self.layers):
                 if index == 1:
                     if hasattr(self.ple, "add_to_residual"):
@@ -2242,6 +2279,9 @@ class PreparedDecoder:
                 if self.capture_mixed_input and (index - 1) in self.context_layers:
                     self._capture_context_layer(capture, index - 1, mixed)
                 if mlp_hc is None:
+                    if pending_pred[0] is not None:
+                        self._tiered_moe.join_pending_predict(pending_pred[0], mixed)
+                        pending_pred[0] = None
                     attention(mixed, runtime.qsa)
                     normalized = None
                     break
@@ -2265,6 +2305,9 @@ class PreparedDecoder:
                 else:
                     residual, normalized = attn_hc.combine_norm_runtime(residual, block, injection)
                     mixed, injection = mlp_hc.mix_runtime(residual, normalized)
+                if pending_pred[0] is not None:
+                    self._tiered_moe.join_pending_predict(pending_pred[0], mixed)
+                    pending_pred[0] = None
                 moe_valid = None if is_single_row_tail else runtime.gdn.num_tokens
                 mlp_uses_combine_only = (
                     index == 0 or ((not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers))
@@ -2272,7 +2315,9 @@ class PreparedDecoder:
                 if (not self.reductions
                         and not mlp_uses_combine_only
                         and mlp_hc.has_combine_mix_mlp):
-                    routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+                    routed, shared_projected, shared_gate = moe.parts_runtime(
+                        mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
+                    )
                     residual, next_mixed, next_inj = mlp_hc.combine_mix_mlp_runtime(
                         residual, routed, shared_projected, shared_gate, injection
                     )
@@ -2281,17 +2326,22 @@ class PreparedDecoder:
                 elif (not self.reductions
                         and not mlp_uses_combine_only
                         and getattr(mlp_hc, "_triton_combine_norm_mlp", None) is not None):
-                    routed, shared_projected, shared_gate = moe.parts_runtime(mixed, num_valid_tokens=moe_valid)
+                    routed, shared_projected, shared_gate = moe.parts_runtime(
+                        mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
+                    )
                     residual, normalized = mlp_hc.combine_norm_mlp_runtime(
                         residual, routed, shared_projected, shared_gate, injection
                     )
                 else:
                     if (self.reductions and getattr(self.reductions[index][1], "fused_addend", False)
                             and not getattr(moe.experts, "reduces_into_shared", False)):
-                        routed, shared = moe(mixed, num_valid_tokens=moe_valid, combine_output=False)
+                        routed, shared = moe(
+                            mixed, num_valid_tokens=moe_valid, combine_output=False,
+                            pending_pred_out=defer_pred,
+                        )
                         block = self.reductions[index][1](routed, addend=shared)
                     else:
-                        block = moe(mixed, num_valid_tokens=moe_valid)
+                        block = moe(mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred)
                         if self.reductions:
                             block = self.reductions[index][1](block)
                     if mlp_uses_combine_only:
@@ -2307,6 +2357,9 @@ class PreparedDecoder:
                     self.layer_outputs[index].copy_(residual)
                 if not self.capture_mixed_input and index in self.context_layers:
                     self._capture_context_layer(capture, index, residual)
+            if pending_pred[0] is not None:
+                self._tiered_moe.join_pending_predict(pending_pred[0], residual)
+                pending_pred[0] = None
         if not self.sample:
             self.state.finish_runtime(runtime, None, residual)
             if self.completion_recorder is not None:

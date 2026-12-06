@@ -14,13 +14,17 @@ from pathlib import Path
 import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
+from hyperflare_recipes.components.prefill_capacity import (
+    aligned_prefill_capacities,
+    row_shard_prefill_alignment,
+)
 from hyperflare_recipes.components.prompt_logprobs import (
     PreparedScoredPrefill, PromptScoring, prefill_graph_count, prefill_modes,
     prefill_variants, terminal_prefill_capacities,
 )
 
 from ignition.components.capacity import (
-    speculative_token_capacity, batch_capacities, prefill_capacities,
+    speculative_token_capacity, batch_capacities,
     request_capacity, serving_modes,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -202,7 +206,13 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def prefill_capacities(self):
-        return prefill_capacities(self.prefill_chunk_size)
+        alignment = row_shard_prefill_alignment(
+            row_shard_prefill=self.row_shard_prefill,
+            world_size=len(self.devices),
+            stream_overlap=self.stream_overlap and self.hosts is None,
+            supported_world_sizes=self.parameters.row_shard_prefill_world_sizes,
+        )
+        return aligned_prefill_capacities(self.prefill_chunk_size, alignment=alignment)
 
     @property
     def batch_capacities(self):
@@ -332,8 +342,10 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         num_layers=42, num_experts=288, hidden_size=4096,
         intermediate_size=2048 // shard.world_size, top_k=8,
         kernel_cache=config.kernel_cache,
+        checkpoint_key=TieredMoeAttachment.checkpoint_key_for(manifest),
         s_active_decode=64, s_active_prefill=64,
         is_sigmoid_router=True, k_dma=1, k_nvme=4,
+        rank=shard.rank, world_size=shard.world_size,
     )
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
                                 expert_activation=expert_activation,
@@ -453,14 +465,16 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
                                                                hidden_size=4096, ipc=ipc)
             vocabulary_collective = create_all_gather_runtime(group, device,
                 max_rows=sample_rows, columns=154880, ipc=ipc)
-        identity = hashlib.sha256(json.dumps({"config": json.loads((snapshot / "config.json").read_text()),
+        tuning_payload = {"config": json.loads((snapshot / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
-            "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only,
-            **tiered.identity_fields()}, sort_keys=True).encode()).hexdigest()
+            "contract": "glm5next.graph-inputs.v3", "vision": not config.language_model_only}
+        tuning_identity = hashlib.sha256(json.dumps(tuning_payload, sort_keys=True).encode()).hexdigest()
+        identity = hashlib.sha256(json.dumps({**tuning_payload, **tiered.identity_fields()}, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
-            device=device, checkpoint=identity, workload_schema="glm-text-stack-tp-v1",
+            device=device, checkpoint=tuning_identity, forward_namespace=tiered.identity_fields(),
+            workload_schema="glm-text-stack-tp-v1",
             numerical_policy="default", coordinator=coordinator,
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
