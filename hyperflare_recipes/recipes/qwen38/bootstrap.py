@@ -500,6 +500,12 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                     PreparedDraftDistribution.broadcast_layout(slots_capacity),
                     PreparedDraftBlockBroadcast.broadcast_layout(slots_capacity, max_width - 1),
                 )
+    qsa_decode_max_rows = qsa_prefill_max_rows = 0
+    if group is not None and shard.world_size in (2, 4):
+        if config.context % (64 * shard.world_size) == 0:
+            qsa_decode_max_rows = min(128, max(config.request_capacity, sample_rows))
+        if config.prefill_chunk_size >= 512 and config.prefill_chunk_size % (32 * shard.world_size) == 0:
+            qsa_prefill_max_rows = config.prefill_chunk_size // shard.world_size
     if coordinator is not None and coordinator.spans_hosts:
         from hyperflare_recipes.components.collectives import packed_broadcast_layout
 
@@ -510,9 +516,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             max_tokens=max(config.request_capacity, vocabulary_rows, hidden_rows), pipe_tokens=config.token_capacity, hidden_size=reduction_width,
             gather_bytes=max(vocabulary_rows * (g.vocab_size // shard.world_size) * 2,
                              hidden_rows * (g.hidden_size // shard.world_size) * 2,
+                             qsa_decode_max_rows * 2048 * 2,
+                             qsa_prefill_max_rows * 1024 * 2,
                              (result_bytes + 15) // 16 * 16), core_storage=core_storage, ring=config.roce_ring, ring_open=config.roce_chain)
         hidden_gather_collective = collective if has_dflash else None
         shortlist_gather_collective = collective if has_dflash else None
+        qsa_decode_gather_collective = collective if qsa_decode_max_rows > 0 else None
+        qsa_prefill_gather_collective = collective if qsa_prefill_max_rows > 0 else None
     elif group is not None:
         collective = create_all_reduce_runtime(group, device, max_tokens=max(config.token_capacity, draft_rows), hidden_size=reduction_width, ipc=ipc)
         if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS:
@@ -528,18 +538,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             shortlist_cols = ((shortlist_top_k * 4 + 63) // 64) * 64
             shortlist_gather_collective = create_all_gather_runtime(group, device,
                 max_rows=draft_rows, columns=shortlist_cols * shard.world_size, ipc=ipc)
-        if shard.world_size in (2, 4):
-            qsa_decode_max_rows = min(128, max(config.request_capacity, sample_rows))
-            if config.context % (64 * shard.world_size) == 0 and qsa_decode_max_rows > 0:
-                qsa_decode_gather_collective = create_all_gather_runtime(
-                    group, device, max_rows=qsa_decode_max_rows, columns=2048 * shard.world_size, ipc=ipc
-                )
-            if config.prefill_chunk_size >= 512 and config.prefill_chunk_size % (32 * shard.world_size) == 0:
-                qsa_prefill_gather_collective = create_all_gather_runtime(
-                    group, device,
-                    max_rows=config.prefill_chunk_size // shard.world_size,
-                    columns=1024 * shard.world_size, ipc=ipc,
-                )
+        if qsa_decode_max_rows > 0:
+            qsa_decode_gather_collective = create_all_gather_runtime(
+                group, device, max_rows=qsa_decode_max_rows, columns=2048 * shard.world_size, ipc=ipc
+            )
+        if qsa_prefill_max_rows > 0:
+            qsa_prefill_gather_collective = create_all_gather_runtime(
+                group, device,
+                max_rows=qsa_prefill_max_rows,
+                columns=1024 * shard.world_size, ipc=ipc,
+            )
     collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
     session = preparation_session(
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
