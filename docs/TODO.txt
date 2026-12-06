@@ -687,3 +687,10 @@
     `hyperflare_recipes/recipes/deepseek41/dcp.py` once `flashinfer#622` is on
     `flashinfer@main`, and close once wired DCP export and native serving pass
     parity checks on supported SM120 topologies.
+
+[ ] Wire per-position 3D speculative grammar masks (`grammar_masks` and
+    `grammar_mask_count`) into target recipes, host/device contract
+    negotiation, and `--direct` count population, then complete Layer-3
+    exported-core `ignition export` + `flare run` qualification with grammar
+    enabled (component-level 3D target scoring, `PreparedDraftDistribution`,
+    and `PreparedStochasticVerification` hardening are implemented).
