@@ -75,6 +75,7 @@ def _check_shortlist_replay(batch, *, compiled_control):
         if compiled_control:
             torch.testing.assert_close(output, reference, rtol=0, atol=0, equal_nan=True)
             continue
+        ulp = torch.zeros_like(reference)
         for position in range(1, width):
             logits = source[:, position].clone()
             unary, ids = logits.topk(16, dim=-1, sorted=False)
@@ -83,7 +84,22 @@ def _check_shortlist_replay(batch, *, compiled_control):
             logits.fill_(-torch.inf)
             logits.scatter_(1, ids, unary + correction.float())
             reference[:, position - 1].copy_(logits)
-        torch.testing.assert_close(output, reference, rtol=0, atol=0, equal_nan=True)
+            corr_abs = correction.abs()
+            corr_ulp = (torch.nextafter(corr_abs, torch.full_like(corr_abs, torch.inf)) - corr_abs).float()
+            step_ulp = torch.zeros_like(logits)
+            step_ulp.scatter_(1, ids, corr_ulp)
+            ulp[:, position - 1].copy_(step_ulp)
+        # Inductor max-autotune can select a Triton bmm kernel whose FP32 reduction order differs
+        # from eager cuBLAS bmm, shifting BF16 output rounding by at most 1 BF16 ULP at half-way
+        # ties; compiled_control=True above enforces bit-exact batched-vs-sequential equality.
+        assert torch.equal(output == -torch.inf, reference == -torch.inf)
+        assert torch.equal(torch.isposinf(output), torch.isposinf(reference))
+        assert torch.equal(torch.isnan(output), torch.isnan(reference))
+        finite = torch.isfinite(reference)
+        ref_finite = reference[finite]
+        ref_abs = ref_finite.abs()
+        fp32_ulp = torch.nextafter(ref_abs, torch.full_like(ref_abs, torch.inf)) - ref_abs
+        assert torch.all((output[finite] - ref_finite).abs() <= ulp[finite] + fp32_ulp)
 
 
 @torch.no_grad()
