@@ -279,22 +279,27 @@ class PreparedParallelDraftRound:
                     shortlist_scores_example = torch.empty(
                         (b, self.shortlisted_selector.top_k),
                         dtype=torch.float32, device=device)
+        markov_bias_example = None
+        if proposals and self.markov is not None and self.draft is not None and self.selector is None:
+            markov_dtype = getattr(self.markov, "logit_dtype", None)
+            if markov_dtype is None:
+                markov_logits = getattr(self.markov, "logits", None)
+                markov_dtype = torch.float32 if markov_logits is None else markov_logits.dtype
+            markov_bias_example = torch.empty((b, o.requests.vocab_size),
+                dtype=markov_dtype, device=self.owner.requests.histogram.device)
         for index, proposal in enumerate(proposals):
-            bias = (None if self.markov is None else torch.empty((b, o.requests.vocab_size),
-                dtype=torch.float32, device=self.owner.requests.histogram.device))
             if direct_shortlist:
                 proposal.bind_shortlist_scores(shortlist_scores_example,
                                                shortlist_example[:, index + o.logit_offset])
             elif self.shortlisted_selector is not None and self.shortlisted_selector.top_k <= DRAFT_CANDIDATES:
                 proposal.bind_shortlist(shortlist_example[:, index + o.logit_offset])
-            elif (self.draft is not None and self.selector is None
-                    and (self.markov is None or bias is not None)):
+            elif self.draft is not None and self.selector is None:
                 if getattr(self.draft, "logit_pre_sliced", False):
-                    proposal.bind_logits(draft_logits_example.view(b, w - 1, -1)[:, index], bias)
+                    proposal.bind_logits(draft_logits_example.view(b, w - 1, -1)[:, index], markov_bias_example)
                 else:
                     block = self.draft_inputs.shape[1]
                     proposal.bind_logits(draft_logits_example.view(b, block, -1)[:, index + o.logit_offset],
-                        bias)
+                        markov_bias_example)
             proposal.prepare()
         if fuse_markov:
             from .markov_sampling import PreparedMarkovProposals, PreparedDraftTokenBroadcast
