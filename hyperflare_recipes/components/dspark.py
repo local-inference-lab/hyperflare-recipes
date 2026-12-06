@@ -519,8 +519,14 @@ class PreparedContext:
             (len(self.stages), auxiliary.shape[0], 512), dtype=torch.bfloat16, device=device
         )
         gather_handles = [-1 if part.single else part.handle for part in self._gather_parts]
+        # Realize unrealized SM120 metadata.positions once so Inductor shares one pool0
+        # buffer across _start_dspark_context (aux stream) and _join_dspark_context (main stream).
+        positions = metadata.positions
+        snapshot = getattr(getattr(torch.ops, "flare", None), "snapshot", None)
+        if snapshot is not None:
+            positions = snapshot(positions)
         _start_dspark_context(
-            auxiliary, metadata.positions,
+            auxiliary, positions,
             self._main_weights[0], self._main_weights[1], self._main_gain, self._main_act_scale,
             self._main_scale_kind, self.plans[0],
             self.norm.weight, self.norm.eps, self.plans[1], self.norm.zero_centered,
@@ -530,7 +536,7 @@ class PreparedContext:
             gather_handles, self._gather_starts, self._gather_ends,
             buffers, workspace_buf, normalized_all, self.stream_handle,
         )
-        return auxiliary, metadata.positions, buffers, workspace_buf, normalized_all
+        return auxiliary, positions, buffers, workspace_buf, normalized_all
 
     def start_prepare_main(self, auxiliary):
         """Launch only the local sharded ``main_proj`` GEMM on the auxiliary stream.
