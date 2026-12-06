@@ -50,7 +50,7 @@ def _make_plan(*, gpus: tuple[Gpu, ...], row_shard_prefill: bool) -> Plan:
 def test_recipe_and_plan_gate_row_shard_prefill_to_tp4(monkeypatch):
     from dataclasses import replace
 
-    assert ds_recipe.RECIPE.parameters.row_shard_prefill_world_sizes == (4,)
+    assert ds_recipe.RECIPE.parameters.row_shard_prefill_world_sizes == (4, 8)
 
     default_cfg = PreparationConfig()
     assert default_cfg.row_shard_prefill is False
