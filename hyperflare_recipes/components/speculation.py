@@ -308,6 +308,8 @@ class PreparedSpeculativeDistributions:
     Optional physical-slot grammar masks describe each conditional prefix.
     """
 
+    _needs_vocab_ids = True
+
     @staticmethod
     def scratch_layout(batch, width, vocab, *, chunk_width=None):
         cw = width if chunk_width is None else min(width, int(chunk_width))
@@ -351,7 +353,7 @@ class PreparedSpeculativeDistributions:
         self.grammar_masks, self.grammar_mask_count = grammar_masks, grammar_mask_count
         self.rows = torch.arange(batch, device=device)
         self.columns = torch.arange(width, device=device)
-        self.vocab_ids = None if device.type == "cuda" else requests.vocab_ids
+        self.vocab_ids = requests.vocab_ids if (self._needs_vocab_ids and device.type != "cuda") else None
         for tensor in (self.rows, self.columns):
             record_numeric_tensor(tensor)
         if self.vocab_ids is not None:
