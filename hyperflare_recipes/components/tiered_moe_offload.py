@@ -2253,21 +2253,29 @@ class PreparedTieredRoutedExperts:
             rt.join_pending_predict(pending, out)
             return out
 
-        # Prefill chunk-tiled path (tiles all E experts through the shared S_active staging buffer)
         local_ids = torch.empty_like(ids)
         local_weights = torch.empty_like(weights)
+        _op_tile_prepare(
+            rt.dir_meta, rt._state_reads, rt.device_pool,
+            rt.active_count, rt._active_reads,
+            rt.staging_tensors, self._layer_scales_list,
+            ids, weights, num_valid_tokens, local_ids, local_weights,
+            self.layer, E, self.s_active, 0, min(E, self.s_active),
+            self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
+        )
         acc: torch.Tensor | None = None
         for tile_start in range(0, E, self.s_active):
-            tile_end = min(E, tile_start + self.s_active)
-            _op_tile_prepare(
-                rt.dir_meta, rt._state_reads, rt.device_pool,
-                rt.active_count, rt._active_reads,
-                rt.staging_tensors, self._layer_scales_list,
-                ids, weights, num_valid_tokens,
-                local_ids, local_weights,
-                self.layer, E, self.s_active, tile_start, tile_end,
-                self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
-            )
+            following = tile_start + self.s_active
+            if following < E:
+                # The current weights are staged. The copy engine can fill pool
+                # slots for the following tile while b12x reads the staging buffer.
+                next_ids = torch.empty_like(ids)
+                next_weights = torch.empty_like(weights)
+                _op_demand_and_remap(
+                    rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                    ids, weights, num_valid_tokens, next_ids, next_weights,
+                    self.layer, E, self.s_active, following, min(E, following + self.s_active), rt.cache_dir,
+                )
             part = self.staged(
                 source,
                 local_ids,
@@ -2279,6 +2287,14 @@ class PreparedTieredRoutedExperts:
                 acc = part.float()
             else:
                 acc.add_(part.float())
+            if following < E:
+                # Depend on the completed expert output before overwriting staging.
+                _op_wait_and_gather(
+                    rt.dir_meta, rt._state_reads, rt.device_pool, rt.active_count, rt._active_reads,
+                    rt.staging_tensors, self._layer_scales_list, next_ids, part,
+                    self.layer, E, self._slab_bytes, self._b_w1, self._b_w2, self._b_w1s, self._b_w2s, rt.cache_dir,
+                )
+                local_ids, local_weights = next_ids, next_weights
         assert acc is not None
         out = acc.to(source.dtype)
         return (out, None) if defer_join else out

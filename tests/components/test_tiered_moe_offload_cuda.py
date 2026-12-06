@@ -750,7 +750,8 @@ def test_tiered_moe_cuda_shadow_recur_embed_and_direct_prefetch(kernel_mod):
         control.close()
 
 
-def test_tiered_moe_cuda_mxfp4_packer_and_b12x_exact_parity(tmp_path, kernel_cache_dir):
+@pytest.mark.parametrize("slots", [16, 6])
+def test_tiered_moe_cuda_mxfp4_packer_and_b12x_exact_parity(tmp_path, kernel_cache_dir, slots):
     """Pack real b12x MXFP4 QMMA_REPACKED experts (DeepSeek V4.1 Flash layout) and verify exact numerical parity."""
     from b12x.moe import fused_moe as moe
     from ignition.preparation.scratch import ScratchArena
@@ -790,7 +791,7 @@ def test_tiered_moe_cuda_mxfp4_packer_and_b12x_exact_parity(tmp_path, kernel_cac
     cfg = TieredMoeConfig(
         num_layers=L, num_experts=E, hidden_size=H, intermediate_size=I_local, top_k=top_k,
         extents_dir=tmp_path / "mxfp4_ext", predictor_mode="none",
-        s_active_decode=16, s_active_prefill=16, router_score_mode="sqrtsoftplus",
+        s_active_decode=slots, s_active_prefill=slots, router_score_mode="sqrtsoftplus",
         rank=1, world_size=2,
     )
     packer = TieredExpertExtentPacker(cfg)
@@ -838,7 +839,7 @@ def test_tiered_moe_cuda_mxfp4_packer_and_b12x_exact_parity(tmp_path, kernel_cac
                 rt.vram_owner, rt.vram_last_use, rt.vram_pin_step, rt.vram_slot_comp, rt.vram_slot_cookie,
                 rt.ram_owner, rt.ram_last_use, rt.ram_slot_comp, rt.ram_slot_cookie,
                 rt.init_status,
-                L, E, slab_bytes, rt.max_vram_slots, rt.max_ram_slots, 16, 16,
+                L, E, slab_bytes, rt.max_vram_slots, rt.max_ram_slots, slots, slots,
             )
         compute_stream.synchronize()
         assert int(rt.init_status.item()) == 0
@@ -873,6 +874,52 @@ def test_tiered_moe_cuda_mxfp4_packer_and_b12x_exact_parity(tmp_path, kernel_cac
             session.tune(show_progress=False)
             session.freeze()
 
+            if slots < E:
+                valid = torch.full((1,), T, dtype=torch.int32, device=device)
+                replay_ids = ids.clone()
+                replay_weights = wts.clone()
+                compute_stream.wait_stream(torch.cuda.current_stream(device))
+                with torch.cuda.stream(compute_stream):
+                    off_ops[0](x, replay_ids, replay_weights, num_valid_tokens=valid)
+                    ref_ops[0](x, replay_ids, replay_weights)
+                compute_stream.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=compute_stream):
+                    output = off_ops[0](x, replay_ids, replay_weights, num_valid_tokens=valid)
+                spanning = torch.tensor([[0, 6, 12, 15], [1, 7, 13, 14], [2, 8, 14, 12], [3, 9, 15, 12]], device=device).int()
+                empty_middle = torch.tensor([[0, 1, 12, 13], [1, 2, 13, 12], [2, 3, 14, 15], [3, 4, 15, 14]], device=device).int()
+                last_tile = (E - 1) // slots * slots
+                prepared = ref_experts[0]._impl
+                resident = (prepared.w1_fp4, prepared.w2_fp4, prepared.w1_blockscale,
+                            prepared.w2_blockscale, prepared.a1_gscale, prepared.w1_alphas,
+                            prepared.a2_gscale, prepared.w2_alphas)
+                for routes, columns, live in [(spanning, [0, 1, 2], T), (empty_middle, [0, 2], 2),
+                                              (spanning, [0, 1, 2], 0), (empty_middle, [0, 2], T)]:
+                    compute_stream.wait_stream(torch.cuda.current_stream(device))
+                    with torch.cuda.stream(compute_stream):
+                        replay_ids.copy_(routes)
+                        weights = torch.zeros_like(wts)
+                        weights[:, columns] = wts[:, columns]
+                        replay_weights.copy_(weights)
+                        valid.fill_(live)
+                        for plane in rt.staging_tensors:
+                            plane.view(torch.uint8).fill_(0xA5)
+                        graph.replay()
+                        weights[live:].zero_()
+                        expected = torch.zeros_like(output, dtype=torch.float32)
+                        for first in range(0, E, slots):
+                            tile_weights = weights.masked_fill((routes < first) | (routes >= first + slots), 0.0)
+                            expected.add_(ref_ops[0](x, routes, tile_weights).float())
+                    compute_stream.synchronize()
+                    assert torch.equal(output, expected.to(output.dtype))
+                    expected_ids = sorted({expert for expert in routes[:live].flatten().tolist() if expert >= last_tile})
+                    actual_count = int(rt.active_count.item())
+                    assert rt.active_expert_ids[:actual_count].tolist() == expected_ids
+                    for slot, expert in enumerate(expected_ids):
+                        for staged, source in zip(rt.staging_tensors, resident, strict=True):
+                            assert torch.equal(staged[slot].reshape(-1).view(torch.uint8),
+                                               source[expert].reshape(-1).view(torch.uint8))
+
             for l in range(L):
                 with torch.cuda.stream(compute_stream):
                     y_ref = ref_ops[l](x, ids, wts)
@@ -889,9 +936,9 @@ def test_tiered_moe_cuda_mxfp4_packer_and_b12x_exact_parity(tmp_path, kernel_cac
                     assert torch.equal(rt.stg_w2s[i], impl.w2_blockscale[e])
                 # Single-slot routing isolates cross-expert atomicAdd order -> exact 0.0 bit-parity on all 4 slots.
                 for k in range(top_k):
-                    wts_single = torch.zeros_like(wts)
-                    wts_single[:, k] = wts[:, k]
                     with torch.cuda.stream(compute_stream):
+                        wts_single = torch.zeros_like(wts)
+                        wts_single[:, k] = wts[:, k]
                         y_ref_1 = ref_ops[l](x, ids, wts_single)
                         y_off_1 = off_ops[l](x, ids, wts_single)
                     compute_stream.synchronize()
