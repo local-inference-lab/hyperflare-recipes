@@ -99,7 +99,10 @@ def test_actual_kda_native_prefill_and_decode(world, tokens, decode_capacity, ov
         for mode, source in working.items():
             operators[mode] = PreparedGlmKDA(module, weights, source, scratch[mode], state, metadata[mode],
                 mode=mode, session=session, name=f"kda.{mode}", workspace=arena, checkpoint_export=mode == "prefill")
-            assert (operators[mode].gate_overlap is not None) is overlap
+            assert (
+                operators[mode].gate_overlap is not None
+                or operators[mode].side_overlap is not None
+            ) is overlap
         for operator in operators.values():
             operator.functional(session=session)
         session.tune()

@@ -718,7 +718,8 @@ class PreparedGlmLayer:
         zero_copy = self.attention.zero_copy_segment
         half = self.shard_tokens
         device = incoming[0].device
-        seg_proj = torch.empty((half * 2, 24768), dtype=torch.bfloat16, device=device) if zero_copy else None
+        proj_width = self.attention.segment_projected_width
+        seg_proj = torch.empty((half * 2, proj_width), dtype=torch.bfloat16, device=device) if zero_copy else None
         seg_raw_g = torch.empty((half * 2, 8192), dtype=torch.bfloat16, device=device) if zero_copy else None
 
         if self.mlp_quarters:
@@ -836,7 +837,7 @@ class PreparedGlmLayer:
             ffn_shs, mlp_carries = [], []
             first_deps = [scan_full, *p_w2a.buffers, *p_w2a.o_buffers] if p_w2a is not None else [scan_full]
             for idx in range(4):
-                att_i = self.attention.output_shard(recs[idx].contiguous(), zs[idx].contiguous(), lives[idx], weights=attn_weights)
+                att_i = self.attention.output_shard(recs[idx], zs[idx], lives[idx], weights=attn_weights)
                 if idx == 3:
                     self.attention.commit_state(s4, conv_all, metadata)
                 mr, mp, mk, ffn_sh = self.mlp_hc(att_i, *q_carries[idx])
@@ -960,21 +961,21 @@ class PreparedGlmLayer:
             att_0, att_1 = att_a.split(q, dim=0)
             first_deps = ([phys_b, absorbed_b, *p_w2a.buffers, *p_w2a.o_buffers]
                           if p_w2a is not None else [phys_b, absorbed_b])
-            mr0, mp0, mk0, ffn_0_sh = self.mlp_hc(att_0.contiguous(), *q_carries[0])
+            mr0, mp0, mk0, ffn_0_sh = self.mlp_hc(att_0, *q_carries[0])
             dma_gather_enqueue(ffn_0_sh, ffns[0], channel_token, [*first_deps, ffn_0_sh], 0, -1,
                                self.mlp_gather_q[0].handle, self.stream_handle,
                                self._ev_handoff.handle, self._ev_gather_q[0].handle, 0)
-            mr1, mp1, mk1, ffn_1_sh = self.mlp_hc(att_1.contiguous(), *q_carries[1])
+            mr1, mp1, mk1, ffn_1_sh = self.mlp_hc(att_1, *q_carries[1])
             dma_gather_enqueue(ffn_1_sh, ffns[1], channel_token, [ffns[0], ffn_1_sh], 0, -1,
                                self.mlp_gather_q[1].handle, self.stream_handle,
                                self._ev_handoff.handle, self._ev_gather_q[1].handle, 0)
             att_b = self.attention.attend_prepared_shard(absorbed_b, phys_b, sel_b, pos_b, slab, weights=attn_weights)
             att_2, att_3 = att_b.split(q, dim=0)
-            mr2, mp2, mk2, ffn_2_sh = self.mlp_hc(att_2.contiguous(), *q_carries[2])
+            mr2, mp2, mk2, ffn_2_sh = self.mlp_hc(att_2, *q_carries[2])
             dma_gather_enqueue(ffn_2_sh, ffns[2], channel_token, [ffns[1], ffn_2_sh], 0, -1,
                                self.mlp_gather_q[2].handle, self.stream_handle,
                                self._ev_handoff.handle, self._ev_gather_q[2].handle, 0)
-            mr3, mp3, mk3, ffn_3_sh = self.mlp_hc(att_3.contiguous(), *q_carries[3])
+            mr3, mp3, mk3, ffn_3_sh = self.mlp_hc(att_3, *q_carries[3])
             dma_gather_enqueue(ffn_3_sh, ffns[3], channel_token, [ffns[2], ffn_3_sh], 0, -1,
                                self.mlp_gather_q[3].handle, self.stream_handle,
                                self._ev_handoff.handle, self._ev_gather_q[3].handle, 0)

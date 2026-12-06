@@ -68,7 +68,12 @@ from ignition.progress import phase
 from .draft_config import draft_spec
 from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
 from .attention import QSAState, RotaryTables
-from .decoder import DecoderScratch, ModelWeights, PreparedDecoder
+from .decoder import (
+    _PIPELINED_PREFILL_MIN_TOKENS,
+    DecoderScratch,
+    ModelWeights,
+    PreparedDecoder,
+)
 from .decoder_state import DecoderInputs, PreparedDecoderState, PreparedResume
 from .maintenance import PreparedMaintenance
 from .ple import LookaheadInputs, PLETable
@@ -119,6 +124,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.force_moe_decode_a16
 
     @property
+    def expert_scale_compression(self) -> str | None:
+        return self.parameters.expert_scale_compression.encoding
+
+    @property
     def online_mxfp8(self) -> bool:
         return self.parameters.online_mxfp8.enabled
 
@@ -162,6 +171,10 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("draft head quantization must be nvfp4 or mxfp8")
         if self.mtp_expert_quantization not in (None, "nvfp4"):
             raise ValueError("MTP expert quantization must be nvfp4")
+        if self.expert_scale_compression not in (None, "csf"):
+            raise ValueError("expert scale compression must be None or 'csf'")
+        if self.expert_scale_compression is not None and self.tiered_moe_offload.enabled:
+            raise ValueError("--expert-scale-compression cannot accompany tiered MoE offload")
         if self.mtp_expert_quantization is not None and (not self.mtp or self.speculative_method != "mtp"):
             raise ValueError("--mtp-expert-quantization requires MTP speculation")
         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
@@ -303,6 +316,7 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None):
     if config is not None:
         value["arithmetic"] = dict(native_dense_activations=config.native_dense_activations,
             force_moe_decode_a16=config.force_moe_decode_a16,
+            expert_scale_compression=config.expert_scale_compression,
             shard_hyperconnections=config.shard_hyperconnections)
         if config.tiered_moe_offload.enabled:
             from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
@@ -423,10 +437,19 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         s_active_decode=96, s_active_prefill=128,
         is_sigmoid_router=False, k_dma=2, k_nvme=4,
     )
+    spans_hosts = config.hosts is not None and len(set(config.hosts)) > 1
+    include_replicated_row_shard = (
+        not config.shard_hyperconnections
+        and config.stream_overlap
+        and config.prefill_chunk_size >= _PIPELINED_PREFILL_MIN_TOKENS
+        and not spans_hosts
+    )
     weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
         shard_hyperconnections=config.shard_hyperconnections,
         force_moe_decode_a16=config.force_moe_decode_a16,
-        tiered_packer=tiered.packer)
+        expert_scale_compression=config.expert_scale_compression,
+        tiered_packer=tiered.packer,
+        include_replicated_row_shard=include_replicated_row_shard)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
@@ -568,6 +591,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "force_moe_decode_a16": config.force_moe_decode_a16,
                    "speculative_method": config.speculative_method,
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
+                   **({"expert_scale_compression": config.expert_scale_compression}
+                      if config.expert_scale_compression is not None else {}),
                    **tiered.identity_fields()},
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
@@ -918,7 +943,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             "mixed_prefill": config.mixed_prefill,
             "compiled_decoder": compile_decoder, "rank": rank, "world_size": shard.world_size,
             "shard_hyperconnections": config.shard_hyperconnections,
-                   "force_moe_decode_a16": config.force_moe_decode_a16}
+            "force_moe_decode_a16": config.force_moe_decode_a16,
+            "expert_scale_compression": config.expert_scale_compression}
         if scoring is not None:
             memory.update(scoring.memory_report())
         if speculation is not None:

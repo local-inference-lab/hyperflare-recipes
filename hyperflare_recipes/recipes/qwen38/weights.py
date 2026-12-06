@@ -94,12 +94,10 @@ def allocate_expert_scale_scratch(
     device = torch.device(device)
     if device.type != "cuda":
         raise ValueError("expert scale scratch requires a CUDA device")
-    w13_rows = ((2 * geometry.moe_intermediate_size // shard.world_size + 127) // 128) * 128
-    w13_cols = geometry.hidden_size // 16
-    w2_cols = ((geometry.moe_intermediate_size // (16 * shard.world_size) + 3) // 4) * 4
+    (w13_rows, w13_cols), (w2_rows, w2_cols) = geometry.expert_scale_scratch_shapes(shard.world_size)
     return (
         torch.empty((expert_count, w13_rows, w13_cols), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty((expert_count, geometry.hidden_size, w2_cols), dtype=torch.float8_e4m3fn, device=device),
+        torch.empty((expert_count, w2_rows, w2_cols), dtype=torch.float8_e4m3fn, device=device),
     )
 
 
@@ -149,10 +147,14 @@ class QwenWeightLoader(DirectWeightLoader):
     layer of GPU staging for partitioning and native-layout preparation.
     """
 
-    def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False, **kwargs):
+    def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,
+                 expert_scale_compression=None, **kwargs):
         super().__init__(*args, **kwargs)
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError("Qwen expert scale compression must be None or 'csf'")
         self.shard = shard
         self.force_moe_decode_a16 = force_moe_decode_a16
+        self.expert_scale_compression = expert_scale_compression
         self.geometry = getattr(self.manifest, "geometry", QWEN38_GEOMETRY)
 
     def _selected_names(self):
@@ -162,12 +164,12 @@ class QwenWeightLoader(DirectWeightLoader):
             and (self.prefixes is None or name.startswith(self.prefixes))
         }
 
-    def load_gdn_projections(self, prefix: str) -> dict[str, Weight]:
+    def load_gdn_projections(self, prefix: str, *, include_replicated_ba: bool = True) -> dict[str, Weight]:
         g = self.geometry
         qkv = self.shard.fused_partitions((g.gdn_k_dim, g.gdn_k_dim, g.gdn_v_dim))
         value = self.shard.partition(g.gdn_v_dim)
         heads = self.shard.partition(g.linear_num_value_heads)
-        return {
+        result = {
             "in_proj_qkvz": self.load_linear_group(
                 (f"{prefix}.in_proj_qkv",) * 3 + (f"{prefix}.in_proj_z",),
                 row_ranges=(*qkv, value)),
@@ -175,6 +177,25 @@ class QwenWeightLoader(DirectWeightLoader):
                 (f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"), row_ranges=(heads, heads)),
             "out_proj": self.load_linear(f"{prefix}.out_proj", columns=value),
         }
+        ba_formats = {
+            self.linear_format(f"{prefix}.in_proj_b"),
+            self.linear_format(f"{prefix}.in_proj_a"),
+        }
+        if include_replicated_ba and self.shard.world_size > 1 and ba_formats == {"bfloat16"}:
+            import torch
+
+            if self.device.type == "cuda" and torch.cuda.get_device_capability(self.device) == (12, 0):
+                ba_names, ba_ranges = [], []
+                for rank_idx in range(self.shard.world_size):
+                    rank_heads = TensorParallelShard(rank_idx, self.shard.world_size).partition(
+                        g.linear_num_value_heads
+                    )
+                    ba_names.extend((f"{prefix}.in_proj_b", f"{prefix}.in_proj_a"))
+                    ba_ranges.extend((rank_heads, rank_heads))
+                result["in_proj_ba_replicated"] = self.load_linear_group(
+                    tuple(ba_names), row_ranges=tuple(ba_ranges)
+                )
+        return result
 
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
         g = self.geometry
@@ -226,6 +247,11 @@ class QwenWeightLoader(DirectWeightLoader):
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
             mode = "a16"
             activation_options["a4_prefill"] = True
+        if self.expert_scale_compression is not None:
+            if fmt not in ("nvfp4", "nvfp4_csf"):
+                raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
+            if scale_scratch is None:
+                raise ValueError("Qwen expert scale compression requires scale_scratch")
         if fmt != "nvfp4_csf":
             return self.load_fp4_experts(
                 tuple(f"{prefix}.{expert}" for expert in ids),
@@ -233,6 +259,8 @@ class QwenWeightLoader(DirectWeightLoader):
                 format=fmt, activation_mode=mode,
                 intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32 if fmt == "mxfp4" else 16),
                 scale_vectors=_expert_scale_vectors(self._sources, layer, ids) if mode == "a4" or self.force_moe_decode_a16 else None,
+                scale_compression=self.expert_scale_compression,
+                scale_scratch=scale_scratch if self.expert_scale_compression is not None else None,
                 **activation_options)
         return self.load_nvfp4_experts(
             tuple(f"{TEXT_PREFIX}.layers.{layer}.mlp.experts.{expert}" for expert in ids),

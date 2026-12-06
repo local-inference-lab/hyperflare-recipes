@@ -11,6 +11,7 @@ from typing import Any, ClassVar
 
 from ignition.errors import UsageError
 from ignition.parameters import (
+    EXPLICIT_FLAGS_ATTR,
     ParameterContext,
     ParameterGroup,
     ParameterScope,
@@ -290,10 +291,13 @@ class OnlineMXFP8Parameters(ParameterGroup):
     default_scope: str = "all"
     supported_scopes: tuple[str, ...] = ("all",)
     inherit_dflash2_draft_body: bool = True
+    requires_speculation: bool = False
 
     def __post_init__(self):
         if self.default_scope not in self.supported_scopes:
             raise ValueError("online MXFP8 default_scope must belong to supported_scopes")
+        if type(self.requires_speculation) is not bool:
+            raise TypeError("online MXFP8 requires_speculation must be a boolean")
 
     @property
     def effective_scope(self) -> str:
@@ -309,6 +313,28 @@ class OnlineMXFP8Parameters(ParameterGroup):
         patched = replace(self, scope=self.default_scope)
         super(OnlineMXFP8Parameters, patched).add_arguments(parser, context, include_multi_host=include_multi_host)
 
+    def explicit_speculation_flags(self, args: Any, context: ParameterContext) -> list[str]:
+        given = super().explicit_speculation_flags(args, context)
+        if not self.requires_speculation:
+            return given
+        recorded = getattr(args, EXPLICIT_FLAGS_ATTR, None)
+        if isinstance(recorded, dict):
+            if "online_mxfp8" in recorded:
+                given.append("--online-mxfp8")
+            if len(self.supported_scopes) > 1 and "online_mxfp8_scope" in recorded:
+                given.append("--online-mxfp8-scope")
+        else:
+            if bool(getattr(args, "online_mxfp8", False)):
+                given.append("--online-mxfp8")
+            if len(self.supported_scopes) > 1 and getattr(args, "online_mxfp8_scope", None) is not None:
+                given.append("--online-mxfp8-scope")
+        return given
+
+    def reset_speculation_fields(self) -> OnlineMXFP8Parameters:
+        if not self.requires_speculation:
+            return super().reset_speculation_fields()
+        return replace(self, enabled=False, scope=None)
+
     def validate(self, context: ParameterContext) -> None:
         if self.scope is not None:
             if self.scope not in self.supported_scopes:
@@ -317,6 +343,10 @@ class OnlineMXFP8Parameters(ParameterGroup):
                 )
             if self.scope != "all" and not self.enabled:
                 raise UsageError("online MXFP8 scope requires --online-mxfp8")
+        if self.requires_speculation and self.enabled:
+            root = context.root
+            if root is None or root.speculation is None:
+                raise UsageError(f"--online-mxfp8: {context.alias} requires speculation")
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         eff_scope = self.effective_scope

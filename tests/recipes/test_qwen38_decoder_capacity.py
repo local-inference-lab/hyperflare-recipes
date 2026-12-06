@@ -513,6 +513,7 @@ def test_context_capture_reduce_rejects_compressed_or_unfitted_dma_and_falls_bac
         dec._single_row_final_mixer = False
         dec._single_row_residual = False
         dec.context_layers = (1, 2, 3)
+        dec.capture_mixed_input = False
         dec.context_capture = SimpleNamespace(shape=(3, 2560 * 3), device=torch.device("meta"), functional=lambda: None)
         dec._runtime = rt
         dec._barrier_runtime = barrier_rt
@@ -532,3 +533,256 @@ def test_context_capture_reduce_rejects_compressed_or_unfitted_dma_and_falls_bac
     # When neither runtime can run a lossless chunked all-reduce, raise explicitly.
     with pytest.raises(ValueError, match="eligible lossless reduction runtime"):
         make_decoder(compressed, None).functional(session=None)
+
+
+@pytest.mark.parametrize("cap,expect_replicated", [((12, 0), True), ((12, 1), False), ((10, 3), False)])
+def test_qwen_replicated_row_shard_weights_gated_to_sm120(monkeypatch, cap, expect_replicated):
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY
+    from hyperflare_recipes.recipes.qwen38.moe import QwenMoeWeights, SharedExpertWeights
+    from hyperflare_recipes.recipes.qwen38.weights import QwenWeightLoader
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: cap)
+
+    replicated_calls = []
+    monkeypatch.setattr(
+        SharedExpertWeights,
+        "load",
+        classmethod(lambda cls, loader, layer: SimpleNamespace(gate="gate_w")),
+    )
+    monkeypatch.setattr(
+        SharedExpertWeights,
+        "load_replicated",
+        classmethod(
+            lambda cls, loader, layer, *, gate=None: (
+                replicated_calls.append((layer, gate)) or SimpleNamespace(replicated=True, gate=gate)
+            )
+        ),
+    )
+    fake_loader = SimpleNamespace(
+        device=torch.device("cuda", 0),
+        shard=TensorParallelShard(0, 2),
+        force_moe_decode_a16=True,
+        load_tensor=lambda name: f"tensor:{name}",
+        load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
+    )
+    moe_w = QwenMoeWeights.load(fake_loader, 1)
+    assert (moe_w.shared_replicated is not None) is expect_replicated
+    assert len(replicated_calls) == int(expect_replicated)
+
+    # Layer 0 never loads replicated shared_expert even on SM120.
+    moe_w0 = QwenMoeWeights.load(fake_loader, 0)
+    assert moe_w0.shared_replicated is None
+
+    gdn_loader = object.__new__(QwenWeightLoader)
+    gdn_loader.geometry = QWEN38_GEOMETRY
+    gdn_loader.shard = TensorParallelShard(0, 2)
+    gdn_loader.device = torch.device("cuda", 0)
+    gdn_loader.load_linear_group = lambda names, row_ranges=None: ("group", names, row_ranges)
+    gdn_loader.load_linear = lambda name, columns=None: ("linear", name, columns)
+    gdn_loader.linear_format = lambda name: "bfloat16"
+    gdn_projs = gdn_loader.load_gdn_projections("model.language_model.layers.1.linear_attn")
+    assert ("in_proj_ba_replicated" in gdn_projs) is expect_replicated
+
+
+def test_qwen_replicated_row_shard_fail_closed_gates(monkeypatch):
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY
+    from hyperflare_recipes.recipes.qwen38.moe import PreparedQwenMoe, QwenMoeWeights, SharedExpertWeights
+    from hyperflare_recipes.recipes.qwen38.weights import QwenWeightLoader
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    monkeypatch.setattr(
+        SharedExpertWeights,
+        "load",
+        classmethod(lambda cls, loader, layer: SimpleNamespace(gate="gate_w")),
+    )
+    replicated_calls = []
+    monkeypatch.setattr(
+        SharedExpertWeights,
+        "load_replicated",
+        classmethod(
+            lambda cls, loader, layer, *, gate=None: (
+                replicated_calls.append(layer) or SimpleNamespace(replicated=True, gate=gate)
+            )
+        ),
+    )
+
+    def make_moe_loader(*, device=torch.device("cuda", 0), world=2, a16=True):
+        return SimpleNamespace(
+            geometry=QWEN38_GEOMETRY,
+            device=device,
+            shard=TensorParallelShard(0, world),
+            force_moe_decode_a16=a16,
+            load_tensor=lambda name: f"tensor:{name}",
+            load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
+        )
+
+    # Tiered MoE offload disables shared_replicated even on SM120.
+    tiered = SimpleNamespace(load_or_ingest=lambda layer, fn, device=None: f"tiered:{layer}")
+    assert QwenMoeWeights.load(make_moe_loader(), 1, tiered_packer=tiered).shared_replicated is None
+    # force_moe_decode_a16=False disables shared_replicated.
+    assert QwenMoeWeights.load(make_moe_loader(a16=False), 1).shared_replicated is None
+    # TP1 disables shared_replicated.
+    assert QwenMoeWeights.load(make_moe_loader(world=1), 1).shared_replicated is None
+    # CPU device disables shared_replicated.
+    assert QwenMoeWeights.load(make_moe_loader(device=torch.device("cpu")), 1).shared_replicated is None
+    # Explicit include_replicated_shared=False disables shared_replicated.
+    assert QwenMoeWeights.load(make_moe_loader(), 1, include_replicated_shared=False).shared_replicated is None
+    assert replicated_calls == []
+
+    # SharedExpertWeights.load_replicated rejects invalid layer indices.
+    monkeypatch.undo()
+    bound_loader = make_moe_loader()
+    for bad_layer in (-1, QWEN38_GEOMETRY.num_hidden_layers, True):
+        with pytest.raises(ValueError, match="decoder layer"):
+            SharedExpertWeights.load_replicated(bound_loader, bad_layer)
+
+    # PreparedQwenMoe.local_shared_runtime raises RuntimeError when local_shared is None.
+    stub_moe = object.__new__(PreparedQwenMoe)
+    stub_moe.local_shared = None
+    with pytest.raises(RuntimeError, match="local_shared_runtime"):
+        stub_moe.local_shared_runtime(torch.zeros((4, 2560), dtype=torch.bfloat16))
+
+    # load_gdn_projections fail-closed gates: TP1, CPU, non-BF16 ba_formats, include_replicated_ba=False.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+
+    def make_gdn_loader(*, device=torch.device("cuda", 0), world=2, ba_fmt="bfloat16"):
+        ldr = object.__new__(QwenWeightLoader)
+        ldr.geometry = QWEN38_GEOMETRY
+        ldr.shard = TensorParallelShard(0, world)
+        ldr.device = device
+        ldr.load_linear_group = lambda names, row_ranges=None: ("group", names, row_ranges)
+        ldr.load_linear = lambda name, columns=None: ("linear", name, columns)
+        ldr.linear_format = lambda name: ba_fmt
+        return ldr
+
+    prefix = "model.language_model.layers.1.linear_attn"
+    assert "in_proj_ba_replicated" not in make_gdn_loader(world=1).load_gdn_projections(prefix)
+    assert "in_proj_ba_replicated" not in make_gdn_loader(device=torch.device("cpu")).load_gdn_projections(prefix)
+    assert "in_proj_ba_replicated" not in make_gdn_loader(ba_fmt="mxfp8").load_gdn_projections(prefix)
+    assert "in_proj_ba_replicated" not in make_gdn_loader().load_gdn_projections(prefix, include_replicated_ba=False)
+    assert "in_proj_ba_replicated" in make_gdn_loader().load_gdn_projections(prefix, include_replicated_ba=True)
+
+
+def test_ba_col_offset_i32_host_validation():
+    from hyperflare_recipes.recipes.qwen38.decoder import _ba_col_offset_i32
+
+    assert _ba_col_offset_i32(0, 2, 96) == 0
+    assert _ba_col_offset_i32(1, 2, 96) == 24
+    assert _ba_col_offset_i32(0, 2, 64) == 0
+    assert _ba_col_offset_i32(1, 2, 64) == 16
+    assert _ba_col_offset_i32(3, 4, 64) == 24
+
+    for args in (
+        (-1, 2, 96),
+        (2, 2, 96),
+        (0, 2, 94),
+        (0, 3, 94),
+        (0, 0, 96),
+        (0, 2, 0),
+        (True, 2, 96),
+    ):
+        with pytest.raises(ValueError):
+            _ba_col_offset_i32(*args)
+
+
+def test_row_shard_mixed_input_context_capture_plumbing(monkeypatch):
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components import dflash2, row_shard_pack
+    from hyperflare_recipes.recipes.qwen38.decoder import PreparedDecoder, _RowShardAttPack
+
+    enabled: list[int] = []
+
+    def _make_hc(idx: int, *, emit_bf16: bool = True):
+        def _enable():
+            enabled.append(idx)
+
+        def _mix(res_sh, norm_sh):
+            return res_sh + 1, torch.full((res_sh.shape[0], 4), float(idx), dtype=torch.bfloat16)
+
+        def _mix_packed(res_sh, norm_sh, *, pack_bf16_cols: int):
+            bf16 = (res_sh + 2) if emit_bf16 else None
+            packed = torch.full((res_sh.shape[0], pack_bf16_cols), float(idx), dtype=torch.bfloat16)
+            inj = torch.full((res_sh.shape[0], 4), float(idx), dtype=torch.bfloat16)
+            return bf16, inj, packed
+
+        return SimpleNamespace(
+            enable_bf16_with_mxfp8=_enable,
+            mix_runtime=_mix,
+            mix_runtime_mxfp8_packed=_mix_packed,
+        )
+
+    def _make_attn():
+        return SimpleNamespace(project_ba_shard_runtime=lambda x: x[:, :2] * 3)
+
+    dec = object.__new__(PreparedDecoder)
+    dec.geometry = SimpleNamespace(hidden_size=4, dflash_capture_mixed_input=True)
+    dec.last_layer_cache_only = False
+    dec.last_layer_single_row_tail = False
+    dec.row_shard_dma = True
+    dec.row_shard_att_pack = [
+        _RowShardAttPack(mode="bf16", pack_cols=0),
+        _RowShardAttPack(mode="mxfp8", pack_cols=6),
+        _RowShardAttPack(mode="mxfp8_ba", pack_cols=8),
+        _RowShardAttPack(mode="mxfp8", pack_cols=6),
+        _RowShardAttPack(mode="bf16", pack_cols=0),
+    ]
+    dec.layers = [
+        (_make_hc(0), _make_attn(), None, None),
+        (_make_hc(1, emit_bf16=True), _make_attn(), None, None),
+        (_make_hc(2, emit_bf16=True), _make_attn(), None, None),
+        (_make_hc(3, emit_bf16=False), _make_attn(), None, None),
+        (_make_hc(4), _make_attn(), None, None),
+    ]
+
+    # Final-layer tap validation fails before enabling BF16 emission on earlier tapped layers.
+    bad_draft = SimpleNamespace(target_layers=(0, 4), attention=SimpleNamespace(window=16))
+    with pytest.raises(ValueError, match="following decoder layer"):
+        dec.capture_context(None, bad_draft)
+    assert enabled == []
+
+    class _StubContextCapture:
+        def __init__(self, metadata, width, window, *, compact_prefill=False):
+            self.shape = (4, width)
+            self.device = torch.device("cpu")
+
+    monkeypatch.setattr(dflash2, "PreparedContextCapture", _StubContextCapture)
+    draft = SimpleNamespace(target_layers=(0, 1, 3), attention=SimpleNamespace(window=16))
+    dec.capture_context(None, draft)
+    # Only tap 0 -> layer 1 has mode == "mxfp8"; tap 1 -> layer 2 is "mxfp8_ba", tap 3 -> layer 4 is "bf16",
+    # and untapped layer 3 ("mxfp8") remains untouched.
+    assert enabled == [1]
+
+    monkeypatch.setattr(
+        row_shard_pack, "write_extra_into_packed_mxfp8", lambda packed, extra, *, hidden: packed + 10
+    )
+    res_sh = torch.arange(8, dtype=torch.bfloat16).view(2, 4)
+    send_bf16, _, ctx_bf16 = dec._mix_att_shard(0, res_sh, None)
+    assert send_bf16 is ctx_bf16 and torch.equal(ctx_bf16, res_sh + 1)
+
+    send_mxfp8, _, ctx_mxfp8 = dec._mix_att_shard(1, res_sh, None)
+    assert send_mxfp8.shape == (2, 6) and torch.equal(ctx_mxfp8, res_sh + 2)
+
+    send_ba, _, ctx_ba = dec._mix_att_shard(2, res_sh, None)
+    assert send_ba.shape == (2, 8) and torch.all(send_ba == 12) and torch.equal(ctx_ba, res_sh + 2)
+
+    send_untapped, _, ctx_untapped = dec._mix_att_shard(3, res_sh, None)
+    assert send_untapped.shape == (2, 6) and ctx_untapped is None
+
+    dec.shard_tokens = 2
+    dec.half_tokens = 2
+    dec.shard_rows_a = torch.tensor([0, 1], dtype=torch.int64)
+    dec.shard_rows_b = torch.tensor([2, 3], dtype=torch.int64)
+    slots: dict[int, torch.Tensor] = {}
+    dec._capture_mixed_att_shard((None, None, None), slots, 0, res_sh + 2, res_sh + 5)
+    assert torch.equal(slots[0], torch.cat((res_sh + 2, res_sh + 5), dim=0))
+    dec._capture_mixed_att_shard((None, None, None), slots, 2, None, None)
+    assert 2 not in slots
+    with pytest.raises(RuntimeError, match="BF16 mixed output"):
+        dec._capture_mixed_att_shard((None, None, None), slots, 0, None, res_sh)
+    dec.capture_mixed_input = False
+    dec._capture_mixed_att_shard((None, None, None), slots, 0, None, None)

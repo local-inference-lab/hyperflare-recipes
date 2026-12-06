@@ -290,6 +290,7 @@ class PreparedDecoder:
                  metadata: DecoderMetadata, *, mode, runtime, vocabulary_runtime, coordinator, session, name,
                  workspace, progress=None, feedback=None, max_cache_pages=None, context=None, kda_records=None,
                  scoring=None, vision=None, row_shard_prefill=False, row_shard_attention=False, row_shard_exchange=None,
+                 kda_templates=None, mla_templates=None,
                  boundary_runtime=None, sharded_feedback=False, sample=True):
         if not sample and mode != "prefill":
             raise ValueError("GLM non-sampling decoder requires prefill mode")
@@ -460,8 +461,8 @@ class PreparedDecoder:
                     mla=mla_row_shard_scratch if use_row_shard_mla else scratch.mla,
                     attention_output=scratch.attention_output[:rows], mlp_output=scratch.mlp_output[:rows])
 
-        kda_templates: dict[object, dict[str, object]] = {}
-        mla_templates: dict[object, dict[str, object]] = {}
+        kda_templates = {} if kda_templates is None else kda_templates
+        mla_templates = {} if mla_templates is None else mla_templates
         if use_row_shard_kda or use_row_shard_mla:
             # Share one transient full-head weight template per distinct layer weight format for
             # tuning only; projections drop their references at finalization so zero replicated
