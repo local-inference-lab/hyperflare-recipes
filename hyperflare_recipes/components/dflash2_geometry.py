@@ -65,7 +65,8 @@ class DFlash2Config:
         return cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text()), **kwargs)
 
     @classmethod
-    def from_dict(cls, text, *, target_hidden, target_vocabulary, target_layers, expected):
+    def from_dict(cls, text, *, target_hidden, target_vocabulary, target_layers, expected,
+                  allow_final_norm_tap=False):
         required = dict(model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_act="silu",
             dtype="bfloat16", attention_bias=False, attention_dropout=0., tie_word_embeddings=False,
             use_sliding_window=True, is_causal=expected.get("is_causal", False))
@@ -111,17 +112,30 @@ class DFlash2Config:
         if text["hidden_size"] % options["conv_group_size"]:
             raise ValueError("DFlash2 conv_group_size must divide hidden_size")
         taps = options.get("target_layer_ids", [])
-        if (not taps or any(type(index) is not int or not 0 <= index < target_layers for index in taps)
-                or taps != sorted(set(taps))):
+        max_tap = target_layers if allow_final_norm_tap else target_layers - 1
+        if (not taps or any(type(index) is not int or not 0 <= index <= max_tap for index in taps)
+                or taps != sorted(set(taps))
+                or (allow_final_norm_tap and taps[-1] != target_layers)):
             raise ValueError("DFlash2 target layers must be distinct ordered decoder indices")
         mask_token_id = options.get("mask_token_id", -1)
         if type(mask_token_id) is not int or not 0 <= mask_token_id < target_vocabulary:
             raise ValueError("DFlash2 mask token must belong to the target vocabulary")
-        for name, value in (("output_multiplier", 1.), ("final_logit_softcapping", None)):
-            raw_value, opt_value = text.get(name, value), options.get(name, value)
-            if (type(raw_value) is bool or raw_value != value
-                    or type(opt_value) is bool or opt_value != value):
+        expected_options = expected.get("dflash_config", {})
+        expected_softcap = expected_options.get("final_logit_softcapping", None)
+        expected_mode = expected_options.get("selector_softcap_mode", "before_correction")
+        for source in (text, options):
+            multiplier = source.get("output_multiplier", 1.)
+            if type(multiplier) is bool or multiplier != 1.:
                 raise ValueError("unsupported DFlash2 output transform")
+        raw_softcap = text.get("final_logit_softcapping", None)
+        if type(raw_softcap) is bool or (raw_softcap is not None and not _matches(raw_softcap, expected_softcap)):
+            raise ValueError("unsupported DFlash2 output transform")
+        opt_softcap = options.get("final_logit_softcapping", None)
+        if type(opt_softcap) is bool or not _matches(opt_softcap, expected_softcap):
+            raise ValueError("unsupported DFlash2 output transform")
+        mode = options.get("selector_softcap_mode", "before_correction")
+        if mode not in ("before_correction", "after_correction") or mode != expected_mode:
+            raise ValueError("unsupported DFlash2 selector softcap mode")
         for source in (text, options):
             scale = source.get("input_embedding_scale", 1.)
             if type(scale) is bool or scale != 1.:
@@ -131,6 +145,14 @@ class DFlash2Config:
     @property
     def is_causal(self) -> bool:
         return bool(self.text.get("is_causal", False))
+
+    @property
+    def final_logit_softcapping(self):
+        return self.text.get("dflash_config", {}).get("final_logit_softcapping")
+
+    @property
+    def selector_softcap_mode(self):
+        return self.text.get("dflash_config", {}).get("selector_softcap_mode", "before_correction")
 
     @property
     def layers(self):

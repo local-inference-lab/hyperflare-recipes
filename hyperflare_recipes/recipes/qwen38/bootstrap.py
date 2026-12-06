@@ -11,6 +11,7 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 
@@ -62,6 +63,13 @@ from .checkpoint_schema import (
     REVISION,
 )
 from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, QwenGeometry
+from .qsa_sharded import (
+    DECODE_GATHER_COLUMNS,
+    DECODE_MAX_ROWS,
+    PREFILL_GATHER_COLUMNS,
+    sharded_decode_max_rows,
+    sharded_prefill_max_rows,
+)
 from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 
@@ -395,6 +403,191 @@ def _qwen4_template_asset(source: bytes) -> dict[str, str]:
     return {"text": source.decode("utf-8"), "sha256": hashlib.sha256(source).hexdigest()}
 
 
+class _CollectiveRuntimes(NamedTuple):
+    collective: object = None
+    prefill: object = None
+    vocabulary: object = None
+    hidden_gather: object = None
+    result: object = None
+    shortlist_gather: object = None
+    target_topk_gather: object = None
+    logprob_gather: object = None
+    qsa_decode_gather: object = None
+    qsa_prefill_gather: object = None
+
+
+def _collective_runtimes(
+    config: PreparationConfig,
+    group,
+    device,
+    *,
+    coordinator,
+    core_storage,
+    geometry: QwenGeometry | None = None,
+    sample_rows: int | None = None,
+    draft_config=None,
+    dflash_vocabulary_top_k: int | None = None,
+) -> _CollectiveRuntimes:
+    """Allocate rank collectives, sharing one RoCEnante channel across separate hosts."""
+    world_size = 1 if config.devices is None else len(config.devices)
+    if world_size == 1:
+        return _CollectiveRuntimes()
+    g = config.geometry if geometry is None else geometry
+    if sample_rows is None:
+        sample_rows = (
+            max(batch * width for batch, width in config.speculative_shapes)
+            if config.mtp
+            else config.request_capacity
+        )
+        sample_rows += bool(config.mixed_shapes)
+    has_dflash = config.mtp and config.speculative_method == "dflash2"
+    draft_rows = config.request_capacity * draft_config.block_size if has_dflash else 0
+    mixed_rows = max((batch * width + 1 for _, batch, width, _ in config.mixed_shapes), default=0)
+    vocabulary_rows = (
+        max(config.request_capacity, mixed_rows, 1)
+        if has_dflash and dflash_vocabulary_top_k is not None
+        else max(sample_rows, draft_rows)
+    )
+    hidden_rows = (
+        max(sample_rows, draft_rows, min(config.token_capacity, draft_config.attention.window))
+        if has_dflash
+        else 0
+    )
+    reduction_width = g.residual_width if config.shard_hyperconnections else g.hidden_size
+    slots_capacity = config.request_capacity
+    result_layouts = (
+        dict(
+            sampled=((slots_capacity,), torch.int64),
+            valid=((slots_capacity,), torch.bool),
+            maximum=((slots_capacity,), torch.float32),
+            mass=((slots_capacity, 1), torch.float32),
+        ),
+    )
+    if config.mtp:
+        from hyperflare_recipes.components.draft_sampling import (
+            PreparedDraftBlockBroadcast,
+            PreparedDraftDistribution,
+        )
+        from hyperflare_recipes.components.speculation import SpeculativeAcceptance
+
+        max_width = max(config.speculative_widths)
+        result_layouts += (SpeculativeAcceptance.broadcast_layout(slots_capacity, max_width),)
+        if max_width > 1:
+            result_layouts += (
+                PreparedDraftDistribution.broadcast_layout(slots_capacity),
+                PreparedDraftBlockBroadcast.broadcast_layout(slots_capacity, max_width - 1),
+            )
+    qsa_decode_max_rows = sharded_decode_max_rows(
+        context=config.context,
+        max_rows=max(config.request_capacity, sample_rows),
+        world_size=world_size,
+    )
+    qsa_prefill_max_rows = sharded_prefill_max_rows(
+        prefill_chunk_size=config.prefill_chunk_size,
+        world_size=world_size,
+    )
+    if coordinator is not None and coordinator.spans_hosts:
+        from hyperflare_recipes.components.collectives import packed_broadcast_layout
+        from hyperflare_recipes.components.vocabulary_topk import topk_packet_bf16_cols
+
+        # Ranks on separate Sparks reduce and gather through one RoCEnante runtime: decode rows
+        # one-shot, prefill chunks through the pipelined two-shot path.
+        result_bytes = max((packed_broadcast_layout(layout.values())[1] for layout in result_layouts), default=0)
+        dflash_sparse_gather_bytes = (
+            sample_rows * max(topk_packet_bf16_cols(dflash_vocabulary_top_k), 512) * 2
+            if (has_dflash and dflash_vocabulary_top_k is not None)
+            else 0
+        )
+        collective = create_roce_runtime(
+            group,
+            device,
+            max_tokens=max(config.request_capacity, vocabulary_rows, hidden_rows),
+            pipe_tokens=config.token_capacity,
+            hidden_size=reduction_width,
+            gather_bytes=max(
+                vocabulary_rows * (g.vocab_size // world_size) * 2,
+                hidden_rows * (g.hidden_size // world_size) * 2,
+                dflash_sparse_gather_bytes,
+                qsa_decode_max_rows * DECODE_GATHER_COLUMNS * 2,
+                qsa_prefill_max_rows * PREFILL_GATHER_COLUMNS * 2,
+                (result_bytes + 15) // 16 * 16,
+            ),
+            core_storage=core_storage,
+            ring=config.roce_ring,
+            ring_open=config.roce_chain,
+        )
+        has_sparse_dflash = has_dflash and dflash_vocabulary_top_k is not None
+        return _CollectiveRuntimes(
+            collective=collective,
+            prefill=collective,
+            vocabulary=collective,
+            hidden_gather=collective if has_dflash else None,
+            result=collective,
+            shortlist_gather=collective if has_dflash else None,
+            target_topk_gather=collective if has_sparse_dflash else None,
+            logprob_gather=collective if has_sparse_dflash else None,
+            qsa_decode_gather=collective if qsa_decode_max_rows > 0 else None,
+            qsa_prefill_gather=collective if qsa_prefill_max_rows > 0 else None,
+        )
+    ipc = None if core_storage is None else core_storage.peer_storage
+    collective = create_all_reduce_runtime(
+        group, device, max_tokens=max(config.token_capacity, draft_rows), hidden_size=reduction_width, ipc=ipc
+    )
+    prefill = (
+        create_dma_all_reduce_runtime(
+            group, device, max_tokens=config.prefill_chunk_size, hidden_size=reduction_width, ipc=ipc
+        )
+        if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS
+        else None
+    )
+    vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=g.vocab_size, ipc=ipc)
+    result = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
+    hidden_gather = shortlist_gather = target_topk_gather = logprob_gather = None
+    if has_dflash:
+        hidden_gather = create_all_gather_runtime(group, device, max_rows=hidden_rows, columns=g.hidden_size, ipc=ipc)
+        shortlist_top_k = draft_config.text["dflash_config"]["selector_top_k"]
+        shortlist_cols = ((shortlist_top_k * 4 + 63) // 64) * 64
+        shortlist_gather = create_all_gather_runtime(
+            group, device, max_rows=draft_rows, columns=shortlist_cols * world_size, ipc=ipc
+        )
+        if dflash_vocabulary_top_k is not None:
+            from hyperflare_recipes.components.vocabulary_topk import topk_packet_bf16_cols
+
+            topk_cols = topk_packet_bf16_cols(dflash_vocabulary_top_k)
+            target_topk_gather = create_all_gather_runtime(
+                group, device, max_rows=sample_rows, columns=topk_cols * world_size, ipc=ipc
+            )
+            logprob_gather = create_all_gather_runtime(
+                group, device, max_rows=sample_rows, columns=512 * world_size, ipc=ipc
+            )
+    qsa_decode_gather = (
+        create_all_gather_runtime(
+            group, device, max_rows=qsa_decode_max_rows, columns=DECODE_GATHER_COLUMNS * world_size, ipc=ipc
+        )
+        if qsa_decode_max_rows > 0
+        else None
+    )
+    qsa_prefill_gather = (
+        create_all_gather_runtime(
+            group, device, max_rows=qsa_prefill_max_rows, columns=PREFILL_GATHER_COLUMNS * world_size, ipc=ipc
+        )
+        if qsa_prefill_max_rows > 0
+        else None
+    )
+    return _CollectiveRuntimes(
+        collective=collective,
+        prefill=prefill,
+        vocabulary=vocabulary,
+        hidden_gather=hidden_gather,
+        result=result,
+        shortlist_gather=shortlist_gather,
+        target_topk_gather=target_topk_gather,
+        logprob_gather=logprob_gather,
+        qsa_decode_gather=qsa_decode_gather,
+        qsa_prefill_gather=qsa_prefill_gather,
+    )
+
+
 @with_autotune_effort
 def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, transient,
                    progress=None, compile_decoder: bool = True, rank: int = 0,
@@ -489,98 +682,35 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     host_storage = {} if core_storage is None else {"host_allocator": core_storage.host_allocate}
     table = PLETable.load(manifest, device, tokens=config.token_capacity, progress=progress, **host_storage)
     active_recipe = RECIPE if g is QWEN38_GEOMETRY else QWEN4_35B_RECIPE
-    from hyperflare_recipes.components.vocabulary_topk import bounded_vocabulary_top_k, topk_packet_bf16_cols
+    from hyperflare_recipes.components.vocabulary_topk import bounded_vocabulary_top_k
 
     dflash_vocabulary_top_k = bounded_vocabulary_top_k(active_recipe.sampling_defaults) if has_dflash else None
     sample_rows = max(batch * width for batch, width in config.speculative_shapes) if config.mtp else config.request_capacity
     sample_rows += bool(config.mixed_shapes)
-    draft_rows = config.request_capacity * draft_config.block_size if has_dflash else 0
-    mixed_rows = max((batch * width + 1 for _, batch, width, _ in config.mixed_shapes), default=0)
-    vocabulary_rows = (
-        max(config.request_capacity, mixed_rows, 1)
-        if has_dflash and dflash_vocabulary_top_k is not None
-        else max(sample_rows, draft_rows)
-    )
-    hidden_rows = (max(sample_rows, draft_rows, min(config.token_capacity, draft_config.attention.window))
-                   if has_dflash else 0)
     coordinator = CollectivePreparation(group) if group is not None else None
     ipc = None if core_storage is None else core_storage.peer_storage
-    collective = prefill_collective = vocabulary_collective = hidden_gather_collective = result_collective = shortlist_gather_collective = None
-    target_topk_gather_collective = logprob_gather_collective = None
-    qsa_decode_gather_collective = qsa_prefill_gather_collective = None
-    reduction_width = g.residual_width if config.shard_hyperconnections else g.hidden_size
-    result_layouts = ()
-    if group is not None:
-        slots_capacity = config.request_capacity
-        result_layouts = (dict(sampled=((slots_capacity,), torch.int64), valid=((slots_capacity,), torch.bool),
-                               maximum=((slots_capacity,), torch.float32), mass=((slots_capacity, 1), torch.float32)),)
-        if config.mtp:
-            from hyperflare_recipes.components.draft_sampling import (
-                PreparedDraftBlockBroadcast,
-                PreparedDraftDistribution,
-            )
-            from hyperflare_recipes.components.speculation import SpeculativeAcceptance
-
-            max_width = max(config.speculative_widths)
-            result_layouts += (SpeculativeAcceptance.broadcast_layout(slots_capacity, max_width),)
-            if max_width > 1:
-                result_layouts += (
-                    PreparedDraftDistribution.broadcast_layout(slots_capacity),
-                    PreparedDraftBlockBroadcast.broadcast_layout(slots_capacity, max_width - 1),
-                )
-    if coordinator is not None and coordinator.spans_hosts:
-        from hyperflare_recipes.components.collectives import packed_broadcast_layout
-
-        # Ranks on separate Sparks reduce and gather through one RoCEnante runtime: decode rows
-        # one-shot, prefill chunks through the pipelined two-shot path.
-        result_bytes = max((packed_broadcast_layout(layout.values())[1] for layout in result_layouts), default=0)
-        logprob_gather_bytes = sample_rows * 512 * 2 if (has_dflash and dflash_vocabulary_top_k is not None) else 0
-        collective = prefill_collective = vocabulary_collective = result_collective = create_roce_runtime(group, device,
-            max_tokens=max(config.request_capacity, vocabulary_rows, hidden_rows), pipe_tokens=config.token_capacity, hidden_size=reduction_width,
-            gather_bytes=max(vocabulary_rows * (g.vocab_size // shard.world_size) * 2,
-                             hidden_rows * (g.hidden_size // shard.world_size) * 2,
-                             logprob_gather_bytes,
-                             (result_bytes + 15) // 16 * 16), core_storage=core_storage, ring=config.roce_ring, ring_open=config.roce_chain)
-        hidden_gather_collective = collective if has_dflash else None
-        shortlist_gather_collective = collective if has_dflash else None
-        if has_dflash and dflash_vocabulary_top_k is not None:
-            target_topk_gather_collective = collective
-            logprob_gather_collective = collective
-    elif group is not None:
-        collective = create_all_reduce_runtime(group, device, max_tokens=max(config.token_capacity, draft_rows), hidden_size=reduction_width, ipc=ipc)
-        if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS:
-            prefill_collective = create_dma_all_reduce_runtime(
-                group, device, max_tokens=config.prefill_chunk_size, hidden_size=reduction_width, ipc=ipc
-            )
-        vocabulary_collective = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=g.vocab_size, ipc=ipc)
-        result_collective = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
-        if has_dflash:
-            hidden_gather_collective = create_all_gather_runtime(group, device,
-                max_rows=hidden_rows, columns=g.hidden_size, ipc=ipc)
-            shortlist_top_k = draft_config.text["dflash_config"]["selector_top_k"]
-            shortlist_cols = ((shortlist_top_k * 4 + 63) // 64) * 64
-            shortlist_gather_collective = create_all_gather_runtime(group, device,
-                max_rows=draft_rows, columns=shortlist_cols * shard.world_size, ipc=ipc)
-            if dflash_vocabulary_top_k is not None:
-                topk_cols = topk_packet_bf16_cols(dflash_vocabulary_top_k)
-                target_topk_gather_collective = create_all_gather_runtime(
-                    group, device, max_rows=sample_rows, columns=topk_cols * shard.world_size, ipc=ipc
-                )
-                logprob_gather_collective = create_all_gather_runtime(
-                    group, device, max_rows=sample_rows, columns=512 * shard.world_size, ipc=ipc
-                )
-        if shard.world_size in (2, 4):
-            qsa_decode_max_rows = min(128, max(config.request_capacity, sample_rows))
-            if config.context % (64 * shard.world_size) == 0 and qsa_decode_max_rows > 0:
-                qsa_decode_gather_collective = create_all_gather_runtime(
-                    group, device, max_rows=qsa_decode_max_rows, columns=2048 * shard.world_size, ipc=ipc
-                )
-            if config.prefill_chunk_size >= 512 and config.prefill_chunk_size % (32 * shard.world_size) == 0:
-                qsa_prefill_gather_collective = create_all_gather_runtime(
-                    group, device,
-                    max_rows=config.prefill_chunk_size // shard.world_size,
-                    columns=1024 * shard.world_size, ipc=ipc,
-                )
+    (
+        collective,
+        prefill_collective,
+        vocabulary_collective,
+        hidden_gather_collective,
+        result_collective,
+        shortlist_gather_collective,
+        target_topk_gather_collective,
+        logprob_gather_collective,
+        qsa_decode_gather_collective,
+        qsa_prefill_gather_collective,
+    ) = _collective_runtimes(
+        config,
+        group,
+        device,
+        coordinator=coordinator,
+        core_storage=core_storage,
+        geometry=g,
+        sample_rows=sample_rows,
+        draft_config=draft_config,
+        dflash_vocabulary_top_k=dflash_vocabulary_top_k,
+    )
     collectives = dict(runtime=collective, vocabulary_runtime=vocabulary_collective, coordinator=coordinator)
     session = preparation_session(
         compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
@@ -754,11 +884,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                                 else dict(collectives)
                             )
                             if (mode == "prefill" and qsa_prefill_gather_collective is not None
-                                    and capacity >= 512 and capacity % (32 * shard.world_size) == 0):
+                                    and sharded_prefill_max_rows(prefill_chunk_size=capacity, world_size=shard.world_size) > 0):
                                 decoder_collectives.update(
                                     qsa_gather_runtime=qsa_prefill_gather_collective, qsa_shard_mode="row"
                                 )
-                            elif mode == "decode" and qsa_decode_gather_collective is not None and capacity <= 128:
+                            elif mode == "decode" and qsa_decode_gather_collective is not None and capacity <= DECODE_MAX_ROWS:
                                 decoder_collectives.update(
                                     qsa_gather_runtime=qsa_decode_gather_collective, qsa_shard_mode="group"
                                 )

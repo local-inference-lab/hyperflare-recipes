@@ -40,13 +40,14 @@ class RankGeometry:
     hidden: int
     window: int
     convolution_width: int
+    world_size: int = 1
 
     @classmethod
     def of(cls, text, world_size):
         if text.heads % world_size or text.kv_heads % world_size:
             raise ValueError("query and KV heads must divide evenly among ranks")
         return cls(text.heads // world_size, text.kv_heads // world_size, text.head_dim, text.hidden, text.window,
-                   text.convolution_width)
+                   text.convolution_width, world_size)
 
     @property
     def ring(self):
@@ -57,18 +58,22 @@ class RankGeometry:
         return PAGE_TOKENS * self.kv_heads * self.head_dim * KV_DTYPE.itemsize
 
 
+def _is_dflash2(draft) -> bool:
+    return draft is not None and hasattr(draft, "attention")
+
+
 def page_specs(text, geometry: RankGeometry, draft=None):
     for layer in text.global_layers:
         for kind in ("key", "value"):
             yield f"layer{layer}.{kind}", (geometry.page_bytes,)
-    if draft is not None:
+    if draft is not None and not _is_dflash2(draft):
         for layer in range(draft.layers):
             if layer not in draft.local_layers:
                 for kind in ("key", "value"):
                     yield f"draft{layer}.{kind}", (geometry.page_bytes * 2,)
 
 
-def continuation_layout(text, geometry: RankGeometry, draft=None):
+def continuation_layout(text, geometry: RankGeometry, draft=None, *, shard=None):
     if geometry.ring % PAGE_TOKENS:
         raise ValueError("sliding-window rings must hold whole pages")
     regions = []
@@ -84,11 +89,17 @@ def continuation_layout(text, geometry: RankGeometry, draft=None):
             regions.append((f"layer{layer}.{kind}", (history, channels), torch.bfloat16))
     regions.extend((name, shape, torch.uint8) for name, shape in page_specs(text, geometry, draft))
     if draft is not None:
-        for layer in sorted(draft.local_layers):
-            for kind in ("key", "value"):
-                regions.append((f"draft{layer}.{kind}",
-                                (draft.window, geometry.kv_heads, geometry.head_dim), torch.bfloat16))
-        regions.append(("draft.rnn_context", (geometry.hidden,), torch.bfloat16))
+        if _is_dflash2(draft):
+            from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
+            from hyperflare_recipes.components.parallel import TensorParallelShard
+
+            regions.extend(draft_context_specs(draft, shard or TensorParallelShard(0, geometry.world_size)))
+        else:
+            for layer in sorted(draft.local_layers):
+                for kind in ("key", "value"):
+                    regions.append((f"draft{layer}.{kind}",
+                                    (draft.window, geometry.kv_heads, geometry.head_dim), torch.bfloat16))
+            regions.append(("draft.rnn_context", (geometry.hidden,), torch.bfloat16))
     regions.extend((("last_hidden", (geometry.hidden,), torch.bfloat16), ("consumed_tokens", (1,), torch.int64)))
     layout = StateLayout.from_specs(regions)
     # Ring pages of adjacent rows share one page stride when rows hold whole pages.
@@ -104,8 +115,8 @@ class ContinuationPool(PagedStateStorage):
 
     @classmethod
     def allocate(cls, text, geometry, slots, pages, device, *, storage=None, maximum_pages=None, maximum_rows=None,
-                 backed_slots=None, draft=None):
-        layout = continuation_layout(text, geometry, draft)
+                 backed_slots=None, draft=None, shard=None):
+        layout = continuation_layout(text, geometry, draft, shard=shard)
         backing = PagedStateStorage.allocate(layout, page_specs(text, geometry, draft), slots, pages, device,
             storage=storage, maximum_pages=maximum_pages, maximum_rows=maximum_rows, backed_slots=backed_slots)
         return cls(backing.backing, backing.layout, backing.memory_capacity, backing.pages,

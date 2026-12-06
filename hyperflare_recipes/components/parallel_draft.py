@@ -856,7 +856,11 @@ class PreparedParallelDraftRound:
                     o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b],
                     o.inputs.live_rows, seed, base_offset, block_state,
                 )
-                fused_walk = can_fused_selector_draft_walk(*walk_args, **walk_kwargs)
+                fused_walk = can_fused_selector_draft_walk(
+                    *walk_args, **walk_kwargs,
+                    post_softcap=self.shortlisted_selector.post_softcap,
+                    valid_vocabulary=self.shortlisted_selector.valid_vocabulary,
+                )
                 if compact_walk and not fused_walk:
                     raise ValueError("compact fused draft walk operands violate the prepared contract")
             if fused_walk:

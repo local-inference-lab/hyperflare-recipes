@@ -1174,9 +1174,14 @@ def can_prepare_fused_selector_walk(selector, batch: int, depth: int, requests) 
     support = getattr(selector, "top_k", 0)
     if not (1 <= batch <= _MAX_FUSED_WALK_BATCH and 1 <= depth <= _MAX_FUSED_WALK_DEPTH and 1 <= support <= _MAX_FUSED_WALK_SUPPORT):
         return False
+    if getattr(selector, "post_softcap", None) is not None:
+        return False
     weights = getattr(selector, "weights", None)
     checked = _selector_and_requests_ok(weights, requests)
     if checked is None:
+        return False
+    valid_vocab = getattr(selector, "valid_vocabulary", None)
+    if valid_vocab is not None and (type(valid_vocab) is not int or valid_vocab < weights["successor"].shape[0]):
         return False
     proj = weights.get("projection")
     return isinstance(proj, torch.Tensor) and proj.ndim == 2 and _tensor_ok(proj, checked[0], (checked[1], proj.shape[1]), (torch.bfloat16,), contig=False)
@@ -1186,9 +1191,14 @@ def can_fused_selector_draft_walk(
     weights, features, unary, shortlist_ids, initial_pred,
     requests, slots, generations, live_rows, seed, base_offset, block_state,
     *, active=None, limits=None, compact: bool = False,
+    post_softcap=None, valid_vocabulary=None,
 ) -> bool:
+    if post_softcap is not None:
+        return False
     checked = _selector_and_requests_ok(weights, requests)
     if checked is None or block_state is None or (active is None) != (limits is None):
+        return False
+    if valid_vocabulary is not None and (type(valid_vocabulary) is not int or valid_vocabulary < weights["successor"].shape[0]):
         return False
     if compact and (active is None or limits is None):
         return False
