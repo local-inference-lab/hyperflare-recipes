@@ -408,49 +408,23 @@ def test_mini_dflash2_codec_layout_covers_fp8_draft_rings():
             assert entry.encoding == c.CodecEncoding.BYTES
 
 
-def test_inkling_exl3_mcg_checkpoint_resolves_and_allows_tp2(tmp_path):
-    from types import SimpleNamespace
+def test_inkling_exl3_mcg_checkpoint_resolves_and_scopes_tp2(tmp_path):
+    from pathlib import Path
+    from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.recipes.inkling2.config import ModelConfig
 
+    fixture = Path(__file__).resolve().parents[1] / "recipes" / "fixtures" / "inkling2_small_nvfp4_config.json"
+    raw = json.loads(fixture.read_text())
+    raw["quantization_config"] = {
+        "quant_method": "exl3",
+        "codebook": "mcg",
+        "bits": 2.55,
+    }
     shard_file = tmp_path / "model-00001-of-00001.safetensors"
     shard_file.write_bytes(b"\x00" * 4096)
     mtp_file = tmp_path / "mtp.safetensors"
     mtp_file.write_bytes(b"\x00" * 1024)
-    (tmp_path / "config.json").write_text(json.dumps({
-        "architectures": ["Inkling2ForConditionalGeneration"],
-        "model_type": "inkling2",
-        "quantization_config": {
-            "quant_method": "exl3",
-            "codebook": "mcg",
-            "bits": 2.55,
-        },
-        "text_config": {
-            "hidden_size": 4096,
-            "num_hidden_layers": 48,
-            "num_attention_heads": 32,
-            "num_key_value_heads": 2,
-            "head_dim": 128,
-            "num_experts": 256,
-            "num_experts_per_tok": 8,
-            "moe_intermediate_size": 1024,
-            "vocab_size": 200058,
-            "rms_norm_eps": 1e-6,
-            "local_window_size": 512,
-            "layer_types": ["sliding_attention"] * 47 + ["full_attention"],
-            "conv_kernel_size": 4,
-            "residual_block_size": 4,
-            "routed_scaling_factor": 1.0,
-        },
-        "vision_config": {
-            "hidden_size": 1152,
-            "intermediate_size": 4304,
-            "num_hidden_layers": 27,
-            "num_attention_heads": 16,
-            "patch_size": 14,
-            "spatial_merge_size": 2,
-            "image_size": 384,
-        },
-    }))
+    (tmp_path / "config.json").write_text(json.dumps(raw))
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
         "metadata": {"total_size": 4096},
         "weight_map": {"model.embed_tokens.weight": shard_file.name},
@@ -458,24 +432,33 @@ def test_inkling_exl3_mcg_checkpoint_resolves_and_allows_tp2(tmp_path):
     resolved = resolve(str(tmp_path))
     assert resolved.recipe is RECIPE
     assert resolved.checkpoint.stored_bytes == 4096 + 1024
+    assert resolved.checkpoint.device_bytes == 4096 + (4 << 30) + 1024
     assert resolved.checkpoint.draft_bytes == 1024
     assert resolved.checkpoint.expansion_bytes == 0
+    assert RECIPE.checkpoint_tensor_parallel(resolved.checkpoint) == (2,)
+    assert RECIPE.checkpoint_tensor_parallel(RECIPE.checkpoints[0]) == (4,)
+    assert MINI_RECIPE.inspect_replacement is None
 
-    cfg = ModelConfig(
-        text=SimpleNamespace(loop=None, heads=32, kv_heads=4, intermediate=2304, vocabulary=200058),
-        vision=None,
-        draft=SimpleNamespace(heads=32, kv_heads=4, intermediate=18432),
-        quantization={"quant_method": "exl3", "codebook": "mcg"},
-    )
-    class _Shard:
-        def __init__(self, world_size):
-            self.world_size = world_size
-        def partition(self, n, alignment=1):
-            assert n % (self.world_size * alignment) == 0
-        def padded_partition(self, n, alignment=1):
-            return (0, n // self.world_size)
+    # Unindexed EXL3 directory falls back to summing non-MTP *.safetensors files.
+    (tmp_path / "model.safetensors.index.json").unlink()
+    resolved_unindexed = resolve(str(tmp_path))
+    assert resolved_unindexed.checkpoint.stored_bytes == 4096 + 1024
+    assert resolved_unindexed.checkpoint.device_bytes == 4096 + (4 << 30) + 1024
 
-    cfg.validate_shard(_Shard(2))
-    cfg.validate_shard(_Shard(4))
+    # Real ModelConfig.from_dict accepts EXL3 MCG and rejects non-MCG EXL3.
+    cfg = ModelConfig.from_dict(raw)
+    cfg.validate_shard(TensorParallelShard(0, 2))
+    cfg.validate_shard(TensorParallelShard(1, 2))
     with pytest.raises(ValueError, match="tensor parallelism"):
-        cfg.validate_shard(_Shard(1))
+        cfg.validate_shard(TensorParallelShard(0, 4))
+    with pytest.raises(ValueError, match="tensor parallelism"):
+        cfg.validate_shard(TensorParallelShard(0, 1))
+
+    from ignition.errors import UsageError
+
+    bad_raw = {**raw, "quantization_config": {"quant_method": "exl3", "codebook": "lut"}}
+    with pytest.raises(ValueError, match="mcg"):
+        ModelConfig.from_dict(bad_raw)
+    (tmp_path / "config.json").write_text(json.dumps(bad_raw))
+    with pytest.raises(UsageError, match="mcg"):
+        resolve(str(tmp_path))

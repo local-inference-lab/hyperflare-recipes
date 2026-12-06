@@ -35,6 +35,17 @@ def _expert_scale_vectors(sources, prefixes):
     return result
 
 
+from .config import TEXT_PREFIX
+
+
+def _exl3_layer_prefix(sources, layer_index):
+    for root in ("model.llm", TEXT_PREFIX):
+        prefix = f"{root}.layers.{layer_index}.mlp.experts"
+        if f"{prefix}.0.gate_proj.trellis" in sources:
+            return prefix
+    return None
+
+
 def _load_exl3_experts(loader, layer_index, *, shard):
     """Load one layer's native EXL3 MCG routed experts directly into persistent GPU storage."""
     from b12x.moe import fused_moe as moe
@@ -62,8 +73,11 @@ def _load_exl3_experts(loader, layer_index, *, shard):
     h_tiles = c.hidden // 16
     i_tiles = local_i // 16
     sources = loader._sources
+    layer_prefix = _exl3_layer_prefix(sources, layer_index)
+    if layer_prefix is None:
+        raise KeyError(f"layer {layer_index}: missing EXL3 expert trellis tensors")
 
-    p0 = f"model.llm.layers.{layer_index}.mlp.experts.0"
+    p0 = f"{layer_prefix}.0"
     fc1_bits = int(sources[f"{p0}.gate_proj.trellis"].shape[-1]) // 16
     up_bits = int(sources[f"{p0}.up_proj.trellis"].shape[-1]) // 16
     fc2_bits = int(sources[f"{p0}.down_proj.trellis"].shape[-1]) // 16
@@ -85,7 +99,7 @@ def _load_exl3_experts(loader, layer_index, *, shard):
     up_suh_tmp = torch.empty((c.experts, c.hidden), dtype=torch.float16, device=device)
 
     for e in range(c.experts):
-        pre = f"model.llm.layers.{layer_index}.mlp.experts.{e}"
+        pre = f"{layer_prefix}.{e}"
         g_src = sources[f"{pre}.gate_proj.trellis"]
         u_src = sources[f"{pre}.up_proj.trellis"]
         d_src = sources[f"{pre}.down_proj.trellis"]
@@ -95,7 +109,7 @@ def _load_exl3_experts(loader, layer_index, *, shard):
             raise ValueError(f"{pre}: inhomogeneous expert trellis shape within layer {layer_index}")
         for proj in ("gate_proj", "up_proj", "down_proj"):
             mcg_name = f"{pre}.{proj}.mcg"
-            if e == 0 and mcg_name in sources:
+            if mcg_name in sources:
                 mcg_val = int(loader.load_tensor(mcg_name, temporary=True).item()) & 0xFFFFFFFF
                 if mcg_val != MCG_MULTIPLIER:
                     raise ValueError(f"{mcg_name}: expected MCG {MCG_MULTIPLIER:#x}, got {mcg_val:#x}")
@@ -169,7 +183,7 @@ def _load_exl3_experts(loader, layer_index, *, shard):
             intermediate_size=local_i,
         ),
     )
-    return moe.prepare_weights(
+    prepared = moe.prepare_weights(
         plan=plan,
         weights=moe.NativeTrellisWeights(
             w13=w13,
@@ -182,6 +196,10 @@ def _load_exl3_experts(loader, layer_index, *, shard):
         device=device,
         allocate=persistent_empty,
     )
+    representation = prepared.representation
+    if representation is None or representation.value.trellis is None:
+        raise ValueError("EXL3 preparation did not retain its Trellis scale tables")
+    return prepared
 
 
 def load_experts(loader, layer_index, *, shard, a16_max_tokens=64):
@@ -189,7 +207,10 @@ def load_experts(loader, layer_index, *, shard, a16_max_tokens=64):
     if f"model.llm.layers.{layer_index}.mlp.experts.w13_weight" in loader._sources:
         from .mini_experts import load_experts as load_mini_experts
         return load_mini_experts(loader, layer_index, shard=shard)
-    if loader.config.quantization.get("quant_method") == "exl3":
+    if (
+        _exl3_layer_prefix(loader._sources, layer_index) is not None
+        or getattr(getattr(loader, "config", None), "quantization", {}).get("quant_method") == "exl3"
+    ):
         return _load_exl3_experts(loader, layer_index, shard=shard)
     if type(layer_index) is not int or not 0 <= layer_index < 48:
         raise ValueError("Inkling2 expert layer index must be in [0, 48)")

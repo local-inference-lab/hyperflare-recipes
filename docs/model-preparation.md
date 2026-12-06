@@ -1534,11 +1534,16 @@ flare-cli/target/release/flare run /data/flare-runtime/minimax-m3.1-flash-tp4.sa
 ## Inkling 2 Small NVFP4
 
 The `inkling-2-small-nvfp4` alias selects the local checkpoint
-`/data/models/Inkling-2-Small-NVFP4`. Preparation requires four SM120 GPUs on
+`/data/models/Inkling-2-Small-NVFP4`. NVFP4 preparation requires four SM120 GPUs on
 one host, or four SM121 GPUs with one rank per host, and the bundled DSpark
-weights in `mtp.safetensors`. Target experts retain the
+weights in `mtp.safetensors`. Local EXL3 MCG replacement checkpoints
+(`quant_method: "exl3"`, `codebook: "mcg"`) are additionally supported at TP2 on
+two SM121 GPUs (unqualified scope; `intermediate_size=2304` requires 128-channel
+Hadamard alignment, which is divisible by `2 * 128` at TP2 and not at TP4), with
+optional pure-BF16 `mtp.safetensors` sidecars. Target NVFP4 experts retain the
 checkpoint's static NVFP4 scales, with A4 activations for prefill and A16
-activations for decoding and speculative verification. DSpark uses MXFP8
+activations for decoding and speculative verification; EXL3 MCG experts use
+native A16 trellis weights (with optional MXFP8 large-`M` prefill in b12x). DSpark uses MXFP8
 feed-forward projections and BF16 attention and recurrent state. Target and
 draft attention use b12x. The pinned FlashInfer dependency provides relative
 bias, private paged-attention tails, and explicit expert activation selection.

@@ -92,9 +92,9 @@ class PreparedLayer(torch.nn.Module):
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
         del tokens
-        is_trellis = getattr(getattr(weights.experts, "plan", None), "_impl", None) is not None and (
-            getattr(weights.experts.plan._impl, "source_format", "") == "b12x_trellis"
-        )
+        from b12x.moe import fused_moe as moe
+
+        is_trellis = isinstance(getattr(getattr(weights.experts, "plan", None), "source", None), moe.TrellisSource)
         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
             example("partial", source.shape), session=session, name=name + ".experts", workspace=workspace,
             activation_mode=None if is_trellis else ("a4" if mode == "prefill" else "a16")).functional(session=session)

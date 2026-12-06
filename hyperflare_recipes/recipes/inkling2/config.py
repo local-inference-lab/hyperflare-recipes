@@ -410,16 +410,17 @@ class ModelConfig:
                    DraftConfig.from_dict(config.get("mtp_config"), text), quantization)
 
     def validate_shard(self, shard):
+        is_exl3 = self.quantization.get("quant_method") == "exl3"
         if self.text.loop is not None:
             allowed = (1,)
-        elif self.quantization.get("quant_method") == "exl3":
-            allowed = (2, WORLD_SIZE)
+        elif is_exl3:
+            allowed = (2,)
         else:
             allowed = (WORLD_SIZE,)
         if shard.world_size not in allowed:
             raise ValueError(f"this Inkling 2 checkpoint requires tensor parallelism in {allowed}")
         for width in (self.text.heads, self.text.kv_heads, self.draft.heads, self.draft.kv_heads):
             shard.partition(width)
-        shard.partition(self.text.intermediate, alignment=EXPERT_ALIGNMENT)
+        shard.partition(self.text.intermediate, alignment=128 if is_exl3 else EXPERT_ALIGNMENT)
         shard.partition(self.draft.intermediate, alignment=EXPERT_ALIGNMENT)
         shard.padded_partition(self.text.vocabulary, alignment=VOCABULARY_ALIGNMENT)

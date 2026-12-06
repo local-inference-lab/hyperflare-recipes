@@ -273,14 +273,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     draft_body_quantization=config.draft_body_quantization)
         model = weights.config
         weights_bytes = torch.cuda.memory_allocated(device)
-    if torch.cuda.get_device_properties(device).is_integrated:
+    is_integrated = torch.cuda.get_device_properties(device).is_integrated
+    if is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
         # Unified memory counts cached checkpoint pages against the GPU; drop them after loading.
         release_page_cache(manifest.shard_paths)
     del manifest
     release_unused()
-    torch.cuda.empty_cache()
+    if is_integrated:
+        torch.cuda.empty_cache()
     transient = contextlib.ExitStack()
     transient.enter_context(core_storage.transient())
     geometry = RankGeometry.of(text, world)

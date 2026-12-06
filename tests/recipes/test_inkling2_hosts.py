@@ -50,7 +50,11 @@ def test_four_hosts_may_each_use_their_own_gpu_zero():
     with pytest.raises(ValueError, match="distinct GPUs"):
         bootstrap.PreparationConfig(devices=(0,) * 4, hosts=HOSTS[:3])
     with pytest.raises(ValueError, match="distinct GPUs"):
-        bootstrap.PreparationConfig(devices=(0, 1), hosts=HOSTS[:2])
+        bootstrap.PreparationConfig(devices=(0, 1, 2), hosts=HOSTS[:3])
+    tp2_remote = bootstrap.PreparationConfig(devices=(0, 0), hosts=HOSTS[:2])
+    assert tp2_remote.devices == (0, 0) and tp2_remote.hosts == HOSTS[:2]
+    tp2_local = bootstrap.PreparationConfig(devices=(0, 1))
+    assert tp2_local.devices == (0, 1) and tp2_local.hosts is None
 
 
 def test_ring_and_chain_need_hosts_in_rank_order():

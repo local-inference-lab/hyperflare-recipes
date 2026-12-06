@@ -50,3 +50,241 @@ def test_expert_calibration_rejects_incompatible_static_scales(invalid):
         sources["expert0.down_proj.input_scale"] = torch.tensor({"zero": 0., "nan": float("nan"), "overflow": 1.e-40}[invalid])
     with pytest.raises(ValueError):
         _expert_scale_vectors(sources, prefixes)
+
+
+def _fake_exl3_loader(
+    *,
+    root="model.llm",
+    experts=2,
+    hidden=128,
+    intermediate=256,
+    fc1_bits=2,
+    up_bits=None,
+    fc2_bits=3,
+    shared_suh=True,
+    mcg_override=None,
+    bad_shape_expert=None,
+):
+    from b12x.moe._shared.trellis_codebooks import MCG_MULTIPLIER
+
+    up_bits = fc1_bits if up_bits is None else up_bits
+    h_tiles, i_tiles = hidden // 16, intermediate // 16
+    sources = {}
+    base_suh = torch.linspace(0.5, 1.5, hidden, dtype=torch.float16)
+    for e in range(experts):
+        pre = f"{root}.layers.0.mlp.experts.{e}"
+        g_shape = (h_tiles, i_tiles, 16 * fc1_bits)
+        if bad_shape_expert == e:
+            g_shape = (h_tiles, i_tiles, 16 * (fc1_bits + 1))
+        sources[f"{pre}.gate_proj.trellis"] = torch.zeros(g_shape, dtype=torch.int16)
+        sources[f"{pre}.up_proj.trellis"] = torch.zeros((h_tiles, i_tiles, 16 * up_bits), dtype=torch.int16)
+        sources[f"{pre}.down_proj.trellis"] = torch.zeros((i_tiles, h_tiles, 16 * fc2_bits), dtype=torch.int16)
+        suh_e = base_suh if shared_suh else (base_suh + float(e + 1))
+        sources[f"{pre}.gate_proj.suh"] = suh_e.clone()
+        sources[f"{pre}.up_proj.suh"] = suh_e.clone()
+        sources[f"{pre}.gate_proj.svh"] = torch.ones(intermediate, dtype=torch.float16)
+        sources[f"{pre}.up_proj.svh"] = torch.ones(intermediate, dtype=torch.float16)
+        sources[f"{pre}.down_proj.suh"] = torch.ones(intermediate, dtype=torch.float16)
+        sources[f"{pre}.down_proj.svh"] = torch.ones(hidden, dtype=torch.float16)
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            val = MCG_MULTIPLIER
+            if mcg_override is not None and mcg_override == (e, proj):
+                val = 0xDEADBEEF
+            sources[f"{pre}.{proj}.mcg"] = torch.tensor(val, dtype=torch.int64)
+
+    def _copy(dst, src, numeric=True):
+        del numeric
+        dst.copy_(src)
+
+    return SimpleNamespace(
+        device=torch.device("cpu"),
+        config=SimpleNamespace(
+            text=SimpleNamespace(layers=2, experts=experts, hidden=hidden, intermediate=intermediate),
+            quantization={"quant_method": "exl3", "codebook": "mcg"},
+        ),
+        _sources=sources,
+        _copy=_copy,
+        _session=SimpleNamespace(flush=lambda: None),
+        load_tensor=lambda name, temporary=False: sources[name],
+    )
+
+
+@pytest.mark.parametrize("root", ["model.llm", "model.language_model"])
+@pytest.mark.parametrize("shared_suh", [True, False])
+def test_exl3_expert_loading_dedups_suh_and_validates_trellis(monkeypatch, root, shared_suh):
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe.config import ScaleGranularity
+    import ignition.preparation.persistent as persistent_mod
+
+    captured = {}
+
+    def _fake_prepare(*, plan, weights, device, allocate):
+        captured["plan"] = plan
+        captured["weights"] = weights
+        captured["device"] = device
+        captured["allocate"] = allocate
+        trellis = SimpleNamespace(
+            gate_suh=weights.gate_suh,
+            up_suh=weights.up_suh,
+            intermediate_rotations=weights.intermediate_rotations,
+            down_svh=weights.down_svh,
+        )
+        return SimpleNamespace(plan=plan, representation=SimpleNamespace(value=SimpleNamespace(trellis=trellis)))
+
+    monkeypatch.setattr(persistent_mod, "persistent_empty", lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device))
+    monkeypatch.setattr(moe, "prepare_weights", _fake_prepare)
+
+    loader = _fake_exl3_loader(root=root, shared_suh=shared_suh)
+    prepared = load_experts(loader, 0, shard=TensorParallelShard(0, 2))
+    assert prepared.representation.value.trellis.gate_suh is captured["weights"].gate_suh
+    assert captured["plan"].source.uniform_bits == 2
+    assert captured["plan"].source.fc2_uniform_bits == 3
+    if shared_suh:
+        assert captured["weights"].gate_suh.shape == (1, 128)
+        assert captured["weights"].up_suh is captured["weights"].gate_suh
+        assert captured["plan"].source.config.scale.input_scales.vectors is ScaleGranularity.PER_LAYER
+    else:
+        assert captured["weights"].gate_suh.shape == (2, 128)
+        assert captured["weights"].up_suh is not captured["weights"].gate_suh
+        assert captured["plan"].source.config.scale.input_scales.vectors is ScaleGranularity.PER_EXPERT
+
+
+def test_exl3_expert_loading_rejects_bad_bitrates_shapes_and_nonzero_mcg(monkeypatch):
+    import ignition.preparation.persistent as persistent_mod
+
+    monkeypatch.setattr(persistent_mod, "persistent_empty", lambda shape, dtype, device: torch.empty(shape, dtype=dtype, device=device))
+
+    with pytest.raises(ValueError, match="bitrates must match"):
+        load_experts(_fake_exl3_loader(fc1_bits=2, up_bits=3), 0, shard=TensorParallelShard(0, 2))
+    with pytest.raises(ValueError, match="unsupported EXL3 bitrates"):
+        load_experts(_fake_exl3_loader(fc1_bits=7, fc2_bits=3), 0, shard=TensorParallelShard(0, 2))
+    with pytest.raises(ValueError, match="inhomogeneous expert trellis shape"):
+        load_experts(_fake_exl3_loader(bad_shape_expert=1), 0, shard=TensorParallelShard(0, 2))
+    with pytest.raises(ValueError, match="expected MCG"):
+        load_experts(_fake_exl3_loader(mcg_override=(1, "down_proj")), 0, shard=TensorParallelShard(0, 2))
+
+
+def test_draft_weight_loader_quantization_defaults_empty_without_hf_quant_config(tmp_path):
+    from hyperflare_recipes.recipes.inkling2.dspark_weights import DraftWeightLoader
+
+    loader = DraftWeightLoader.__new__(DraftWeightLoader)
+    loader.manifest = SimpleNamespace(snapshot=tmp_path)
+    assert loader.quantization == {}
+
+
+def test_layer_weights_declares_expert_trellis_for_reuse_weights():
+    from b12x.moe._shared.kernels.w4a16.prepare import TrellisWeightState
+    from ignition.preparation.rebuild_manifest import declare_weights, declared_views
+    from hyperflare_recipes.recipes.inkling2.weights import LayerWeights, ModelWeights
+
+    t = lambda: torch.zeros(4, dtype=torch.float16)
+    trellis = TrellisWeightState(
+        codebook="mcg",
+        bits=2,
+        gate_suh=t(),
+        up_suh=t(),
+        intermediate_rotations=t(),
+        down_svh=t(),
+    )
+    layer = LayerWeights(
+        attention=None,
+        experts=None,
+        router=t(),
+        correction=t(),
+        attention_convolution=t(),
+        mlp_convolution=t(),
+        input_norms=(t(),),
+        mlp_norm=t(),
+        attention_query=None,
+        mlp_query=t(),
+        expert_trellis=trellis,
+    )
+    model = ModelWeights(
+        config=None,
+        shard=None,
+        layers=(layer,),
+        embedding=t(),
+        embedding_norm=t(),
+        final_norm=t(),
+        output_query=t(),
+        unembedding=t(),
+        allocated_bytes=0,
+    )
+    declaration = declare_weights(model, components=("embedding",))
+    ptrs = {tensor.data_ptr() for _, _, tensor, _, _ in declared_views(declaration)}
+    for field in (trellis.gate_suh, trellis.up_suh, trellis.intermediate_rotations, trellis.down_svh):
+        assert field.data_ptr() in ptrs
+
+
+def test_prepared_layer_build_experts_uses_public_trellis_source_check(monkeypatch):
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.fused_moe.config import (
+        RateGranularity,
+        ScaleGranularity,
+        TrellisCodebook,
+        TrellisConfig,
+        TrellisExpertTransform,
+        TrellisProjectionTransform,
+        TrellisRateConfig,
+        TrellisScaleConfig,
+        TrellisScaleFactorsConfig,
+        TrellisTransformConfig,
+    )
+    from hyperflare_recipes.recipes.inkling2 import decoder as inkling_decoder
+
+    seen = []
+
+    class _FakePreparedRoutedExperts:
+        def __init__(self, *args, **kwargs):
+            seen.append(kwargs["activation_mode"])
+
+        def functional(self, *, session):
+            return "fn"
+
+    monkeypatch.setattr(inkling_decoder, "PreparedRoutedExperts", _FakePreparedRoutedExperts)
+    layer = inkling_decoder.PreparedLayer.__new__(inkling_decoder.PreparedLayer)
+
+    trellis_source = moe.TrellisSource(
+        config=TrellisConfig(
+            version=2,
+            codebook=TrellisCodebook.MCG,
+            rate=TrellisRateConfig(granularity=RateGranularity.UNIFORM),
+            transform=TrellisTransformConfig(
+                projection=TrellisProjectionTransform(kind="scaled_hadamard", block_size=128),
+                expert=TrellisExpertTransform(kind="none"),
+            ),
+            scale=TrellisScaleConfig(
+                input_scales=TrellisScaleFactorsConfig(vectors=ScaleGranularity.PER_LAYER, gains=ScaleGranularity.NONE),
+                intermediate_scales=TrellisScaleFactorsConfig(vectors=ScaleGranularity.PER_EXPERT, gains=ScaleGranularity.NONE),
+                output_scales=TrellisScaleFactorsConfig(vectors=ScaleGranularity.PER_EXPERT, gains=ScaleGranularity.NONE),
+            ),
+        ),
+        uniform_bits=2,
+        fc2_uniform_bits=3,
+    )
+    routes = SimpleNamespace(ids=None, weights=None)
+    source_t = SimpleNamespace(shape=(4, 128))
+
+    layer._build_experts(
+        source_t,
+        SimpleNamespace(experts=SimpleNamespace(plan=SimpleNamespace(source=trellis_source))),
+        routes,
+        tokens=4,
+        mode="prefill",
+        session=None,
+        workspace=None,
+        name="l0",
+        example=lambda *a: None,
+    )
+    layer._build_experts(
+        source_t,
+        SimpleNamespace(experts=SimpleNamespace(plan=SimpleNamespace(source=object()))),
+        routes,
+        tokens=4,
+        mode="prefill",
+        session=None,
+        workspace=None,
+        name="l0",
+        example=lambda *a: None,
+    )
+    assert seen == [None, "a4"]
