@@ -93,20 +93,25 @@ class UnfusedSpeculativeDistributions:
         scores = scores - (self.counts > 0) * params[:, None, 4:5] - self.counts * params[:, None, 5:6]
         temperature = params[:, None, :1]
         scores = scores / torch.where(temperature > 0, temperature, 1)
+        grammar_enabled = state.grammar_enabled[safe].bool()
         if self.grammar_masks is None:
             words = state.grammar_mask[safe][:, None, self.vocab_ids // 32]
+            allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~grammar_enabled[:, None, None]
         else:
-            words = self.grammar_masks[safe][:, prefix][:, :, self.vocab_ids // 32]
-        allowed = ((words >> (self.vocab_ids % 32)) & 1).bool() | ~state.grammar_enabled[safe, None, None].bool()
+            count = self.grammar_mask_count[safe, None]
+            mask_active = (prefix[None, :] < count) & (count <= self.grammar_masks.shape[1])
+            safe_prefix = torch.where(mask_active, prefix[None, :], 0)
+            safe_slots = safe[:, None].expand_as(safe_prefix)
+            words = self.grammar_masks[safe_slots, safe_prefix][:, :, self.vocab_ids // 32]
+            allowed = (
+                (((words >> (self.vocab_ids % 32)) & 1).bool() & mask_active[:, :, None])
+                | ~grammar_enabled[:, None, None]
+            )
         self.scores.copy_(torch.where(allowed, scores, -torch.inf))
         self.maximum.copy_(_sliced(self.scores).amax(-1).amax(-1))
         self.valid.copy_(live[:, None] & prefix_valid & torch.isfinite(self.maximum))
-        if self.grammar_masks is not None:
-            count = self.grammar_mask_count[safe, None]
-            self.valid.logical_and_(~state.grammar_enabled[safe, None].bool()
-                                    | ((prefix[None, :] < count) & (count <= 8)))
-        elif columns.numel() > 1:
-            self.valid.logical_and_(~state.grammar_enabled[safe, None].bool() | (prefix[None, :] == 0))
+        if self.grammar_masks is None and columns.numel() > 1:
+            self.valid.logical_and_(~grammar_enabled[:, None] | (prefix[None, :] == 0))
         self.packed_top_k.copy_(torch.where(state.top_k[safe] > 0, state.top_k[safe], state.vocab_size)[:, None].expand_as(self.valid).reshape(-1))
         self.packed_top_p.copy_(params[:, 1:2].expand_as(self.valid).reshape(-1))
         return safe, params

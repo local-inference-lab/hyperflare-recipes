@@ -242,6 +242,7 @@ class PreparedRound:
         self.inputs, self.requests, self.pool = o.inputs, o.requests, o.pool
         self.completion, self.frame, self.sequence = o.completion, o.frame, o.sequence
         self.rng, self.draft_offset, self.draft_generation = o.rng, o.offset, o.generation
+        self.speculative_grammar = o.speculative_grammar
         self.hidden = o.weights.config.hidden
         device, blocks = o.pool.backing.device, o.inputs.page_tables.shape[1]
         self.rows = torch.arange(b, device=device)
@@ -315,11 +316,13 @@ class PreparedRound:
             self.inputs.row_generations[:b],
             self.inputs.live_rows,
         )
+        grammar_kwargs = {} if self.speculative_grammar is None else self.speculative_grammar.target_kwargs()
         target = PreparedSpeculativeDistributions(
             self.decoder.scratch.logits.view(b, w, -1),
             *args,
             self.drafts,
             token_limits=self.inputs.query_lengths[:b],
+            **grammar_kwargs,
         )
         proposals = (
             ()
@@ -349,6 +352,7 @@ class PreparedRound:
             draft_valid=self.valid,
             target_valid=target.valid,
             token_limits=self.inputs.query_lengths[:b],
+            grammar_mask_count=None if self.speculative_grammar is None else self.speculative_grammar.count,
         )
         verify.prepare()
         prepare_sampling_broadcasts(

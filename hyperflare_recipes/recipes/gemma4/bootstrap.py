@@ -37,6 +37,10 @@ from hyperflare_recipes.components.prompt_logprobs import (
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from hyperflare_recipes.components.speculation import SpeculativeRngState
+from hyperflare_recipes.components.speculative_grammar import (
+    SpeculativeGrammarBuffers,
+    supports_speculative_grammar_masks,
+)
 from ignition.components.state_transfer import StateCommands
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.rebuild_manifest import declare_weights
@@ -226,6 +230,9 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         frame = torch.zeros(1, dtype=torch.int32, device=device)
         sequence = torch.zeros(1, dtype=torch.int64, device=device)
         completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+        speculative_grammar = _allocate_speculative_grammar(
+            slots, config.speculative_shapes, vocabulary, device, drafting=drafting
+        )
         coordinator = CollectivePreparation(group) if group is not None else None
         ipc = None if core_storage is None else core_storage.peer_storage
         collective = prefill_collective = vocabulary_collective = None
@@ -266,19 +273,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             "vocabulary_runtime": vocabulary_collective,
             "coordinator": coordinator,
         }
-        identity = hashlib.sha256(
-            json.dumps(
-                {
-                    "architecture": weights.config.architecture,
-                    "config": weights.config.text,
-                    "draft": weights.config.draft.text if drafting else None,
-                    "headers": [s.header_sha256 for s in manifest.shards],
-                    "world_size": shard.world_size,
-                    "contract": "gemma4.graph-inputs.v1",
-                },
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
+        identity_payload = _build_identity_payload(
+            weights, manifest, shard, drafting=drafting, speculative_grammar=speculative_grammar
+        )
+        identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -312,6 +310,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             frame_index=frame,
             submission_sequence=sequence,
             **completion.buffers(),
+            **({} if speculative_grammar is None else speculative_grammar.buffers()),
         )
         speculation = None
         if drafting:
@@ -330,6 +329,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                 rng=SpeculativeRngState.allocate(device, capacity=slots),
                 offset=torch.zeros(slots, dtype=torch.int64, device=device),
                 generation=torch.zeros(slots, dtype=torch.int64, device=device),
+                speculative_grammar=speculative_grammar,
             )
     scoring = PromptScoring.allocate(
         config,
@@ -416,11 +416,16 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             enabled=enabled,
                         )
         if speculation is not None:
+            speculative_inputs = (
+                (*forward_inputs, *speculative_grammar.input_names())
+                if speculative_grammar is not None
+                else forward_inputs
+            )
             for batch, width in sorted(config.speculative_shapes, key=lambda shape: shape[0] * shape[1], reverse=True):
                 name = f"speculative{batch}x{width}"
                 forward = PreparedRound(speculation, batch, width, name)
                 forward.prepare()
-                add(name, forward, "speculative", batch, width, forward_inputs, enabled=True)
+                add(name, forward, "speculative", batch, width, speculative_inputs, enabled=True)
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in modes:
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -635,6 +640,27 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             speculation,
         ),
     )
+
+
+def _allocate_speculative_grammar(slots: int, speculative_shapes, vocabulary: int, device, *, drafting: bool):
+    positions = max((w for _, w in speculative_shapes), default=0) if drafting else 0
+    if drafting and positions > 0 and supports_speculative_grammar_masks():
+        return SpeculativeGrammarBuffers.allocate(slots, positions, vocabulary, device)
+    return None
+
+
+def _build_identity_payload(weights, manifest, shard, *, drafting: bool, speculative_grammar=None) -> dict:
+    payload = {
+        "architecture": weights.config.architecture,
+        "config": weights.config.text,
+        "draft": weights.config.draft.text if drafting else None,
+        "headers": [s.header_sha256 for s in manifest.shards],
+        "world_size": shard.world_size,
+        "contract": "gemma4.graph-inputs.v1",
+    }
+    if speculative_grammar is not None:
+        payload["speculative_grammar_masks"] = speculative_grammar.positions
+    return payload
 
 
 def prepare(snapshot, config, *, progress=None, core_storage):
