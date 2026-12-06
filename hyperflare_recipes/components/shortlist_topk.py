@@ -10,37 +10,33 @@ from triton.language.extra.cuda import libdevice
 
 _MAX_TOP_K = 32
 _MAX_STAGE2_CANDS = 2048
+_MAX_CHUNK_ELEMS = 65536
+_U32_PAD_MAX = tl.constexpr(0xFFFFFFFF)
 
 
-def _plan_stage1(rows: int, local_vocab: int, top_k: int) -> tuple[bool, int, int, int, int]:
-    """Choose Stage 1 kernel variant and tiling: (use_stream, tile, tiles_per_chunk, num_chunks, num_warps)."""
+def _plan_stage1(rows: int, local_vocab: int, top_k: int) -> tuple[int, int, int, int]:
+    """Choose Stage 1 tiling: ``(tile, tiles_per_chunk, num_chunks, num_warps)``."""
     if local_vocab <= 2048:
         tile = max(64, triton.next_power_of_2(local_vocab))
         num_warps = 1 if tile <= 256 else (2 if tile <= 1024 else 4)
-        return False, tile, 1, 1, num_warps
-    # Streaming threshold-pruned chunks saturate HBM bandwidth once total CTAs fill the GPU.
-    if local_vocab >= 16384 and rows * triton.cdiv(local_vocab, 16384) >= 1024:
-        tpc = 16
-        while triton.cdiv(local_vocab, 1024 * tpc) * top_k > _MAX_STAGE2_CANDS:
-            tpc *= 2
-        return True, 1024, tpc, triton.cdiv(local_vocab, 1024 * tpc), 2
-    for tile, num_warps in ((2048, 4), (4096, 8)):
-        num_chunks = triton.cdiv(local_vocab, tile)
-        if num_chunks * top_k <= _MAX_STAGE2_CANDS:
-            return False, tile, 1, num_chunks, num_warps
-    tpc = 8
-    while triton.cdiv(local_vocab, 1024 * tpc) * top_k > _MAX_STAGE2_CANDS:
+        return tile, 1, 1, num_warps
+    if rows <= 20 and triton.cdiv(local_vocab, 4096) * top_k <= _MAX_STAGE2_CANDS:
+        return 4096, 1, triton.cdiv(local_vocab, 4096), 4
+    tile, tpc = 512, 1
+    while triton.cdiv(local_vocab, tile * tpc) * top_k > 1024 and tile * (tpc * 2) <= _MAX_CHUNK_ELEMS:
         tpc *= 2
-    return True, 1024, tpc, triton.cdiv(local_vocab, 1024 * tpc), 2
+    # Grow chunk length while total CTAs still fill the GPU (~16 single-warp CTAs per SM).
+    while tile * (tpc * 2) <= _MAX_CHUNK_ELEMS:
+        next_chunks = triton.cdiv(local_vocab, tile * (tpc * 2))
+        if next_chunks < 1 or rows * next_chunks < 2800:
+            break
+        tpc *= 2
+    return tile, tpc, triton.cdiv(local_vocab, tile * tpc), 1
 
 
-def _stage2_launch_config(total_cands: int) -> tuple[int, int]:
-    block = max(32, triton.next_power_of_2(total_cands))
-    if block <= 512:
-        return block, 1
-    if block <= 1024:
-        return block, 2
-    return block, 4
+def _stage2_launch_config(total_cands: int, k_pad: int) -> tuple[int, int]:
+    block = max(32, k_pad, triton.next_power_of_2(total_cands))
+    return block, 2 if block <= 256 else (4 if block <= 1024 else 8)
 
 
 @triton.jit
@@ -51,18 +47,14 @@ def _bf16_u16_to_ord(u16):
     is_neg_zero = u16 == 0x8000
     ord_val = tl.where(is_neg, u16 ^ 0xFFFF, u16 ^ 0x8000)
     ord_val = tl.where(is_neg_zero, 0x8000, ord_val)
-    ord_val = tl.where(is_nan, 0xFFFF, ord_val)
-    return ord_val
+    return tl.where(is_nan, 0xFFFF, ord_val)
 
 
 @triton.jit
 def _ord_u16_to_bf16_u16(ord_u16):
     """Invert _bf16_u16_to_ord (mapping 0xFFFF back to canonical quiet NaN 0x7FC0)."""
-    is_nan = ord_u16 == 0xFFFF
-    is_pos = ord_u16 >= 0x8000
-    raw = tl.where(is_pos, ord_u16 ^ 0x8000, ord_u16 ^ 0xFFFF)
-    raw = tl.where(is_nan, 0x7FC0, raw)
-    return raw.to(tl.uint16)
+    raw = tl.where(ord_u16 >= 0x8000, ord_u16 ^ 0x8000, ord_u16 ^ 0xFFFF)
+    return tl.where(ord_u16 == 0xFFFF, 0x7FC0, raw).to(tl.uint16)
 
 
 @triton.jit
@@ -73,247 +65,144 @@ def _f32_u32_to_ord(u32):
     is_neg_zero = u32 == 0x80000000
     ord_val = tl.where(is_neg, u32 ^ 0xFFFFFFFF, u32 ^ 0x80000000)
     ord_val = tl.where(is_neg_zero, 0x80000000, ord_val)
-    ord_val = tl.where(is_nan, 0xFFFFFFFF, ord_val)
-    return ord_val
+    return tl.where(is_nan, 0xFFFFFFFF, ord_val)
 
 
 @triton.jit
 def _ord_u32_to_f32_u32(ord_u32):
     """Invert _f32_u32_to_ord (mapping 0xFFFFFFFF back to canonical quiet NaN 0x7FC00000)."""
-    is_nan = ord_u32 == 0xFFFFFFFF
-    is_pos = (ord_u32 & 0x80000000) != 0
-    raw = tl.where(is_pos, ord_u32 ^ 0x80000000, ord_u32 ^ 0xFFFFFFFF)
-    raw = tl.where(is_nan, 0x7FC00000, raw)
-    return raw.to(tl.uint32)
+    raw = tl.where((ord_u32 & 0x80000000) != 0, ord_u32 ^ 0x80000000, ord_u32 ^ 0xFFFFFFFF)
+    return tl.where(ord_u32 == 0xFFFFFFFF, 0x7FC00000, raw).to(tl.uint32)
 
 
 @triton.jit
-def _topk_stage1_single_tile(
-    Logits, VocabOffset, OutKeys,
-    LS: tl.constexpr, LOCAL_VOCAB: tl.constexpr, VOCAB_SIZE: tl.constexpr,
-    K: tl.constexpr, CHUNK_SIZE: tl.constexpr, NUM_CHUNKS: tl.constexpr,
-    PADDED: tl.constexpr,
-):
-    """Extract top-K packed keys from one CHUNK_SIZE slice of a BF16 logit row."""
-    row = tl.program_id(0)
-    chunk = tl.program_id(1)
-    chunk_start = chunk * CHUNK_SIZE
-    offs = tl.arange(0, CHUNK_SIZE)
-    cols = chunk_start + offs
-    in_local = cols < LOCAL_VOCAB
-
-    raw_u16 = tl.load(Logits + row.to(tl.int64) * LS + cols, mask=in_local, other=0).to(tl.uint16, bitcast=True)
-    if PADDED:
-        vocab_off = tl.load(VocabOffset).to(tl.int32)
-        raw_u16 = tl.where((cols + vocab_off) < VOCAB_SIZE, raw_u16, 0xFF80)
-
-    ord_u16 = _bf16_u16_to_ord(raw_u16)
-    # Valid entries have ord_u16 >= 0x007F (-inf), so packed >= 0x007F0000 > 0 sentinel.
-    packed = tl.where(
-        in_local,
-        (ord_u16.to(tl.uint32) << 16) | (0xFFFF ^ offs.to(tl.uint32)),
-        tl.zeros((CHUNK_SIZE,), dtype=tl.uint32),
-    )
-
-    out_base = (row.to(tl.int64) * NUM_CHUNKS + chunk) * K
-    for k_idx in tl.static_range(K):
-        best = tl.max(packed, axis=0)
-        packed = tl.where(packed == best, tl.zeros((CHUNK_SIZE,), dtype=tl.uint32), packed)
-        is_valid = best != 0
-        win_ord = (best >> 16) & 0xFFFF
-        win_off = (0xFFFF ^ (best & 0xFFFF)).to(tl.int32)
-        win_col = chunk_start + win_off
-        key64 = tl.where(
-            is_valid,
-            (win_ord.to(tl.int64) << 31) | (0x7FFFFFFF - win_col).to(tl.int64),
-            tl.full((), -1, dtype=tl.int64),
-        )
-        tl.store(OutKeys + out_base + k_idx, key64)
-
-
-@triton.jit
-def _topk_stage1_stream(
+def _topk_stage1(
     Logits, VocabOffset, OutKeys,
     LS: tl.constexpr, LOCAL_VOCAB: tl.constexpr, VOCAB_SIZE: tl.constexpr,
     K: tl.constexpr, K_PAD: tl.constexpr,
     TILE: tl.constexpr, TILES_PER_CHUNK: tl.constexpr, NUM_CHUNKS: tl.constexpr,
     PADDED: tl.constexpr,
 ):
-    """Stream TILES_PER_CHUNK tiles per CTA with exact running-minimum threshold pruning."""
+    """Extract top-K packed keys from one chunk of a BF16 logit row using chunk-local uint32 keys."""
     row = tl.program_id(0)
     chunk = tl.program_id(1)
     chunk_base = chunk * (TILES_PER_CHUNK * TILE)
+    logit_base = row.to(tl.int64) * LS
     if PADDED:
         vocab_off = tl.load(VocabOffset).to(tl.int32)
     offs = tl.arange(0, TILE)
     k_offs = tl.arange(0, K_PAD)
 
-    # Lanes >= K hold INT64_MAX so tl.min/tl.argmin only consider active slots 0..K-1.
-    top_keys = tl.where(k_offs < K, tl.full((K_PAD,), -1, dtype=tl.int64), tl.full((K_PAD,), 0x7FFFFFFFFFFFFFFF, dtype=tl.int64))
-    min_key = tl.full((), -1, dtype=tl.int64)
+    # Active slots 0..K-1 start at 0 sentinel; inactive lanes hold UINT32_MAX so tl.min ignores them.
+    top_u32 = tl.where(k_offs < K, tl.zeros((K_PAD,), dtype=tl.uint32), tl.full((K_PAD,), _U32_PAD_MAX, dtype=tl.uint32))
+    min_u32 = tl.full((), 0, dtype=tl.uint32)
+    min_ord = tl.full((), 0, dtype=tl.uint32)
 
-    for t in tl.static_range(TILES_PER_CHUNK):
-        tile_start = chunk_base + t * TILE
-        cols = tile_start + offs
+    for t in range(TILES_PER_CHUNK):
+        in_chunk = t * TILE + offs
+        cols = chunk_base + in_chunk
         in_local = cols < LOCAL_VOCAB
-        raw_u16 = tl.load(Logits + row.to(tl.int64) * LS + cols, mask=in_local, other=0).to(tl.uint16, bitcast=True)
+        raw_u16 = tl.load(
+            Logits + logit_base + cols, mask=in_local, other=0, eviction_policy="evict_first",
+        ).to(tl.uint16, bitcast=True)
         if PADDED:
+            # Keep padded in-local columns as -inf (ord 0x007F > 0) so small shards still emit K distinct IDs.
             raw_u16 = tl.where((cols + vocab_off) < VOCAB_SIZE, raw_u16, 0xFF80)
-        ord_u16 = _bf16_u16_to_ord(raw_u16)
-        packed = tl.where(
-            in_local,
-            (ord_u16.to(tl.uint32) << 16) | (0xFFFF ^ offs.to(tl.uint32)),
-            tl.zeros((TILE,), dtype=tl.uint32),
-        )
+        ord_u32 = tl.where(in_local, _bf16_u16_to_ord(raw_u16).to(tl.uint32), 0)
         if t == 0:
-            for k_idx in tl.static_range(K):
+            packed = tl.where(in_local, (ord_u32 << 16) | (0xFFFF ^ in_chunk.to(tl.uint32)), 0)
+            for k_idx in range(K):
                 best = tl.max(packed, axis=0)
-                packed = tl.where(packed == best, tl.zeros((TILE,), dtype=tl.uint32), packed)
-                is_valid = best != 0
-                win_ord = (best >> 16) & 0xFFFF
-                win_off = (0xFFFF ^ (best & 0xFFFF)).to(tl.int32)
-                win_col = tile_start + win_off
-                key64 = tl.where(
-                    is_valid,
-                    (win_ord.to(tl.int64) << 31) | (0x7FFFFFFF - win_col).to(tl.int64),
-                    tl.full((), -1, dtype=tl.int64),
-                )
-                top_keys = tl.where(k_offs == k_idx, key64, top_keys)
-            min_key = tl.min(top_keys, axis=0)
+                packed = tl.where(packed == best, 0, packed)
+                top_u32 = tl.where(k_offs == k_idx, best, top_u32)
+            if TILES_PER_CHUNK > 1:
+                min_u32 = tl.min(top_u32, axis=0)
+                min_ord = min_u32 >> 16
         else:
-            best = tl.max(packed, axis=0)
-            is_valid = best != 0
-            win_ord = (best >> 16) & 0xFFFF
-            win_off = (0xFFFF ^ (best & 0xFFFF)).to(tl.int32)
-            win_col = tile_start + win_off
-            cand_key = tl.where(
-                is_valid,
-                (win_ord.to(tl.int64) << 31) | (0x7FFFFFFF - win_col).to(tl.int64),
-                tl.full((), -1, dtype=tl.int64),
-            )
-            while cand_key > min_key:
-                min_pos = tl.argmin(top_keys, axis=0)
-                top_keys = tl.where(k_offs == min_pos, cand_key, top_keys)
-                min_key = tl.min(top_keys, axis=0)
-                packed = tl.where(packed == best, tl.zeros((TILE,), dtype=tl.uint32), packed)
+            # Strictly increasing chunk offsets mean ties at min_ord cannot beat min_u32, and all K entries
+            # in top_u32 have unique low-16-bit offsets so replacing top_u32 == min_u32 updates one slot.
+            if tl.max(ord_u32, axis=0) > min_ord:
+                packed = tl.where(ord_u32 > min_ord, (ord_u32 << 16) | (0xFFFF ^ in_chunk.to(tl.uint32)), 0)
                 best = tl.max(packed, axis=0)
-                is_valid = best != 0
-                win_ord = (best >> 16) & 0xFFFF
-                win_off = (0xFFFF ^ (best & 0xFFFF)).to(tl.int32)
-                win_col = tile_start + win_off
-                cand_key = tl.where(
-                    is_valid,
-                    (win_ord.to(tl.int64) << 31) | (0x7FFFFFFF - win_col).to(tl.int64),
-                    tl.full((), -1, dtype=tl.int64),
-                )
+                while best > min_u32:
+                    top_u32 = tl.where(top_u32 == min_u32, best, top_u32)
+                    min_u32 = tl.min(top_u32, axis=0)
+                    packed = tl.where(packed == best, 0, packed)
+                    best = tl.max(packed, axis=0)
+                min_ord = min_u32 >> 16
 
+    is_valid = (k_offs < K) & (top_u32 != 0)
+    win_ord = (top_u32 >> 16) & 0xFFFF
+    win_col = chunk_base + (0xFFFF ^ (top_u32 & 0xFFFF)).to(tl.int32)
+    key64 = tl.where(is_valid, (win_ord.to(tl.int64) << 31) | (0x7FFFFFFF - win_col).to(tl.int64), -1)
     out_base = (row.to(tl.int64) * NUM_CHUNKS + chunk) * K
-    tl.store(OutKeys + out_base + k_offs, top_keys, mask=k_offs < K)
+    tl.store(OutKeys + out_base + k_offs, key64, mask=k_offs < K)
 
 
 @triton.jit
 def _topk_stage2(
-    InKeys, VocabOffset, OutUnary, OutIds,
+    InKeys, VocabOffset, OutA, OutB,
     TOTAL_CANDS: tl.constexpr, BLOCK_S2: tl.constexpr,
-    K: tl.constexpr, VOCAB_SIZE: tl.constexpr,
+    K: tl.constexpr, K_PAD: tl.constexpr, VOCAB_SIZE: tl.constexpr, WORDS_PER_RANK: tl.constexpr,
     MULTIPLIER: tl.constexpr, SOFTCAP: tl.constexpr,
-    HAS_SOFTCAP: tl.constexpr, PADDED: tl.constexpr,
+    HAS_SOFTCAP: tl.constexpr, PADDED: tl.constexpr, PACK: tl.constexpr,
 ):
-    """Single-CTA merge of Stage 1 chunk candidates into final FP32 unary scores and int64 IDs."""
+    """Merge Stage 1 chunk keys into FP32 scores/int64 IDs (PACK=False) or an int32 gather packet (PACK=True)."""
     row = tl.program_id(0)
     offs = tl.arange(0, BLOCK_S2)
-    mask = offs < TOTAL_CANDS
-    keys = tl.load(InKeys + row.to(tl.int64) * TOTAL_CANDS + offs, mask=mask, other=-1)
-    vocab_off = tl.load(VocabOffset).to(tl.int32)
-    out_base = row.to(tl.int64) * K
-    for k_idx in tl.static_range(K):
-        best = tl.max(keys, axis=0)
-        keys = tl.where(keys == best, tl.full((BLOCK_S2,), -1, dtype=tl.int64), keys)
-        win_ord = ((best >> 31) & 0xFFFF).to(tl.uint16)
-        local_col = (0x7FFFFFFF - (best & 0x7FFFFFFF)).to(tl.int32)
-        global_id = local_col + vocab_off
-        raw_u16 = _ord_u16_to_bf16_u16(win_ord)
-        val_f32 = raw_u16.to(tl.bfloat16, bitcast=True).to(tl.float32) * MULTIPLIER
-        if HAS_SOFTCAP:
-            val_f32 = libdevice.tanh(val_f32 / SOFTCAP) * SOFTCAP
-            if PADDED:
-                val_f32 = tl.where(global_id < VOCAB_SIZE, val_f32, float("-inf"))
-        tl.store(OutUnary + out_base + k_idx, val_f32)
-        tl.store(OutIds + out_base + k_idx, global_id.to(tl.int64))
+    keys = tl.load(InKeys + row.to(tl.int64) * TOTAL_CANDS + offs, mask=offs < TOTAL_CANDS, other=-1)
+    top_keys = tl.topk(keys, K_PAD, descending=True)
 
-
-@triton.jit
-def _topk_stage2_pack(
-    InKeys, VocabOffset, OutPacket,
-    TOTAL_CANDS: tl.constexpr, BLOCK_S2: tl.constexpr,
-    K: tl.constexpr, VOCAB_SIZE: tl.constexpr, WORDS_PER_RANK: tl.constexpr,
-    MULTIPLIER: tl.constexpr, SOFTCAP: tl.constexpr,
-    HAS_SOFTCAP: tl.constexpr, PADDED: tl.constexpr,
-):
-    """Merge Stage 1 candidates directly into the int32 send packet [scores(K), ids(K), zeros]."""
-    row = tl.program_id(0)
-    offs = tl.arange(0, BLOCK_S2)
-    mask = offs < TOTAL_CANDS
-    keys = tl.load(InKeys + row.to(tl.int64) * TOTAL_CANDS + offs, mask=mask, other=-1)
+    k_offs = tl.arange(0, K_PAD)
+    k_mask = k_offs < K
     vocab_off = tl.load(VocabOffset).to(tl.int32)
-    out_base = row.to(tl.int64) * WORDS_PER_RANK
-    for k_idx in tl.static_range(K):
-        best = tl.max(keys, axis=0)
-        keys = tl.where(keys == best, tl.full((BLOCK_S2,), -1, dtype=tl.int64), keys)
-        win_ord = ((best >> 31) & 0xFFFF).to(tl.uint16)
-        local_col = (0x7FFFFFFF - (best & 0x7FFFFFFF)).to(tl.int32)
-        global_id = local_col + vocab_off
-        raw_u16 = _ord_u16_to_bf16_u16(win_ord)
-        val_f32 = raw_u16.to(tl.bfloat16, bitcast=True).to(tl.float32) * MULTIPLIER
-        if HAS_SOFTCAP:
-            val_f32 = libdevice.tanh(val_f32 / SOFTCAP) * SOFTCAP
-            if PADDED:
-                val_f32 = tl.where(global_id < VOCAB_SIZE, val_f32, float("-inf"))
-        tl.store(OutPacket + out_base + k_idx, val_f32.to(tl.int32, bitcast=True))
-        tl.store(OutPacket + out_base + K + k_idx, global_id)
-    if WORDS_PER_RANK > 2 * K:
-        pad_offs = tl.arange(0, BLOCK_S2)
-        pad_idx = 2 * K + pad_offs
-        tl.store(
-            OutPacket + out_base + pad_idx,
-            tl.zeros((BLOCK_S2,), dtype=tl.int32),
-            mask=pad_idx < WORDS_PER_RANK,
-        )
+    win_ord = ((top_keys >> 31) & 0xFFFF).to(tl.uint16)
+    global_id = (0x7FFFFFFF - (top_keys & 0x7FFFFFFF)).to(tl.int32) + vocab_off
+    val_f32 = _ord_u16_to_bf16_u16(win_ord).to(tl.bfloat16, bitcast=True).to(tl.float32) * MULTIPLIER
+    if HAS_SOFTCAP:
+        val_f32 = libdevice.tanh(val_f32 / SOFTCAP) * SOFTCAP
+        if PADDED:
+            val_f32 = tl.where(global_id < VOCAB_SIZE, val_f32, float("-inf"))
+
+    if PACK:
+        out_base = row.to(tl.int64) * WORDS_PER_RANK
+        tl.store(OutA + out_base + k_offs, val_f32.to(tl.int32, bitcast=True), mask=k_mask)
+        tl.store(OutA + out_base + K + k_offs, global_id, mask=k_mask)
+        if WORDS_PER_RANK > 2 * K:
+            pad_idx = 2 * K + offs
+            tl.store(OutA + out_base + pad_idx, tl.zeros((BLOCK_S2,), dtype=tl.int32), mask=pad_idx < WORDS_PER_RANK)
+    else:
+        out_base = row.to(tl.int64) * K
+        tl.store(OutA + out_base + k_offs, val_f32, mask=k_mask)
+        tl.store(OutB + out_base + k_offs, global_id.to(tl.int64), mask=k_mask)
 
 
 @triton.jit
 def _topk_merge_gathered(
     GatheredI32, OutUnary, OutIds,
     GS: tl.constexpr, WORLD_SIZE: tl.constexpr, WORDS_PER_RANK: tl.constexpr,
-    K: tl.constexpr, BLOCK_M: tl.constexpr,
+    K: tl.constexpr, K_PAD: tl.constexpr, BLOCK_M: tl.constexpr,
 ):
     """Single-CTA merge of all-gathered per-rank FP32 score/ID shortlist packets."""
     row = tl.program_id(0)
     idx = tl.arange(0, BLOCK_M)
-    total = WORLD_SIZE * K
-    valid = idx < total
-    rank_idx = idx // K
+    valid = idx < (WORLD_SIZE * K)
+    rank_base = row.to(tl.int64) * GS + (idx // K) * WORDS_PER_RANK
     slot_idx = idx % K
-    row_base = row.to(tl.int64) * GS
-    rank_base = row_base + rank_idx * WORDS_PER_RANK
     val_u32 = tl.load(GatheredI32 + rank_base + slot_idx, mask=valid, other=0).to(tl.uint32, bitcast=True)
     gid = tl.load(GatheredI32 + rank_base + K + slot_idx, mask=valid, other=0).to(tl.int32)
     ord_u32 = _f32_u32_to_ord(val_u32)
     # 32-bit ordered FP32 key + 31-bit descending global ID fits in 63 bits (bit 63 = 0 > -1 sentinel).
-    keys = tl.where(
-        valid,
-        (ord_u32.to(tl.int64) << 31) | (0x7FFFFFFF - gid).to(tl.int64),
-        tl.full((BLOCK_M,), -1, dtype=tl.int64),
-    )
+    keys = tl.where(valid, (ord_u32.to(tl.int64) << 31) | (0x7FFFFFFF - gid).to(tl.int64), -1)
+    top_keys = tl.topk(keys, K_PAD, descending=True)
+
+    k_offs = tl.arange(0, K_PAD)
+    k_mask = k_offs < K
+    win_ord = ((top_keys >> 31) & 0xFFFFFFFF).to(tl.uint32)
+    win_gid = (0x7FFFFFFF - (top_keys & 0x7FFFFFFF)).to(tl.int32)
     out_base = row.to(tl.int64) * K
-    for k_idx in tl.static_range(K):
-        best = tl.max(keys, axis=0)
-        keys = tl.where(keys == best, tl.full((BLOCK_M,), -1, dtype=tl.int64), keys)
-        win_ord = ((best >> 31) & 0xFFFFFFFF).to(tl.uint32)
-        win_gid = (0x7FFFFFFF - (best & 0x7FFFFFFF)).to(tl.int32)
-        win_f32 = _ord_u32_to_f32_u32(win_ord).to(tl.float32, bitcast=True)
-        tl.store(OutUnary + out_base + k_idx, win_f32)
-        tl.store(OutIds + out_base + k_idx, win_gid.to(tl.int64))
+    tl.store(OutUnary + out_base + k_offs, _ord_u32_to_f32_u32(win_ord).to(tl.float32, bitcast=True), mask=k_mask)
+    tl.store(OutIds + out_base + k_offs, win_gid.to(tl.int64), mask=k_mask)
 
 
 def can_shortlist_topk(
@@ -329,6 +218,7 @@ def can_shortlist_topk(
             or local_logits.ndim != 2 or local_logits.stride(1) != 1
             or local_logits.shape[0] <= 0 or local_logits.shape[1] < top_k
             or not 1 <= top_k <= _MAX_TOP_K
+            or local_logits.shape[1] > (_MAX_STAGE2_CANDS // top_k) * _MAX_CHUNK_ELEMS
             or vocab_offset is None or not vocab_offset.is_cuda
             or vocab_offset.device != local_logits.device
             or vocab_offset.dtype != torch.int32 or vocab_offset.numel() != 1
@@ -341,34 +231,44 @@ def can_shortlist_topk(
     return True
 
 
-def _run_stage1(
+def _run_two_stage(
     local_logits: torch.Tensor,
     vocab_offset: torch.Tensor,
     *,
     top_k: int,
     vocabulary_size: int,
+    multiplier: float,
+    softcap: float | None,
     padded: bool,
-) -> tuple[torch.Tensor, int]:
+    words_per_rank: int = 0,
+):
     rows, local_vocab = local_logits.shape
-    use_stream, tile, tpc, num_chunks, num_warps = _plan_stage1(rows, local_vocab, top_k)
+    tile, tpc, num_chunks, num_warps = _plan_stage1(rows, local_vocab, top_k)
+    k_pad = max(2, triton.next_power_of_2(top_k))
     total_cands = num_chunks * top_k
     stage1_keys = torch.empty((rows, total_cands), dtype=torch.int64, device=local_logits.device)
-    if use_stream:
-        k_pad = max(2, triton.next_power_of_2(top_k))
-        torch.library.wrap_triton(_topk_stage1_stream)[(rows, num_chunks)](
-            local_logits, vocab_offset, stage1_keys,
-            local_logits.stride(0), local_vocab, vocabulary_size,
-            top_k, k_pad, tile, tpc, num_chunks, padded,
-            num_warps=num_warps,
-        )
+    torch.library.wrap_triton(_topk_stage1)[(rows, num_chunks)](
+        local_logits, vocab_offset, stage1_keys,
+        local_logits.stride(0), local_vocab, vocabulary_size,
+        top_k, k_pad, tile, tpc, num_chunks, padded,
+        num_warps=num_warps,
+    )
+    pack = words_per_rank > 0
+    block_s2, nw_s2 = _stage2_launch_config(max(total_cands, words_per_rank), k_pad)
+    has_softcap = softcap is not None
+    softcap_val = float(softcap) if has_softcap else 1.0
+    if pack:
+        out_a = out_b = torch.empty((rows, words_per_rank), dtype=torch.int32, device=local_logits.device)
     else:
-        torch.library.wrap_triton(_topk_stage1_single_tile)[(rows, num_chunks)](
-            local_logits, vocab_offset, stage1_keys,
-            local_logits.stride(0), local_vocab, vocabulary_size,
-            top_k, tile, num_chunks, padded,
-            num_warps=num_warps,
-        )
-    return stage1_keys, total_cands
+        out_a = torch.empty((rows, top_k), dtype=torch.float32, device=local_logits.device)
+        out_b = torch.empty((rows, top_k), dtype=torch.int64, device=local_logits.device)
+    torch.library.wrap_triton(_topk_stage2)[(rows,)](
+        stage1_keys, vocab_offset, out_a, out_b,
+        total_cands, block_s2, top_k, k_pad, vocabulary_size, words_per_rank,
+        float(multiplier), softcap_val, has_softcap, padded, pack,
+        num_warps=nw_s2,
+    )
+    return out_a.view(torch.bfloat16) if pack else (out_a, out_b)
 
 
 def shortlist_topk(
@@ -382,22 +282,10 @@ def shortlist_topk(
     padded: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-pass two-stage top-k returning FP32 unary scores [M, top_k] and int64 IDs [M, top_k]."""
-    rows = local_logits.shape[0]
-    stage1_keys, total_cands = _run_stage1(
-        local_logits, vocab_offset, top_k=top_k, vocabulary_size=vocabulary_size, padded=padded,
+    return _run_two_stage(
+        local_logits, vocab_offset, top_k=top_k, vocabulary_size=vocabulary_size,
+        multiplier=multiplier, softcap=softcap, padded=padded,
     )
-    block_s2, num_warps = _stage2_launch_config(total_cands)
-    out_unary = torch.empty((rows, top_k), dtype=torch.float32, device=local_logits.device)
-    out_ids = torch.empty((rows, top_k), dtype=torch.int64, device=local_logits.device)
-    has_softcap = softcap is not None
-    softcap_val = float(softcap) if has_softcap else 1.0
-    torch.library.wrap_triton(_topk_stage2)[(rows,)](
-        stage1_keys, vocab_offset, out_unary, out_ids,
-        total_cands, block_s2, top_k, vocabulary_size,
-        float(multiplier), softcap_val, has_softcap, padded,
-        num_warps=num_warps,
-    )
-    return out_unary, out_ids
 
 
 def shortlist_topk_pack(
@@ -412,22 +300,10 @@ def shortlist_topk_pack(
     shortlist_cols: int,
 ) -> torch.Tensor:
     """Single-pass two-stage top-k packed directly into the BF16-viewed int32 all-gather packet."""
-    rows = local_logits.shape[0]
-    words_per_rank = shortlist_cols // 2
-    stage1_keys, total_cands = _run_stage1(
-        local_logits, vocab_offset, top_k=top_k, vocabulary_size=vocabulary_size, padded=padded,
+    return _run_two_stage(
+        local_logits, vocab_offset, top_k=top_k, vocabulary_size=vocabulary_size,
+        multiplier=multiplier, softcap=softcap, padded=padded, words_per_rank=shortlist_cols // 2,
     )
-    block_s2, num_warps = _stage2_launch_config(max(total_cands, words_per_rank))
-    packet_i32 = torch.empty((rows, words_per_rank), dtype=torch.int32, device=local_logits.device)
-    has_softcap = softcap is not None
-    softcap_val = float(softcap) if has_softcap else 1.0
-    torch.library.wrap_triton(_topk_stage2_pack)[(rows,)](
-        stage1_keys, vocab_offset, packet_i32,
-        total_cands, block_s2, top_k, vocabulary_size, words_per_rank,
-        float(multiplier), softcap_val, has_softcap, padded,
-        num_warps=num_warps,
-    )
-    return packet_i32.view(torch.bfloat16)
 
 
 def shortlist_topk_merge(
@@ -439,14 +315,14 @@ def shortlist_topk_merge(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-CTA merge over all-gathered per-rank shortlist packets."""
     rows = gathered.shape[0]
-    words_per_rank = shortlist_cols // 2
+    k_pad = max(2, triton.next_power_of_2(top_k))
     gathered_i32 = gathered.view(torch.int32)
-    block_m, num_warps = _stage2_launch_config(world_size * top_k)
+    block_m, num_warps = _stage2_launch_config(world_size * top_k, k_pad)
     out_unary = torch.empty((rows, top_k), dtype=torch.float32, device=gathered.device)
     out_ids = torch.empty((rows, top_k), dtype=torch.int64, device=gathered.device)
     torch.library.wrap_triton(_topk_merge_gathered)[(rows,)](
         gathered_i32, out_unary, out_ids,
-        gathered_i32.stride(0), world_size, words_per_rank, top_k, block_m,
+        gathered_i32.stride(0), world_size, shortlist_cols // 2, top_k, k_pad, block_m,
         num_warps=num_warps,
     )
     return out_unary, out_ids
