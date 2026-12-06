@@ -77,28 +77,28 @@ def test_alignments_dividing_512_preserve_default_schedule(chunk, alignment):
     ("chunk", "alignment", "expected"),
     [
         # Generic TP3-quantum schedules (alignment 768 / 384).
-        (6144, 768, (128, 256, 512, 768, 1536, 2304, 3072, 3840, 4608, 5376, 6144)),
-        (9216, 768, (128, 256, 512, 768, 1536, 3072, 4608, 6144, 7680, 9216)),
-        (6144, 384, (128, 256, 384, 768, 1536, 2304, 3072, 3840, 4608, 5376, 6144)),
-        # TP4 chunk=4096 (2 * 4 * 128 = 1024): removes 1536/2560/3584 (10 -> 7 capacities).
-        (4096, 1024, (128, 256, 512, 1024, 2048, 3072, 4096)),
+        (6144, 768, (256, 512, 768, 1536, 3072, 4608, 6144)),
+        (9216, 768, (256, 512, 768, 1536, 2304, 4608, 6912, 9216)),
+        (6144, 384, (256, 384, 768, 1536, 3072, 4608, 6144)),
+        # TP4 chunk=4096 (2 * 4 * 128 = 1024): matches Ignition's 6-bucket schedule.
+        (4096, 1024, (256, 512, 1024, 2048, 3072, 4096)),
         # TP4 chunk=8192 and 16384 remain byte-identical to default schedule.
-        (8192, 1024, (128, 256, 512, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192)),
-        (16384, 1024, (128, 256, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384)),
-        # TP4 chunk=12288 (default step 1536 -> aligned step 2048): 12 -> 10 capacities.
-        (12288, 1024, (128, 256, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288)),
+        (8192, 1024, (256, 512, 1024, 2048, 4096, 6144, 8192)),
+        (16384, 1024, (256, 512, 1024, 2048, 4096, 8192, 12288, 16384)),
+        # TP4 chunk=12288 (default step 3072 -> aligned step 3072): 8 capacities.
+        (12288, 1024, (256, 512, 1024, 2048, 3072, 6144, 9216, 12288)),
         # Non-step-divisible chunks (short tail in Ignition default) still derive exact linear step.
-        (4160, 1024, (128, 256, 512, 1024, 2048, 3072, 4096, 4160)),
-        (9728, 768, (128, 256, 512, 768, 1536, 3072, 4608, 6144, 7680, 9216, 9728)),
+        (4160, 1024, (256, 512, 1024, 2048, 3072, 4096, 4160)),
+        (9728, 768, (256, 512, 768, 1536, 2304, 4608, 6912, 9216, 9728)),
         # Generic TP6/TP8-quantum schedules (alignment 1536 / 2048).
-        (6144, 1536, (128, 256, 512, 1024, 1536, 3072, 4608, 6144)),
-        (12288, 1536, (128, 256, 512, 1024, 1536, 3072, 4608, 6144, 7680, 9216, 10752, 12288)),
-        (16384, 2048, (128, 256, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384)),
+        (6144, 1536, (256, 512, 1024, 1536, 3072, 4608, 6144)),
+        (12288, 1536, (256, 512, 1024, 1536, 3072, 6144, 9216, 12288)),
+        (16384, 2048, (256, 512, 1024, 2048, 4096, 8192, 12288, 16384)),
         # Small and non-divisible chunk boundaries still terminate cleanly at chunk_size.
         (64, 768, (64,)),
-        (256, 768, (128, 256)),
-        (768, 768, (128, 256, 512, 768)),
-        (4096, 768, (128, 256, 512, 768, 1536, 2304, 3072, 3840, 4096)),
+        (256, 768, (256,)),
+        (768, 768, (256, 512, 768)),
+        (4096, 768, (256, 512, 768, 1536, 3072, 4096)),
     ],
 )
 def test_aligned_prefill_capacities_schedules(chunk, alignment, expected):
@@ -175,14 +175,14 @@ def test_deepseek41_tp4_row_shard_prefill_capacities_satisfy_dma_and_roce_divisi
 def test_deepseek41_supported_world_sizes_dma_tokens_and_prompt_logprobs():
     assert DeepSeek41Config().parameters.row_shard_prefill_world_sizes == (4,)
 
-    # TP4 chunk=4096: removing 1536/2560/3584 drops _prefill_dma_tokens from 4352 to half-chunk 2048.
+    # TP4 chunk=4096: aligned schedule matches Ignition's 256..4096 buckets with half-chunk DMA sizing.
     tp4_4k = _ds41_cfg(world=4, chunk=4096, row_shard=True)
-    assert tp4_4k.prefill_capacities == (128, 256, 512, 1024, 2048, 3072, 4096)
+    assert tp4_4k.prefill_capacities == (256, 512, 1024, 2048, 3072, 4096)
     assert _prefill_dma_tokens(tp4_4k) == 2048
 
-    # TP4 chunk=12288 aligns step 1536 -> 2048 (12 -> 10 capacities).
+    # TP4 chunk=12288 aligns step 3072 to 1024-token quantum (8 capacities).
     tp4_12k = _ds41_cfg(world=4, chunk=12288, row_shard=True)
-    assert tp4_12k.prefill_capacities == (128, 256, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288)
+    assert tp4_12k.prefill_capacities == (256, 512, 1024, 2048, 3072, 6144, 9216, 12288)
 
     # With prompt_logprobs enabled, unscored prefill graphs stay aligned while DMA retains full sizing.
     tp4_4k_scored = _ds41_cfg(world=4, chunk=4096, row_shard=True, prompt_logprobs=True)
@@ -219,19 +219,19 @@ def _glm53_cfg(
 
 
 def test_glm53_row_shard_prefill_capacities_align_pipelined_and_shard_rows():
-    # Default (row_shard_prefill=False) retains exact legacy 4096 schedule.
+    # Default (row_shard_prefill=False) retains Ignition's 4096 schedule.
     default_tp4 = _glm53_cfg(world=4, chunk=4096, row_shard=False)
-    assert default_tp4.prefill_capacities == (128, 256, 512, 1024, 1536, 2048, 2560, 3072, 3584, 4096)
+    assert default_tp4.prefill_capacities == (256, 512, 1024, 2048, 3072, 4096)
 
     # TP4 with row_shard_prefill=True aligns >= 1024 to 2 * 4 * 128 = 1024 (_prefill_pipelined).
     sharded_tp4 = _glm53_cfg(world=4, chunk=4096, row_shard=True)
-    assert sharded_tp4.prefill_capacities == (128, 256, 512, 1024, 2048, 3072, 4096)
+    assert sharded_tp4.prefill_capacities == (256, 512, 1024, 2048, 3072, 4096)
     assert all(cap % (2 * 4 * 128) == 0 for cap in sharded_tp4.prefill_capacities if cap >= 1024)
     assert all(cap % (4 * 128) == 0 for cap in sharded_tp4.prefill_capacities if cap >= 1024)
 
-    # TP4 chunk=12288 aligns step 1536 -> 2048 (12 -> 10 capacities).
+    # TP4 chunk=12288 aligns step 3072 to 1024-token quantum (8 capacities).
     sharded_tp4_12k = _glm53_cfg(world=4, chunk=12288, row_shard=True)
-    assert sharded_tp4_12k.prefill_capacities == (128, 256, 512, 1024, 2048, 4096, 6144, 8192, 10240, 12288)
+    assert sharded_tp4_12k.prefill_capacities == (256, 512, 1024, 2048, 3072, 6144, 9216, 12288)
 
     # TP4 without stream_overlap (quantum 512) and TP2 with/without overlap (quantum 512/256)
     # divide 512 and remain byte-identical to default catalogs across chunks including 6144.

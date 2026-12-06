@@ -156,7 +156,7 @@ def terminal_prefill_capacities(
         has_terminal_op = hasattr(contract_proto, "TERMINAL_PREFILL")
     if not has_terminal_op:
         return ()
-    window = 128 if draft_window is None else max(128, int(draft_window))
+    window = 256 if draft_window is None else max(256, int(draft_window))
     if not any(cap <= window for cap in capacities):
         return ()
     return tuple(cap for cap in capacities if cap > window)

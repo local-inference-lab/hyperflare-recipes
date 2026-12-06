@@ -53,7 +53,7 @@ def _default_parameters() -> Inkling2Parameters:
 
 
 def _terminal_prefill_capacities(prefill_capacities: tuple[int, ...], *, has_terminal_op: bool) -> tuple[int, ...]:
-    """Split every prefill capacity > 128 so Helios infers a 128-token terminal prefill window."""
+    """Split every prefill capacity > 256 so Helios infers a 256-token terminal prefill window."""
     return terminal_prefill_capacities(prefill_capacities, has_terminal_op=has_terminal_op)
 
 

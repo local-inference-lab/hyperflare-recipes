@@ -47,7 +47,7 @@ def aligned_prefill_capacities(
     `alignment` is already divisible by `alignment`), delegates directly to
     Ignition `prefill_capacities(chunk_size)`. Otherwise requires a positive
     multiple-of-64 `chunk_size`, rounds Ignition's default linear step up to a
-    multiple of `alignment`, doubles from 128 below `alignment` and from
+    multiple of `alignment`, doubles from 256 below `alignment` and from
     `alignment` below `step`, then steps by `step` up to `chunk_size`.
     """
     if alignment is None:
@@ -62,7 +62,7 @@ def aligned_prefill_capacities(
     default_step = max(512, max((b - a for a, b in zip(default, default[1:])), default=512))
     step = ((default_step + alignment - 1) // alignment) * alignment
     capacities: list[int] = []
-    current = 128
+    current = 256
     while current < min(chunk_size, alignment):
         capacities.append(current)
         current *= 2

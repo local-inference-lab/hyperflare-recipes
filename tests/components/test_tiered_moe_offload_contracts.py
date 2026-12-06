@@ -519,7 +519,13 @@ def test_deepseek41_tp2_offload_planning_and_rank_extent_namespacing(tmp_path: P
     assert 5 << 30 < est_tp2 < 20 << 30
 
     # TP2 ranks get distinct per-rank extent directories even when sharing --offload-extents-dir.
-    params_dir = replace(off_params.tiered_moe_offload, extents_dir=str(tmp_path / "ext"))
+    pred_path = tmp_path / "predictor.safetensors"
+    pred_path.write_bytes(b"")
+    params_dir = replace(
+        off_params.tiered_moe_offload,
+        extents_dir=str(tmp_path / "ext"),
+        predictor_weights=str(pred_path),
+    )
     att0 = TieredMoeAttachment.configure(
         params_dir, model_tag="deepseek41", num_layers=40, num_experts=384, hidden_size=5120,
         intermediate_size=1152, top_k=6, kernel_cache=tmp_path, router_score_mode="sqrtsoftplus",

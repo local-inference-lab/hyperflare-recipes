@@ -46,7 +46,8 @@ def test_candidate_cohort_reuses_exact_operands_and_one_arena(monkeypatch, token
                               _impl=SimpleNamespace(**planes, representation=None, nvfp4_csf=None))
     arena = ScratchArena("cpu")
     arena.reserve(256)
-    arena.freeze()
+    if storage != "arena":
+        arena.freeze()
     workspace = arena if storage == "arena" else arena.tensor
     resources, requests, runs = {}, [], []
     session = SimpleNamespace(prepare=lambda declarations: requests.extend(declarations))
@@ -83,6 +84,8 @@ def test_candidate_cohort_reuses_exact_operands_and_one_arena(monkeypatch, token
     operator = moe.PreparedRoutedExperts(source, experts, ids, weights, output,
         session=session, name="prefill.layer0.experts", workspace=workspace,
         router_plan=router_plan, a4_prefill=a4_prefill)
+    if storage == "arena":
+        arena.freeze()
     assert operator.scratch is None
 
     def candidate(index, size):
@@ -113,7 +116,7 @@ def test_candidate_cohort_reuses_exact_operands_and_one_arena(monkeypatch, token
     assert all(call.reset is None and call.restore is None for call in calls)
     assert all(call.produce is call.benchmark_producers[0] for call in calls)
     assert operator.scratch is None
-    assert len(fixture.producers) == 6
+    assert len(fixture.producers) == len(reference.routes) == 8
     for index in (0, 1, 2, 0):
         call = calls[index]
         for produce, expected_produce in zip(call.benchmark_producers, reference.producers, strict=True):
@@ -219,7 +222,6 @@ def test_csf_scale_expansion_benchmark_forwards_prequantized_a_scales(monkeypatc
     )
     arena = ScratchArena("cpu")
     arena.reserve(256)
-    arena.freeze()
     resources, requests = {}, []
     session = SimpleNamespace(prepare=lambda declarations: requests.extend(declarations))
     specs = (ScratchBufferSpec(name="workspace", shape=(16,), dtype=torch.uint8, device=torch.device("cpu")),)
@@ -240,6 +242,7 @@ def test_csf_scale_expansion_benchmark_forwards_prequantized_a_scales(monkeypatc
         session=session, name="prefill16384.layer0.experts", workspace=arena,
         a_scales=a_scales,
     )
+    arena.freeze()
     assert len(requests) == 2
     scale_req, moe_req = requests
 

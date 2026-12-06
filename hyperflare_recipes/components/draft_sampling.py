@@ -38,7 +38,8 @@ def _orderable(scores):
     bits = scores.to(tl.int32, bitcast=True)
     # IEEE signed zeros are equal scores and share the token-index tie order.
     bits = tl.where(scores == 0., 0, bits)
-    return tl.where(bits < 0, bits ^ 2147483647, bits)
+    ordered = tl.where(bits < 0, bits ^ 2147483647, bits)
+    return tl.where(scores != scores, 2147483647, ordered)
 
 
 @triton.jit
@@ -128,16 +129,17 @@ def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, P
     scores = tl.where(ordered < 0, ordered ^ 2147483647, ordered).to(tl.float32, bitcast=True)
     tokens = 2147483647 - (keys & 2147483647).to(tl.int32)
     present = keys != -9223372036854775808
+    # Any present NaN or +inf invalidates the row, including ranks above top_k - 1;
+    # absent sentinel slots decode as NaN when top_k > V and are ignored.
+    has_invalid = tl.max((present & ((scores != scores) | (scores == float("inf")))).to(tl.int32), 0)
     finite = present & (scores == scores) & (scores != float("inf")) & (scores != -float("inf"))  # noqa: PLR0124
 
     slot = tl.minimum(tl.maximum(tl.load(Slots + row), 0), SLOTS - 1)
     min_p = tl.load(Params + slot * 6 + 2)
     top_p = tl.load(TopP + row)
 
-    # Top-k keeps every candidate tied with the k-th score.
-    # Triton tl.max drops NaNs by default; detect NaN explicitly so invalid scores fail row validation.
-    pivot_nan = tl.max(((rank == top_k - 1) & (scores != scores)).to(tl.int32), 0)
-    pivot = tl.where(pivot_nan != 0, float("nan"), tl.max(tl.where(rank == top_k - 1, scores, -float("inf")), 0))
+    # Top-k keeps every candidate tied with the k-th score; an absent rank top_k - 1 leaves pivot at -inf.
+    pivot = tl.max(tl.where((rank == top_k - 1) & present, scores, -float("inf")), 0)
     kept = finite & (scores >= pivot)
     maximum = tl.max(tl.where(kept, scores, -float("inf")), 0)
     weights = tl.where(kept, tl.exp(scores - maximum), 0.)
@@ -152,7 +154,7 @@ def _select_and_sample(Candidates, Selected, Probabilities, Valid, TopK, TopP, P
     kept &= (probabilities > 0.) & (probabilities >= tl.max(probabilities, 0) * min_p)
     probabilities = tl.where(kept, probabilities, 0.)
     mass = tl.sum(probabilities, 0)
-    valid = (tl.load(Valid + row) != 0) & (mass > 0.) & (mass == mass) & (mass != float("inf"))  # noqa: PLR0124
+    valid = (tl.load(Valid + row) != 0) & (has_invalid == 0) & (mass > 0.) & (mass == mass) & (mass != float("inf"))  # noqa: PLR0124
     probabilities = probabilities / tl.where(mass > 0., mass, 1.)
 
     seed = tl.load(Seed + row)
@@ -497,6 +499,8 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                     support_probabilities=((batch, DRAFT_CANDIDATES), torch.float32),
                     sampled=((batch,), torch.int64), valid=((batch, 1), torch.bool))
 
+    _needs_vocab_ids = False
+
     @staticmethod
     def scratch_layout(batch, width, vocab):
         return {**PreparedSpeculativeDistributions.scratch_layout(batch, width, vocab),
@@ -509,7 +513,6 @@ class PreparedDraftDistribution(PreparedSpeculativeDistributions):
                  seed, offset, sampled, prefix_offset=0, workspace=None):
         super().__init__(logits, requests, slots, generations, live_rows, candidate_prefix_ids,
                          prefix_offset=prefix_offset, workspace=workspace)
-        del self.vocab_ids
         if logits.shape[1] != 1:
             raise ValueError("draft proposals cover one position")
         # Fused scoring: per-block maxima of each row before the row reduction.
