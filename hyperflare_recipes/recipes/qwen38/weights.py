@@ -94,12 +94,10 @@ def allocate_expert_scale_scratch(
     device = torch.device(device)
     if device.type != "cuda":
         raise ValueError("expert scale scratch requires a CUDA device")
-    w13_rows = ((2 * geometry.moe_intermediate_size // shard.world_size + 127) // 128) * 128
-    w13_cols = geometry.hidden_size // 16
-    w2_cols = ((geometry.moe_intermediate_size // (16 * shard.world_size) + 3) // 4) * 4
+    (w13_rows, w13_cols), (w2_rows, w2_cols) = geometry.expert_scale_scratch_shapes(shard.world_size)
     return (
         torch.empty((expert_count, w13_rows, w13_cols), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty((expert_count, geometry.hidden_size, w2_cols), dtype=torch.float8_e4m3fn, device=device),
+        torch.empty((expert_count, w2_rows, w2_cols), dtype=torch.float8_e4m3fn, device=device),
     )
 
 

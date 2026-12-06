@@ -20,7 +20,7 @@ from hyperflare_recipes.parameters import (
 from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig, _identity
 from hyperflare_recipes.recipes.qwen38.checkpoint_schema import PLE_PREFIX
 from hyperflare_recipes.recipes.qwen38.decoder import ModelWeights
-from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
+from hyperflare_recipes.recipes.qwen38.geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY
 from hyperflare_recipes.recipes.qwen38.recipe import (
     QWEN4_35B_RECIPE,
     RECIPE,
@@ -120,6 +120,35 @@ def test_inspect_replacement_computes_csf_budget_for_uncompressed_nvfp4(tmp_path
     assert native_plan.weights_bytes - csf_plan.weights_bytes == 805_306_368
 
 
+def test_inspect_replacement_refreshes_device_bytes_for_uncompressed_qwen38_nvfp4(tmp_path):
+    base = RECIPE.checkpoints[0]
+    ckpt_dir = tmp_path / "qwen38_nvfp4"
+    ckpt_dir.mkdir()
+    _replacement_dir(ckpt_dir, geometry=QWEN38_GEOMETRY, quant_algo="NVFP4", ple_fp8=False)
+    stored_bytes = 105_722_786_780
+    replacement = replace(base, stored_bytes=stored_bytes)
+    inspected = inspect_replacement(ckpt_dir, replacement)
+    assert inspected is not None
+    expected_device = stored_bytes - QWEN38_GEOMETRY.ple_table_bytes
+    # 48 layers * 512 experts * (1280 * 160 + 2560 * 40) = 7,549,747,200 scale bytes; 40% = 3,019,898,880.
+    expected_saving = 3_019_898_880
+    assert inspected.device_bytes == expected_device
+    assert inspected.expansion_bytes == 0
+    assert inspected.scale_compressed_device_bytes == {"csf": expected_device - expected_saving}
+
+    gpu = _gpu((12, 0), gib=192)
+    base_params = replace(RECIPE.parameters, max_concurrency=1)
+    native_plan = planning.plan(RECIPE, inspected, (gpu,), selected=(0,), parameters=base_params)
+    csf_plan = planning.plan(
+        RECIPE,
+        inspected,
+        (gpu,),
+        selected=(0,),
+        parameters=replace(base_params, expert_scale_compression=ExpertScaleCompressionParameters(encoding="csf")),
+    )
+    assert native_plan.weights_bytes - csf_plan.weights_bytes == expected_saving
+
+
 @pytest.mark.parametrize(
     "name,kwargs",
     [
@@ -201,8 +230,6 @@ def test_validate_and_preparation_config_reject_sm103_and_tiered_offload():
 
 def test_model_weights_load_and_loader_init_guards(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
-    with pytest.raises(ValueError, match="expert_scale_compression must be None or"):
-        ModelWeights.load(SimpleNamespace(), torch.device("cuda:0"), expert_scale_compression="bogus")
     with pytest.raises(ValueError, match="SM120/121"):
         ModelWeights.load(SimpleNamespace(), torch.device("cuda:0"), expert_scale_compression="csf")
 
@@ -216,7 +243,91 @@ def test_model_weights_load_and_loader_init_guards(monkeypatch):
         )
 
     with pytest.raises(ValueError, match="None or .csf."):
-        QwenWeightLoader(SimpleNamespace(geometry=QWEN4_35B_GEOMETRY), torch.device("cpu"), expert_scale_compression="bogus")
+        QwenWeightLoader(
+            SimpleNamespace(geometry=QWEN4_35B_GEOMETRY),
+            torch.device("cpu"),
+            expert_scale_compression="bogus",
+        )
+
+
+def test_model_weights_load_allocates_and_shares_one_scale_scratch(monkeypatch):
+    import hyperflare_recipes.recipes.qwen38.decoder as decoder_mod
+
+    mini_geometry = replace(QWEN4_35B_GEOMETRY, num_hidden_layers=2)
+    sentinel_scratch = (torch.empty(1), torch.empty(1))
+    alloc_calls = []
+    loader_compressions = []
+    layer_scratches = []
+
+    class FakeSubmodule:
+        block_inject_weight = None
+        num_k_heads = 4
+        num_v_heads = 8
+        conv_dim = 16
+        conv1d = SimpleNamespace(weight=None)
+        gate = SimpleNamespace(weight=None)
+        shared_expert_gate = SimpleNamespace(weight=None)
+
+    class FakeTree:
+        model = SimpleNamespace(visual=object())
+
+        def __init__(self):
+            self._mods = {}
+
+        def get_submodule(self, name):
+            return self._mods.setdefault(name, FakeSubmodule())
+
+    class FakeLoader:
+        def __init__(self, manifest, device, *, progress=None, shard=None,
+                     force_moe_decode_a16=False, expert_scale_compression=None):
+            loader_compressions.append(expert_scale_compression)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def load_tensors(self, paths, extents=None, *, temporary=False):
+            return [torch.zeros(1) for _ in paths]
+
+        def load_gdn_projections(self, prefix, **kwargs):
+            return {"gdn": prefix}
+
+        def load_qsa_projections(self, prefix, **kwargs):
+            return {"qsa": prefix}
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    monkeypatch.setattr(decoder_mod, "device_memory_info", lambda _dev: (64 << 30, 64 << 30))
+    monkeypatch.setattr(decoder_mod, "allocated_tensor_bytes", lambda _dev: 0)
+    monkeypatch.setattr(decoder_mod, "create_model_tree", lambda _m: FakeTree())
+    monkeypatch.setattr(decoder_mod, "packed_down_projection", lambda _m: None)
+    monkeypatch.setattr(decoder_mod, "QwenWeightLoader", FakeLoader)
+    monkeypatch.setattr(
+        decoder_mod,
+        "allocate_expert_scale_scratch",
+        lambda device, *, shard, geometry: alloc_calls.append((device, shard.world_size, geometry)) or sentinel_scratch,
+    )
+    monkeypatch.setattr(
+        decoder_mod.QwenMoeWeights,
+        "load",
+        classmethod(
+            lambda cls, loader, layer, *, scale_scratch=None, tiered_packer=None, include_replicated_shared=True: (
+                layer_scratches.append((layer, scale_scratch))
+                or SimpleNamespace(router=torch.zeros(1), shared=SimpleNamespace(gate=torch.zeros(1)))
+            )
+        ),
+    )
+    monkeypatch.setattr(decoder_mod.VisionWeights, "load", classmethod(lambda cls, visual, loader: "vision"))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _dev: None)
+
+    manifest = SimpleNamespace(geometry=mini_geometry, tensors={})
+    loaded = ModelWeights.load(manifest, torch.device("cuda:0"), expert_scale_compression="csf")
+    assert len(loaded.layers) == 2
+    assert len(alloc_calls) == 1
+    assert loader_compressions == ["csf"]
+    assert [layer for layer, _ in layer_scratches] == [0, 1]
+    assert all(scratch is sentinel_scratch for _, scratch in layer_scratches)
 
 
 def test_identity_changes_with_expert_scale_compression():

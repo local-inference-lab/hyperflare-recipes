@@ -90,8 +90,6 @@ class ModelWeights:
             raise ValueError(f"the Qwen recipe requires {SUPPORTED_ARCHITECTURES}")
         if force_moe_decode_a16 and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
             raise ValueError("force_moe_decode_a16 requires SM120/121 packed NVFP4 experts")
-        if expert_scale_compression not in (None, "csf"):
-            raise ValueError("expert_scale_compression must be None or 'csf'")
         if expert_scale_compression is not None:
             if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
                 raise ValueError("expert_scale_compression requires SM120/121 GPUs")

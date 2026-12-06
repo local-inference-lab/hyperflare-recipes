@@ -51,6 +51,10 @@ _TARGET_PAGE_LAYERS = 12
 # Rough estimates of what a rank holds beyond stored weights, state rows, and
 # pages: prepared weight layouts, replicated tensors, operator scratch, graphs, and
 # the CUDA context. They serve every speculation setting.
+# Conservative 40% estimate of NVFP4 routed-expert block-scale bytes saved by CSF; loading measures actual CSF size.
+_CSF_ESTIMATED_SCALE_SAVING_NUM = 2
+_CSF_ESTIMATED_SCALE_SAVING_DEN = 5
+
 _GRAPH_BYTES = {1: 7168 << 20, 2: 8000 << 20, 4: 8576 << 20}
 # TP1 reserve reflects measured SM120 Qwen4-35B capture pool (~710 MiB); TP2/TP4 retain conservative defaults.
 _GRAPH_BYTES_QWEN4_35B = {1: 2560 << 20, 2: 5632 << 20, 4: 6144 << 20}
@@ -281,7 +285,7 @@ def inspect_replacement(metadata, replacement):
         for entry in layer_experts
     )
     bf16_mtp_experts = geometry is QWEN4_35B_GEOMETRY and bool(qlayers) and "mtp.layers.0.mlp.experts" not in qlayers
-    if geometry is QWEN4_35B_GEOMETRY and (ple_fp8 or not is_csf):
+    if (has_qcfg or geometry is QWEN4_35B_GEOMETRY) and (ple_fp8 or not is_csf):
         ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes
         values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
     if (has_qcfg or geometry is QWEN4_35B_GEOMETRY) and not is_csf:
@@ -292,13 +296,13 @@ def inspect_replacement(metadata, replacement):
                 "csf": max(1, values["device_bytes"] - values["expansion_bytes"]),
             })
         elif all_plain_nvfp4:
-            # Conservative 40% estimate of NVFP4 routed-expert block-scale bytes; loading measures actual CSF size.
-            nvfp4_scale_bytes = (
-                geometry.num_hidden_layers * geometry.num_experts
-                * 3 * geometry.hidden_size * geometry.moe_intermediate_size // 16
+            csf_saving = (
+                geometry.routed_expert_scale_bytes
+                * _CSF_ESTIMATED_SCALE_SAVING_NUM
+                // _CSF_ESTIMATED_SCALE_SAVING_DEN
             )
             values["scale_compressed_device_bytes"] = MappingProxyType({
-                "csf": max(1, values["device_bytes"] - (nvfp4_scale_bytes * 2 // 5)),
+                "csf": max(1, values["device_bytes"] - csf_saving),
             })
         else:
             values["scale_compressed_device_bytes"] = MappingProxyType({})

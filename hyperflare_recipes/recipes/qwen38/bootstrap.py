@@ -558,9 +558,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         namespace={"config": manifest.metadata_sha256["config.json"], "headers": manifest.headers_sha256, "world_size": shard.world_size,
                    "shard_hyperconnections": config.shard_hyperconnections,
                    "force_moe_decode_a16": config.force_moe_decode_a16,
-                   "expert_scale_compression": config.expert_scale_compression,
                    "speculative_method": config.speculative_method,
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
+                   **({"expert_scale_compression": config.expert_scale_compression}
+                      if config.expert_scale_compression is not None else {}),
                    **tiered.identity_fields()},
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
