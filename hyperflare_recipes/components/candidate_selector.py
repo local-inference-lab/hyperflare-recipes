@@ -10,9 +10,12 @@ from .linear import UnquantizedProjection
 
 class PreparedCandidateSelector:
     functional_mode = False
+    post_softcap = None
+    valid_vocabulary = None
 
-    def __init__(self, hidden, weights, *, top_k, session, name):
-        self.weights, self.top_k = weights, top_k
+    def __init__(self, hidden, weights, *, top_k, session, name, post_softcap=None, valid_vocabulary=None):
+        self.weights, self.top_k, self.post_softcap = weights, top_k, post_softcap
+        self.valid_vocabulary = valid_vocabulary
         self.projected = torch.zeros((*hidden.shape[:-1], weights["projection"].shape[0]),
                                      dtype=hidden.dtype, device=hidden.device)
         self.unary = torch.empty((*hidden.shape[:-1], top_k), dtype=torch.float32, device=hidden.device)
@@ -53,22 +56,29 @@ class PreparedCandidateSelector:
         unary, ids = logits.topk(self.top_k, dim=-1, sorted=False)
         self._correct(logits, predecessor, position, unary, ids)
 
+    def _apply_post_softcap(self, scores):
+        if self.post_softcap is None:
+            return scores
+        return torch.where(torch.isfinite(scores), self.post_softcap * torch.tanh(scores / self.post_softcap), scores)
+
     def _score(self, predecessor, selector_features, unary, ids):
         pred_vocab = self.weights["predecessor"].shape[0]
         pred_valid = (predecessor >= 0) & (predecessor < pred_vocab)
         coded = self.weights["predecessor"][predecessor.clamp(0, pred_vocab - 1)] * selector_features
         vocab = self.weights["successor"].shape[0]
-        valid = pred_valid[:, None] & (ids >= 0) & (ids < vocab)
+        limit = vocab if self.valid_vocabulary is None else min(vocab, self.valid_vocabulary)
+        valid = pred_valid[:, None] & (ids >= 0) & (ids < limit)
         safe_ids = ids.clamp(0, vocab - 1)
         successors = self.weights["successor"][safe_ids]
         correction = torch.bmm(successors, coded.unsqueeze(-1)).squeeze(-1)
-        scores = torch.where(valid, unary + correction.float(), -torch.inf)
+        scores = self._apply_post_softcap(unary + correction.float())
+        scores = torch.where(valid, scores, -torch.inf)
         return scores, valid, safe_ids
 
     def _score_and_scatter(self, logits, predecessor, selector_features, unary, ids, *, in_place):
         scores, valid, safe_ids = self._score(predecessor, selector_features, unary, ids)
         # Route out-of-range entries to column 0 so they never collide with valid tokens in
-        # columns 1..vocab-1, then restore column 0 deterministically from any valid entry for 0.
+        # columns 1..limit-1, then restore column 0 deterministically from any valid entry for 0.
         target_ids = torch.where(valid, safe_ids, 0)
         if in_place:
             logits.fill_(-torch.inf)

@@ -4,15 +4,31 @@
 """Inkling 2 checkpoint declarations and preparation entry points."""
 
 from dataclasses import dataclass, replace
+from pathlib import Path
 from types import MappingProxyType
 
-from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults
-from ignition.parameters import RecipeParameters, SpeculationParameters, VisionParameters
+from ignition.declaration import (
+    Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SpeculativeMethod,
+)
+from ignition.errors import UsageError
+from ignition.parameters import (
+    ParameterContext, RecipeParameters, SpeculationParameters, VisionParameters,
+)
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from hyperflare_recipes.parameters import DraftQuantizationParameters, NativeDenseActivationsParameters
+from hyperflare_recipes.parameters import (
+    DraftQuantizationParameters, NativeDenseActivationsParameters,
+)
 
 from .frontend import SAMPLING_DEFAULTS
+
+# Pinned incoai/Inkling-2-Mini-DFlash2 safetensors byte count (matches dflash.WEIGHT_BYTES;
+# kept inline so recipe declaration import stays free of torch/dflash2_preparation).
+_DFLASH_WEIGHT_BYTES = 989_966_848
+
+
+def resolve_speculative_method(speculation) -> str:
+    return "dspark" if speculation is None or not speculation.method else speculation.method
 
 
 @dataclass(frozen=True)
@@ -21,6 +37,28 @@ class Inkling2Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     draft_quantization: DraftQuantizationParameters | None = None
+
+    def validate(self, context: ParameterContext) -> None:
+        super().validate(context)
+        spec = self.speculation
+        method = resolve_speculative_method(spec)
+        if (
+            spec is not None
+            and method == "dflash2"
+            and context.checkpoint is not None
+            and context.checkpoint.alias == "tml-d24-varloop-research"
+        ):
+            raise UsageError(
+                "--speculative-method dflash2: pinned incoai/Inkling-2-Mini-DFlash2 is trained for"
+                " inkling-2-mini, not tml-d24-varloop-research"
+            )
+        if (
+            self.draft_quantization is not None
+            and self.draft_quantization.markov_head_quantization is not None
+            and spec is not None
+            and method == "dflash2"
+        ):
+            raise UsageError("Inkling 2 DFlash2 does not use a Markov head")
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -34,11 +72,21 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
     if plan.parameters.prompt_logprobs is not None and plan.parameters.prompt_logprobs.enabled:
         raise ValueError("Inkling 2 preparation does not capture prompt scoring graphs")
+    draft_snapshot = None
+    if plan.speculation is not None and resolve_speculative_method(plan.speculation) == "dflash2":
+        from huggingface_hub import snapshot_download
+        from .dflash import REPOSITORY, REVISION
+
+        draft_snapshot = Path(snapshot_download(
+            REPOSITORY, revision=REVISION, cache_dir=plan.hub_cache,
+            allow_patterns=("config.json", "model.safetensors"),
+        ))
     config = PreparationConfig(
         **common_preparation_kwargs(plan, compile_forwards=compile_forwards,
                                     kernel_cache=kernel_cache, retain_graphs=retain_graphs),
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
         hosts=None if ranks is None else ranks.hosts,
+        draft_snapshot=draft_snapshot,
         benchmark_selection=plan.benchmark_selection,
     )
     if plan.world_size == 1:
@@ -76,9 +124,12 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
     sampling_defaults=MINI_SAMPLING_DEFAULTS,
     parameters=replace(RECIPE.parameters, max_concurrency_limit=8, prefill_chunk=8192,
         speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=64,
-                                          packed_verification=True, graph_budget=64),
+                                          packed_verification=True, graph_budget=64,
+                                          supported_methods=("dspark", "dflash2")),
         draft_quantization=DraftQuantizationParameters(
             draft_head_choices=("nvfp4", "mxfp8"),
+            draft_body_choices=("mxfp8",),
+            draft_body_methods=("dflash2",),
             markov_head_choices=("nvfp4",),
         )),
     checkpoints=(Checkpoint(alias="inkling-2-mini", repository="thinkingmachines/Inkling-2-Mini",
@@ -89,4 +140,12 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
         served_model_name="TML-d24-varloop-research",
         stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),),
     ranks=MappingProxyType({1: RankCosts(107_347_968, 2_621_440, 3 << 30)}),
-    plain_ranks=MappingProxyType({1: RankCosts(98_435_072, 2_097_152, 3 << 30)}))
+    plain_ranks=MappingProxyType({1: RankCosts(98_435_072, 2_097_152, 3 << 30)}),
+    speculative_methods=MappingProxyType({
+        "dflash2": SpeculativeMethod(
+            MappingProxyType({1: RankCosts(119_406_592, 2_097_152, 4 << 30)}),
+            draft_bytes=_DFLASH_WEIGHT_BYTES,
+            label="DFlash2",
+            mixed_prefill=False,
+        ),
+    }))

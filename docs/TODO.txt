@@ -432,3 +432,7 @@
     Its `PreparedDraft` attaches `selector = round_combined_logits`, which is
     rejected by pre-sliced draft logit indexing until selector-aware slicing
     is implemented and qualified on MiniMax M3 checkpoints.
+
+[ ] Qualify multi-host RoCE sharded QSA on `Qwen4-35B-A3B` RoCE, TP4 RoCE,
+    SM120, and SM103. Close when `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py`
+    and exported-core serving pass numerical parity on each target.

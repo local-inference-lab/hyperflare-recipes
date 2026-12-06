@@ -133,9 +133,11 @@ concurrent branches use disjoint regions.
 Qwen's GDN input projections overlap through a prepared auxiliary stream at
 capacities up to sixteen rows. Shared experts overlap routing and routed
 experts through capacities of 256 rows, joining before gating and addition.
-QSA index projection and selection overlap QKV projection, normalization,
-rotary embedding, and KV writes through capacities of sixteen rows. The
-selection join precedes attention.
+On single-host and PCIe paths, QSA index projection and selection overlap QKV
+projection, normalization, rotary embedding, and KV writes (through sixteen
+rows unsharded, and for group-split sharded QSA decode capacities), joining
+before attention. Multi-host RoCE TP2 and TP4 runs execute group-split sharded
+QSA serially on the single captured stream.
 
 Forks and joins must survive compilation. Their dependencies preserve inputs,
 scratch, cache mutations, and final KV-pool bindings. Rust launches the
