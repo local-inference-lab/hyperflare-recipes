@@ -86,12 +86,13 @@ class ModelWeights:
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
         device = torch.device("cuda", torch.cuda.current_device() if device.index is None else device.index)
-        if torch.cuda.get_device_capability(device) not in SUPPORTED_CAPABILITIES:
+        capability = torch.cuda.get_device_capability(device)
+        if capability not in SUPPORTED_CAPABILITIES:
             raise ValueError(f"the Qwen recipe requires {SUPPORTED_ARCHITECTURES}")
-        if force_moe_decode_a16 and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        if force_moe_decode_a16 and capability not in ((12, 0), (12, 1)):
             raise ValueError("force_moe_decode_a16 requires SM120/121 packed NVFP4 experts")
         if expert_scale_compression is not None:
-            if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+            if capability not in ((12, 0), (12, 1)):
                 raise ValueError("expert_scale_compression requires SM120/121 GPUs")
             if tiered_packer is not None:
                 raise ValueError("expert_scale_compression cannot accompany tiered MoE offload")

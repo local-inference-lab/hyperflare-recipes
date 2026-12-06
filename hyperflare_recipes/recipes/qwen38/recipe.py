@@ -285,12 +285,12 @@ def inspect_replacement(metadata, replacement):
         for entry in layer_experts
     )
     bf16_mtp_experts = geometry is QWEN4_35B_GEOMETRY and bool(qlayers) and "mtp.layers.0.mlp.experts" not in qlayers
-    if (has_qcfg or geometry is QWEN4_35B_GEOMETRY) and (ple_fp8 or not is_csf):
-        ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes
-        values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
-    if (has_qcfg or geometry is QWEN4_35B_GEOMETRY) and not is_csf:
-        values["expansion_bytes"] = 0
-    if has_qcfg:
+    if has_qcfg or geometry is QWEN4_35B_GEOMETRY:
+        if ple_fp8 or not is_csf:
+            ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes
+            values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
+        if not is_csf:
+            values["expansion_bytes"] = 0
         if is_csf:
             values["scale_compressed_device_bytes"] = MappingProxyType({
                 "csf": max(1, values["device_bytes"] - values["expansion_bytes"]),

@@ -42,8 +42,11 @@ def _replacement_dir(
     ple_fp8=True,
     override_layer=None,
     empty_qlayers=False,
+    no_qcfg=False,
 ):
-    if empty_qlayers:
+    if no_qcfg:
+        qlayers = None
+    elif empty_qlayers:
         qlayers = {}
     else:
         qlayers = {}
@@ -69,8 +72,9 @@ def _replacement_dir(
                 "rope_type": "default",
             },
         },
-        "quantization_config": {"quantized_layers": qlayers},
     }
+    if qlayers is not None:
+        cfg["quantization_config"] = {"quantized_layers": qlayers}
     directory.joinpath("config.json").write_text(json.dumps(cfg))
     return directory
 
@@ -155,6 +159,7 @@ def test_inspect_replacement_refreshes_device_bytes_for_uncompressed_qwen38_nvfp
         ("mxfp8", {"quant_algo": "MXFP8"}),
         ("mixed_layers", {"quant_algo": "NVFP4", "override_layer": (17, {"quant_algo": "MXFP4"})}),
         ("empty_qlayers", {"empty_qlayers": True}),
+        ("no_qcfg", {"no_qcfg": True}),
     ],
 )
 def test_inspect_replacement_fails_closed_for_non_nvfp4_mixed_and_empty_qlayers(tmp_path, name, kwargs):
