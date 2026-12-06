@@ -1056,18 +1056,25 @@ def _fused_selector_draft_walk(
         s_finite = s_present & (s_scores == s_scores) & (s_scores != float("inf")) & (s_scores != -float("inf"))
 
         at_k = (k_offs == top_k - 1) & s_present
-        pivot = tl.where(
-            tl.max(at_k.to(tl.int32), axis=0) != 0,
-            tl.where(tl.max((at_k & (s_scores != s_scores)).to(tl.int32), axis=0) != 0, float("nan"), tl.max(tl.where(at_k, s_scores, -float("inf")), axis=0)),
-            -float("inf"),
-        )
+        has_at_k = tl.max(at_k.to(tl.int32), axis=0) != 0
+        at_k_has_nan = tl.max((at_k & (s_scores != s_scores)).to(tl.int32), axis=0) != 0
+        at_k_score = tl.max(tl.where(at_k, s_scores, -float("inf")), axis=0)
+        pivot = tl.where(has_at_k, tl.where(at_k_has_nan, float("nan"), at_k_score), -float("inf"))
         if V < 64:
-            is_dup = present & (tl.sum(((token_i32[:, None] == token_i32[None, :]) & present[None, :] & (k_offs[None, :] < k_offs[:, None])).to(tl.int32), axis=1) > 0)
-            pivot = tl.where(top_k > (V + tl.sum(is_dup.to(tl.int32), axis=0)), float("nan"), pivot)
+            earlier_match = (
+                (token_i32[:, None] == token_i32[None, :])
+                & present[None, :]
+                & (k_offs[None, :] < k_offs[:, None])
+            )
+            is_dup = present & (tl.sum(earlier_match.to(tl.int32), axis=1) > 0)
+            dup_count = tl.sum(is_dup.to(tl.int32), axis=0)
+            pivot = tl.where(top_k > (V + dup_count), float("nan"), pivot)
         kept = s_finite & (s_scores >= pivot)
-        weights = tl.where(kept, tl.exp(s_scores - tl.max(tl.where(kept, s_scores, -float("inf")), axis=0)), 0.0)
+        max_kept = tl.max(tl.where(kept, s_scores, -float("inf")), axis=0)
+        weights = tl.where(kept, tl.exp(s_scores - max_kept), 0.0)
         probs = weights / tl.sum(weights, axis=0)
-        cutoff = tl.min(tl.where(kept & ((tl.cumsum(probs, axis=0) - probs) < top_p), probs, float("inf")), axis=0)
+        before_prob = tl.cumsum(probs, axis=0) - probs
+        cutoff = tl.min(tl.where(kept & (before_prob < top_p), probs, float("inf")), axis=0)
         kept &= probs >= cutoff
         probs = tl.where(kept, probs, 0.0)
         probs = probs / tl.sum(probs, axis=0)
@@ -1078,11 +1085,12 @@ def _fused_selector_draft_walk(
         probs = probs / tl.where(mass > 0.0, mass, 1.0)
 
         step_offset = ((base_offset + (4 * t).to(tl.int64)) & tl.full((), 4294967295, dtype=tl.int64)).to(tl.uint32)
-        chosen = tl.minimum(
-            tl.sum(((tl.cumsum(probs, axis=0) <= tl.rand(seed, step_offset)) & kept).to(tl.int32), axis=0),
-            tl.max(tl.where(kept, k_offs, 0), axis=0),
-        )
-        sampled = tl.where(valid, tl.sum(tl.where(k_offs == chosen, s_tokens, 0), axis=0), 0)
+        uniform = tl.rand(seed, step_offset)
+        cumulative = tl.cumsum(probs, axis=0)
+        last_kept = tl.max(tl.where(kept, k_offs, 0), axis=0)
+        chosen = tl.minimum(tl.sum(((cumulative <= uniform) & kept).to(tl.int32), axis=0), last_kept)
+        sampled_token = tl.sum(tl.where(k_offs == chosen, s_tokens, 0), axis=0)
+        sampled = tl.where(valid, sampled_token, 0)
 
         step_idx = (row_i64 * DEPTH + t) if COMPACT_OUT else (t * BATCH + row_i64)
         sup_base = step_idx * K_OUT
@@ -1125,7 +1133,9 @@ def _selector_and_requests_ok(weights, requests) -> tuple[torch.device, int] | N
             or pred_w.ndim != 2 or succ_w.ndim != 2
             or pred_w.shape[0] <= 0 or succ_w.shape[0] <= 0 or pred_w.shape[1] <= 0 or pred_w.shape[1] != succ_w.shape[1]):
         return None
-    device, vocab, cap = pred_w.device, getattr(requests, "vocab_size", 0), getattr(requests, "capacity", 0)
+    device = pred_w.device
+    vocab = getattr(requests, "vocab_size", 0)
+    cap = getattr(requests, "capacity", 0)
     if not 0 < vocab < 2**31 or cap <= 0:
         return None
     int_t = (torch.int32, torch.int64)
@@ -1138,7 +1148,9 @@ def _selector_and_requests_ok(weights, requests) -> tuple[torch.device, int] | N
         (requests.top_k, (cap,), int_t, True),
         (requests.grammar_enabled, (cap,), (torch.bool, torch.uint8, *int_t), True),
     )
-    return (device, pred_w.shape[1]) if all(_tensor_ok(t, device, sh, dt, contig=cg) for t, sh, dt, cg in req_checks) else None
+    if not all(_tensor_ok(t, device, sh, dt, contig=cg) for t, sh, dt, cg in req_checks):
+        return None
+    return device, pred_w.shape[1]
 
 
 def can_prepare_fused_selector_walk(selector, batch: int, depth: int, requests) -> bool:
@@ -1174,12 +1186,19 @@ def can_fused_selector_draft_walk(
             or not (1 <= batch <= _MAX_FUSED_WALK_BATCH and 1 <= depth <= _MAX_FUSED_WALK_DEPTH and 1 <= support <= _MAX_FUSED_WALK_SUPPORT)):
         return False
     int_t = (torch.int32, torch.int64)
-    step_checks = (
-        (initial_pred, (batch,), (torch.int64,)), (slots, (batch,), int_t),
-        (generations, (batch,), (requests.generation.dtype,)), (live_rows, (1,), int_t),
-        (seed, (batch,), (torch.int64,)), (base_offset, (batch,), (torch.int64,)),
-        *((() if active is None else ((active, (batch,), (torch.bool,)), (limits, (batch,), int_t)))),
-    )
+    step_checks = [
+        (initial_pred, (batch,), (torch.int64,)),
+        (slots, (batch,), int_t),
+        (generations, (batch,), (requests.generation.dtype,)),
+        (live_rows, (1,), int_t),
+        (seed, (batch,), (torch.int64,)),
+        (base_offset, (batch,), (torch.int64,)),
+    ]
+    if active is not None:
+        step_checks.extend([
+            (active, (batch,), (torch.bool,)),
+            (limits, (batch,), int_t),
+        ])
     if any(not _tensor_ok(t, device, sh, dt) for t, sh, dt in step_checks):
         return False
     expected = PreparedDraftBlockBroadcast.broadcast_layout(

@@ -191,19 +191,9 @@ def _assert_sparse_distributions_match(actual_ids, actual_probs, actual_valid, r
 
 
 def _assert_kernel_mutations(kernel, args, options, expected_mutated):
-    from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors, kernel_side_table
+    from tests.components._triton_test_support import triton_mutated_tensors
 
-    args_map = dict(zip(kernel.arg_names, args))
-    constants = {k: v for k, v in args_map.items() if not isinstance(v, torch.Tensor)}
-    constants.update({k: v for k, v in options.items() if k in kernel.arg_names})
-    tensors = {k: v for k, v in args_map.items() if isinstance(v, torch.Tensor)}
-    mutated = set(get_mutated_tensors(
-        kernel_side_table.add_kernel(kernel),
-        kernel_side_table.add_constant_args(constants),
-        tensors,
-        {},
-    ))
-    assert mutated == expected_mutated
+    assert triton_mutated_tensors(kernel, args, options=options) == expected_mutated
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -542,18 +532,12 @@ def test_sparse_chain_verification_contracts_padding_token_zero_and_cuda_graph(w
         captured_tokens.copy_(acc.token_ids)
         captured_valid.copy_(acc.valid)
 
+    from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay
+
     compiled = compile_forward(step)
     compiled()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        compiled()
-    torch.cuda.synchronize()
-    alloc_before = torch.cuda.memory_stats()["allocation.all.allocated"]
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.cuda.memory_stats()["allocation.all.allocated"] == alloc_before
+    assert_cuda_graph_zero_alloc_replay(compiled)
     assert torch.equal(captured_tokens, out.token_ids) and torch.equal(captured_valid, out.valid)
-    graph.reset()
 
     override_live = torch.tensor([0], dtype=torch.int32, device=device)
     acc_override = op_func.run(

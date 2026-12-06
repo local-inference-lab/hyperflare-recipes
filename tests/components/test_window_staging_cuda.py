@@ -234,18 +234,16 @@ def test_zero_pad_false_nan_poisoned_paged_decode_parity(causal):
             res = func_attn(query, k_cache=fk, v_cache=fv, cache_seqlens=kv_seqlens, cu_seqlens_q=query_start_loc)
             graph_out.copy_(res)
 
+        from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay
+
         compiled = compile_forward(step)
         compiled()
-        graph = torch.cuda.CUDAGraph()
-        with session.capture(), torch.cuda.graph(graph):
-            compiled()
-        graph_out.zero_()
-        before_alloc = torch.cuda.memory_stats()["allocation.all.allocated"]
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before_alloc
+        assert_cuda_graph_zero_alloc_replay(
+            compiled,
+            reset=graph_out.zero_,
+            capture_context=session.capture(),
+        )
         assert torch.equal(graph_out[block:], ref_active_out)
-        graph.reset()
 
 
 @pytest.mark.parametrize("zero_pad", [True, False])
@@ -296,12 +294,10 @@ def test_bf16_history_staging_matches_reference(zero_pad):
 @torch.no_grad()
 def test_window_stage_zero_spills_and_mutated_tensors():
     """All target specializations compile with zero register spills and report exact output-only mutations."""
-    from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors, kernel_side_table
-
     from hyperflare_recipes.components.window_staging import _stage_config, _window_stage_kernel
+    from tests.components._triton_test_support import triton_mutated_tensors
 
     device = torch.device("cuda:0")
-    kernel_idx = kernel_side_table.add_kernel(_window_stage_kernel)
     configs = [
         (1, 8, 128, 2176, 2048),
         (4, 8, 128, 2176, 2048),
@@ -346,15 +342,7 @@ def test_window_stage_zero_spills_and_mutated_tensors():
                     f"spills={compiled.n_spills} for {(rows, heads, dim, hist_fp8, zero_pad)}"
                 )
                 if not checked_mutation and (rows, heads, dim, hist_fp8, zero_pad) == (8, 8, 128, True, False):
-                    pairs = list(zip(_window_stage_kernel.arg_names, args, strict=True))
-                    tensors = {name: val for name, val in pairs if isinstance(val, torch.Tensor)}
-                    constants = {name: val for name, val in pairs if not isinstance(val, torch.Tensor)}
-                    mutated = set(
-                        get_mutated_tensors(
-                            kernel_idx, kernel_side_table.add_constant_args(constants), tensors, {},
-                        )
-                    )
-                    assert mutated == {"OK", "OV"}
+                    assert triton_mutated_tensors(_window_stage_kernel, args) == {"OK", "OV"}
                     checked_mutation = True
     assert checked_mutation
 
@@ -370,14 +358,10 @@ class _StagingAOTRunner:
         return self.staging(self.key, self.value, metadata=self.metadata)
 
 
-def _run_staging_aot(runner):
-    return runner()
-
-
 @torch.no_grad()
 def test_window_staging_tp_aot_guards_match_across_ranks():
     """Functional PreparedWindowStaging compiled via aot_compile shares guards across distinct TP ranks."""
-    from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
+    from tests.components._triton_test_support import compile_and_check_aot_guards
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -404,14 +388,7 @@ def test_window_staging_tp_aot_guards_match_across_ranks():
         return _StagingAOTRunner(staging, key, val, metadata)
 
     r0, r1 = build_rank(0), build_rank(1)
-    aot = torch.compile(
-        _run_staging_aot,
-        backend=lambda graph, inputs: GraphModuleSerializableCallable(graph),
-        fullgraph=True,
-        dynamic=False,
-    ).aot_compile(((r0,), {}))
-    assert aot.guard_check(r0)
-    assert aot.guard_check(r1)
+    compile_and_check_aot_guards(r0, r1)
 
 
 @pytest.mark.parametrize("pages,page_size", [(2, 128), (6, 64)])

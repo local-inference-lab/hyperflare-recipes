@@ -10,13 +10,16 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors
-from torch.fx.experimental.proxy_tensor import make_fx
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import FINISHED, RUNNING, DeviceRequestState, RequestAdmission
 from ignition.preparation.aot import StorageBackend
 from ignition.preparation.compilation import compile_forward
+from tests.components._triton_test_support import (
+    assert_cuda_graph_zero_alloc_replay,
+    compile_and_check_aot_guards,
+    traced_mutated_tensors,
+)
 from hyperflare_recipes.components.speculation import (
     PreparedSpeculativeStateCommit,
     SpeculativeAcceptance,
@@ -281,16 +284,9 @@ def test_fused_speculative_commit_mutation_visibility(with_optionals):
         rng=rng,
         token_limits=lims,
     )
-    traced = make_fx(lambda: commit().emitted_count, tracing_mode="fake", _allow_non_fake_inputs=True)()
-    nodes = [n for n in traced.graph.nodes if n.target is torch.ops.higher_order.triton_kernel_wrapper_mutation]
-    assert len(nodes) == 1
-    kw = nodes[0].kwargs
-    writes = set(get_mutated_tensors(
-        kw["kernel_idx"],
-        kw["constant_args_idx"],
-        torch.fx.map_arg(kw["kwargs"], lambda a: a.meta["val"]),
-        kw["tma_descriptor_metadata"],
-    ))
+    traced_writes = traced_mutated_tensors(lambda: commit().emitted_count)
+    assert len(traced_writes) == 1
+    writes = traced_writes[0]
     expected = {
         "RStatus", "RError", "RGenerated", "RPending", "RRngCounter", "RHistogram",
         "OutEmittedIds", "OutCommittedInputIds", "OutEmittedCount", "OutAcceptedCount",
@@ -384,7 +380,6 @@ def _snapshot_and_restore(rank):
 
 @torch.no_grad()
 def test_fused_speculative_commit_pool_compile_aot_and_cuda_graph():
-    from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
     from hyperflare_recipes.recipes.qwen38.state import HybridStatePool
 
     def build_hybrid_rank(seed):
@@ -416,16 +411,7 @@ def test_fused_speculative_commit_pool_compile_aot_and_cuda_graph():
     assert r0.comp.records[0, :4, 8].cpu().tolist() == [8] * 4
 
     restore()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        compiled()
-    restore()
-    torch.cuda.synchronize()
-    before = torch.cuda.memory_stats()
-    graph.replay()
-    torch.cuda.synchronize()
-    after = torch.cuda.memory_stats()
-    assert before["allocation.all.allocated"] == after["allocation.all.allocated"]
+    assert_cuda_graph_zero_alloc_replay(compiled, reset=restore)
     assert r0.state.consumed_tokens[:4].cpu().tolist() == [10] * 4
     assert r0.state.ple_history[:4].cpu().tolist() == [[9, 10]] * 4
     assert r0.comp.records[0, :4, 8].cpu().tolist() == [8] * 4
@@ -433,13 +419,7 @@ def test_fused_speculative_commit_pool_compile_aot_and_cuda_graph():
     # 2. StorageBackend and GraphModule aot_compile TP guard sharing across distinct rank objects.
     r2 = build_hybrid_rank(303)
     r3 = build_hybrid_rank(404)
-    aot_gm = torch.compile(
-        _run_commit_aot,
-        backend=lambda g, inputs: GraphModuleSerializableCallable(g),
-        fullgraph=True,
-        dynamic=False,
-    ).aot_compile(((r2,), {}))
-    assert aot_gm.guard_check(r2) and aot_gm.guard_check(r3)
+    aot_gm = compile_and_check_aot_guards(r2, r3, fn=_run_commit_aot)
     c2, _ = aot_gm(r2)
     c3, _ = aot_gm(r3)
     assert c2.cpu().tolist() == [8] * 4 and c3.cpu().tolist() == [8] * 4

@@ -224,7 +224,7 @@ def test_functional_dynamic_metadata_compiled_and_graph_captured(batch, num_laye
 
 def test_commit_mutation_analysis_reports_state_only():
     """Inductor mutation analysis sees State as the sole mutated operand for single-launch and wave modes."""
-    from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors, kernel_side_table
+    from tests.components._triton_test_support import triton_mutated_tensors
 
     device = torch.device("cuda")
     dtypes = {
@@ -239,12 +239,9 @@ def test_commit_mutation_analysis_reports_state_only():
         "state_stride": 1, "slot_stride": 1, "lh_start": 0,
     }
     for num_layers in (0, 36):
-        mutated = set(get_mutated_tensors(
-            kernel_side_table.add_kernel(gdn_recovery._commit),
-            kernel_side_table.add_constant_args({**base, "NUM_LAYERS": num_layers}),
-            kwargs,
-            {},
-        ))
+        mutated = triton_mutated_tensors(
+            gdn_recovery._commit, constants={**base, "NUM_LAYERS": num_layers}, tensors=kwargs,
+        )
         assert mutated == {"State"}
 
 

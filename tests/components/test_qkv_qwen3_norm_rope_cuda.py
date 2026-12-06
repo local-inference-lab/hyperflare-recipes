@@ -142,12 +142,11 @@ def test_qkv_qwen3_norm_rope_parity_non_unit_weights_and_strided_input(
 @torch.no_grad()
 def test_qkv_qwen3_norm_rope_zero_spills_and_mutated_tensors():
     """All target specializations compile with zero register spills and exact output-only mutations."""
-    from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors, kernel_side_table
-
     from hyperflare_recipes.components.head_norm_rope import (
         _qkv_qwen3_norm_rope,
         _qkv_qwen3_norm_rope_config,
     )
+    from tests.components._triton_test_support import triton_mutated_tensors
 
     device = torch.device("cuda:0")
     shapes = [
@@ -159,7 +158,6 @@ def test_qkv_qwen3_norm_rope_zero_spills_and_mutated_tensors():
         (2, 1, 32),
         (4, 2, 256),
     ]
-    kernel_idx = kernel_side_table.add_kernel(_qkv_qwen3_norm_rope)
     for q_heads, kv_heads, head_dim in shapes:
         tokens = 64
         half = head_dim // 2
@@ -195,14 +193,7 @@ def test_qkv_qwen3_norm_rope_zero_spills_and_mutated_tensors():
         qkv.stride(0), cs.stride(0),
         q_heads, kv_heads, head_dim, head_dim // 2, half_block, 1e-6, h_per,
     )
-    tensors = {name: val for name, val in zip(_qkv_qwen3_norm_rope.arg_names, args, strict=True) if isinstance(val, torch.Tensor)}
-    constants = {name: val for name, val in zip(_qkv_qwen3_norm_rope.arg_names, args, strict=True) if not isinstance(val, torch.Tensor)}
-    mutated = set(get_mutated_tensors(
-        kernel_idx,
-        kernel_side_table.add_constant_args(constants),
-        tensors,
-        {},
-    ))
+    mutated = triton_mutated_tensors(_qkv_qwen3_norm_rope, args)
     assert mutated == {"QOut", "KOut", "VOut"}
 
 
@@ -402,6 +393,8 @@ def test_draft_attention_project_and_prepared_draft_shared_cos_sin_cuda_graph(mo
         assert cos_sin_calls == [id(shared_inv)], f"expected 1 shared cos_sin call, got {len(cos_sin_calls)}"
 
         # Capture compiled CUDA graph, verify 0 steady-state allocation and 2x exact replay determinism.
+        from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay
+
         monkeypatch.setattr(dflash2, "_rotary_cos_sin", orig_cos_sin)
         out_hidden = torch.empty_like(eager_hidden)
 
@@ -411,23 +404,14 @@ def test_draft_attention_project_and_prepared_draft_shared_cos_sin_cuda_graph(mo
 
         compiled = compile_forward(step)
         compiled()
-        graph = torch.cuda.CUDAGraph()
-        with session.capture(), torch.cuda.graph(graph):
-            compiled()
-
-        out_hidden.fill_(float("nan"))
-        before_alloc = torch.cuda.memory_stats()["allocation.all.allocated"]
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before_alloc
-        first_replay = out_hidden.clone()
-
-        out_hidden.fill_(float("nan"))
-        graph.replay()
-        torch.cuda.synchronize()
-        assert torch.equal(out_hidden, first_replay)
-        torch.testing.assert_close(first_replay.float(), eager_hidden.float(), atol=5e-2, rtol=1e-2)
-        graph.reset()
+        assert_cuda_graph_zero_alloc_replay(
+            compiled,
+            outputs=(out_hidden,),
+            reset=lambda: out_hidden.fill_(float("nan")),
+            capture_context=session.capture(),
+            check_determinism=True,
+        )
+        torch.testing.assert_close(out_hidden.float(), eager_hidden.float(), atol=5e-2, rtol=1e-2)
 
 
 class _IdentityConv:
@@ -486,17 +470,12 @@ class _RankDraftAOTModule:
         return self.draft.forward(self.metadata)[0]
 
 
-def _run_rank_draft_aot(module):
-    return module()
-
-
 @torch.no_grad()
 def test_qkv_qwen3_norm_rope_tp_aot_guards_match_across_ranks():
     """Shared-cos/sin DraftAttention compiled via aot_compile shares guards across distinct TP ranks."""
-    from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
-
     from hyperflare_recipes.components.dflash2 import DraftAttention, PreparedDraft, _norm
     from hyperflare_recipes.components.paged_batch import Metadata
+    from tests.components._triton_test_support import compile_and_check_aot_guards
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -556,11 +535,4 @@ def test_qkv_qwen3_norm_rope_tp_aot_guards_match_across_ranks():
         return _RankDraftAOTModule(draft, metadata)
 
     r0, r1 = build_rank(301), build_rank(402)
-    aot = torch.compile(
-        _run_rank_draft_aot,
-        backend=lambda graph, inputs: GraphModuleSerializableCallable(graph),
-        fullgraph=True,
-        dynamic=False,
-    ).aot_compile(((r0,), {}))
-    assert aot.guard_check(r0)
-    assert aot.guard_check(r1)
+    compile_and_check_aot_guards(r0, r1)

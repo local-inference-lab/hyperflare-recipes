@@ -366,10 +366,12 @@ class _LogprobsForward:
 
 @torch.no_grad()
 def test_compiled_logprobs_zero_spills_mutations_aot_guards_and_graph_replay():
-    from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors
-    from torch.fx.experimental.proxy_tensor import make_fx
     from ignition.preparation.aot import aot_forward
     from ignition.preparation.compilation import compile_forward
+    from tests.components._triton_test_support import (
+        assert_cuda_graph_zero_alloc_replay,
+        traced_mutated_tensors,
+    )
 
     def build_holder(seed, *, batch=4, width=8, vocabulary=248320, has_idx=False):
         cap = max(8, batch)
@@ -409,17 +411,8 @@ def test_compiled_logprobs_zero_spills_mutations_aot_guards_and_graph_replay():
 
     # make_fx + get_mutated_tensors visibility on single-rank 4-kernel pipeline.
     h0 = build_holder(101, has_idx=False)
-    traced = make_fx(lambda: h0.op.run(h0.logits), tracing_mode="fake", _allow_non_fake_inputs=True)()
-    nodes = [n for n in traced.graph.nodes if n.target is torch.ops.higher_order.triton_kernel_wrapper_mutation]
-    assert len(nodes) == 4
-    mutated = [
-        set(get_mutated_tensors(
-            n.kwargs["kernel_idx"], n.kwargs["constant_args_idx"],
-            torch.fx.map_arg(n.kwargs["kwargs"], lambda a: a.meta["val"]),
-            n.kwargs["tma_descriptor_metadata"],
-        ))
-        for n in nodes
-    ]
+    mutated = traced_mutated_tensors(lambda: h0.op.run(h0.logits))
+    assert len(mutated) == 4
     assert mutated[0] == {"Stats"}
     assert mutated[1] == {"Output"}
     assert mutated[2] == {"Keys"}
@@ -428,14 +421,7 @@ def test_compiled_logprobs_zero_spills_mutations_aot_guards_and_graph_replay():
     # compile_forward + CUDAGraph 0-alloc replay with exactly 4 kernel invocations (zero ungated copies).
     cf = compile_forward(lambda: h0.op.run(h0.logits))
     assert len(cf.invocations) == 4
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        cf()
-    torch.cuda.synchronize()
-    before = torch.cuda.memory_stats()["allocation.all.allocated"]
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+    assert_cuda_graph_zero_alloc_replay(cf)
 
     # Production aot_forward (StorageBackend + _GuardPickler) guard sharing across distinct rank holders.
     for has_idx in (False, True):

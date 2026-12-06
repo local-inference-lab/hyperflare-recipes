@@ -177,8 +177,8 @@ def test_prepared_draft_shortlist_distributed_softcap_and_fallbacks(world_size, 
 @torch.no_grad()
 def test_shortlist_topk_triton_mutation_metadata():
     """Triton wrapper mutation analysis sees exact output buffers across all shortlist top-k kernels and modes."""
-    from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors, kernel_side_table
     from hyperflare_recipes.components.shortlist_topk import _topk_merge_gathered, _topk_stage1, _topk_stage2
+    from tests.components._triton_test_support import triton_mutated_tensors
 
     torch.cuda.set_device(0)
     rows, vocab, k = 8, 4096, 16
@@ -190,20 +190,11 @@ def test_shortlist_topk_triton_mutation_metadata():
     pkt = torch.empty((rows, 32), dtype=torch.int32, device="cuda")
     gathered = torch.empty((rows, 64), dtype=torch.int32, device="cuda")
 
-    def mutated(kernel, args):
-        arguments = dict(zip(kernel.arg_names, args))
-        return set(get_mutated_tensors(
-            kernel_side_table.add_kernel(kernel),
-            kernel_side_table.add_constant_args({n: v for n, v in arguments.items() if not isinstance(v, torch.Tensor)}),
-            {n: v for n, v in arguments.items() if isinstance(v, torch.Tensor)},
-            {},
-        ))
-
-    assert mutated(_topk_stage1, (logits, voff, keys, vocab, vocab, vocab, k, 16, 2048, 1, 2, False)) == {"OutKeys"}
-    assert mutated(_topk_stage1, (logits, voff, keys, vocab, vocab, vocab, k, 16, 512, 4, 2, False)) == {"OutKeys"}
-    assert mutated(_topk_stage2, (keys, voff, out_u, out_i, 2 * k, 32, k, 16, vocab, 0, 1.0, 1.0, False, False, False)) == {"OutA", "OutB"}
-    assert mutated(_topk_stage2, (keys, voff, pkt, pkt, 2 * k, 32, k, 16, vocab, 32, 1.0, 1.0, False, False, True)) == {"OutA"}
-    assert mutated(_topk_merge_gathered, (gathered, out_u, out_i, 64, 2, 32, k, 16, 32)) == {"OutUnary", "OutIds"}
+    assert triton_mutated_tensors(_topk_stage1, (logits, voff, keys, vocab, vocab, vocab, k, 16, 2048, 1, 2, False)) == {"OutKeys"}
+    assert triton_mutated_tensors(_topk_stage1, (logits, voff, keys, vocab, vocab, vocab, k, 16, 512, 4, 2, False)) == {"OutKeys"}
+    assert triton_mutated_tensors(_topk_stage2, (keys, voff, out_u, out_i, 2 * k, 32, k, 16, vocab, 0, 1.0, 1.0, False, False, False)) == {"OutA", "OutB"}
+    assert triton_mutated_tensors(_topk_stage2, (keys, voff, pkt, pkt, 2 * k, 32, k, 16, vocab, 32, 1.0, 1.0, False, False, True)) == {"OutA"}
+    assert triton_mutated_tensors(_topk_merge_gathered, (gathered, out_u, out_i, 64, 2, 32, k, 16, 32)) == {"OutUnary", "OutIds"}
 
 
 class _TopKForward:
@@ -214,10 +205,6 @@ class _TopKForward:
         u, i = self.draft._shortlist_from_local_logits(self.local_logits)
         self.out_u.copy_(u)
         self.out_i.copy_(i)
-
-
-def _run_topk_forward(module):
-    module()
 
 
 class _FixedGather:
@@ -232,8 +219,11 @@ class _FixedGather:
 @torch.no_grad()
 def test_shortlist_topk_tp_aot_guards_and_cuda_graph_zero_alloc(batch, local_vocab):
     """Single-tile and streaming shortlist top-k share TP AOT guards and replay with zero GPU allocations."""
-    from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
     from ignition.preparation.compilation import compile_forward
+    from tests.components._triton_test_support import (
+        assert_cuda_graph_zero_alloc_replay,
+        compile_and_check_aot_guards,
+    )
 
     torch.cuda.set_device(0)
     torch.manual_seed(7700 + batch)
@@ -250,13 +240,7 @@ def test_shortlist_topk_tp_aot_guards_and_cuda_graph_zero_alloc(batch, local_voc
 
     f0, (u0, i0) = build(0)
     f1, (u1, i1) = build(1)
-    aot = torch.compile(
-        _run_topk_forward,
-        backend=lambda graph, inputs: GraphModuleSerializableCallable(graph),
-        fullgraph=True,
-        dynamic=False,
-    ).aot_compile(((f0,), {}))
-    assert aot.guard_check(f0) and aot.guard_check(f1)
+    aot = compile_and_check_aot_guards(f0, f1)
     aot(f0)
     aot(f1)
     assert torch.equal(u0, u1) and torch.equal(i0, i1)
@@ -272,17 +256,9 @@ def test_shortlist_topk_tp_aot_guards_and_cuda_graph_zero_alloc(batch, local_voc
 
     compiled = compile_forward(run_single)
     compiled()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        compiled()
-    g_u.zero_()
-    g_i.zero_()
-    alloc_before = torch.cuda.memory_stats()["allocation.all.allocated"]
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.cuda.memory_stats()["allocation.all.allocated"] == alloc_before
-    first_u, first_i = g_u.clone(), g_i.clone()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(g_u, first_u) and torch.equal(g_i, first_i)
-    graph.reset()
+    assert_cuda_graph_zero_alloc_replay(
+        compiled,
+        outputs=(g_u, g_i),
+        reset=lambda: (g_u.zero_(), g_i.zero_()),
+        check_determinism=True,
+    )

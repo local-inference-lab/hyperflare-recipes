@@ -304,7 +304,6 @@ def test_fused_walk_matches_reference_across_all_sampling_modes(batch, depth, vo
 @torch.no_grad()
 def test_fused_walk_random_weights_cuda_graph_zero_alloc_and_mutations(batch, depth, pre_sliced):
     """Random BF16 codebooks (R=256, K=16) match reference, feed S_d=16 verify, mutate outputs only, and replay with 0 allocs."""
-    from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors, kernel_side_table
     from hyperflare_recipes.components.draft_sampling import (
         DRAFT_CANDIDATES, PreparedDraftBlockBroadcast, _fused_selector_draft_walk, _fused_walk_launch_config, fused_selector_draft_walk,
     )
@@ -312,6 +311,10 @@ def test_fused_walk_random_weights_cuda_graph_zero_alloc_and_mutations(batch, de
     from hyperflare_recipes.components.vocabulary_topk import PreparedSparseChainVerification
     from ignition.components.sampling import RUNNING
     from ignition.preparation.compilation import compile_forward
+    from tests.components._triton_test_support import (
+        assert_cuda_graph_zero_alloc_replay,
+        triton_mutated_tensors,
+    )
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -388,20 +391,12 @@ def test_fused_walk_random_weights_cuda_graph_zero_alloc_and_mutations(batch, de
     verify.prepare()
     assert verify().valid.all()
 
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        compiled()
-    for t in out_state.values():
-        t.zero_()
-    alloc_before = torch.cuda.memory_stats()["allocation.all.allocated"]
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.cuda.memory_stats()["allocation.all.allocated"] == alloc_before
-    first = {k: v.clone() for k, v in out_state.items()}
-    graph.replay()
-    torch.cuda.synchronize()
-    assert all(torch.equal(v, first[k]) for k, v in out_state.items())
-    graph.reset()
+    assert_cuda_graph_zero_alloc_replay(
+        compiled,
+        outputs=tuple(out_state.values()),
+        reset=lambda: [t.zero_() for t in out_state.values()],
+        check_determinism=True,
+    )
 
     if batch == 1 and pre_sliced:
         br, _ = _fused_walk_launch_config(rank_dim)
@@ -418,13 +413,7 @@ def test_fused_walk_random_weights_cuda_graph_zero_alloc_and_mutations(batch, de
                 vocab, vocab, vocab, cap, batch, 2, depth, 8, support, 16, k_out, rank_dim, br,
                 RUNNING, has_al, compact_flag,
             )
-            arguments = dict(zip(_fused_selector_draft_walk.arg_names, args))
-            mutated = set(get_mutated_tensors(
-                kernel_side_table.add_kernel(_fused_selector_draft_walk),
-                kernel_side_table.add_constant_args({n: v for n, v in arguments.items() if not isinstance(v, torch.Tensor)}),
-                {n: v for n, v in arguments.items() if isinstance(v, torch.Tensor)},
-                {},
-            ))
+            mutated = triton_mutated_tensors(_fused_selector_draft_walk, args)
             assert mutated == {"OutSupportIds", "OutSupportProbs", "OutSampled", "OutValid"}
 
 
@@ -445,16 +434,12 @@ class _WalkAOTModule:
         )
 
 
-def _run_walk_aot(module):
-    module()
-
-
 @pytest.mark.parametrize("compact", [False, True])
 @torch.no_grad()
 def test_fused_walk_tp_aot_guards_match_across_ranks(compact):
     """Fused walk compiled via aot_compile shares guards cleanly across distinct TP rank objects."""
-    from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
     from hyperflare_recipes.components.draft_sampling import DRAFT_CANDIDATES, PreparedDraftBlockBroadcast
+    from tests.components._triton_test_support import compile_and_check_aot_guards
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -480,13 +465,7 @@ def test_fused_walk_tp_aot_guards_match_across_ranks(compact):
         return _WalkAOTModule(weights, features, unary, ids, initial_pred, state, slots, gens, live, seed, base_offset, block_state, active, limits, compact)
 
     r0, r1 = build_rank(101), build_rank(202)
-    aot = torch.compile(
-        _run_walk_aot,
-        backend=lambda graph, inputs: GraphModuleSerializableCallable(graph),
-        fullgraph=True,
-        dynamic=False,
-    ).aot_compile(((r0,), {}))
-    assert aot.guard_check(r0) and aot.guard_check(r1)
+    aot = compile_and_check_aot_guards(r0, r1)
     aot(r0)
     aot(r1)
     assert r0.block_state["valid"].all() and r1.block_state["valid"].all()
