@@ -857,6 +857,9 @@ class PreparedDraftBlockBroadcast:
     exact proposal probabilities and validity survive. No peer-dependent operation
     may consume a local proposal before finish(). Subsequent confidence features
     must be reconstructed from the canonical preceding tokens.
+
+    With ``compact=True``, ``finish()`` assumes ``active`` and ``limits`` masking
+    has already been applied by the fused draft walk and does not update ``sampled``.
     """
 
     @staticmethod
@@ -897,10 +900,23 @@ class PreparedDraftBlockBroadcast:
 
     def begin(self, device, *, drafts=None, valid=None):
         reuse = {"sampled": drafts, "valid": valid} if self.compact else {}
-        return {
-            key: reuse[key] if reuse.get(key) is not None else torch.empty(shape, dtype=dtype, device=device)
-            for key, (shape, dtype) in self.layout.items()
-        }
+        target_device = torch.device(device)
+        if target_device.type == "cuda" and target_device.index is None:
+            target_device = torch.device("cuda", torch.cuda.current_device())
+        state = {}
+        for key, (shape, dtype) in self.layout.items():
+            alias = reuse.get(key)
+            if alias is not None:
+                if (alias.shape != shape or alias.dtype != dtype
+                        or alias.device != target_device or not alias.is_contiguous()):
+                    raise ValueError(
+                        f"compact block proposal broadcast {key} requires contiguous "
+                        f"{dtype} {shape} on {target_device}"
+                    )
+                state[key] = alias
+            else:
+                state[key] = torch.empty(shape, dtype=dtype, device=target_device)
+        return state
 
     def retain(self, state, position, scratch, sampled):
         if self.compact:
@@ -1174,6 +1190,8 @@ def can_fused_selector_draft_walk(
     checked = _selector_and_requests_ok(weights, requests)
     if checked is None or block_state is None or (active is None) != (limits is None):
         return False
+    if compact and (active is None or limits is None):
+        return False
     device, rank_dim = checked
     if (not _tensor_ok(features, device, None, (torch.bfloat16,), contig=False)
             or not _tensor_ok(unary, device, None, (torch.float32, torch.bfloat16), contig=False)
@@ -1223,6 +1241,8 @@ def fused_selector_draft_walk(
     k_pad = max(2, triton.next_power_of_2(support))
     k_out = support if compact else DRAFT_CANDIDATES
     has_active_limits = active is not None and limits is not None
+    if compact and not has_active_limits:
+        raise ValueError("compact fused selector draft walk requires active and limits tensors")
     block_r, num_warps = _fused_walk_launch_config(rank_dim)
     torch.library.wrap_triton(_fused_selector_draft_walk)[(batch,)](
         pred_w, succ_w, features, unary, shortlist_ids, initial_pred,

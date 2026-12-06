@@ -433,3 +433,179 @@ def test_compiled_logprobs_zero_spills_mutations_aot_guards_and_graph_replay():
         out1 = compiled(r1)
         torch.cuda.synchronize()
         assert out0[0].item() == 0 and out1[0].item() == 0
+
+
+class _SimulatedGather:
+    """Two-rank in-memory gather for single-GPU functional/AOT verification of world > 1 logprobs."""
+
+    def __init__(self, source, output, *, peer_summaries):
+        self.output_layout = (tuple(output.shape), output.stride(), output.dtype)
+        self.peer_summaries = peer_summaries
+        self.call_index = 0
+
+    def functional(self, *, session=None):
+        return self
+
+    def __call__(self, source, output=None, *, gate=None):
+        peer = self.peer_summaries[self.call_index % len(self.peer_summaries)]
+        self.call_index += 1
+        return torch.cat((source, peer), dim=1)
+
+
+@torch.no_grad()
+def test_world_gt1_functional_run_indexed_mutations_and_aot_forward(monkeypatch):
+    from types import SimpleNamespace
+    from ignition.preparation.aot import aot_forward
+    from hyperflare_recipes.components import vocabulary_logprobs as vl
+    from tests.components._triton_test_support import traced_mutated_tensors
+
+    vocabulary = 248320
+    local = vocabulary // 2
+    batch, width = 2, 8
+    gen = torch.Generator(device="cuda").manual_seed(1414)
+    full = torch.randn((batch, width, vocabulary), dtype=torch.bfloat16, device="cuda", generator=gen)
+    full[0, :, local - 18:local + 22] = 20.0  # 40-way tie crossing the shard boundary.
+    shard0 = full[:, :, :local].contiguous()
+    shard1 = full[:, :, local:].contiguous()
+    sidx = torch.arange(batch * width - 1, -1, -1, dtype=torch.int64, device="cuda")
+    compact0 = torch.empty((batch * width, local), dtype=torch.bfloat16, device="cuda")
+    compact1 = torch.empty((batch * width, local), dtype=torch.bfloat16, device="cuda")
+    compact0[sidx] = shard0.view(batch * width, local)
+    compact1[sidx] = shard1.view(batch * width, local)
+
+    def make_outputs():
+        out = CompletionOutputs.allocate((2, 4, 32), device="cuda")
+        out.requested[torch.tensor([2, 0], device="cuda")] = 1
+        selected = [
+            [0, local - 1, local, vocabulary - 1, 17, local + 5, 1000, vocabulary - 10],
+            [local + 1, 5, vocabulary - 2, local - 3, 42, local + 99, 777, 1],
+        ]
+        queried = [0, local - 1, local, vocabulary - 1, -1, vocabulary]
+        out.token_id_counts[0] = len(queried)
+        out.token_ids[0, :len(queried)] = torch.tensor(queried, dtype=torch.int32, device="cuda")
+        for row, slot in enumerate((2, 0)):
+            out.records[0, slot, 0] = 9 + row
+            out.records[0, slot, 8] = width
+            out.records[0, slot, 16:16 + width] = torch.tensor(selected[row], device="cuda")
+        return out, selected, queried
+
+    slots = torch.tensor([2, 0], dtype=torch.int32, device="cuda")
+    epochs = torch.tensor([9, 10], dtype=torch.int64, device="cuda")
+    live = torch.tensor([2], dtype=torch.int32, device="cuda")
+    frame = torch.tensor([0], dtype=torch.int32, device="cuda")
+    fake_rt = SimpleNamespace(world_size=2)
+
+    # First produce rank 1's two summary payloads (stats summary + packed candidates/queried values)
+    # using a real rank-1 operator so rank 0's functional run() sees exact peer exchanges.
+    class _PassthroughGather:
+        def __init__(self, source, output, **kw):
+            self.output = output
+
+        def functional(self, **kw):
+            return self
+
+        def __call__(self, source, output=None, *, gate=None):
+            return self.output if output is None else output
+
+    monkeypatch.setattr(vl, "PreparedAllGather", _PassthroughGather)
+    out_peer, selected, queried = make_outputs()
+    op0_ref = PreparedVocabularyParallelLogprobs(
+        compact0, out_peer, slots, epochs, live, frame,
+        vocabulary=vocabulary, offset=0, runtime=fake_rt, session=None, coordinator=None,
+        name="r0.ref", sample_indices=sidx, batch=batch, width=width,
+    )
+    op1_ref = PreparedVocabularyParallelLogprobs(
+        compact1, out_peer, slots, epochs, live, frame,
+        vocabulary=vocabulary, offset=local, runtime=fake_rt, session=None, coordinator=None,
+        name="r1.ref", sample_indices=sidx, batch=batch, width=width,
+    )
+    op0_ref.prepare()
+    op1_ref.prepare()
+    for op in (op0_ref, op1_ref):
+        op.operations[0]()
+        op.operations[1]()
+        op.operations[2]()
+    peer_summary0 = op1_ref.summary.view(torch.bfloat16).clone()
+    gathered0 = torch.cat((op0_ref.summary, op1_ref.summary), dim=1)
+    for op in (op0_ref, op1_ref):
+        op.gathered.copy_(gathered0)
+        op.operations[3]()
+        op.operations[4]()
+        op.operations[5]()
+    peer_summary1 = op1_ref.summary.view(torch.bfloat16).clone()
+
+    # Now exercise world=2 functional() + run() (with HAS_INDICES=True), traced_mutated_tensors, and aot_forward.
+    monkeypatch.setattr(
+        vl,
+        "PreparedAllGather",
+        lambda source, output, **kw: _SimulatedGather(source, output, peer_summaries=(peer_summary0, peer_summary1)),
+    )
+
+    def build_world2_holder(name_prefix):
+        out, _, _ = make_outputs()
+        op = PreparedVocabularyParallelLogprobs(
+            compact0, out, slots, epochs, live, frame,
+            vocabulary=vocabulary, offset=0, runtime=fake_rt, session=None, coordinator=None,
+            name=name_prefix, sample_indices=sidx, batch=batch, width=width,
+        )
+        op.prepare()
+        op.functional(session=None)
+        return _LogprobsForward(op, compact0, sidx, out)
+
+    h0 = build_world2_holder("w2.r0")
+    h1 = build_world2_holder("w2.r1")
+
+    # 1. Multi-rank 7-kernel mutation visibility under make_fx tracing.
+    mutated = traced_mutated_tensors(lambda: h0.op.run(h0.logits, sample_indices=h0.sidx))
+    assert len(mutated) == 7
+    assert mutated[0] == {"Gate"}
+    assert mutated[1] == {"Stats"}
+    assert mutated[2] == {"Output"}
+    assert mutated[3] == {"Lse"}
+    assert mutated[4] == {"Keys"}
+    assert mutated[5] == {"Summary"}
+    assert "Output" in mutated[6]
+
+    # 2. Direct functional run() verifies exact parity for cross-shard ties, requested IDs, and Gate == 0.
+    h0.outputs.logprobs.fill_(-777)
+    h0.op.exchange.call_index = 0
+    h0.op.run(h0.logits, sample_indices=h0.sidx)
+    torch.cuda.synchronize()
+    result = h0.outputs.logprobs.cpu()
+    for col, token in enumerate(selected[0]):
+        _assert_entry(result[0, 2, col], full[0, col], token)
+    for col, token in enumerate(selected[1]):
+        raw = full[1, col].float()
+        expected = raw - torch.logsumexp(raw, 0)
+        entry = result[0, 0, col]
+        assert entry[0].item() == token
+        torch.testing.assert_close(entry[1:2].view(torch.float32), expected[token:token + 1].cpu(), atol=2e-5, rtol=1e-5)
+        for q_idx, tok_id in enumerate(queried):
+            val = entry[3 + 2 * q_idx:4 + 2 * q_idx].view(torch.float32).item()
+            if 0 <= tok_id < vocabulary:
+                torch.testing.assert_close(torch.tensor(val), expected[tok_id].cpu(), atol=2e-5, rtol=1e-5)
+            else:
+                assert val != val
+
+    h0.outputs.requested.zero_()
+    h0.outputs.logprobs.fill_(-777)
+    h0.op.exchange.call_index = 0
+    h0.op.run(h0.logits, sample_indices=h0.sidx)
+    torch.cuda.synchronize()
+    assert torch.all(h0.outputs.logprobs == -777)
+    h0.outputs.requested[slots.long()] = 1
+
+    # 3. Production aot_forward guard sharing on world=2 across distinct rank holders.
+    h0.op.exchange.call_index = 0
+    h1.op.exchange.call_index = 0
+    compiled = aot_forward(h0)
+    assert compiled.guard_check(h0) and compiled.guard_check(h1)
+    h0.op.exchange.call_index = 0
+    h1.op.exchange.call_index = 0
+    compiled(h0)
+    compiled(h1)
+    torch.cuda.synchronize()
+    for holder in (h0, h1):
+        res = holder.outputs.logprobs.cpu()
+        for col, token in enumerate(selected[0]):
+            _assert_entry(res[0, 2, col], full[0, col], token)

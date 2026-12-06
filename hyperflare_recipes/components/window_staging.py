@@ -32,7 +32,7 @@ CONTRACT = native_contract(
 @triton.jit
 def _load_history_u8(ptrs, mask, HIST_IS_FP8: tl.constexpr):
     if HIST_IS_FP8:
-        # Canonicalize negative FP8 E4M3 NaN (0xFF) to positive NaN (0x7F) to match stage_windows.
+        # Canonicalize negative FP8 E4M3 NaN (0xFF) to positive NaN (0x7F) to match window_attention.stage_windows.
         raw = tl.load(ptrs, mask=mask, other=0.0).to(tl.uint8, bitcast=True)
         return tl.where(raw == 255, 127, raw)
     return tl.load(ptrs, mask=mask, other=0.0).to(tl.float32).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
@@ -244,9 +244,10 @@ class PreparedWindowStaging:
                           m.starts, m.state_rows, m.query_start_loc, m.lengths, counts)
         self.output_views = outputs
         self.output_strides = (tuple(outputs[0].stride()[:3]), tuple(outputs[1].stride()[:3]))
-        self._functional_layout = None
+        self._functional = False
         self.plan = None
         if session is not None:
+            # RecordedPreparationSession.tune() requires at least one declared request when staging is prepared standalone.
             q = Query(key.shape[1], key.shape[2], capacity, self.window,
                       str(history_key.dtype).removeprefix("torch."), first_position, zero_pad)
             self.plan = native_plan(contract=CONTRACT, query=q, device=key.device,
@@ -256,36 +257,35 @@ class PreparedWindowStaging:
     def functional(self, *, session):
         """Allocate staged cache windows inside the compiled forward."""
         del session
-        if self._functional_layout is None:
+        if not self._functional:
             a = self.arguments
             output_key, output_value = self.output_views
-            self._functional_layout = (
-                tuple(a[0].shape), tuple(a[1].shape), tuple(a[2].shape), tuple(a[3].shape),
-                tuple(output_key.shape), output_key.dtype, tuple(output_value.shape), output_value.dtype,
-                tuple(a[6].shape), tuple(a[7].shape), tuple(a[8].shape), tuple(a[9].shape),
-            )
+            self._functional = True
             self.history_key, self.history_value = a[:2]
             self.key_shape, self.key_dtype = tuple(a[2].shape), a[2].dtype
             self.value_shape, self.value_dtype = tuple(a[3].shape), a[3].dtype
+            self.output_dtype, self.output_value_dtype = output_key.dtype, output_value.dtype
             self.metadata_shapes = tuple(tuple(t.shape) for t in a[6:10])
-            self.metadata = None
-            self.counts = None
             self.arguments = None
             self.output_views = None
         return self
 
     def __call__(self, key=None, value=None, counts=None, metadata=None):
-        if self._functional_layout is None:
+        if not self._functional:
             _launch_window_stage(
                 *self.arguments, rows=self.rows, capacity=self.capacity, window=self.window,
                 first_position=self.first_position, zero_pad=self.zero_pad,
                 ok_strides=self.output_strides[0], ov_strides=self.output_strides[1],
             )
             return self.output_views
-        if key is None or value is None or tuple(key.shape) != self.key_shape or tuple(value.shape) != self.value_shape:
-            raise ValueError("functional window staging requires candidate tensors with prepared geometry")
-        if metadata is None:
-            metadata = self.metadata
+        device = self.history_key.device
+        if (key is None or value is None
+                or tuple(key.shape) != self.key_shape or tuple(value.shape) != self.value_shape
+                or key.dtype != self.key_dtype or value.dtype != self.value_dtype
+                or key.device != device or value.device != device
+                or key.stride(-1) != 1 or value.stride(-1) != 1
+                or key.stride(0) < 0 or key.stride(1) < 0 or value.stride(0) < 0 or value.stride(1) < 0):
+            raise ValueError("functional window staging requires CUDA BF16 candidates with prepared geometry and unit inner stride")
         if metadata is None:
             raise ValueError("functional window staging requires runtime metadata")
         starts, states, offsets, lengths = (metadata.starts, metadata.state_rows,
@@ -294,16 +294,15 @@ class PreparedWindowStaging:
             raise ValueError("functional window staging metadata differs from prepared geometry")
         for tensor, dtype in ((starts, torch.int64), (states, torch.int64),
                               (offsets, torch.int32), (lengths, torch.int32)):
-            if tensor.device != key.device or tensor.dtype != dtype:
-                raise ValueError("functional window staging metadata has incompatible device or dtype")
-        out_dtype = self._functional_layout[5]
-        out_value_dtype = self._functional_layout[7]
-        output_key = torch.empty(self.page_shapes[0], dtype=out_dtype, device=key.device)
-        output_value = torch.empty(self.page_shapes[1], dtype=out_value_dtype, device=value.device)
+            if tensor.device != device or tensor.dtype != dtype or not tensor.is_contiguous():
+                raise ValueError("functional window staging metadata must be contiguous on the prepared device with matching dtype")
         selected_counts = lengths if counts is None else counts
-        if (selected_counts.device != key.device or selected_counts.dtype != torch.int32
-                or selected_counts.numel() != self.rows):
-            raise ValueError("functional window staging counts differ from prepared geometry")
+        if (selected_counts.device != device or selected_counts.dtype != torch.int32
+                or selected_counts.ndim != 1 or selected_counts.numel() != self.rows
+                or not selected_counts.is_contiguous()):
+            raise ValueError("functional window staging counts must be a contiguous 1D int32 tensor matching prepared row count")
+        output_key = torch.empty(self.page_shapes[0], dtype=self.output_dtype, device=device)
+        output_value = torch.empty(self.page_shapes[1], dtype=self.output_value_dtype, device=device)
         heads, dim = key.shape[1], key.shape[2]
         contiguous_strides = (self.capacity * heads * dim, heads * dim, dim)
         _launch_window_stage(

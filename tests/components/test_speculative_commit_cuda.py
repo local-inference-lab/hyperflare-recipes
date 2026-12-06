@@ -499,3 +499,123 @@ def test_fused_speculative_commit_torch_compile_shared_pool_no_clone():
     torch.cuda.synchronize()
     assert standalone_emitted.cpu().tolist() == [8] * 4
     assert standalone.consumed_tokens[:4].cpu().tolist() == [10] * 4
+
+
+@torch.no_grad()
+def test_fused_speculative_commit_dynamic_inputs_no_survival_and_fallback():
+    from dataclasses import replace
+
+    # 1. functional(dynamic_inputs=True) passing runtime slots, generations, live_rows, and token_limits.
+    st_c, sl_c, gn_c, lv_c, inp_c, acc_c, lim_c, rng_c, comp_c, fr_c, sq_c, tc, vw = _make_case(
+        batch=4, capacity=8, width=8, with_history=True, with_rng=True, with_records=True, with_limits=True, seed=91,
+    )
+    st_g = DeviceRequestState(**{f: getattr(st_c, f).cuda().clone() for f in st_c.__dataclass_fields__})
+    st_g.ple_history = st_c.ple_history.cuda().clone()
+    acc_g = SpeculativeAcceptance(**{f: getattr(acc_c, f).cuda().clone() for f in acc_c.__dataclass_fields__})
+    rng_g = SpeculativeRngState(rng_c.generation.cuda().clone(), rng_c.target_offset.cuda().clone())
+    comp_g = CompletionOutputs.allocate((2, st_c.capacity, VECTOR_TOKENS_FIELD + tc), device="cuda")
+    comp_g.records.copy_(comp_c.records.cuda())
+    comp_g.speculative_survival.copy_(comp_c.speculative_survival.cuda())
+
+    c_cpu = PreparedSpeculativeStateCommit(
+        st_c, acc_c, inp_c, sl_c, gn_c, lv_c, comp_c, fr_c, sq_c,
+        logprobs=_NoLogprobs(), rng=rng_c, token_limits=lim_c, verification_width=vw,
+    ).functional(dynamic_inputs=True)
+    c_gpu = PreparedSpeculativeStateCommit(
+        st_g, acc_g, inp_c.cuda(), sl_c.cuda(), gn_c.cuda(), lv_c.cuda(),
+        comp_g, fr_c.cuda(), sq_c.cuda(),
+        logprobs=_NoLogprobs(), rng=rng_g, token_limits=lim_c.cuda(), verification_width=vw,
+    ).functional(dynamic_inputs=True)
+    assert c_gpu.slots is None and c_gpu.generations is None and c_gpu.live is None and c_gpu.token_limits is None
+
+    # Supply distinct runtime metadata (different slot permutation and live count) to both CPU and GPU.
+    dyn_slots = torch.tensor([7, 5, 3, 1], dtype=torch.int32)
+    dyn_gens = torch.tensor([st_c.generation[int(s)] for s in dyn_slots], dtype=torch.int64)
+    dyn_live = torch.tensor([3], dtype=torch.int32)
+    dyn_limits = torch.tensor([8, 4, 6, 2], dtype=torch.int32)
+    dyn_inputs = inp_c.clone()
+    for r, sl in enumerate(dyn_slots.tolist()):
+        dyn_inputs[r, 0] = st_c.pending_token[sl]
+    o_cpu = c_cpu(
+        acceptance=acc_c, inputs=dyn_inputs, slots=dyn_slots,
+        generations=dyn_gens, live_rows=dyn_live, token_limits=dyn_limits,
+    )
+    o_gpu = c_gpu(
+        acceptance=acc_g, inputs=dyn_inputs.cuda(), slots=dyn_slots.cuda(),
+        generations=dyn_gens.cuda(), live_rows=dyn_live.cuda(), token_limits=dyn_limits.cuda(),
+    )
+    torch.cuda.synchronize()
+    for name in c_cpu._output_names:
+        assert torch.equal(getattr(o_cpu, name), getattr(o_gpu, name).cpu()), name
+    assert torch.equal(st_c.consumed_tokens, st_g.consumed_tokens.cpu())
+    assert torch.equal(st_c.ple_history, st_g.ple_history.cpu())
+    assert torch.equal(comp_c.records, comp_g.records.cpu())
+    assert torch.equal(comp_c.speculative_survival, comp_g.speculative_survival.cpu())
+
+    # 2. HAS_RECORDS=True with HAS_SURVIVAL=False (completion.speculative_survival is None) at width=8 and width=1.
+    for width, tc_w in ((8, 8), (1, 1)):
+        st_c2, sl_c2, gn_c2, lv_c2, inp_c2, acc_c2, lim_c2, rng_c2, comp_c2, fr_c2, sq_c2, _, vw2 = _make_case(
+            batch=4, capacity=8, width=width, token_capacity=tc_w,
+            with_history=True, with_rng=True, with_records=True, with_limits=False, seed=97 + width,
+        )
+        comp_c2 = replace(comp_c2, speculative_survival=None)
+        st_g2 = DeviceRequestState(**{f: getattr(st_c2, f).cuda().clone() for f in st_c2.__dataclass_fields__})
+        st_g2.ple_history = st_c2.ple_history.cuda().clone()
+        acc_g2 = SpeculativeAcceptance(**{f: getattr(acc_c2, f).cuda().clone() for f in acc_c2.__dataclass_fields__})
+        rng_g2 = SpeculativeRngState(rng_c2.generation.cuda().clone(), rng_c2.target_offset.cuda().clone())
+        comp_g2 = replace(
+            CompletionOutputs.allocate((2, st_c2.capacity, VECTOR_TOKENS_FIELD + tc_w), device="cuda"),
+            speculative_survival=None,
+        )
+        comp_g2.records.copy_(comp_c2.records.cuda())
+        c_cpu2 = PreparedSpeculativeStateCommit(
+            st_c2, acc_c2, inp_c2, sl_c2, gn_c2, lv_c2, comp_c2, fr_c2, sq_c2,
+            logprobs=_NoLogprobs(), rng=rng_c2, verification_width=vw2,
+        )
+        c_gpu2 = PreparedSpeculativeStateCommit(
+            st_g2, acc_g2, inp_c2.cuda(), sl_c2.cuda(), gn_c2.cuda(), lv_c2.cuda(),
+            comp_g2, fr_c2.cuda(), sq_c2.cuda(),
+            logprobs=_NoLogprobs(), rng=rng_g2, verification_width=vw2,
+        )
+        assert c_gpu2.records is not None and c_gpu2.survival is None
+        assert c_gpu2._can_fuse_triton(st_g2, inp_c2.cuda(), c_gpu2)
+        o_cpu2 = c_cpu2()
+        o_gpu2 = c_gpu2()
+        torch.cuda.synchronize()
+        for name in c_cpu2._output_names:
+            assert torch.equal(getattr(o_cpu2, name), getattr(o_gpu2, name).cpu()), name
+        assert torch.equal(comp_c2.records, comp_g2.records.cpu())
+        assert torch.equal(st_c2.ple_history, st_g2.ple_history.cpu())
+        muts = traced_mutated_tensors(lambda: c_gpu2().emitted_count)
+        assert len(muts) == 1 and "Records" in muts[0] and "Survival" not in muts[0]
+
+    # 3. CUDA PyTorch fallback when _can_fuse_triton returns False (batch=64, width=32 -> 64 * 32 > 1024).
+    st_f, sl_f, gn_f, lv_f, inp_f, acc_f, lim_f, rng_f, comp_f, fr_f, sq_f, tc_f, vw_f = _make_case(
+        batch=64, capacity=64, width=32, token_capacity=32,
+        with_history=True, with_rng=True, with_records=True, with_limits=True, seed=103,
+    )
+    st_fg = DeviceRequestState(**{f: getattr(st_f, f).cuda().clone() for f in st_f.__dataclass_fields__})
+    st_fg.ple_history = st_f.ple_history.cuda().clone()
+    acc_fg = SpeculativeAcceptance(**{f: getattr(acc_f, f).cuda().clone() for f in acc_f.__dataclass_fields__})
+    rng_fg = SpeculativeRngState(rng_f.generation.cuda().clone(), rng_f.target_offset.cuda().clone())
+    comp_fg = CompletionOutputs.allocate((2, st_f.capacity, VECTOR_TOKENS_FIELD + tc_f), device="cuda")
+    comp_fg.records.copy_(comp_f.records.cuda())
+    comp_fg.speculative_survival.copy_(comp_f.speculative_survival.cuda())
+    c_fcpu = PreparedSpeculativeStateCommit(
+        st_f, acc_f, inp_f, sl_f, gn_f, lv_f, comp_f, fr_f, sq_f,
+        logprobs=_NoLogprobs(), rng=rng_f, token_limits=lim_f, verification_width=vw_f,
+    )
+    c_fgpu = PreparedSpeculativeStateCommit(
+        st_fg, acc_fg, inp_f.cuda(), sl_f.cuda(), gn_f.cuda(), lv_f.cuda(),
+        comp_fg, fr_f.cuda(), sq_f.cuda(),
+        logprobs=_NoLogprobs(), rng=rng_fg, token_limits=lim_f.cuda(), verification_width=vw_f,
+    )
+    assert not c_fgpu._can_fuse_triton(st_fg, inp_f.cuda(), c_fgpu)
+    o_fcpu = c_fcpu()
+    o_fgpu = c_fgpu()
+    torch.cuda.synchronize()
+    for name in c_fcpu._output_names:
+        assert torch.equal(getattr(o_fcpu, name), getattr(o_fgpu, name).cpu()), name
+    assert torch.equal(st_f.consumed_tokens, st_fg.consumed_tokens.cpu())
+    assert torch.equal(st_f.ple_history, st_fg.ple_history.cpu())
+    assert torch.equal(comp_f.records, comp_fg.records.cpu())

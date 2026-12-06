@@ -547,3 +547,104 @@ def test_parallel_draft_round_compact_walk_prepare_and_propose():
     draft_out[0] = (None, ids)
     with pytest.raises(ValueError, match="compact fused draft walk operands"):
         round_op.propose(probabilities=None, advance_rng=False)
+
+
+@torch.no_grad()
+def test_compact_block_broadcast_world_gt1_unpack_and_validation(monkeypatch):
+    """Compact block broadcast unpacks rank-0 payloads in place and rejects invalid aliases or missing masks."""
+    from types import SimpleNamespace
+    import hyperflare_recipes.components.collectives as collectives
+    from hyperflare_recipes.components.draft_sampling import (
+        PreparedDraftBlockBroadcast,
+        can_fused_selector_draft_walk,
+        fused_selector_draft_walk,
+    )
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    batch, depth, support = 4, 7, 16
+    rank0_ids = torch.randint(0, 512, (batch, depth, support), dtype=torch.int64, device=device)
+    rank0_probs = torch.full((batch, depth, support), 1.0 / support, dtype=torch.float32, device=device)
+    rank0_sampled = torch.randint(1, 512, (batch, depth), dtype=torch.int64, device=device)
+    rank0_valid = torch.tensor(
+        [[True, True, False, False, False, False, False]] * batch, dtype=torch.bool, device=device,
+    )
+    broadcast_calls = []
+
+    class _FakeWorldBroadcast:
+        def __init__(self, tensors, *, runtime, session, coordinator, name):
+            assert runtime.world_size == 2
+            assert len(tensors) == 4
+            self.payload = (rank0_ids, rank0_probs, rank0_sampled, rank0_valid)
+
+        def functional(self, *, session=None):
+            return self
+
+        def __call__(self, tensors):
+            broadcast_calls.append(tuple(id(t) for t in tensors))
+            for dst, src in zip(tensors, self.payload, strict=True):
+                dst.copy_(src)
+
+    monkeypatch.setattr(collectives, "PreparedBroadcast", _FakeWorldBroadcast)
+    drafts = torch.zeros((batch, depth), dtype=torch.int64, device=device)
+    valid = torch.zeros((batch, depth), dtype=torch.bool, device=device)
+    sampled_sentinel = torch.full((batch,), -99, dtype=torch.int64, device=device)
+    active = torch.ones((batch,), dtype=torch.bool, device=device)
+    limits = torch.full((batch,), depth + 1, dtype=torch.int32, device=device)
+
+    block = PreparedDraftBlockBroadcast(
+        (), drafts, None, valid, sampled_sentinel,
+        runtime=SimpleNamespace(world_size=2), session=None, coordinator=None,
+        name="compact.world2", write_dense=False, support_width=support, compact=True,
+    )
+
+    # Aliased begin() unpacks rank-0 payloads directly into drafts and valid in place without touching sampled.
+    aliased = block.begin(device, drafts=drafts, valid=valid)
+    assert aliased["sampled"] is drafts and aliased["valid"] is valid
+    sup_ids, sup_probs = block.finish(aliased, drafts, None, valid, sampled_sentinel, active, limits)
+    assert len(broadcast_calls) == 1
+    assert broadcast_calls[0][2] == id(drafts) and broadcast_calls[0][3] == id(valid)
+    assert torch.equal(drafts, rank0_sampled)
+    assert torch.equal(valid, rank0_valid)
+    assert torch.equal(sup_ids, rank0_ids)
+    assert torch.equal(sup_probs, rank0_probs)
+    assert torch.all(sampled_sentinel == -99)
+
+    # Non-aliased begin() copies broadcasted sampled/valid back into drafts/valid.
+    drafts.zero_()
+    valid.zero_()
+    fresh = block.begin("cuda")
+    assert fresh["sampled"] is not drafts and fresh["valid"] is not valid
+    block.finish(fresh, drafts, None, valid, sampled_sentinel, active, limits)
+    assert torch.equal(drafts, rank0_sampled) and torch.equal(valid, rank0_valid)
+    assert torch.all(sampled_sentinel == -99)
+
+    # begin() rejects shape, dtype, device, and contiguity mismatches for aliased drafts/valid.
+    with pytest.raises(ValueError, match="compact block proposal broadcast sampled"):
+        block.begin(device, drafts=torch.zeros((batch, depth - 1), dtype=torch.int64, device=device))
+    with pytest.raises(ValueError, match="compact block proposal broadcast sampled"):
+        block.begin(device, drafts=torch.zeros((batch, depth), dtype=torch.int32, device=device))
+    with pytest.raises(ValueError, match="compact block proposal broadcast sampled"):
+        block.begin(device, drafts=torch.zeros((batch, depth), dtype=torch.int64, device="cpu"))
+    with pytest.raises(ValueError, match="compact block proposal broadcast sampled"):
+        block.begin(device, drafts=torch.zeros((depth, batch), dtype=torch.int64, device=device).T)
+    with pytest.raises(ValueError, match="compact block proposal broadcast valid"):
+        block.begin(device, valid=torch.zeros((batch, depth), dtype=torch.int8, device=device))
+
+    # compact=True requires both active and limits in both guard and launch.
+    vocab, rank_dim = 256, 64
+    weights = {
+        "predecessor": torch.zeros((vocab, rank_dim), dtype=torch.bfloat16, device=device),
+        "successor": torch.zeros((vocab, rank_dim), dtype=torch.bfloat16, device=device),
+    }
+    features = torch.zeros((batch, depth, rank_dim), dtype=torch.bfloat16, device=device)
+    unary = torch.zeros((batch, depth, support), dtype=torch.float32, device=device)
+    ids = torch.zeros((batch, depth, support), dtype=torch.int64, device=device)
+    initial_pred = torch.zeros((batch,), dtype=torch.int64, device=device)
+    state, slots, gens, live, seed, base_offset = _make_state(device, vocab, batch, capacity=batch)
+    walk_args = (weights, features, unary, ids, initial_pred, state, slots, gens, live, seed, base_offset, aliased)
+    assert not can_fused_selector_draft_walk(*walk_args, compact=True)
+    assert not can_fused_selector_draft_walk(*walk_args, active=active, limits=None, compact=True)
+    assert can_fused_selector_draft_walk(*walk_args, active=active, limits=limits, compact=True)
+    with pytest.raises(ValueError, match="requires active and limits"):
+        fused_selector_draft_walk(*walk_args, compact=True)

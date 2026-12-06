@@ -188,7 +188,7 @@ def qwen3_rmsnorm(source: torch.Tensor, weight: torch.Tensor, eps: float, *, ind
     output = torch.empty((out_rows, hidden), dtype=torch.bfloat16, device=source.device)
     torch.library.wrap_triton(_qwen3_rmsnorm)[(out_rows,)](
         source, weight, index_arg, output,
-        rows, hidden, source.stride(0), output.stride(0),
+        rows if indexed else 0, hidden, source.stride(0), output.stride(0),
         float(eps), block_h, indexed, num_warps=num_warps,
     )
     return output
@@ -329,7 +329,7 @@ class PreparedGroupedConvolution:
         out_residual_stride = 0 if indexed else out_residual.stride(0)
         torch.library.wrap_triton(_convolve_residual_norm)[(out_rows,)](
             source, coefficients, self.base, residual, weight, index_arg, out_residual, out_norm,
-            tokens, self.hidden, self.group_size, self.block_size, self.taps,
+            tokens if indexed else 0, self.hidden, self.group_size, self.block_size, self.taps,
             source.stride(0), coefficients.stride(0), residual.stride(0),
             out_residual_stride, out_norm.stride(0),
             1, float(eps), block_h, indexed, num_warps=num_warps,

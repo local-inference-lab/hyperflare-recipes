@@ -435,3 +435,136 @@ def test_window_staging_non_divisible_page_output_shapes(pages, page_size):
     assert fk.shape == (pages, page_size, heads, dim)
     assert fv.shape == (pages, page_size, heads, dim)
     assert capacity == pages * page_size // rows
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_key", "missing_value", "missing_metadata",
+        "key_shape", "value_shape", "key_dtype", "value_dtype",
+        "key_device", "value_device", "key_stride", "value_stride",
+        "meta_shape", "meta_dtype", "meta_device", "meta_noncontig",
+        "counts_dtype", "counts_device", "counts_ndim", "counts_len", "counts_noncontig",
+    ],
+)
+@torch.no_grad()
+def test_functional_window_staging_rejects_invalid_runtime_operands(case):
+    """Functional staging rejects runtime operands whose shape, dtype, device, or contiguity violates the kernel contract."""
+    device = torch.device("cuda:0")
+    rows, window, capacity, heads, dim, block = 2, 16, 32, 4, 32, 4
+    hk = torch.zeros((rows + 1, window, heads, dim), dtype=torch.float8_e4m3fn, device=device)
+    hv = torch.zeros_like(hk)
+    key = torch.zeros((rows * block, heads, dim), dtype=torch.bfloat16, device=device)
+    val = torch.zeros_like(key)
+    ok = torch.empty((rows, capacity, heads, dim), dtype=torch.float8_e4m3fn, device=device)
+    ov = torch.empty_like(ok)
+    metadata = SimpleNamespace(
+        starts=torch.zeros(rows, dtype=torch.int64, device=device),
+        state_rows=torch.arange(rows, dtype=torch.int64, device=device),
+        query_start_loc=torch.arange(rows + 1, dtype=torch.int32, device=device) * block,
+        lengths=torch.full((rows,), block, dtype=torch.int32, device=device),
+    )
+    func = PreparedWindowStaging(hk, hv, key, val, ok, ov, metadata, session=None, name="func_val").functional(session=None)
+    counts = None
+    if case == "missing_key":
+        key = None
+    elif case == "missing_value":
+        val = None
+    elif case == "missing_metadata":
+        metadata = None
+    elif case == "key_shape":
+        key = key[:-1]
+    elif case == "value_shape":
+        val = val[:-1]
+    elif case == "key_dtype":
+        key = key.float()
+    elif case == "value_dtype":
+        val = val.float()
+    elif case == "key_device":
+        key = key.cpu()
+    elif case == "value_device":
+        val = val.cpu()
+    elif case == "key_stride":
+        key = torch.zeros((rows * block, heads, dim * 2), dtype=torch.bfloat16, device=device)[..., ::2]
+    elif case == "value_stride":
+        val = torch.zeros((rows * block, heads, dim * 2), dtype=torch.bfloat16, device=device)[..., ::2]
+    elif case == "meta_shape":
+        metadata.starts = torch.zeros(rows + 1, dtype=torch.int64, device=device)
+    elif case == "meta_dtype":
+        metadata.starts = metadata.starts.int()
+    elif case == "meta_device":
+        metadata.starts = metadata.starts.cpu()
+    elif case == "meta_noncontig":
+        metadata.starts = torch.zeros(rows * 2, dtype=torch.int64, device=device)[::2]
+    elif case == "counts_dtype":
+        counts = torch.full((rows,), block, dtype=torch.int64, device=device)
+    elif case == "counts_device":
+        counts = torch.full((rows,), block, dtype=torch.int32)
+    elif case == "counts_ndim":
+        counts = torch.full((rows, 1), block, dtype=torch.int32, device=device)
+    elif case == "counts_len":
+        counts = torch.full((rows + 1,), block, dtype=torch.int32, device=device)
+    elif case == "counts_noncontig":
+        counts = torch.full((rows * 2,), block, dtype=torch.int32, device=device)[::2]
+    with pytest.raises(ValueError):
+        func(key, val, counts=counts, metadata=metadata)
+
+
+@pytest.mark.parametrize("zero_pad", [True, False])
+@torch.no_grad()
+def test_window_staging_nonzero_first_position_parity(zero_pad):
+    """Nonzero first_position matches window_attention.stage_windows across pre-start, straddling, and wrap-around rows."""
+    device = torch.device("cuda:0")
+    torch.manual_seed(6100 + int(zero_pad))
+    first_position, window, capacity, heads, dim, block = 16, 32, 64, 4, 32, 8
+    # Row 0: start+count <= first_position; Row 1: start < first_position < start+count;
+    # Row 2: first_position < start < first_position+window; Row 3: start-window > first_position (wrap-around);
+    # Row 4: inactive (length == 0).
+    starts = torch.tensor([4, 12, 24, 60, 40], dtype=torch.int64, device=device)
+    lengths = torch.tensor([block, block, block, block, 0], dtype=torch.int32, device=device)
+    rows = starts.numel()
+    history_k = (torch.randn((rows + 1, window, heads, dim), device=device) * 0.5).to(torch.float8_e4m3fn)
+    history_v = (torch.randn((rows + 1, window, heads, dim), device=device) * 0.5).to(torch.float8_e4m3fn)
+    cand_k = (torch.randn((rows * block, heads, dim), device=device) * 0.5).bfloat16()
+    cand_v = (torch.randn((rows * block, heads, dim), device=device) * 0.5).bfloat16()
+    metadata = SimpleNamespace(
+        starts=starts,
+        state_rows=torch.arange(1, rows + 1, dtype=torch.int64, device=device),
+        query_start_loc=torch.arange(rows + 1, dtype=torch.int32, device=device) * block,
+        lengths=lengths,
+    )
+    ref_k = torch.empty((rows, capacity, heads, dim), dtype=torch.float8_e4m3fn, device=device)
+    ref_v = torch.empty_like(ref_k)
+    stage_windows(history_k, cand_k, ref_k, metadata, first_position=first_position)
+    stage_windows(history_v, cand_v, ref_v, metadata, first_position=first_position)
+
+    out_k = torch.empty_like(ref_k)
+    out_v = torch.empty_like(ref_v)
+    out_k.view(torch.uint8).fill_(0x5A)
+    out_v.view(torch.uint8).fill_(0x5A)
+    bound = PreparedWindowStaging(
+        history_k, history_v, cand_k, cand_v, out_k, out_v, metadata,
+        first_position=first_position, zero_pad=zero_pad, session=None, name="fp_bound",
+    )
+    bound()
+    func = PreparedWindowStaging(
+        history_k, history_v, cand_k, cand_v, out_k.clone(), out_v.clone(), metadata,
+        first_position=first_position, zero_pad=zero_pad, session=None, name="fp_func",
+    ).functional(session=None)
+    fk, fv = func(cand_k, cand_v, metadata=metadata)
+
+    expected_live = [0, 4, 16, 40, 0]
+    if zero_pad:
+        assert torch.equal(out_k.view(torch.uint8), ref_k.view(torch.uint8))
+        assert torch.equal(out_v.view(torch.uint8), ref_v.view(torch.uint8))
+        assert torch.equal(fk.view(torch.uint8), ref_k.view(torch.uint8))
+        assert torch.equal(fv.view(torch.uint8), ref_v.view(torch.uint8))
+    else:
+        for row_idx, live in enumerate(expected_live):
+            if live > 0:
+                assert torch.equal(out_k[row_idx, :live].view(torch.uint8), ref_k[row_idx, :live].view(torch.uint8))
+                assert torch.equal(out_v[row_idx, :live].view(torch.uint8), ref_v[row_idx, :live].view(torch.uint8))
+                assert torch.equal(fk[row_idx, :live].view(torch.uint8), ref_k[row_idx, :live].view(torch.uint8))
+                assert torch.equal(fv[row_idx, :live].view(torch.uint8), ref_v[row_idx, :live].view(torch.uint8))
+            assert bool((out_k[row_idx, live:].view(torch.uint8) == 0x5A).all())
+            assert bool((out_v[row_idx, live:].view(torch.uint8) == 0x5A).all())

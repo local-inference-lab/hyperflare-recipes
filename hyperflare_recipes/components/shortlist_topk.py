@@ -258,7 +258,8 @@ def _run_two_stage(
     has_softcap = softcap is not None
     softcap_val = float(softcap) if has_softcap else 1.0
     if pack:
-        out_a = out_b = torch.empty((rows, words_per_rank), dtype=torch.int32, device=local_logits.device)
+        out_a = torch.empty((rows, words_per_rank), dtype=torch.int32, device=local_logits.device)
+        out_b = torch.empty((0,), dtype=torch.int64, device=local_logits.device)
     else:
         out_a = torch.empty((rows, top_k), dtype=torch.float32, device=local_logits.device)
         out_b = torch.empty((rows, top_k), dtype=torch.int64, device=local_logits.device)

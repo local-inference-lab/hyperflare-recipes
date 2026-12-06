@@ -79,7 +79,6 @@ def _reference_conv(x, delta, base, *, group, width, taps, side):
 )
 def test_fused_conv_residual_norm_and_2d_conv_match_qwen3_rmsnorm(rows, hidden, group, width, taps):
     """2D convolve, fused finish+residual+Qwen3RMSNorm, and standalone qwen3_rmsnorm match reference rounding."""
-    from types import SimpleNamespace
     from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
     from hyperflare_recipes.components.grouped_convolution import (
         PreparedGroupedConvolution,
@@ -207,14 +206,14 @@ def test_fused_conv_triton_mutation_metadata():
     ) == {"Y"}
     assert triton_mutated_tensors(
         _convolve_residual_norm,
-        (x, delta, base, res, w, x, out_r, out_n, rows, hidden, group, width, taps, hidden, delta.stride(0), hidden, hidden, hidden, 1, 1e-6, 256, False),
+        (x, delta, base, res, w, x, out_r, out_n, 0, hidden, group, width, taps, hidden, delta.stride(0), hidden, hidden, hidden, 1, 1e-6, 256, False),
     ) == {"OutResidual", "OutNorm"}
     assert triton_mutated_tensors(
         _convolve_residual_norm,
         (x, delta, base, res, w, idx, empty_r, out_n, rows, hidden, group, width, taps, hidden, delta.stride(0), hidden, 0, hidden, 1, 1e-6, 256, True),
     ) == {"OutNorm"}
     assert triton_mutated_tensors(
-        _qwen3_rmsnorm, (x, w, x, out_n, rows, hidden, hidden, hidden, 1e-6, 256, False),
+        _qwen3_rmsnorm, (x, w, x, out_n, 0, hidden, hidden, hidden, 1e-6, 256, False),
     ) == {"Out"}
     assert triton_mutated_tensors(
         _qwen3_rmsnorm, (x, w, idx, out_n, rows, hidden, hidden, hidden, 1e-6, 256, True),

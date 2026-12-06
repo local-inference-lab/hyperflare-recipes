@@ -1007,3 +1007,90 @@ def test_vocabulary_topk_matches_flashinfer_bf16_distributions():
     dense_cand.scatter_add_(2, cand_ids, cand_probs)
     assert torch.equal(dense_cand > 0, ref_probs > 0)
     torch.testing.assert_close(dense_cand, ref_probs, atol=1e-5, rtol=1e-5)
+
+
+@torch.no_grad()
+def test_vocabulary_topk_and_sparse_verify_bind_workspace(monkeypatch):
+    """PreparedVocabularyTopKDistributions and PreparedSparseChainVerification bind scratch through workspace."""
+    from types import SimpleNamespace
+    from ignition.preparation.scratch import GraphBufferPool
+    from hyperflare_recipes.components.speculation import SpeculativeRngState
+    from hyperflare_recipes.components import vocabulary_topk as vtk
+    from hyperflare_recipes.components.vocabulary_topk import (
+        PreparedSparseChainVerification,
+        PreparedVocabularyTopKDistributions,
+        topk_packet_bf16_cols,
+    )
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    batch, width, vocab, max_top_k = 2, 4, 2048, 16
+    gen = torch.Generator(device=device).manual_seed(7171)
+    logits = torch.randn((batch, width, vocab), generator=gen, dtype=torch.bfloat16, device=device)
+    state, slots, gens, live = _make_state(device, vocab, batch, gen_id=3)
+    drafts = torch.randint(0, vocab, (batch, width - 1), generator=gen, dtype=torch.int64, device=device)
+
+    # 1. GraphBuffers workspace binding for world=1 PreparedVocabularyTopKDistributions matches default execution.
+    ref = PreparedVocabularyTopKDistributions(
+        logits, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="ws.ref", max_top_k=max_top_k,
+    )
+    ref.prepare()
+    ref_ids, ref_probs, ref_valid = ref()
+
+    pool = GraphBufferPool(device, chunk_bytes=1 << 20)
+    cursor = pool.cursor()
+    pooled = PreparedVocabularyTopKDistributions(
+        logits, state, slots, gens, live, drafts,
+        start=0, runtime=None, session=None, coordinator=None, name="ws.pool",
+        max_top_k=max_top_k, workspace=cursor,
+    )
+    assert pooled._stage1_keys.untyped_storage().data_ptr() == pool.chunks[torch.int64][0].untyped_storage().data_ptr()
+    pooled.prepare()
+    p_ids, p_probs, p_valid = pooled()
+    torch.cuda.synchronize(device)
+    assert torch.equal(p_ids, ref_ids) and torch.equal(p_probs, ref_probs) and torch.equal(p_valid, ref_valid)
+
+    # 2. Dict workspace binding for world=2 binds stage1_keys, packet, and gathered directly.
+    class _StubGather:
+        def __init__(self, source, output, **kw):
+            self.source, self.output = source, output
+
+    monkeypatch.setattr(vtk, "PreparedAllGather", _StubGather)
+    local_vocab = vocab // 2
+    rows = batch * width
+    words = topk_packet_bf16_cols(max_top_k) // 2
+    ws_dict = {
+        "stage1_keys": torch.empty((rows * 64,), dtype=torch.int64, device=device),
+        "packet": torch.empty((rows * words,), dtype=torch.int32, device=device),
+        "gathered": torch.empty((rows * 2 * words,), dtype=torch.int32, device=device),
+    }
+    sharded = PreparedVocabularyTopKDistributions(
+        logits[:, :, :local_vocab].contiguous(), state, slots, gens, live, drafts,
+        start=0, runtime=SimpleNamespace(world_size=2), session=None, coordinator=None,
+        name="ws.dict", max_top_k=max_top_k, workspace=ws_dict,
+    )
+    assert sharded._stage1_keys.data_ptr() == ws_dict["stage1_keys"].data_ptr()
+    assert sharded._packet.data_ptr() == ws_dict["packet"].data_ptr()
+    assert sharded._gathered.data_ptr() == ws_dict["gathered"].data_ptr()
+
+    # 3. PreparedSparseChainVerification binds width-1 surv_dummy via workspace and validates workspace device.
+    rng = SpeculativeRngState.allocate(device, capacity=state.capacity)
+    surv_buf = torch.empty((4,), dtype=torch.float32, device=device)
+    verify_w1 = PreparedSparseChainVerification(
+        None, None, torch.empty((batch, 0), dtype=torch.int64, device=device),
+        ref_ids[:, :1].contiguous(), ref_probs[:, :1].contiguous(),
+        state, slots, gens, live, rng=rng, workspace={"surv_dummy": surv_buf},
+    )
+    assert verify_w1._surv_dummy.data_ptr() == surv_buf.data_ptr()
+    verify_w1.prepare()
+    verify_w1()
+    torch.cuda.synchronize(device)
+
+    cpu_pool = GraphBufferPool("cpu", chunk_bytes=1 << 16)
+    with pytest.raises(ValueError, match="share a device"):
+        PreparedSparseChainVerification(
+            None, None, torch.empty((batch, 0), dtype=torch.int64, device=device),
+            ref_ids[:, :1].contiguous(), ref_probs[:, :1].contiguous(),
+            state, slots, gens, live, rng=rng, workspace=cpu_pool.cursor(),
+        )

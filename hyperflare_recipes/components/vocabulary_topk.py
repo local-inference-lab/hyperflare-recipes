@@ -22,6 +22,7 @@ import triton.language as tl
 
 from ignition.components.sampling import RUNNING
 from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.scratch import bind_scratch
 from ignition.preparation.triton import PreparedTriton, launch_triton, warmup_triton
 
 from hyperflare_recipes.components.collectives import PreparedAllGather
@@ -731,7 +732,6 @@ class PreparedVocabularyTopKDistributions:
         token_limits: torch.Tensor | None = None,
         workspace=None,
     ):
-        del workspace
         if type(max_top_k) is not int or not 1 <= max_top_k <= MAX_TOP_K:
             raise ValueError(f"max_top_k must be an integer in [1, {MAX_TOP_K}]")
         if logits.dtype not in (torch.bfloat16, torch.float32) or not logits.is_contiguous():
@@ -800,20 +800,25 @@ class PreparedVocabularyTopKDistributions:
         self.ids = torch.zeros((batch, width, max_top_k), dtype=torch.int64, device=device)
         self.probabilities = torch.zeros((batch, width, max_top_k), dtype=torch.float32, device=device)
         self.valid = torch.zeros((batch, width), dtype=torch.bool, device=device)
-        self._stage1_keys = torch.empty((rows, self._total_cands), dtype=torch.int64, device=device)
-
+        scratch_spec = dict(stage1_keys=((rows, self._total_cands), torch.int64))
         if world > 1:
             self.topk_cols = topk_packet_bf16_cols(max_top_k)
             self.words_per_rank = self.topk_cols // 2
-            self._packet = torch.empty((rows, self.words_per_rank), dtype=torch.int32, device=device)
-            self._gathered = torch.empty((rows, world * self.words_per_rank), dtype=torch.int32, device=device)
+            scratch_spec["packet"] = ((rows, self.words_per_rank), torch.int32)
+            scratch_spec["gathered"] = ((rows, world * self.words_per_rank), torch.int32)
+        else:
+            self.topk_cols = self.words_per_rank = 0
+        scratch = bind_scratch(scratch_spec, device=device, workspace=workspace)
+        self._stage1_keys = scratch["stage1_keys"]
+        if world > 1:
+            self._packet = scratch["packet"]
+            self._gathered = scratch["gathered"]
             self.gather = PreparedAllGather(
                 self._packet.view(torch.bfloat16),
                 self._gathered.view(torch.bfloat16),
                 runtime=runtime, session=session, coordinator=coordinator, name=name + ".gather",
             )
         else:
-            self.topk_cols = self.words_per_rank = 0
             self._packet = self._gathered = self.gather = None
         self.operations = ()
         self._functional = False
@@ -1018,7 +1023,6 @@ class PreparedSparseChainVerification:
         output: SpeculativeAcceptance | None = None,
         workspace=None,
     ):
-        del workspace
         if target_ids.ndim != 3 or target_probs.ndim != 3:
             raise ValueError("sparse verification requires 3D [B, W, K] target_ids and target_probs")
         batch, width, k_t = target_ids.shape
@@ -1073,7 +1077,9 @@ class PreparedSparseChainVerification:
         self.draw_reservation = 4 * ((width + 1 + 3) // 4)
         self.output = SpeculativeAcceptance.allocate(batch, width, device) if output is None else output
         self.output.validate(batch, width, device)
-        self._surv_dummy = None if has_drafts else torch.empty((1,), dtype=torch.float32, device=device)
+        scratch_spec = {} if has_drafts else dict(surv_dummy=((1,), torch.float32))
+        scratch = bind_scratch(scratch_spec, device=device, workspace=workspace)
+        self._surv_dummy = scratch.get("surv_dummy")
         self.kernel = None
         self._functional = False
 
