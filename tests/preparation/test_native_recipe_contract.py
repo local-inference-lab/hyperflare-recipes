@@ -132,10 +132,25 @@ def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completi
         if confidence:
             fields.remove("query_lengths")
             fields.append("speculative_prefix_limits")
+        packed_fields = (
+            "vision_token_indices", "vision_left", "vision_right",
+            "lookahead_token_ids", "prompt_target_tokens",
+        )
+        scalar_fields = ("vision_slot", "vision_generation", "vision_feature_slot", "prefill_row")
+        int32_fields = (
+            "speculative_prefix_limits", "prefill_row", "lookahead_query_lengths",
+            "vision_slot", "vision_feature_slot", "vision_token_indices",
+            "vision_left", "vision_right", "prompt_target_tokens",
+        )
         for field in fields:
             if field not in buffers:
-                shape = (1,) if field in ("vision_slot", "vision_generation", "vision_feature_slot", "prefill_row") else (capacity,)
-                dtype = torch.int32 if field in ("speculative_prefix_limits", "prefill_row") else torch.int64
+                shape = (
+                    (1,) if field in scalar_fields
+                    else (config.prefill_chunk_size, 3) if field == "prefill_positions"
+                    else (config.prefill_chunk_size,) if field in packed_fields
+                    else (capacity,)
+                )
+                dtype = torch.int32 if field in int32_fields else torch.int64
                 buffers[field] = torch.zeros(shape, dtype=dtype)
         name = f"{kind}-{batch}-{width}-{packed}-{enabled}"
         signatures[name] = GraphSignature(kind, batch, width, tuple(fields),
