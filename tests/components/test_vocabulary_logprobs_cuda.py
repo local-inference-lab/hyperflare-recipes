@@ -170,3 +170,280 @@ def test_two_rank_compiled_logprobs_preserve_cross_shard_ties_and_requested_ids(
     import torch.multiprocessing as mp
     mp.spawn(_parallel_logprob_rank, args=("file://" + str(tmp_path / "logprob-ranks"),),
              nprocs=2, join=True)
+
+
+@pytest.mark.parametrize("vocabulary", [16, 480, 481, 4097, 248320])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.no_grad()
+def test_chunked_logprobs_edge_vocabs_late_ties_and_out_of_range_ids(vocabulary, dtype):
+    batch, width = 4, 8
+    outputs = CompletionOutputs.allocate((2, 8, 32), device="cuda")
+    gen = torch.Generator(device="cuda").manual_seed(404 + vocabulary)
+    logits = torch.randn((batch, width, vocabulary), dtype=dtype, device="cuda", generator=gen)
+    tie_count = min(40, vocabulary)
+    logits[0, :, vocabulary - tie_count:] = 20.0
+    slots = torch.tensor([3, 1, 99, 2], dtype=torch.int32, device="cuda")
+    epochs = torch.tensor([9, 10, 11, 12], dtype=torch.int64, device="cuda")
+    live = torch.tensor([3], dtype=torch.int32, device="cuda")
+    frame = torch.tensor([0], dtype=torch.int32, device="cuda")
+    outputs.requested[3] = 1
+    outputs.requested[1] = 1
+    outputs.requested[2] = 1  # Inactive because row 3 >= live (3).
+    selected = [min(vocabulary - 1, index * 3) for index in range(width)]
+    for slot, epoch in ((3, 9), (1, 10), (2, 12)):
+        outputs.records[0, slot, 0] = epoch
+        outputs.records[0, slot, 8] = width
+        outputs.records[0, slot, 16:16 + width] = torch.tensor(selected, device="cuda")
+    queried = [0, vocabulary - 1, -1, vocabulary, vocabulary + 5]
+    outputs.token_id_counts[1] = len(queried)
+    outputs.token_ids[1, :len(queried)] = torch.tensor(queried, dtype=torch.int32, device="cuda")
+
+    operator = PreparedVocabularyParallelLogprobs(
+        logits, outputs, slots, epochs, live, frame,
+        vocabulary=vocabulary, offset=0, runtime=None, session=None, coordinator=None, name="edge",
+    )
+    operator.prepare()
+    outputs.logprobs.fill_(-777)
+    operator()
+    torch.cuda.synchronize()
+
+    result = outputs.logprobs.cpu()
+    assert torch.all(result[1] == -777)
+    assert torch.all(result[0, 2] == -777)  # Inactive row 3 untouched.
+    assert torch.all(result[0, 0] == -777)
+    for col, token in enumerate(selected):
+        if vocabulary >= 20:
+            _assert_entry(result[0, 3, col], logits[0, col], token)
+        else:
+            raw = logits[0, col].float()
+            expected = raw - torch.logsumexp(raw, 0)
+            entry = result[0, 3, col]
+            assert entry[0].item() == token
+            torch.testing.assert_close(entry[1:2].view(torch.float32), expected[token:token + 1].cpu(), atol=2e-5, rtol=1e-5)
+            top_ids = torch.argsort(expected, descending=True, stable=True)
+            torch.testing.assert_close(entry[2:2 + 2 * vocabulary:2].long(), top_ids.cpu())
+            torch.testing.assert_close(
+                entry[3:2 + 2 * vocabulary:2].contiguous().view(torch.float32),
+                expected[top_ids].cpu(), atol=2e-5, rtol=1e-5,
+            )
+
+        # Row 1 exercises requested token IDs including out-of-range entries (must report NaN).
+        raw1 = logits[1, col].float()
+        expected1 = raw1 - torch.logsumexp(raw1, 0)
+        entry1 = result[0, 1, col]
+        assert entry1[0].item() == token
+        torch.testing.assert_close(entry1[1:2].view(torch.float32), expected1[token:token + 1].cpu(), atol=2e-5, rtol=1e-5)
+        for q_idx, tok_id in enumerate(queried):
+            assert entry1[2 + 2 * q_idx].item() == tok_id
+            val = entry1[3 + 2 * q_idx:4 + 2 * q_idx].view(torch.float32).item()
+            if 0 <= tok_id < vocabulary:
+                torch.testing.assert_close(torch.tensor(val), expected1[tok_id].cpu(), atol=2e-5, rtol=1e-5)
+            else:
+                assert val != val  # NaN for out-of-range requested token IDs.
+
+    # When no rows request logprobs, all entries remain untouched.
+    outputs.requested.zero_()
+    outputs.logprobs.fill_(-777)
+    operator()
+    torch.cuda.synchronize()
+    assert torch.all(outputs.logprobs == -777)
+
+
+@torch.no_grad()
+def test_simulated_two_rank_sharded_logprobs_matches_reference(monkeypatch):
+    from types import SimpleNamespace
+    from hyperflare_recipes.components import vocabulary_logprobs as vl
+
+    vocabulary = 248320
+    local = vocabulary // 2
+    batch, width = 2, 8
+    gen = torch.Generator(device="cuda").manual_seed(919)
+    full = torch.randn((batch, width, vocabulary), dtype=torch.bfloat16, device="cuda", generator=gen)
+    # 40-way tie straddling the shard boundary at `local`.
+    full[0, :, local - 20:local + 20] = 20.0
+    shards = [full[:, :, :local].contiguous(), full[:, :, local:].contiguous()]
+
+    outputs = CompletionOutputs.allocate((2, 4, 32), device="cuda")
+    slots = torch.tensor([2, 0], dtype=torch.int32, device="cuda")
+    epochs = torch.tensor([9, 10], dtype=torch.int64, device="cuda")
+    live = torch.tensor([2], dtype=torch.int32, device="cuda")
+    frame = torch.tensor([0], dtype=torch.int32, device="cuda")
+    outputs.requested[slots.long()] = 1
+    selected = [
+        [0, local - 1, local, vocabulary - 1, 17, local + 5, 1000, vocabulary - 10],
+        [local + 1, 5, vocabulary - 2, local - 3, 42, local + 99, 777, 1],
+    ]
+    queried = [0, local - 1, local, vocabulary - 1, -1, vocabulary]
+    outputs.token_id_counts[0] = len(queried)
+    outputs.token_ids[0, :len(queried)] = torch.tensor(queried, dtype=torch.int32, device="cuda")
+    for row, slot in enumerate((2, 0)):
+        outputs.records[0, slot, 0] = 9 + row
+        outputs.records[0, slot, 8] = width
+        outputs.records[0, slot, 16:16 + width] = torch.tensor(selected[row], device="cuda")
+
+    class _NoOpGather:
+        def __init__(self, source, output, **kw):
+            self.output = output
+
+        def functional(self, **kw):
+            return self
+
+        def __call__(self, source, output=None, *, gate=None):
+            return self.output if output is None else output
+
+    monkeypatch.setattr(vl, "PreparedAllGather", _NoOpGather)
+    fake_rt = SimpleNamespace(world_size=2)
+    ops = [
+        PreparedVocabularyParallelLogprobs(
+            shards[rank], outputs, slots, epochs, live, frame,
+            vocabulary=vocabulary, offset=rank * local, runtime=fake_rt,
+            session=None, coordinator=None, name=f"sim.r{rank}",
+        )
+        for rank in range(2)
+    ]
+    for op in ops:
+        op.prepare()
+        assert not op.single
+        assert len(op.operations) == 7
+
+    def run_two_ranks():
+        for op in ops:
+            check, stats, local_norm, *_ = op.operations
+            check()
+            stats()
+            local_norm()
+        gathered0 = torch.cat((ops[0].summary, ops[1].summary), dim=1)
+        for op in ops:
+            op.gathered.copy_(gathered0)
+            _, _, _, global_lse, candidates, pack, _ = op.operations
+            global_lse()
+            candidates()
+            pack()
+        gathered1 = torch.cat((ops[0].summary, ops[1].summary), dim=1)
+        ops[0].gathered.copy_(gathered1)
+        ops[0].operations[6]()
+
+    outputs.logprobs.fill_(-777)
+    run_two_ranks()
+    torch.cuda.synchronize()
+    result = outputs.logprobs.cpu()
+    for col, token in enumerate(selected[0]):
+        _assert_entry(result[0, 2, col], full[0, col], token)
+    for col, token in enumerate(selected[1]):
+        raw = full[1, col].float()
+        expected = raw - torch.logsumexp(raw, 0)
+        entry = result[0, 0, col]
+        assert entry[0].item() == token
+        torch.testing.assert_close(entry[1:2].view(torch.float32), expected[token:token + 1].cpu(), atol=2e-5, rtol=1e-5)
+        for q_idx, tok_id in enumerate(queried):
+            val = entry[3 + 2 * q_idx:4 + 2 * q_idx].view(torch.float32).item()
+            if 0 <= tok_id < vocabulary:
+                torch.testing.assert_close(torch.tensor(val), expected[tok_id].cpu(), atol=2e-5, rtol=1e-5)
+            else:
+                assert val != val
+
+    outputs.requested.zero_()
+    outputs.logprobs.fill_(-777)
+    run_two_ranks()
+    torch.cuda.synchronize()
+    assert torch.all(outputs.logprobs == -777)
+
+
+class _LogprobsForward:
+    def __init__(self, op, logits, sidx, outputs):
+        self.op = op
+        self.logits = logits
+        self.sidx = sidx
+        self.outputs = outputs
+
+    def __call__(self):
+        if self.sidx is None:
+            self.op.run(self.logits)
+        else:
+            self.op.run(self.logits, sample_indices=self.sidx)
+        return self.outputs.logprobs[0, 0, 0, :2].clone()
+
+
+@torch.no_grad()
+def test_compiled_logprobs_zero_spills_mutations_aot_guards_and_graph_replay():
+    from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from ignition.preparation.aot import aot_forward
+    from ignition.preparation.compilation import compile_forward
+
+    def build_holder(seed, *, batch=4, width=8, vocabulary=248320, has_idx=False):
+        cap = max(8, batch)
+        outputs = CompletionOutputs.allocate((2, cap, 32), device="cuda")
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        if has_idx:
+            logits = torch.randn((batch * width, vocabulary), dtype=torch.bfloat16, device="cuda", generator=gen)
+            sidx = torch.arange(batch * width, dtype=torch.int64, device="cuda")
+            extra = dict(sample_indices=sidx, batch=batch, width=width)
+        else:
+            logits = torch.randn((batch, width, vocabulary), dtype=torch.bfloat16, device="cuda", generator=gen)
+            sidx = None
+            extra = {}
+        slots = torch.arange(batch, dtype=torch.int32, device="cuda")
+        epochs = torch.full((batch,), 7, dtype=torch.int64, device="cuda")
+        live = torch.tensor([batch], dtype=torch.int32, device="cuda")
+        frame = torch.zeros(1, dtype=torch.int32, device="cuda")
+        outputs.requested[:min(2, batch)] = 1
+        outputs.records[0, :batch, 0] = 7
+        outputs.records[0, :batch, 8] = width
+        outputs.records[0, :batch, 16:16 + width] = torch.arange(width, device="cuda") % vocabulary
+        op = PreparedVocabularyParallelLogprobs(
+            logits, outputs, slots, epochs, live, frame,
+            vocabulary=vocabulary, offset=0, runtime=None, session=None, coordinator=None, name="aot",
+            **extra,
+        )
+        op.prepare()
+        for operation in op.operations:
+            operation.compiled._init_handles()
+            assert operation.compiled.n_spills == 0, f"{operation.kernel.__name__} spilled"
+        op.functional(session=None)
+        return _LogprobsForward(op, logits, sidx, outputs)
+
+    # Zero spills across small-vocab, 1x8, 8x8, and 64x8 (CHUNKS=1) specializations.
+    for batch, width, vocab in ((1, 1, 71), (1, 8, 248320), (8, 8, 248320), (64, 8, 248320)):
+        build_holder(10 + batch, batch=batch, width=width, vocabulary=vocab)
+
+    # make_fx + get_mutated_tensors visibility on single-rank 4-kernel pipeline.
+    h0 = build_holder(101, has_idx=False)
+    traced = make_fx(lambda: h0.op.run(h0.logits), tracing_mode="fake", _allow_non_fake_inputs=True)()
+    nodes = [n for n in traced.graph.nodes if n.target is torch.ops.higher_order.triton_kernel_wrapper_mutation]
+    assert len(nodes) == 4
+    mutated = [
+        set(get_mutated_tensors(
+            n.kwargs["kernel_idx"], n.kwargs["constant_args_idx"],
+            torch.fx.map_arg(n.kwargs["kwargs"], lambda a: a.meta["val"]),
+            n.kwargs["tma_descriptor_metadata"],
+        ))
+        for n in nodes
+    ]
+    assert mutated[0] == {"Stats"}
+    assert mutated[1] == {"Output"}
+    assert mutated[2] == {"Keys"}
+    assert "Output" in mutated[3]
+
+    # compile_forward + CUDAGraph 0-alloc replay with exactly 4 kernel invocations (zero ungated copies).
+    cf = compile_forward(lambda: h0.op.run(h0.logits))
+    assert len(cf.invocations) == 4
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        cf()
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_stats()["allocation.all.allocated"]
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+
+    # Production aot_forward (StorageBackend + _GuardPickler) guard sharing across distinct rank holders.
+    for has_idx in (False, True):
+        r0 = build_holder(201, has_idx=has_idx)
+        r1 = build_holder(202, has_idx=has_idx)
+        compiled = aot_forward(r0)
+        assert compiled.guard_check(r0) and compiled.guard_check(r1)
+        out0 = compiled(r0)
+        out1 = compiled(r1)
+        torch.cuda.synchronize()
+        assert out0[0].item() == 0 and out1[0].item() == 0
