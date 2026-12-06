@@ -76,16 +76,22 @@ def _fake_exl3_loader(
         g_shape = (h_tiles, i_tiles, 16 * fc1_bits)
         if bad_shape_expert == e:
             g_shape = (h_tiles, i_tiles, 16 * (fc1_bits + 1))
-        sources[f"{pre}.gate_proj.trellis"] = torch.zeros(g_shape, dtype=torch.int16)
-        sources[f"{pre}.up_proj.trellis"] = torch.zeros((h_tiles, i_tiles, 16 * up_bits), dtype=torch.int16)
-        sources[f"{pre}.down_proj.trellis"] = torch.zeros((i_tiles, h_tiles, 16 * fc2_bits), dtype=torch.int16)
+        sources[f"{pre}.gate_proj.trellis"] = torch.arange(
+            g_shape[0] * g_shape[1] * g_shape[2], dtype=torch.int16
+        ).reshape(g_shape) + (e * 1000 + 1)
+        sources[f"{pre}.up_proj.trellis"] = torch.arange(
+            h_tiles * i_tiles * 16 * up_bits, dtype=torch.int16
+        ).reshape((h_tiles, i_tiles, 16 * up_bits)) + (e * 1000 + 200)
+        sources[f"{pre}.down_proj.trellis"] = torch.arange(
+            i_tiles * h_tiles * 16 * fc2_bits, dtype=torch.int16
+        ).reshape((i_tiles, h_tiles, 16 * fc2_bits)) + (e * 1000 + 500)
         suh_e = base_suh if shared_suh else (base_suh + float(e + 1))
         sources[f"{pre}.gate_proj.suh"] = suh_e.clone()
         sources[f"{pre}.up_proj.suh"] = suh_e.clone()
-        sources[f"{pre}.gate_proj.svh"] = torch.ones(intermediate, dtype=torch.float16)
-        sources[f"{pre}.up_proj.svh"] = torch.ones(intermediate, dtype=torch.float16)
-        sources[f"{pre}.down_proj.suh"] = torch.ones(intermediate, dtype=torch.float16)
-        sources[f"{pre}.down_proj.svh"] = torch.ones(hidden, dtype=torch.float16)
+        sources[f"{pre}.gate_proj.svh"] = torch.linspace(1.0, 2.0, intermediate, dtype=torch.float16) + float(e)
+        sources[f"{pre}.up_proj.svh"] = torch.linspace(3.0, 4.0, intermediate, dtype=torch.float16) + float(e)
+        sources[f"{pre}.down_proj.suh"] = torch.linspace(5.0, 6.0, intermediate, dtype=torch.float16) + float(e)
+        sources[f"{pre}.down_proj.svh"] = torch.linspace(7.0, 8.0, hidden, dtype=torch.float16) + float(e)
         for proj in ("gate_proj", "up_proj", "down_proj"):
             val = MCG_MULTIPLIER
             if mcg_override is not None and mcg_override == (e, proj):
@@ -96,6 +102,13 @@ def _fake_exl3_loader(
         del numeric
         dst.copy_(src)
 
+    batch_calls = []
+
+    def _load_tensors(names, *, extents=None, temporary=False):
+        del extents, temporary
+        batch_calls.append(tuple(names))
+        return tuple(sources[name] for name in names)
+
     return SimpleNamespace(
         device=torch.device("cpu"),
         config=SimpleNamespace(
@@ -105,7 +118,8 @@ def _fake_exl3_loader(
         _sources=sources,
         _copy=_copy,
         _session=SimpleNamespace(flush=lambda: None),
-        load_tensor=lambda name, temporary=False: sources[name],
+        load_tensors=_load_tensors,
+        batch_calls=batch_calls,
     )
 
 
@@ -135,10 +149,20 @@ def test_exl3_expert_loading_dedups_suh_and_validates_trellis(monkeypatch, root,
     monkeypatch.setattr(moe, "prepare_weights", _fake_prepare)
 
     loader = _fake_exl3_loader(root=root, shared_suh=shared_suh)
-    prepared = load_experts(loader, 0, shard=TensorParallelShard(0, 2))
+    prepared = load_experts(loader, 0, shard=TensorParallelShard(1, 2))
+    assert len(loader.batch_calls) == 1
+    assert len(loader.batch_calls[0]) == 6
     assert prepared.representation.value.trellis.gate_suh is captured["weights"].gate_suh
     assert captured["plan"].source.uniform_bits == 2
     assert captured["plan"].source.fc2_uniform_bits == 3
+    # Verify exact TP2 rank-1 shard slicing ([t0:t1] = [8:16], [first:last] = [128:256]).
+    p0 = f"{root}.layers.0.mlp.experts.0"
+    assert torch.equal(captured["weights"].w13[0, 0], loader._sources[f"{p0}.gate_proj.trellis"][:, 8:16, :])
+    assert torch.equal(captured["weights"].w13[1, 0], loader._sources[f"{p0}.up_proj.trellis"][:, 8:16, :])
+    assert torch.equal(captured["weights"].w2[0], loader._sources[f"{p0}.down_proj.trellis"][8:16, :, :])
+    assert torch.equal(captured["weights"].intermediate_rotations[0, :128], loader._sources[f"{p0}.gate_proj.svh"][128:256])
+    assert torch.equal(captured["weights"].intermediate_rotations[0, 128:256], loader._sources[f"{p0}.up_proj.svh"][128:256])
+    assert torch.equal(captured["weights"].intermediate_rotations[0, 256:], loader._sources[f"{p0}.down_proj.suh"][128:256])
     if shared_suh:
         assert captured["weights"].gate_suh.shape == (1, 128)
         assert captured["weights"].up_suh is captured["weights"].gate_suh
@@ -288,3 +312,35 @@ def test_prepared_layer_build_experts_uses_public_trellis_source_check(monkeypat
         example=lambda *a: None,
     )
     assert seen == [None, "a4"]
+
+
+def test_inkling_weight_loader_load_layer_tolerates_nvfp4_representation_without_trellis(monkeypatch):
+    from hyperflare_recipes.recipes.inkling2 import experts as inkling_experts, weights as inkling_weights
+
+    nvfp4_experts = SimpleNamespace(
+        representation=SimpleNamespace(value=SimpleNamespace(w13=torch.zeros(1), w2=torch.zeros(1)))
+    )
+    monkeypatch.setattr(inkling_experts, "load_experts", lambda loader, index, shard: nvfp4_experts)
+    monkeypatch.setattr(inkling_weights, "attention_weights", lambda *a, **kw: "attn")
+    monkeypatch.setattr(inkling_weights, "scaled_query", lambda t, h: t)
+
+    loader = inkling_weights.InklingWeightLoader.__new__(inkling_weights.InklingWeightLoader)
+    loader.config = SimpleNamespace(
+        text=SimpleNamespace(
+            heads=8,
+            kv_heads=4,
+            head_dim=128,
+            relative_width=16,
+            convolution_width=4,
+            hidden=128,
+            loop=None,
+            local=lambda idx: True,
+        )
+    )
+    loader.shard = TensorParallelShard(0, 4)
+    loader.load_linear = lambda *a, **kw: torch.zeros(1)
+    loader.load_tensor = lambda *a, **kw: torch.zeros(1)
+
+    layer = loader.load_layer(0)
+    assert layer.experts is nvfp4_experts
+    assert layer.expert_trellis is None

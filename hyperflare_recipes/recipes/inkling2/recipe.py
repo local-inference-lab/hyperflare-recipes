@@ -64,7 +64,7 @@ class Inkling2Parameters(RecipeParameters):
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
             core_storage=None, ranks=None):
-    """Prepare Mini on one GPU or Small on four GPUs.
+    """Prepare Mini on one GPU or Small on two (EXL3) or four (NVFP4) GPUs.
 
     With `ranks`, rank zero's multi-host rendezvous, each rank uses its own host's GPU 0.
     """
@@ -128,8 +128,9 @@ def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkp
     index_path = metadata / "model.safetensors.index.json"
     if index_path.is_file():
         index = json.loads(index_path.read_text())
-        files = set(index.get("weight_map", {}).values())
-        stored = sum((metadata / name).stat().st_size for name in files if (metadata / name).is_file())
+        files = {name for name in index.get("weight_map", {}).values() if name != "mtp.safetensors"}
+        shard_sizes = [(metadata / name).stat().st_size for name in files if (metadata / name).is_file()]
+        stored = sum(shard_sizes) if shard_sizes else int(index.get("metadata", {}).get("total_size", 0))
     else:
         shards = [p for p in metadata.glob("*.safetensors") if p.name != "mtp.safetensors"]
         stored = sum(p.stat().st_size for p in shards) if shards else replacement.stored_bytes

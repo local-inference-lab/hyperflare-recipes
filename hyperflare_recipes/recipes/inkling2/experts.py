@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Calibrated ModelOpt NVFP4 expert shards for Inkling2."""
+"""Expert shards (calibrated ModelOpt NVFP4 and native EXL3 MCG) for Inkling2."""
 
 import torch
+
+from .config import TEXT_PREFIX
 
 
 def _expert_scale_vectors(sources, prefixes):
@@ -33,9 +35,6 @@ def _expert_scale_vectors(sources, prefixes):
     if any(not bool(torch.isfinite(value).all()) for value in result):
         raise ValueError("Inkling2 expert activation reciprocal scales must remain finite in FP32")
     return result
-
-
-from .config import TEXT_PREFIX
 
 
 def _exl3_layer_prefix(sources, layer_index):
@@ -98,6 +97,20 @@ def _load_exl3_experts(loader, layer_index, *, shard):
     gate_suh_tmp = torch.empty((c.experts, c.hidden), dtype=torch.float16, device=device)
     up_suh_tmp = torch.empty((c.experts, c.hidden), dtype=torch.float16, device=device)
 
+    mcg_names = [
+        f"{layer_prefix}.{e}.{proj}.mcg"
+        for e in range(c.experts)
+        for proj in ("gate_proj", "up_proj", "down_proj")
+        if f"{layer_prefix}.{e}.{proj}.mcg" in sources
+    ]
+    if mcg_names:
+        mcg_tensors = loader.load_tensors(mcg_names, temporary=True)
+        mcg_values = torch.stack([t.reshape(()) for t in mcg_tensors]).to("cpu").tolist()
+        for mcg_name, raw_val in zip(mcg_names, mcg_values, strict=True):
+            mcg_val = int(raw_val) & 0xFFFFFFFF
+            if mcg_val != MCG_MULTIPLIER:
+                raise ValueError(f"{mcg_name}: expected MCG {MCG_MULTIPLIER:#x}, got {mcg_val:#x}")
+
     for e in range(c.experts):
         pre = f"{layer_prefix}.{e}"
         g_src = sources[f"{pre}.gate_proj.trellis"]
@@ -107,12 +120,6 @@ def _load_exl3_experts(loader, layer_index, *, shard):
                 or u_src.shape != (h_tiles, c.intermediate // 16, 16 * fc1_bits)
                 or d_src.shape != (c.intermediate // 16, h_tiles, 16 * fc2_bits)):
             raise ValueError(f"{pre}: inhomogeneous expert trellis shape within layer {layer_index}")
-        for proj in ("gate_proj", "up_proj", "down_proj"):
-            mcg_name = f"{pre}.{proj}.mcg"
-            if mcg_name in sources:
-                mcg_val = int(loader.load_tensor(mcg_name, temporary=True).item()) & 0xFFFFFFFF
-                if mcg_val != MCG_MULTIPLIER:
-                    raise ValueError(f"{mcg_name}: expected MCG {MCG_MULTIPLIER:#x}, got {mcg_val:#x}")
         loader._copy(w13[0, e], g_src[:, t0:t1, :])
         loader._copy(w13[1, e], u_src[:, t0:t1, :])
         loader._copy(w2[e], d_src[t0:t1, :, :])

@@ -198,7 +198,7 @@ class InklingWeightLoader(DirectWeightLoader):
             self.load_tensor(prefix + ".attention_input.query"), c.hidden)
         experts = load_experts(self, index, shard=s)
         representation = getattr(experts, "representation", None)
-        expert_trellis = None if representation is None else representation.value.trellis
+        expert_trellis = None if representation is None else getattr(representation.value, "trellis", None)
         return LayerWeights(attention, experts,
             self.load_tensor(prefix + ".mlp.gate.weight"),
             self.load_tensor(prefix + ".mlp.gate.e_score_correction_bias"),

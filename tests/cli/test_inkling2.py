@@ -439,6 +439,24 @@ def test_inkling_exl3_mcg_checkpoint_resolves_and_scopes_tp2(tmp_path):
     assert RECIPE.checkpoint_tensor_parallel(RECIPE.checkpoints[0]) == (4,)
     assert MINI_RECIPE.inspect_replacement is None
 
+    # Indexed directory listing mtp.safetensors must not double-count draft_bytes.
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": 4096},
+        "weight_map": {
+            "model.embed_tokens.weight": shard_file.name,
+            "mtp.head.weight": mtp_file.name,
+        },
+    }))
+    resolved_with_mtp = resolve(str(tmp_path))
+    assert resolved_with_mtp.checkpoint.stored_bytes == 4096 + 1024
+    assert resolved_with_mtp.checkpoint.draft_bytes == 1024
+
+    # Metadata-only index directory falls back to metadata.total_size when shards are absent.
+    shard_file.unlink()
+    resolved_meta_only = resolve(str(tmp_path))
+    assert resolved_meta_only.checkpoint.stored_bytes == 4096 + 1024
+    shard_file.write_bytes(b"\x00" * 4096)
+
     # Unindexed EXL3 directory falls back to summing non-MTP *.safetensors files.
     (tmp_path / "model.safetensors.index.json").unlink()
     resolved_unindexed = resolve(str(tmp_path))
