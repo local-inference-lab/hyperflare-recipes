@@ -1055,6 +1055,10 @@ def _build_roce_decoder_for_eligibility(
             self.engram = None
             self.attention = SimpleNamespace(selectors=[object()], plans=lambda: ())
             self.post = None if kwargs["defer_post"] else object()
+            self.cr_mlp_1 = SimpleNamespace(
+                reduce=SimpleNamespace(plan=SimpleNamespace(name=f"mlp1_rs_{index}"))
+            )
+            self.attention_hc = SimpleNamespace(plan=None)
             built_layers.append(self)
 
         def __call__(self, incoming, pre_mix, metadata, indices, selection, **kwargs):
@@ -2247,3 +2251,300 @@ def test_prepared_attention_roce_consumes_hoisted_shard_inputs_with_zero_index_s
             assert (t1 is None) == (t2 is None)
             if t1 is not None:
                 assert torch.equal(t1, t2)
+
+
+def test_roce_parameters_and_plan_accept_sm121_tp3_row_shard_and_vocab_parallel_flags(monkeypatch):
+    from dataclasses import replace
+    from hyperflare_recipes.recipes.deepseek41 import config as ds_config
+
+    sm121_gpus = _sm120_gpus(3, capability=(12, 1))
+    params = replace(
+        ds_recipe.RECIPE.parameters,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        vocabulary_parallel_sampling=True,
+    )
+    plan = Plan(
+        recipe=ds_recipe.RECIPE,
+        checkpoint=ds_recipe.RECIPE.checkpoints[0],
+        gpus=sm121_gpus,
+        parameters=params,
+        cache_target=8192,
+        cache_states=256,
+        pages=1024,
+        weights_bytes=1,
+        graph_bytes=1,
+    )
+    assert plan.parameters.row_shard_prefill is True
+    assert plan.parameters.row_shard_attention is True
+    assert plan.parameters.vocabulary_parallel_sampling is True
+    assert ds_config.replicated_attention_bytes(3) > 0
+
+    captured = {}
+
+    def fake_prepare_group(snapshot, config, prepare_rank, **kwargs):
+        captured["config"] = config
+        return "prepared"
+
+    import ignition.preparation.rank_group as rank_group
+
+    monkeypatch.setattr(rank_group, "prepare_group", fake_prepare_group)
+    ranks = SimpleNamespace(hosts=("spark1", "spark2", "spark3"))
+    result = ds_recipe.prepare(
+        "/tmp/snapshot",
+        plan,
+        compile_forwards=True,
+        kernel_cache=None,
+        progress=None,
+        ranks=ranks,
+    )
+    assert result == "prepared"
+    assert captured["config"].row_shard_prefill is True
+    assert captured["config"].row_shard_attention is True
+    assert captured["config"].vocabulary_parallel_sampling is True
+    assert captured["config"].hosts == ("spark1", "spark2", "spark3")
+
+    # Single-host PCIe TP3 has no native TP3 gather and must be rejected explicitly.
+    for kw in (
+        {"vocabulary_parallel_sampling": True},
+        {"row_shard_prefill": True},
+        {"row_shard_prefill": True, "vocabulary_parallel_sampling": True},
+    ):
+        with pytest.raises(ValueError, match="require cross-host RoCE ranks"):
+            PreparationConfig(
+                devices=(0, 1, 2),
+                hosts=None,
+                parameters=replace(ds_recipe.RECIPE.parameters, **kw),
+            )
+        with pytest.raises(ValueError, match="require cross-host RoCE ranks"):
+            PreparationConfig(
+                devices=(0, 1, 2),
+                hosts=("same-host", "same-host", "same-host"),
+                parameters=replace(ds_recipe.RECIPE.parameters, **kw),
+            )
+
+
+@pytest.mark.parametrize("tokens", [1536, 3072, 6144])
+def test_prepared_decoder_roce_row_shard_tp3_eligibility_and_embedding_partition(monkeypatch, tokens):
+    # Serial RoCE path (overlap=False, or SM121 GPU chunks <= 8192): full-chunk TP3 row-sharding.
+    shard_tokens = tokens // 3
+    for rank in range(3):
+        dec, metadata, built_layers, built_boundaries, layer_inputs = _build_roce_decoder_for_eligibility(
+            monkeypatch, tokens=tokens, rank=rank, world_size=3, encoder_only=True,
+            overlap=False, row_shard_attention=True, with_replicated_attn=True,
+        )
+        assert dec.row_shard_dma is False
+        assert dec.row_shard_roce is True
+        assert dec.row_shard_roce_attn is True
+        assert dec.shard_tokens == shard_tokens
+        s0 = rank * shard_tokens
+        assert dec.shard_rows.tolist() == list(range(s0, s0 + shard_tokens))
+        assert dec.shard_offset.tolist() == [s0]
+        assert len(built_layers) == 20
+        assert all(
+            layer.row_shard_roce and layer.row_shard_attn and not layer.row_shard_dma
+            and layer.replicated_attention is not None
+            for layer in built_layers
+        )
+        assert len(built_boundaries) == 1 and built_boundaries[0].row_shard_roce is True
+
+        dec(metadata)
+        (res_sh,), pre_mix_sh, selection = layer_inputs[0]
+        assert res_sh.shape == (shard_tokens, 4, 5120)
+        decoded = (res_sh[:, 0, 0].float() * 256.0 + res_sh[:, 0, 1].float()).to(torch.int64).tolist()
+        assert decoded == list(range(s0, s0 + shard_tokens))
+        assert torch.all(pre_mix_sh[:, 0] == 1.0) and torch.all(pre_mix_sh[:, 1:] == 0.0)
+        assert selection[0].shape == (shard_tokens, 512)
+
+    # Terminal prefill row-shards encoder layers 0..19 + boundary only, leaving decoder suffix 20..39 full-row.
+    term_dec, _, term_layers, term_boundaries, _ = _build_roce_decoder_for_eligibility(
+        monkeypatch, tokens=tokens, rank=2, world_size=3, encoder_only=False,
+        overlap=False, row_shard_attention=True, with_replicated_attn=True,
+    )
+    assert term_dec.row_shard_roce is True and term_dec.row_shard_roce_attn is True
+    assert term_dec.shard_tokens == shard_tokens
+    assert all(
+        layer.row_shard_roce and layer.row_shard_attn and layer.replicated_attention is not None
+        for layer in term_layers[:20]
+    )
+    assert all(
+        not layer.row_shard_roce and not layer.row_shard_attn and layer.replicated_attention is None
+        for layer in term_layers[20:]
+    )
+    assert len(term_boundaries) == 1 and term_boundaries[0].row_shard_roce is True
+
+    # Overlapped RoCE path (overlap=True on eligible chunks): _is_roce_overlap_runtime routes
+    # 1536/3072/6144 to half-chunk row_shard_dma across encoder layers and boundary.
+    half_tokens = tokens // 2
+    half_shard_tokens = half_tokens // 3
+    for rank in range(3):
+        ov_dec, ov_meta, ov_layers, ov_boundaries, ov_inputs = _build_roce_decoder_for_eligibility(
+            monkeypatch, tokens=tokens, rank=rank, world_size=3, encoder_only=True,
+            overlap=True, row_shard_attention=True, with_replicated_attn=True,
+        )
+        assert ov_dec.row_shard_dma is True
+        assert ov_dec.row_shard_roce is False
+        assert ov_dec.row_shard_attention is True
+        assert ov_dec.row_shard_roce_attn is False
+        assert ov_dec.half_tokens == half_tokens
+        assert ov_dec.shard_tokens == half_shard_tokens
+        s0 = rank * half_shard_tokens
+        assert ov_dec.shard_rows_a.tolist() == list(range(s0, s0 + half_shard_tokens))
+        assert ov_dec.shard_rows_b.tolist() == list(range(half_tokens + s0, half_tokens + s0 + half_shard_tokens))
+        assert ov_dec.shard_offset_a.tolist() == [s0]
+        assert ov_dec.shard_offset_b.tolist() == [half_tokens + s0]
+        assert len(ov_layers) == 20
+        assert all(
+            layer.row_shard_dma and layer.pipelined_ffn and not layer.row_shard_attn
+            and not layer.row_shard_roce and layer.replicated_attention is not None
+            for layer in ov_layers
+        )
+        assert len(ov_boundaries) == 1
+        assert ov_boundaries[0].row_shard_dma is True and ov_boundaries[0].row_shard_roce is False
+
+        ov_dec(ov_meta)
+        (res_a, res_b), (pm_a, pm_b), _ = ov_inputs[0]
+        assert res_a.shape == (half_shard_tokens, 4, 5120)
+        assert res_b.shape == (half_shard_tokens, 4, 5120)
+        dec_a = (res_a[:, 0, 0].float() * 256.0 + res_a[:, 0, 1].float()).to(torch.int64).tolist()
+        dec_b = (res_b[:, 0, 0].float() * 256.0 + res_b[:, 0, 1].float()).to(torch.int64).tolist()
+        assert dec_a == list(range(s0, s0 + half_shard_tokens))
+        assert dec_b == list(range(half_tokens + s0, half_tokens + s0 + half_shard_tokens))
+        assert torch.all(pm_a[:, 0] == 1.0) and torch.all(pm_a[:, 1:] == 0.0)
+        assert torch.all(pm_b[:, 0] == 1.0) and torch.all(pm_b[:, 1:] == 0.0)
+
+    ov_term_dec, _, ov_term_layers, ov_term_boundaries, _ = _build_roce_decoder_for_eligibility(
+        monkeypatch, tokens=tokens, rank=2, world_size=3, encoder_only=False,
+        overlap=True, row_shard_attention=True, with_replicated_attn=True,
+    )
+    assert ov_term_dec.row_shard_dma is True and ov_term_dec.row_shard_roce is False
+    assert ov_term_dec.row_shard_attention is True
+    assert all(
+        layer.row_shard_dma and layer.pipelined_ffn and not layer.row_shard_attn
+        and not layer.row_shard_roce and layer.replicated_attention is not None
+        for layer in ov_term_layers[:20]
+    )
+    assert all(
+        not layer.row_shard_dma and not layer.row_shard_roce
+        and not layer.row_shard_attn and layer.replicated_attention is None
+        for layer in ov_term_layers[20:]
+    )
+    assert len(ov_term_boundaries) == 1
+    assert ov_term_boundaries[0].row_shard_dma is True and ov_term_boundaries[0].row_shard_roce is False
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+@pytest.mark.parametrize("tokens", [512, 1024, 2048, 4096])
+def test_prepared_decoder_roce_row_shard_tp3_falls_back_on_indivisible_chunks(monkeypatch, tokens, overlap):
+    dec, _, built_layers, built_boundaries, _ = _build_roce_decoder_for_eligibility(
+        monkeypatch, tokens=tokens, rank=0, world_size=3, encoder_only=True,
+        overlap=overlap, row_shard_attention=True, with_replicated_attn=True,
+    )
+    assert dec.row_shard_dma is False
+    assert dec.row_shard_roce is False
+    assert dec.row_shard_attention is False
+    assert dec.row_shard_roce_attn is False
+    assert dec.shard_tokens == 0
+    assert dec.shard_rows is None and dec.shard_offset is None
+    assert dec.shard_rows_a is None and dec.shard_rows_b is None
+    assert all(not layer.row_shard_dma and not layer.row_shard_roce for layer in built_layers)
+    assert all(not boundary.row_shard_dma and not boundary.row_shard_roce for boundary in built_boundaries)
+
+
+def test_prepared_decoder_boundary_roce_tp3_encoder_only_and_terminal():
+    tokens, world = 1536, 3
+    s = tokens // world
+
+    class StrictRoceGather:
+        def __init__(self, fn):
+            self.fn = fn
+            self.calls = 0
+
+        def __call__(self, source, *, dependencies=()):
+            assert not dependencies, "RoCE boundary gathers must not pass dependencies"
+            self.calls += 1
+            return self.fn(source)
+
+    enc_boundary = decoder.PreparedDecoderBoundary.__new__(decoder.PreparedDecoderBoundary)
+    enc_boundary.packing = None
+    enc_boundary.row_shard_dma = False
+    enc_boundary.row_shard_roce = True
+    enc_boundary.shard_tokens = s
+    enc_boundary.indexer = "idx0"
+    seen_kv = []
+    enc_boundary.mhc = lambda src, *, pre_mix, pre_out: (
+        src,
+        torch.ones((s, 4), dtype=torch.float32),
+        torch.ones((s, 4, 4), dtype=torch.float32),
+        src[:, 0, :],
+    )
+
+    class FakeGlobalKV:
+        ratio = 1
+
+        def __call__(self, norm, idx, md, geom, angles=None):
+            seen_kv.append((tuple(norm.shape), idx))
+
+    enc_boundary.global_kv = FakeGlobalKV()
+    indices = SimpleNamespace(compressed=lambda r: "geom", angles={(True, 1): "ang"})
+    md = Metadata.allocate(tokens, 1, 8, "cpu")
+    md.lengths.fill_(tokens)
+    md.positions.copy_(torch.arange(tokens, dtype=torch.int64))
+    res_in = torch.ones((s, 4, 5120), dtype=torch.bfloat16)
+    pm_in = torch.ones((s, 4), dtype=torch.float32)
+    assert enc_boundary((res_in,), pm_in, md, indices) == (None, None, None)
+    assert seen_kv == [((s, 5120), "idx0")]
+
+    term_boundary = decoder.PreparedDecoderBoundary.__new__(decoder.PreparedDecoderBoundary)
+    term_boundary.packing = decoder.PreparedDecoderSuffix(md)
+    term_boundary.row_shard_dma = False
+    term_boundary.row_shard_roce = True
+    term_boundary.shard_tokens = s
+    term_boundary.indexer = "idx0"
+    term_boundary.mhc = lambda src, *, pre_mix, pre_out: (
+        pre_out.fill_(0.5),
+        (
+            src,
+            torch.full((s, 4), 1.5, dtype=torch.float32),
+            torch.full((s, 4, 4), 2.5, dtype=torch.float32),
+            src[:, 0, :],
+        ),
+    )[1]
+    term_boundary.norm_gather = StrictRoceGather(lambda sh: sh.repeat(world, 1))
+    term_boundary.res_gather = StrictRoceGather(lambda sh: sh.repeat(world, 1, 1))
+    term_boundary.state_gather = StrictRoceGather(lambda sh: sh.repeat(world, 1))
+    seen_kv.clear()
+    term_boundary.global_kv = FakeGlobalKV()
+    suffix, state, attn_mix = term_boundary((res_in,), pm_in, md, indices)
+    assert suffix is not None
+    assert seen_kv == [((tokens, 5120), "idx0")]
+    assert term_boundary.norm_gather.calls == 1
+    assert term_boundary.res_gather.calls == 1
+    assert term_boundary.state_gather.calls == 1
+    r_out, p_out, c_out, n_out = state
+    assert r_out.shape == (128, 4, 5120) and n_out.shape == (128, 5120)
+    assert torch.all(p_out == 1.5) and torch.all(c_out == 2.5) and torch.all(attn_mix == 0.5)
+
+
+def test_tp3_main_projection_and_vocabulary_padded_partition():
+    from hyperflare_recipes.recipes.deepseek41.weights import main_projection_partition
+
+    shards = [TensorParallelShard(rank, 3) for rank in range(3)]
+    for shard in shards:
+        # 5120 is not divisible by 3 * 64 = 192, so mtp.0.main_proj stays replicated cleanly.
+        assert main_projection_partition(5120, shard, block_size=32) is None
+
+    parts = [shard.padded_partition(129280, alignment=64) for shard in shards]
+    widths = [end - start for start, end in parts]
+    assert widths == [43136, 43136, 43136]
+    assert all(w % 64 == 0 for w in widths)
+    assert parts[0][0] == 0 and parts[1][0] == parts[0][1] and parts[2][0] == parts[1][1]
+    assert parts[-1][1] == 129408 and parts[-1][1] - 129280 == 128
+
+    # Confirm TP3 vocabulary-shard bounds satisfy PreparedVocabularySoftmax / Logprobs contract.
+    world, local_vocab, vocab = 3, 43136, 129280
+    for rank, (start, end) in enumerate(parts):
+        assert start == rank * local_vocab and end == (rank + 1) * local_vocab
+        assert start < vocab and world * local_vocab >= vocab
+        valid_rows = min(local_vocab, vocab - start)
+        assert valid_rows == (43136 if rank < 2 else 43008)
