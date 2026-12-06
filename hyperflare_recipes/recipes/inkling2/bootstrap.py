@@ -42,7 +42,7 @@ from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
-from .recipe import Inkling2Parameters, RECIPE
+from .recipe import Inkling2Parameters, RECIPE, resolve_speculative_method
 from hyperflare_recipes.components.prompt_logprobs import prefill_variants, terminal_prefill_capacities
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
@@ -73,22 +73,22 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.native_dense_activations.enabled
 
     @property
-    def online_mxfp8(self) -> bool:
-        return self.parameters.online_mxfp8 is not None and self.parameters.online_mxfp8.enabled
-
-    @property
     def drafting(self) -> bool:
         return self.parameters.speculation is not None
 
     @property
     def speculative_method(self) -> str:
-        if self.parameters.speculation is None or not self.parameters.speculation.method:
-            return "dspark"
-        return self.parameters.speculation.method
+        return resolve_speculative_method(self.parameters.speculation)
 
     @property
     def vision(self) -> bool:
         return self.parameters.vision is not None and not self.parameters.vision.language_model_only
+
+    @property
+    def draft_body_quantization(self) -> str | None:
+        if self.parameters.draft_quantization is None:
+            return None
+        return self.parameters.draft_quantization.draft_body_quantization
 
     @property
     def draft_head_quantization(self) -> str | None:
@@ -129,8 +129,10 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(f"unsupported Inkling 2 speculative method: {self.speculative_method!r}")
         if self.drafting and self.speculative_method == "dflash2" and self.draft_snapshot is None:
             raise ValueError("Inkling 2 DFlash2 preparation requires a draft checkpoint")
-        if self.online_mxfp8 and (not self.drafting or self.speculative_method != "dflash2"):
-            raise ValueError("Inkling 2 online MXFP8 requires --speculative-method dflash2")
+        if self.draft_body_quantization not in (None, "mxfp8"):
+            raise ValueError(f"unsupported DFlash2 draft body quantization: {self.draft_body_quantization!r}")
+        if self.draft_body_quantization is not None and (not self.drafting or self.speculative_method != "dflash2"):
+            raise ValueError("Inkling 2 draft body quantization requires --speculative-method dflash2")
         if self.mtp_only and (not self.drafting or max(self.speculative_widths, default=1) <= 1
                               or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
@@ -268,7 +270,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     markov_head_quantization=config.markov_head_quantization,
                                     speculative_method=config.speculative_method,
                                     draft_snapshot=config.draft_snapshot,
-                                    online_mxfp8=config.online_mxfp8)
+                                    draft_body_quantization=config.draft_body_quantization)
         model = weights.config
         weights_bytes = torch.cuda.memory_allocated(device)
     if torch.cuda.get_device_properties(device).is_integrated:
@@ -282,7 +284,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     transient.enter_context(core_storage.transient())
     geometry = RankGeometry.of(text, world)
     draft = model.draft if config.drafting else None
-    layout = continuation_layout(text, geometry, draft)
+    layout = continuation_layout(text, geometry, draft, shard=shard)
     page_bytes = sum(shape[0] for _, shape in page_specs(text, geometry, draft))
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -296,7 +298,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.allocate(text, geometry, state_rows + 1, pages, device, storage=core_storage,
             maximum_pages=total_memory // page_bytes, maximum_rows=total_memory // layout.row_bytes,
-            backed_slots=1 + slots, draft=draft)
+            backed_slots=1 + slots, draft=draft, shard=shard)
         requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
         inputs = BatchInputs.allocate(tokens, blocks, device, capacity=slots)
         admission = AdmissionBuffers.allocate(device, vocab_size=vocabulary, capacity=slots)
@@ -319,8 +321,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             identity_payload["speculative_method"] = config.speculative_method
             identity_payload["draft"] = model.draft.text
             identity_payload["draft_headers"] = draft_headers
-        if config.online_mxfp8:
-            identity_payload["online_mxfp8"] = True
+        if config.draft_body_quantization is not None:
+            identity_payload["draft_body_quantization"] = config.draft_body_quantization
         if config.draft_head_quantization is not None:
             identity_payload["draft_head_quantization"] = config.draft_head_quantization
         if config.markov_head_quantization is not None:
@@ -366,15 +368,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     prefill_context_factory = None
     if config.drafting:
         if config.speculative_method == "dflash2":
-            from hyperflare_recipes.components.dflash2 import PreparedContext as DFlashPreparedContext
             from .dflash import SpeculativePreparation as DFlashSpeculativePreparation
 
             speculation = DFlashSpeculativePreparation(weights, pool, requests, inputs, decode_storage,
                 decoder=decoder_type, completion=completion, frame=frame, sequence=sequence,
                 session=session, workspace=arena, collectives=collectives,
                 verification_width=max(config.speculative_widths))
-            prefill_context_factory = partial(DFlashPreparedContext, runtime=None, coordinator=coordinator,
-                compact_prefill=True, examples=examples)
+            prefill_context_factory = partial(speculation.forwards.context, compact_prefill=True)
         else:
             from .dspark import SpeculativePreparation
             speculation = SpeculativePreparation(weights, pool, requests, inputs, decode_storage, decoder=decoder_type,

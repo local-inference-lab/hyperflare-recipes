@@ -72,7 +72,7 @@ class ModelWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, drafting=True, vision=True, layers=None,
              draft_head_quantization=None, markov_head_quantization=None,
-             speculative_method="dspark", draft_snapshot=None, online_mxfp8=False):
+             speculative_method="dspark", draft_snapshot=None, draft_body_quantization=None):
         before = torch.cuda.memory_allocated(device)
         loader_type = InklingWeightLoader
         if "model.llm.embed.weight" in manifest.tensors:
@@ -117,10 +117,8 @@ class ModelWeights:
 
                 dflash_config = load_dflash_config(draft_snapshot, c.text)
                 c = replace(c, draft=dflash_config)
-                # Matching qwen38, --online-mxfp8 converts eligible BF16 DFlash2 draft-body
-                # projections while target weights keep their checkpoint precision.
                 draft = DFlashWeights.load(draft_snapshot, dflash_config, device, shard,
-                                           progress=progress, online_mxfp8=online_mxfp8)
+                                           progress=progress, online_mxfp8=(draft_body_quantization == "mxfp8"))
                 if draft_head_quantization is not None:
                     draft_head = {"nvfp4": nvfp4_draft_head, "mxfp8": mxfp8_draft_head}[draft_head_quantization](head)
             else:

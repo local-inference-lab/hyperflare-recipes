@@ -9,6 +9,9 @@ from .linear import UnquantizedProjection
 
 
 class PreparedCandidateSelector:
+    post_softcap = None
+    valid_vocabulary = None
+
     def __init__(self, hidden, weights, *, top_k, session, name, post_softcap=None, valid_vocabulary=None):
         self.weights, self.top_k, self.post_softcap = weights, top_k, post_softcap
         self.valid_vocabulary = valid_vocabulary
@@ -54,16 +57,22 @@ class PreparedCandidateSelector:
         self._correct(logits, predecessor, position, unary, ids)
 
     def _apply_post_softcap(self, scores):
-        cap = getattr(self, "post_softcap", None)
-        if cap is None:
+        if self.post_softcap is None:
             return scores
-        return torch.where(torch.isfinite(scores), cap * torch.tanh(scores / cap), scores)
+        return torch.where(torch.isfinite(scores), self.post_softcap * torch.tanh(scores / self.post_softcap), scores)
 
-    def _correct(self, logits, predecessor, position, unary, ids):
-        coded = self.weights["predecessor"][predecessor] * self.projected[:, position]
-        successors = self.weights["successor"][ids]
+    def _score_ids(self, predecessor, features, unary, ids):
+        coded = self.weights["predecessor"][predecessor] * features
+        vocab = self.weights["successor"].shape[0]
+        limit = vocab if self.valid_vocabulary is None else min(vocab, self.valid_vocabulary)
+        valid = (ids >= 0) & (ids < limit)
+        successors = self.weights["successor"][ids.clamp(0, vocab - 1)]
         correction = torch.bmm(successors, coded.unsqueeze(-1)).squeeze(-1)
         scores = self._apply_post_softcap(unary + correction.float())
+        return torch.where(valid, scores, -torch.inf)
+
+    def _correct(self, logits, predecessor, position, unary, ids):
+        scores = self._score_ids(predecessor, self.projected[:, position], unary, ids)
         logits.fill_(-torch.inf)
         logits.scatter_(1, ids, scores)
 
@@ -84,20 +93,8 @@ class PreparedCandidateSelector:
         return self._functional_correct(logits, predecessor, position, selector_features[:, position], unary, ids)
 
     def score_shortlist(self, predecessor, position, selector_features, unary, ids):
-        coded = self.weights["predecessor"][predecessor] * selector_features[:, position]
-        row_ids = ids[:, position]
-        vocab = self.weights["successor"].shape[0]
-        valid_limit = getattr(self, "valid_vocabulary", None)
-        limit = vocab if valid_limit is None else min(vocab, valid_limit)
-        valid = (row_ids >= 0) & (row_ids < limit)
-        successors = self.weights["successor"][row_ids.clamp(0, vocab - 1)]
-        correction = torch.bmm(successors, coded.unsqueeze(-1)).squeeze(-1)
-        scores = self._apply_post_softcap(unary[:, position] + correction.float())
-        return torch.where(valid, scores, -torch.inf)
+        return self._score_ids(predecessor, selector_features[:, position], unary[:, position], ids[:, position])
 
     def _functional_correct(self, logits, predecessor, position, selector_features, unary, ids):
-        coded = self.weights["predecessor"][predecessor] * selector_features
-        successors = self.weights["successor"][ids]
-        correction = torch.bmm(successors, coded.unsqueeze(-1)).squeeze(-1)
-        scores = self._apply_post_softcap(unary + correction.float())
+        scores = self._score_ids(predecessor, selector_features, unary, ids)
         return torch.full_like(logits, -torch.inf).scatter_(1, ids, scores)

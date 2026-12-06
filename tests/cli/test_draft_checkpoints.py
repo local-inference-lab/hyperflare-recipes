@@ -85,3 +85,45 @@ def test_draft_preparation_selects_local_or_hub_snapshot(monkeypatch, tmp_path, 
     else:
         assert config.draft_checkpoint == (str(snapshot) if drafting else None)
     assert downloads == ([repository] if drafting and not embedded else [])
+
+
+@pytest.mark.parametrize("custom_cache", [False, True])
+@pytest.mark.parametrize("method", [None, "dspark", "dflash2"])
+def test_inkling2_mini_dflash2_uses_configured_hub_cache(monkeypatch, tmp_path, custom_cache, method):
+    import huggingface_hub
+    from hyperflare_recipes.recipes.inkling2 import dflash
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    values = {"paths": {"hub_cache": str(tmp_path / "custom-hub")}} if custom_cache else {}
+    configuration = Configuration(tmp_path / "config.toml", values, exists=True)
+    hub_cache = configuration.directory("hub_cache")
+    recipe = next(r for r in recipes() if r.name == "inkling2_mini")
+    model = ResolvedModel(recipe, recipe.checkpoints[0])
+    gpus = (planning.Gpu(0, "Blackwell", "GPU-0", 256 << 30, 250 << 30, (12, 0)),)
+    speculation = None if method is None else replace(recipe.speculation, method=method)
+    params = replace(recipe.parameters, max_concurrency=4, speculation=speculation)
+    plan = derive(configuration, model, Host(gpus, None), gpus="0", parameters=params)
+    assert plan.hub_cache == hub_cache
+
+    snapshot = hub_cache / f"models--{dflash.REPOSITORY.replace('/', '--')}" / "snapshots" / dflash.REVISION
+    if method == "dflash2":
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text("{}")
+        (snapshot / "model.safetensors").touch()
+
+    download = huggingface_hub.snapshot_download
+    downloads = []
+
+    def cached_download(repository, **options):
+        downloads.append(repository)
+        assert options["allow_patterns"] == ("config.json", "model.safetensors")
+        return download(repository, **options, local_files_only=True)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", cached_download)
+    monkeypatch.setitem(sys.modules, "hyperflare_recipes.recipes.inkling2.bootstrap", SimpleNamespace(
+        PreparationConfig=lambda **options: SimpleNamespace(**options),
+        prepare_rank=lambda snapshot, config, **options: config,
+    ))
+    config = recipe.prepare(tmp_path / "target", plan, compile_forwards=True, kernel_cache=None, progress=None)
+    assert config.draft_snapshot == (snapshot if method == "dflash2" else None)
+    assert downloads == ([dflash.REPOSITORY] if method == "dflash2" else [])

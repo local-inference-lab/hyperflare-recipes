@@ -591,6 +591,133 @@ def test_selector_after_correction_softcap_and_valid_vocab_mask():
         assert torch.allclose(got[b_idx, k_idx], expected, atol=1e-6)
 
 
+def test_selector_correct_and_functional_correct_mask_valid_vocabulary():
+    """_correct and _functional_correct mask padded vocabulary IDs >= valid_vocabulary to -inf."""
+    from hyperflare_recipes.components.candidate_selector import PreparedCandidateSelector
+
+    batch, block, top_k, vocab, valid_vocab, rank_dim = 2, 2, 4, 32, 28, 8
+    gen = torch.Generator().manual_seed(91)
+    selector = object.__new__(PreparedCandidateSelector)
+    selector.top_k = top_k
+    selector.post_softcap = 30.0
+    selector.valid_vocabulary = valid_vocab
+    selector.weights = {
+        "predecessor": torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16),
+        "successor": torch.randn((vocab, rank_dim), generator=gen, dtype=torch.bfloat16),
+    }
+    features = torch.randn((batch, block, rank_dim), generator=gen, dtype=torch.bfloat16)
+    selector.projected = features
+    predecessor = torch.tensor([1, 2], dtype=torch.int64)
+    unary = torch.tensor([[10.0, -5.0, -torch.inf, 2.0], [40.0, 1.0, 0.0, 5.0]], dtype=torch.float32)
+    ids = torch.tensor([[3, 4, 5, 29], [6, 7, 30, 27]], dtype=torch.int64)
+
+    inplace_logits = torch.zeros((batch, vocab), dtype=torch.float32)
+    selector._correct(inplace_logits, predecessor, 1, unary, ids)
+    functional_logits = selector._functional_correct(
+        torch.zeros((batch, vocab), dtype=torch.float32), predecessor, 1, features[:, 1], unary, ids
+    )
+    assert torch.equal(inplace_logits, functional_logits)
+    assert torch.all(inplace_logits[:, valid_vocab:] == -torch.inf)
+    assert inplace_logits[0, 5] == -torch.inf
+    coded = selector.weights["predecessor"][predecessor] * features[:, 1]
+    for b_idx, k_idx in ((0, 0), (0, 1), (1, 0), (1, 1), (1, 3)):
+        tok = int(ids[b_idx, k_idx])
+        raw = unary[b_idx, k_idx] + torch.dot(selector.weights["successor"][tok], coded[b_idx]).float()
+        expected = 30.0 * torch.tanh(raw / 30.0)
+        assert torch.allclose(inplace_logits[b_idx, tok], expected, atol=1e-6)
+
+
+def test_prepared_draft_logit_shape_agrees_with_valid_vocabulary_when_not_shortlist_only(monkeypatch):
+    """PreparedDraft aligns logit_shape, vocabulary_size, and forward() output width when valid_vocabulary < vocab_size."""
+    from hyperflare_recipes.components import dflash2
+    from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+
+    vocab, valid_vocab, hidden, block, tokens, top_k = 128, 100, 64, 4, 8, 4
+    cfg = DFlash2Config({
+        "hidden_size": hidden,
+        "intermediate_size": 128,
+        "num_hidden_layers": 0,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "vocab_size": vocab,
+        "rms_norm_eps": 1e-6,
+        "sliding_window": 16,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+        "dflash_config": {"block_size": block, "selector_top_k": top_k, "mask_token_id": 0, "target_layer_ids": [0]},
+    })
+    shard = TensorParallelShard(0, 1)
+    scratch = dflash2.DraftScratch.allocate(cfg, shard, tokens, block_size=block)
+    assert scratch.logit_shape == (tokens, vocab)
+
+    class _FakeEmbedding:
+        def __init__(self, table, *args, **kwargs):
+            self.table = table
+
+        def functional(self, **kwargs):
+            return self
+
+        def __call__(self, *, token_ids, num_rows):
+            return self.table[token_ids]
+
+    class _FakeHead:
+        def __init__(self, hidden_t, head, *args, **kwargs):
+            self.head = head
+
+        def functional(self, **kwargs):
+            return self
+
+        def __call__(self, hidden_t):
+            return torch.nn.functional.linear(hidden_t, self.head)
+
+    class _FakeSelector:
+        def __init__(self, hidden_t, weights, *, top_k, session, name, post_softcap=None, valid_vocabulary=None):
+            self.top_k = top_k
+            self.post_softcap = post_softcap
+            self.valid_vocabulary = valid_vocabulary
+
+        def functional(self, **kwargs):
+            return self
+
+        def prepare_features(self, hidden_t):
+            return hidden_t
+
+    monkeypatch.setattr(dflash2, "PreparedShardedEmbedding", _FakeEmbedding)
+    monkeypatch.setattr(dflash2, "PreparedVocabularyProjection", _FakeHead)
+    monkeypatch.setattr(dflash2, "PreparedCandidateSelector", _FakeSelector)
+
+    embedding = torch.randn((vocab, hidden), dtype=torch.bfloat16)
+    head = torch.randn((vocab, hidden), dtype=torch.bfloat16)
+    weights = SimpleNamespace(
+        config=SimpleNamespace(draft=cfg),
+        shard=shard,
+        draft=SimpleNamespace(
+            layers=(),
+            norm=torch.ones(hidden, dtype=torch.bfloat16),
+            selector={},
+        ),
+    )
+    metadata = SimpleNamespace(
+        token_ids=torch.zeros(tokens, dtype=torch.int64),
+        live_counts=torch.tensor([tokens], dtype=torch.int32),
+        sample_indices=torch.arange(tokens, dtype=torch.int64),
+    )
+    draft = dflash2.PreparedDraft(
+        weights, scratch, metadata, None,
+        runtime=None, vocabulary_runtime=None, embedding_runtime=None,
+        coordinator=None, session=None, name="test", workspace=None,
+        embedding=embedding, head=head, output_multiplier=1.0,
+        final_logit_softcapping=30.0, shortlist_only=False,
+        selector_softcap_mode="after_correction", valid_vocabulary=valid_vocab,
+    )
+    assert draft.vocabulary_size == valid_vocab
+    assert draft.logit_shape == (tokens, valid_vocab)
+    assert draft.selector.valid_vocabulary == valid_vocab
+    _, logits, _ = draft.forward(metadata)
+    assert tuple(logits.shape) == draft.logit_shape == (tokens, valid_vocab)
+
+
 def test_dflash2_config_final_norm_tap_and_selector_softcap_validation():
     from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
 

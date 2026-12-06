@@ -71,6 +71,8 @@ class SpeculativePreparation(DFlash2Preparation):
         if weights.shard.world_size != 1:
             raise ValueError("Inkling 2 DFlash2 preparation supports single-GPU (TP1) only")
         draft_config = weights.config.draft
+        if draft_config is None or not hasattr(draft_config, "attention"):
+            raise ValueError("Inkling 2 DFlash2 preparation requires a validated DFlash2 draft config")
         vision_state = collectives.get("vision_state")
         examples = collectives.get("examples")
 
@@ -107,11 +109,11 @@ class SpeculativePreparation(DFlash2Preparation):
             runtime=collectives["runtime"],
             vocabulary_runtime=collectives["vocabulary_runtime"],
             coordinator=collectives["coordinator"],
+            gather_runtime=collectives.get("gather_runtime"),
             block_size=draft_config.block_size,
             examples=examples,
             block_proposal_broadcast=True,
             shortlist_only=True,
-            output_multiplier=1.0,
             final_logit_softcapping=draft_config.final_logit_softcapping,
             selector_softcap_mode=draft_config.selector_softcap_mode,
             valid_vocabulary=weights.config.text.valid_vocabulary,

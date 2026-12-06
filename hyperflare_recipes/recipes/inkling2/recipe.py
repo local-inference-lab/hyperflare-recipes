@@ -17,7 +17,7 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
-    DraftQuantizationParameters, NativeDenseActivationsParameters, OnlineMXFP8Parameters,
+    DraftQuantizationParameters, NativeDenseActivationsParameters,
 )
 
 from .frontend import SAMPLING_DEFAULTS
@@ -27,18 +27,21 @@ from .frontend import SAMPLING_DEFAULTS
 _DFLASH_WEIGHT_BYTES = 989_966_848
 
 
+def resolve_speculative_method(speculation) -> str:
+    return "dspark" if speculation is None or not speculation.method else speculation.method
+
+
 @dataclass(frozen=True)
 class Inkling2Parameters(RecipeParameters):
     """Preparation parameters for Inkling 2 checkpoints."""
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
-    online_mxfp8: OnlineMXFP8Parameters | None = None
     draft_quantization: DraftQuantizationParameters | None = None
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         spec = self.speculation
-        method = "dspark" if spec is None or not spec.method else spec.method
+        method = resolve_speculative_method(spec)
         if (
             spec is not None
             and method == "dflash2"
@@ -49,8 +52,6 @@ class Inkling2Parameters(RecipeParameters):
                 "--speculative-method dflash2: pinned incoai/Inkling-2-Mini-DFlash2 is trained for"
                 " inkling-2-mini, not tml-d24-varloop-research"
             )
-        if self.online_mxfp8 is not None and self.online_mxfp8.enabled and (spec is None or method != "dflash2"):
-            raise UsageError("Inkling 2 online MXFP8 requires --speculative-method dflash2")
         if (
             self.draft_quantization is not None
             and self.draft_quantization.markov_head_quantization is not None
@@ -71,18 +72,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
 
     if plan.parameters.prompt_logprobs is not None and plan.parameters.prompt_logprobs.enabled:
         raise ValueError("Inkling 2 preparation does not capture prompt scoring graphs")
-    speculation = plan.speculation
-    method = "dspark" if speculation is None or not speculation.method else speculation.method
-    if speculation is not None and method == "dflash2" and plan.checkpoint.alias == "tml-d24-varloop-research":
-        raise UsageError(
-            "--speculative-method dflash2: pinned incoai/Inkling-2-Mini-DFlash2 is trained for"
-            " inkling-2-mini, not tml-d24-varloop-research"
-        )
-    online_mxfp8 = plan.parameters.online_mxfp8 is not None and plan.parameters.online_mxfp8.enabled
-    if online_mxfp8 and (speculation is None or method != "dflash2"):
-        raise UsageError("Inkling 2 online MXFP8 requires --speculative-method dflash2")
     draft_snapshot = None
-    if speculation is not None and method == "dflash2":
+    if plan.speculation is not None and resolve_speculative_method(plan.speculation) == "dflash2":
         from huggingface_hub import snapshot_download
         from .dflash import REPOSITORY, REVISION
 
@@ -135,12 +126,10 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
         speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=64,
                                           packed_verification=True, graph_budget=64,
                                           supported_methods=("dspark", "dflash2")),
-        # Matches qwen38: --online-mxfp8 converts eligible BF16 DFlash2 draft-body projections
-        # (and inherits speculation.draft_body_quantization="mxfp8") while target weights keep
-        # checkpoint precision.
-        online_mxfp8=OnlineMXFP8Parameters(),
         draft_quantization=DraftQuantizationParameters(
             draft_head_choices=("nvfp4", "mxfp8"),
+            draft_body_choices=("mxfp8",),
+            draft_body_methods=("dflash2",),
             markov_head_choices=("nvfp4",),
         )),
     checkpoints=(Checkpoint(alias="inkling-2-mini", repository="thinkingmachines/Inkling-2-Mini",
@@ -153,10 +142,6 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
     ranks=MappingProxyType({1: RankCosts(107_347_968, 2_621_440, 3 << 30)}),
     plain_ranks=MappingProxyType({1: RankCosts(98_435_072, 2_097_152, 3 << 30)}),
     speculative_methods=MappingProxyType({
-        "dspark": SpeculativeMethod(
-            MappingProxyType({1: RankCosts(107_347_968, 2_621_440, 3 << 30)}),
-            draft_bytes=737_939_360,
-        ),
         "dflash2": SpeculativeMethod(
             MappingProxyType({1: RankCosts(119_406_592, 2_097_152, 4 << 30)}),
             draft_bytes=_DFLASH_WEIGHT_BYTES,

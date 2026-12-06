@@ -253,20 +253,22 @@ def test_mini_dflash2_planning_and_rank_costs():
     args = parse_args([
         "export", model.checkpoint.alias,
         "--speculative-method", "dflash2",
-        "--online-mxfp8",
+        "--draft-body-quantization", "mxfp8",
         "--draft-head-quantization", "nvfp4",
     ], recipes=recipes())
     params = replace(preparation.resolve_parameters(model, args), max_concurrency=8)
     plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=params)
     assert plan.speculation.method == "dflash2"
-    assert plan.parameters.online_mxfp8.enabled is True
-    assert plan.parameters.online_mxfp8.effective_scope == "all"
+    assert plan.parameters.draft_quantization.draft_body_quantization == "mxfp8"
     assert plan.parameters.draft_quantization.draft_head_quantization == "nvfp4"
     manifest_entries = {
         key: (scope, value)
         for key, scope, value in plan.parameters.manifest_parameters(plan.parameter_context)
     }
     assert manifest_entries["speculation.draft_body_quantization"] == (ParameterScope.DRAFT_WEIGHT, "mxfp8")
+    assert "online_mxfp8" not in manifest_entries
+    assert tuple(MINI_RECIPE.speculative_methods) == ("dflash2",)
+    assert MINI_RECIPE.costs(1, replace(MINI_RECIPE.speculation, method="dspark")) == MINI_RECIPE.ranks[1]
     assert MINI_RECIPE.speculative_methods["dflash2"].draft_bytes == dflash.WEIGHT_BYTES
 
     # Verify RankCosts match continuation_layout and page_specs down to the byte.
@@ -282,7 +284,6 @@ def test_mini_dflash2_planning_and_rank_costs():
 
 
 def test_mini_dflash2_rejects_varloop_and_invalid_options(tmp_path):
-    from types import SimpleNamespace
     from ignition import planning
     from ignition.errors import UsageError
     from hyperflare_recipes.recipes.inkling2.bootstrap import PreparationConfig
@@ -299,24 +300,24 @@ def test_mini_dflash2_rejects_varloop_and_invalid_options(tmp_path):
     with pytest.raises(UsageError, match="tml-d24-varloop-research"):
         planning.plan(MINI_RECIPE, varloop.checkpoint, (gpu(0, 95),), selected=(0,), parameters=params, reserve_bytes=0)
 
-    fake_plan = SimpleNamespace(
-        checkpoint=varloop.checkpoint,
-        speculation=params.speculation,
-        parameters=params,
-    )
-    with pytest.raises(UsageError, match="tml-d24-varloop-research"):
-        MINI_RECIPE.prepare(tmp_path, fake_plan, compile_forwards=False, kernel_cache=None, progress=None)
-
-    # --online-mxfp8 requires --speculative-method dflash2 (rejected on DSpark and --no-mtp).
-    dspark_mxfp8 = replace(
+    # --draft-body-quantization requires --speculative-method dflash2 (rejected on DSpark and --no-mtp),
+    # and --online-mxfp8 is not declared on inkling-2-mini.
+    with pytest.raises(UsageError, match="is not supported"):
+        parse_args(["export", MINI_RECIPE.checkpoints[0].alias, "--online-mxfp8"], recipes=recipes())
+    dspark_body = replace(
         MINI_RECIPE.parameters,
         max_concurrency=8,
-        online_mxfp8=replace(MINI_RECIPE.parameters.online_mxfp8, enabled=True),
+        draft_quantization=replace(MINI_RECIPE.parameters.draft_quantization, draft_body_quantization="mxfp8"),
     )
     with pytest.raises(UsageError, match="requires --speculative-method dflash2"):
-        derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=dspark_mxfp8)
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=dspark_body)
     with pytest.raises(ValueError, match="requires --speculative-method dflash2"):
-        PreparationConfig(devices=(0,), parameters=dspark_mxfp8)
+        PreparationConfig(devices=(0,), parameters=dspark_body)
+    no_mtp_body = replace(dspark_body, speculation=None)
+    with pytest.raises(UsageError, match="draft body quantization requires positive learned draft depth"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=no_mtp_body)
+    with pytest.raises(ValueError, match="requires --speculative-method dflash2"):
+        PreparationConfig(devices=(0,), parameters=no_mtp_body)
 
     # --markov-head-quantization is rejected under DFlash2.
     bad_markov = replace(
@@ -331,7 +332,7 @@ def test_mini_dflash2_rejects_varloop_and_invalid_options(tmp_path):
         PreparationConfig(devices=(0,), parameters=bad_markov, draft_snapshot=tmp_path)
 
 
-def test_inkling2_dflash2_speculative_preparation_rejects_tp_gt_one():
+def test_inkling2_dflash2_speculative_preparation_rejects_tp_gt_one_and_missing_draft():
     from types import SimpleNamespace
     from hyperflare_recipes.recipes.inkling2.dflash import SpeculativePreparation
 
@@ -339,6 +340,13 @@ def test_inkling2_dflash2_speculative_preparation_rejects_tp_gt_one():
     with pytest.raises(ValueError, match="single-GPU"):
         SpeculativePreparation(
             weights, None, None, None, None,
+            decoder=None, completion=None, frame=None, sequence=None,
+            session=None, workspace=None, collectives={},
+        )
+    missing_draft = SimpleNamespace(shard=SimpleNamespace(world_size=1), config=SimpleNamespace(draft=None))
+    with pytest.raises(ValueError, match="validated DFlash2 draft config"):
+        SpeculativePreparation(
+            missing_draft, None, None, None, None,
             decoder=None, completion=None, frame=None, sequence=None,
             session=None, workspace=None, collectives={},
         )

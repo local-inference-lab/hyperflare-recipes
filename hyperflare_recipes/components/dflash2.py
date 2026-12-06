@@ -330,6 +330,8 @@ class DraftAttention:
 
 
 class PreparedDraft:
+    embedding_norm = None
+
     def __init__(self, weights, scratch, metadata, pool, *, runtime, vocabulary_runtime, embedding_runtime,
                  coordinator, session, name, workspace, embedding, head,
                  output_multiplier, final_logit_softcapping, examples=None,
@@ -339,7 +341,8 @@ class PreparedDraft:
                  embedding_norm_weight=None):
         if selector_softcap_mode not in ("before_correction", "after_correction"):
             raise ValueError(f"unsupported DFlash2 selector softcap mode: {selector_softcap_mode!r}")
-        self.logit_shape = scratch.logit_shape
+        valid_vocab = scratch.vocabulary_size if valid_vocabulary is None else valid_vocabulary
+        self.logit_shape = (scratch.tokens, valid_vocab)
         self.logit_dtype, self.local_logit_dtype = torch.float32, torch.bfloat16
         self.local_logit_shape = (scratch.tokens, scratch.local_vocabulary_size)
         c = weights.config.draft
@@ -400,7 +403,6 @@ class PreparedDraft:
             self.shortlist_cols = 0
             self.shortlist_gather = None
         post_softcap = final_logit_softcapping if selector_softcap_mode == "after_correction" else None
-        valid_vocab = scratch.vocabulary_size if valid_vocabulary is None else valid_vocabulary
         self.selector = PreparedCandidateSelector(s.hidden.view(-1, scratch.block_size, s.hidden.shape[-1]),
             weights.draft.selector, top_k=self.top_k, session=session,
             name=name + ".selector", post_softcap=post_softcap, valid_vocabulary=valid_vocab).functional(session=session)
@@ -458,7 +460,7 @@ class PreparedDraft:
     def forward(self, metadata):
         m = metadata
         embedding = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1])
-        if getattr(self, "embedding_norm", None) is not None:
+        if self.embedding_norm is not None:
             embedding = self.embedding_norm(embedding)
         for norm, conv, attention, post_norm, mlp_conv, mlp, reduce in self.layers:
             normalized = norm(embedding)

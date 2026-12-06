@@ -40,13 +40,14 @@ class RankGeometry:
     hidden: int
     window: int
     convolution_width: int
+    world_size: int = 1
 
     @classmethod
     def of(cls, text, world_size):
         if text.heads % world_size or text.kv_heads % world_size:
             raise ValueError("query and KV heads must divide evenly among ranks")
         return cls(text.heads // world_size, text.kv_heads // world_size, text.head_dim, text.hidden, text.window,
-                   text.convolution_width)
+                   text.convolution_width, world_size)
 
     @property
     def ring(self):
@@ -72,7 +73,7 @@ def page_specs(text, geometry: RankGeometry, draft=None):
                     yield f"draft{layer}.{kind}", (geometry.page_bytes * 2,)
 
 
-def continuation_layout(text, geometry: RankGeometry, draft=None):
+def continuation_layout(text, geometry: RankGeometry, draft=None, *, shard=None):
     if geometry.ring % PAGE_TOKENS:
         raise ValueError("sliding-window rings must hold whole pages")
     regions = []
@@ -89,11 +90,10 @@ def continuation_layout(text, geometry: RankGeometry, draft=None):
     regions.extend((name, shape, torch.uint8) for name, shape in page_specs(text, geometry, draft))
     if draft is not None:
         if _is_dflash2(draft):
-            world = text.kv_heads // geometry.kv_heads
-            kv_heads = draft.attention.kv_heads // world
-            for layer in range(draft.layers):
-                for kind, width in (("key", draft.attention.key_dim), ("value", draft.attention.value_dim)):
-                    regions.append((f"draft{layer}.{kind}", (draft.attention.window, kv_heads, width), KV_DTYPE))
+            from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
+            from hyperflare_recipes.components.parallel import TensorParallelShard
+
+            regions.extend(draft_context_specs(draft, shard or TensorParallelShard(0, geometry.world_size)))
         else:
             for layer in sorted(draft.local_layers):
                 for kind in ("key", "value"):
@@ -115,8 +115,8 @@ class ContinuationPool(PagedStateStorage):
 
     @classmethod
     def allocate(cls, text, geometry, slots, pages, device, *, storage=None, maximum_pages=None, maximum_rows=None,
-                 backed_slots=None, draft=None):
-        layout = continuation_layout(text, geometry, draft)
+                 backed_slots=None, draft=None, shard=None):
+        layout = continuation_layout(text, geometry, draft, shard=shard)
         backing = PagedStateStorage.allocate(layout, page_specs(text, geometry, draft), slots, pages, device,
             storage=storage, maximum_pages=maximum_pages, maximum_rows=maximum_rows, backed_slots=backed_slots)
         return cls(backing.backing, backing.layout, backing.memory_capacity, backing.pages,
