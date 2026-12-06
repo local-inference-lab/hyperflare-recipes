@@ -524,8 +524,8 @@ class PreparedAttention:
                 self.projections["qkv_proj"], self.projections["indexer.index_qk_proj"],
                 session=session, workspace=workspace,
             )
-            if (use_sharded and not self.accepts_input_encoded and isinstance(workspace, ScratchArena)
-                and workspace.overlap and workspace is projection_workspace and qsa_shard_mode == "group"
+            if (self.sharded is not None and self.sharded.overlap
+                and not self.accepts_input_encoded and workspace is projection_workspace
                 and ParallelProjections.supports(
                     self.projections["qkv_proj"], self.projections["indexer.index_qk_proj"]
                 ))
