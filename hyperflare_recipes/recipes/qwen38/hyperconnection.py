@@ -16,10 +16,12 @@ from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 from hyperflare_recipes.components.hyperconnection_combine import (
     launch_combine_norm,
     launch_tiled_combine_down,
+    launch_tiled_combine_down_no_norm,
     supports_tiled_combine_down,
     supports_triton_combine_norm,
     warmup_combine_norm,
     warmup_tiled_combine_down,
+    warmup_tiled_combine_down_no_norm,
 )
 from hyperflare_recipes.components.hyperconnection_decode_pdl import (
     launch_decode_combine_mix_pdl,
@@ -161,6 +163,7 @@ class PreparedHyperconnection:
         emit_mxfp8: bool = False,
         mxfp8_pack_bf16_cols: int = 0,
         emit_bf16_with_mxfp8: bool = False,
+        mxfp8_output_mode: str | None = None,
     ) -> None:
         if module.hc_count != 4 or module.hidden_size not in (2048, 2560):
             raise ValueError("Qwen hyperconnection requires four streams of width 2048 or 2560")
@@ -230,7 +233,8 @@ class PreparedHyperconnection:
                 scratch.normalized, scratch.block_input, scratch.gate_workspace,
                 session=session, name=f"{name}.gate", allow_triton_gate=allow_triton_gate,
                 emit_mxfp8=self.emit_mxfp8, mxfp8_pack_bf16_cols=mxfp8_pack_bf16_cols,
-                emit_bf16_with_mxfp8=emit_bf16_with_mxfp8)
+                emit_bf16_with_mxfp8=emit_bf16_with_mxfp8,
+                mxfp8_output_mode=mxfp8_output_mode)
 
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,
@@ -246,6 +250,8 @@ class PreparedHyperconnection:
         self._triton_combine_norm_mlp = None
         self._triton_tiled_combine_down = None
         self._triton_tiled_combine_down_mlp = None
+        self._triton_tiled_combine_down_no_norm = None
+        self._triton_tiled_combine_down_no_norm_mlp = None
         self._pdl_decode_combine_mix = None
         self._pdl_decode_combine_mix_mlp = None
         if (
@@ -288,6 +294,28 @@ class PreparedHyperconnection:
                 hidden=self.hidden_size,
             )
         ):
+            if (
+                isinstance(following.gate, PreparedHyperconnectionGate)
+                and following.gate.supports_from_combined
+                and combine_tokens >= 128
+            ):
+                spec = warmup_tiled_combine_down_no_norm(
+                    priming_state[:combine_tokens],
+                    self.scratch.block_input[:combine_tokens],
+                    self.scratch.injection_logits[:combine_tokens],
+                    following.norm_gain,
+                    following.down.weight,
+                    self.scratch.gate_workspace[:combine_tokens],
+                    following.scratch.bottleneck[:combine_tokens],
+                    eps=following.eps,
+                    has_next_injection=following.injection is not None,
+                    fuse_mlp=fuse_mlp,
+                )
+                if fuse_mlp:
+                    self._triton_tiled_combine_down_no_norm_mlp = spec
+                else:
+                    self._triton_tiled_combine_down_no_norm = spec
+                return
             spec = warmup_tiled_combine_down(
                 priming_state[:combine_tokens],
                 self.scratch.block_input[:combine_tokens],
@@ -420,16 +448,29 @@ class PreparedHyperconnection:
     @property
     def has_combine_mix(self) -> bool:
         return (
-            getattr(self, "_triton_tiled_combine_down", None) is not None
+            getattr(self, "_triton_tiled_combine_down_no_norm", None) is not None
+            or getattr(self, "_triton_tiled_combine_down", None) is not None
             or getattr(self, "_pdl_decode_combine_mix", None) is not None
         )
 
     @property
     def has_combine_mix_mlp(self) -> bool:
         return (
-            getattr(self, "_triton_tiled_combine_down_mlp", None) is not None
+            getattr(self, "_triton_tiled_combine_down_no_norm_mlp", None) is not None
+            or getattr(self, "_triton_tiled_combine_down_mlp", None) is not None
             or getattr(self, "_pdl_decode_combine_mix_mlp", None) is not None
         )
+
+    @property
+    def produces_mxfp8_mix(self) -> bool:
+        following = getattr(self, "following", None)
+        if following is None:
+            return False
+        has_nn = (
+            getattr(self, "_triton_tiled_combine_down_no_norm", None) is not None
+            or getattr(self, "_triton_tiled_combine_down_no_norm_mlp", None) is not None
+        )
+        return has_nn and getattr(following.gate, "outputs_mxfp8", False)
 
     def combine_mix_runtime(self, residual, block_output, injection):
         pdl_spec = getattr(self, "_pdl_decode_combine_mix", None)
@@ -443,6 +484,20 @@ class PreparedHyperconnection:
                 self.following.gate.weight,
                 spec=pdl_spec,
             )
+        nn_spec = getattr(self, "_triton_tiled_combine_down_no_norm", None)
+        if nn_spec is not None:
+            combined, inv_rms, bottleneck, next_injection = launch_tiled_combine_down_no_norm(
+                residual,
+                block_output,
+                injection,
+                self.following.norm_gain,
+                self.following.down.weight,
+                spec=nn_spec,
+            )
+            mixed = self.following.gate.call_from_combined(
+                bottleneck, combined, inv_rms, self.following.norm_gain
+            )
+            return combined, mixed, next_injection
         combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
             residual,
             block_output,
@@ -452,6 +507,20 @@ class PreparedHyperconnection:
             spec=self._triton_tiled_combine_down,
         )
         return combined, self.following.gate(bottleneck, normalized), next_injection
+
+    def combine_mix_mxfp8_runtime(self, residual, block_output, injection):
+        combined, inv_rms, bottleneck, next_injection = launch_tiled_combine_down_no_norm(
+            residual,
+            block_output,
+            injection,
+            self.following.norm_gain,
+            self.following.down.weight,
+            spec=self._triton_tiled_combine_down_no_norm,
+        )
+        mixed, encoded = self.following.gate.call_from_combined_mxfp8(
+            bottleneck, combined, inv_rms, self.following.norm_gain
+        )
+        return combined, mixed, encoded, next_injection
 
     def combine_mix_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
         pdl_spec = getattr(self, "_pdl_decode_combine_mix_mlp", None)
@@ -467,6 +536,22 @@ class PreparedHyperconnection:
                 shared_projected=shared_projected,
                 shared_gate=shared_gate,
             )
+        nn_spec = getattr(self, "_triton_tiled_combine_down_no_norm_mlp", None)
+        if nn_spec is not None:
+            combined, inv_rms, bottleneck, next_injection = launch_tiled_combine_down_no_norm(
+                residual,
+                routed,
+                injection,
+                self.following.norm_gain,
+                self.following.down.weight,
+                spec=nn_spec,
+                shared_projected=shared_projected,
+                shared_gate=shared_gate,
+            )
+            mixed = self.following.gate.call_from_combined(
+                bottleneck, combined, inv_rms, self.following.norm_gain
+            )
+            return combined, mixed, next_injection
         combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
             residual,
             routed,
@@ -478,3 +563,19 @@ class PreparedHyperconnection:
             shared_gate=shared_gate,
         )
         return combined, self.following.gate(bottleneck, normalized), next_injection
+
+    def combine_mix_mlp_mxfp8_runtime(self, residual, routed, shared_projected, shared_gate, injection):
+        combined, inv_rms, bottleneck, next_injection = launch_tiled_combine_down_no_norm(
+            residual,
+            routed,
+            injection,
+            self.following.norm_gain,
+            self.following.down.weight,
+            spec=self._triton_tiled_combine_down_no_norm_mlp,
+            shared_projected=shared_projected,
+            shared_gate=shared_gate,
+        )
+        mixed, encoded = self.following.gate.call_from_combined_mxfp8(
+            bottleneck, combined, inv_rms, self.following.norm_gain
+        )
+        return combined, mixed, encoded, next_injection

@@ -52,15 +52,24 @@ def _make_hc_module(device: torch.device, *, has_injection: bool, seed: int) -> 
     return module
 
 
-def test_sm120_hyperconnection_gate_guard_rejects_sm103_and_sm121(monkeypatch):
-    """The SM120 Triton hyperconnection gate helper opts out on SM103 and SM121."""
-    from hyperflare_recipes.components.hyperconnection_gate import _is_sm120
+def test_sm12x_hyperconnection_gate_guard(monkeypatch):
+    """SM120 enables all multiple-of-32 ranks; SM121 scopes Triton gate to measured rank=256."""
+    from hyperflare_recipes.components.hyperconnection_gate import (
+        _is_sm120,
+        _is_sm12x,
+        supports_triton_gate,
+    )
 
     device = torch.device("cuda:0")
-    for cap, expected in (((10, 3), False), ((12, 1), False), ((12, 0), True)):
+    for cap, expected_120, expected_12x in (((10, 3), False, False), ((12, 1), False, True), ((12, 0), True, True)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
-        assert _is_sm120(device) is expected
+        assert _is_sm120(device) is expected_120
+        assert _is_sm12x(device) is expected_12x
     assert _is_sm120(torch.device("cpu")) is False
+    assert _is_sm12x(torch.device("cpu")) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    assert supports_triton_gate(64, 256, 2048, 4, device) is True
+    assert supports_triton_gate(64, 320, 2560, 4, device) is False
 
 
 @pytest.mark.parametrize("rows", [1, 16, 64, 100, 128, 512, 520, 2048, 4096])
@@ -262,10 +271,12 @@ def test_sm120_combine_norm_guard_and_thresholds(monkeypatch):
     from hyperflare_recipes.components.hyperconnection_combine import supports_triton_combine_norm
 
     device = torch.device("cuda:0")
-    for cap in ((10, 3), (12, 1)):
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
-        assert supports_triton_combine_norm(4096, device, fuse_mlp=False) is False
-        assert supports_triton_combine_norm(4096, device, fuse_mlp=True) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    assert supports_triton_combine_norm(4096, device, fuse_mlp=False) is False
+    assert supports_triton_combine_norm(4096, device, fuse_mlp=True) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    assert supports_triton_combine_norm(4096, device, fuse_mlp=False) is True
+    assert supports_triton_combine_norm(4096, device, fuse_mlp=True) is True
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
     assert supports_triton_combine_norm(63, device, fuse_mlp=True) is False
     assert supports_triton_combine_norm(64, device, fuse_mlp=True) is True
@@ -348,7 +359,7 @@ def test_triton_combine_norm_compiled_parity(rows: int, fuse_mlp: bool):
         session.tune(show_progress=False)
 
         expect_triton = (
-            torch.cuda.get_device_capability(device) == (12, 0)
+            torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
             and rows >= (64 if fuse_mlp else 1024)
         )
         if expect_triton:
@@ -389,7 +400,7 @@ def test_combine_norm_exact_bf16_rounding_compiled(rows: int):
     )
 
     device = torch.device("cuda:0")
-    if torch.cuda.get_device_capability(device) != (12, 0):
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
         pytest.skip("requires SM120 Triton combine_norm kernel")
 
     gen = torch.Generator(device=device).manual_seed(9000 + rows)
@@ -431,7 +442,7 @@ def test_triton_combine_norm_inactive_zeros_and_live_nan():
     )
 
     device = torch.device("cuda:0")
-    if torch.cuda.get_device_capability(device) != (12, 0):
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
         pytest.skip("requires SM120 Triton combine_norm kernel")
 
     rows = 128
@@ -598,9 +609,13 @@ def test_sm120_tiled_combine_down_guard_and_thresholds(monkeypatch):
     device = torch.device("cuda:0")
     down_336 = torch.empty((336, 10240), dtype=torch.bfloat16)
     down_320 = torch.empty((320, 10240), dtype=torch.bfloat16)
-    for cap in ((10, 3), (12, 1)):
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
-        assert supports_tiled_combine_down(8192, 8192, 320, down_336, device, has_next_injection=True) is False
+    down_260 = torch.empty((260, 8192), dtype=torch.bfloat16)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
+    assert supports_tiled_combine_down(8192, 8192, 320, down_336, device, has_next_injection=True) is False
+    assert supports_tiled_combine_down(8192, 8192, 256, down_260, device, has_next_injection=True) is False
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
+    assert supports_tiled_combine_down(8192, 8192, 320, down_336, device, has_next_injection=True) is False
+    assert supports_tiled_combine_down(8192, 8192, 256, down_260, device, has_next_injection=True) is True
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
     assert supports_tiled_combine_down(4096, 4096, 320, down_336, device, has_next_injection=True) is False
     assert supports_tiled_combine_down(4097, 4097, 320, down_336, device, has_next_injection=True) is True

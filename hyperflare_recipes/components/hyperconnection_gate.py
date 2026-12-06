@@ -9,6 +9,7 @@ from functools import partial
 import torch
 import triton
 import triton.language as tl
+from b12x.gemm.blockscaled import mxfp8_scale_offset as _mxfp8_scale_offset
 from b12x.gemm import hyperconnection_gate
 from b12x.norm.hyperconnection import api as hc
 from b12x.preparation import FrozenMapping, PreparedCall
@@ -23,6 +24,7 @@ from ignition.preparation.tuning import benchmark_resource, declare, register_fi
 # Bind the fixed SM120 launch configuration to the kernel via a single-Config autotune decorator
 # so warmup_triton and wrapped whole-forward launches share identical specialization options.
 _BPTR_4ACC_CONFIG = triton.Config({}, num_warps=4, num_stages=3)
+_BPTR_4ACC_FROM_COMBINED_CONFIG = triton.Config({}, num_warps=4, num_stages=3)
 
 
 @triton.autotune(configs=[_BPTR_4ACC_CONFIG], key=[])
@@ -286,20 +288,220 @@ def _is_sm120(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
 
 
+def _is_sm12x(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+
+
+@triton.autotune(configs=[_BPTR_4ACC_FROM_COMBINED_CONFIG], key=[])
+@triton.jit(do_not_specialize=["ROWS"])
+def _hc_gate_bptr_4acc_from_combined(
+    X,
+    WEIGHT,
+    COMBINED,
+    INV_RMS,
+    GAIN,
+    OUT,
+    ROWS,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    R: tl.constexpr,
+    BM: tl.constexpr,
+    BH: tl.constexpr,
+    BK: tl.constexpr,
+    CHECK_M: tl.constexpr,
+):
+    """Pipelined 4-accumulator gate applying RMSNorm scaling inline from COMBINED + INV_RMS + GAIN."""
+    pid = tl.program_id(0)
+    num_n = tl.cdiv(H, BH)
+    pid_m = pid // num_n
+    pid_n = pid % num_n
+
+    m0 = pid_m * BM
+    h0 = pid_n * BH
+    x_ptr = tl.make_block_ptr(X, (ROWS, R), (R, 1), (m0, 0), (BM, BK), (1, 0))
+    w0_ptr = tl.make_block_ptr(WEIGHT + 0 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    w1_ptr = tl.make_block_ptr(WEIGHT + 1 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    w2_ptr = tl.make_block_ptr(WEIGHT + 2 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    w3_ptr = tl.make_block_ptr(WEIGHT + 3 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    acc0 = tl.zeros((BM, BH), dtype=tl.float32)
+    acc1 = tl.zeros((BM, BH), dtype=tl.float32)
+    acc2 = tl.zeros((BM, BH), dtype=tl.float32)
+    acc3 = tl.zeros((BM, BH), dtype=tl.float32)
+    for _ in range(R // BK):
+        if CHECK_M:
+            x = tl.load(x_ptr, boundary_check=(0,), padding_option="zero")
+        else:
+            x = tl.load(x_ptr)
+        acc0 = tl.dot(x, tl.load(w0_ptr), acc0)
+        acc1 = tl.dot(x, tl.load(w1_ptr), acc1)
+        acc2 = tl.dot(x, tl.load(w2_ptr), acc2)
+        acc3 = tl.dot(x, tl.load(w3_ptr), acc3)
+        x_ptr = tl.advance(x_ptr, (0, BK))
+        w0_ptr = tl.advance(w0_ptr, (BK, 0))
+        w1_ptr = tl.advance(w1_ptr, (BK, 0))
+        w2_ptr = tl.advance(w2_ptr, (BK, 0))
+        w3_ptr = tl.advance(w3_ptr, (BK, 0))
+
+    m = (m0 + tl.arange(0, BM)).to(tl.int64)
+    h = h0 + tl.arange(0, BH)
+    mm = m < ROWS
+    mh = h < H
+    mask = mm[:, None] & mh[None, :]
+    m_base = m[:, None] * (S * H)
+
+    ir0 = tl.load(INV_RMS + m * S + 0, mask=mm, other=0.0)[:, None]
+    ir1 = tl.load(INV_RMS + m * S + 1, mask=mm, other=0.0)[:, None]
+    ir2 = tl.load(INV_RMS + m * S + 2, mask=mm, other=0.0)[:, None]
+    ir3 = tl.load(INV_RMS + m * S + 3, mask=mm, other=0.0)[:, None]
+
+    gn0 = tl.load(GAIN + 0 * H + h, mask=mh, other=0.0)[None, :]
+    gn1 = tl.load(GAIN + 1 * H + h, mask=mh, other=0.0)[None, :]
+    gn2 = tl.load(GAIN + 2 * H + h, mask=mh, other=0.0)[None, :]
+    gn3 = tl.load(GAIN + 3 * H + h, mask=mh, other=0.0)[None, :]
+
+    n0 = (tl.load(COMBINED + m_base + (0 * H + h)[None, :], mask, other=0.0).to(tl.float32) * ir0 * gn0).to(tl.bfloat16).to(tl.float32)
+    n1 = (tl.load(COMBINED + m_base + (1 * H + h)[None, :], mask, other=0.0).to(tl.float32) * ir1 * gn1).to(tl.bfloat16).to(tl.float32)
+    n2 = (tl.load(COMBINED + m_base + (2 * H + h)[None, :], mask, other=0.0).to(tl.float32) * ir2 * gn2).to(tl.bfloat16).to(tl.float32)
+    n3 = (tl.load(COMBINED + m_base + (3 * H + h)[None, :], mask, other=0.0).to(tl.float32) * ir3 * gn3).to(tl.bfloat16).to(tl.float32)
+
+    g0 = tl.sigmoid(acc0.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    g1 = tl.sigmoid(acc1.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    g2 = tl.sigmoid(acc2.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    g3 = tl.sigmoid(acc3.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+
+    total = (g0 * n0).to(tl.bfloat16).to(tl.float32)
+    total += (g1 * n1).to(tl.bfloat16).to(tl.float32)
+    total += (g2 * n2).to(tl.bfloat16).to(tl.float32)
+    total += (g3 * n3).to(tl.bfloat16).to(tl.float32)
+    tl.store(OUT + m[:, None] * H + h[None, :], (total * (1.0 / S)).to(tl.bfloat16), mask=mask)
+
+
+@triton.autotune(configs=[_BPTR_4ACC_FROM_COMBINED_CONFIG], key=[])
+@triton.jit(do_not_specialize=["ROWS"])
+def _hc_gate_bptr_4acc_from_combined_mxfp8(
+    X,
+    WEIGHT,
+    COMBINED,
+    INV_RMS,
+    GAIN,
+    OUT_BF16,
+    VALUES,
+    SCALE_ROWS,
+    SCALE_MMA,
+    ROWS,
+    H: tl.constexpr,
+    S: tl.constexpr,
+    R: tl.constexpr,
+    BM: tl.constexpr,
+    BH: tl.constexpr,
+    BK: tl.constexpr,
+    CHECK_M: tl.constexpr,
+    WRITE_BF16: tl.constexpr,
+):
+    """Pipelined 4-accumulator gate with fused MXFP8 quantization epilogue."""
+    pid = tl.program_id(0)
+    num_m = tl.cdiv(ROWS, BM)
+    num_n = tl.cdiv(H, BH)
+    GROUP_M: tl.constexpr = 8
+    num_pid_in_group = GROUP_M * num_n
+    group_id = pid // num_pid_in_group
+    first_m = group_id * GROUP_M
+    group_size_m = tl.minimum(num_m - first_m, GROUP_M)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+    pid_m = first_m + ((pid % num_pid_in_group) % group_size_m)
+
+    m0 = pid_m * BM
+    h0 = pid_n * BH
+    x_ptr = tl.make_block_ptr(X, (ROWS, R), (R, 1), (m0, 0), (BM, BK), (1, 0))
+    w0_ptr = tl.make_block_ptr(WEIGHT + 0 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    w1_ptr = tl.make_block_ptr(WEIGHT + 1 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    w2_ptr = tl.make_block_ptr(WEIGHT + 2 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    w3_ptr = tl.make_block_ptr(WEIGHT + 3 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
+    acc0 = tl.zeros((BM, BH), dtype=tl.float32)
+    acc1 = tl.zeros((BM, BH), dtype=tl.float32)
+    acc2 = tl.zeros((BM, BH), dtype=tl.float32)
+    acc3 = tl.zeros((BM, BH), dtype=tl.float32)
+    for _ in range(R // BK):
+        if CHECK_M:
+            x = tl.load(x_ptr, boundary_check=(0,), padding_option="zero")
+        else:
+            x = tl.load(x_ptr)
+        acc0 = tl.dot(x, tl.load(w0_ptr), acc0)
+        acc1 = tl.dot(x, tl.load(w1_ptr), acc1)
+        acc2 = tl.dot(x, tl.load(w2_ptr), acc2)
+        acc3 = tl.dot(x, tl.load(w3_ptr), acc3)
+        x_ptr = tl.advance(x_ptr, (0, BK))
+        w0_ptr = tl.advance(w0_ptr, (BK, 0))
+        w1_ptr = tl.advance(w1_ptr, (BK, 0))
+        w2_ptr = tl.advance(w2_ptr, (BK, 0))
+        w3_ptr = tl.advance(w3_ptr, (BK, 0))
+
+    m = (m0 + tl.arange(0, BM)).to(tl.int64)
+    h = h0 + tl.arange(0, BH)
+    mm = m < ROWS
+    mh = h < H
+    mask = mm[:, None] & mh[None, :]
+    m_base = m[:, None] * (S * H)
+
+    c0 = tl.load(COMBINED + m_base + (0 * H + h)[None, :], mask, other=0.0, eviction_policy="evict_first")
+    ir0 = tl.load(INV_RMS + m * S + 0, mask=mm, other=0.0)[:, None]
+    gn0 = tl.load(GAIN + 0 * H + h, mask=mh, other=0.0)[None, :]
+    n0 = (c0.to(tl.float32) * ir0 * gn0).to(tl.bfloat16).to(tl.float32)
+    g0 = tl.sigmoid(acc0.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    total = (g0 * n0).to(tl.bfloat16).to(tl.float32)
+
+    c1 = tl.load(COMBINED + m_base + (1 * H + h)[None, :], mask, other=0.0, eviction_policy="evict_first")
+    ir1 = tl.load(INV_RMS + m * S + 1, mask=mm, other=0.0)[:, None]
+    gn1 = tl.load(GAIN + 1 * H + h, mask=mh, other=0.0)[None, :]
+    n1 = (c1.to(tl.float32) * ir1 * gn1).to(tl.bfloat16).to(tl.float32)
+    g1 = tl.sigmoid(acc1.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    total += (g1 * n1).to(tl.bfloat16).to(tl.float32)
+
+    c2 = tl.load(COMBINED + m_base + (2 * H + h)[None, :], mask, other=0.0, eviction_policy="evict_first")
+    ir2 = tl.load(INV_RMS + m * S + 2, mask=mm, other=0.0)[:, None]
+    gn2 = tl.load(GAIN + 2 * H + h, mask=mh, other=0.0)[None, :]
+    n2 = (c2.to(tl.float32) * ir2 * gn2).to(tl.bfloat16).to(tl.float32)
+    g2 = tl.sigmoid(acc2.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    total += (g2 * n2).to(tl.bfloat16).to(tl.float32)
+
+    c3 = tl.load(COMBINED + m_base + (3 * H + h)[None, :], mask, other=0.0, eviction_policy="evict_first")
+    ir3 = tl.load(INV_RMS + m * S + 3, mask=mm, other=0.0)[:, None]
+    gn3 = tl.load(GAIN + 3 * H + h, mask=mh, other=0.0)[None, :]
+    n3 = (c3.to(tl.float32) * ir3 * gn3).to(tl.bfloat16).to(tl.float32)
+    g3 = tl.sigmoid(acc3.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
+    total += (g3 * n3).to(tl.bfloat16).to(tl.float32)
+
+    out_bf16 = (total * (1.0 / S)).to(tl.bfloat16)
+    if WRITE_BF16:
+        tl.store(OUT_BF16 + m[:, None] * H + h[None, :], out_bf16, mask=mask, eviction_policy="evict_first")
+    groups: tl.constexpr = H // 32
+    local_g: tl.constexpr = BH // 32
+    xf = tl.reshape(out_bf16.to(tl.float32), (BM, local_g, 32))
+    amax = tl.max(tl.abs(xf), axis=2)
+    ratio = tl.where(amax > 0.0, amax * (1.0 / 448.0), 1.0)
+    exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(ratio)), -127.0), 127.0)
+    sc = tl.exp2(exp)
+    q = (xf / sc[:, :, None]).to(tl.float8e4nv)
+    tl.store(VALUES + m[:, None] * H + h[None, :], tl.reshape(q, (BM, BH)), mask=mask, eviction_policy="evict_first")
+    grp = (h0 // 32) + tl.arange(0, local_g)
+    b = (exp + 127.0).to(tl.uint8)
+    gmask = mm[:, None] & (grp[None, :] < groups)
+    tl.store(SCALE_ROWS + m[:, None] * groups + grp[None, :], b, mask=gmask)
+    tl.store(SCALE_MMA + _mxfp8_scale_offset(m[:, None], grp[None, :], groups), b, mask=gmask)
+
+
 def _supports_triton_gate_geometry(
     rank: int,
     hidden: int,
     streams: int,
     device: torch.device,
 ) -> bool:
-    return (
-        _is_sm120(device)
-        and streams == 4
-        and rank > 0
-        and rank % 32 == 0
-        and hidden > 0
-        and hidden % 32 == 0
-    )
+    if not _is_sm12x(device) or streams != 4 or hidden <= 0 or hidden % 32 != 0:
+        return False
+    cap = torch.cuda.get_device_capability(device)
+    if cap == (12, 1):
+        return rank == 256
+    return rank > 0 and rank % 32 == 0
 
 
 def supports_triton_gate(
@@ -321,7 +523,8 @@ def supports_triton_gate(
 class PreparedHyperconnectionGate:
     def __init__(self, source, weight, normalized, output, workspace, *, session, name,
                  allow_triton_gate: bool = False, emit_mxfp8: bool = False,
-                 mxfp8_pack_bf16_cols: int = 0, emit_bf16_with_mxfp8: bool = False):
+                 mxfp8_pack_bf16_cols: int = 0, emit_bf16_with_mxfp8: bool = False,
+                 mxfp8_output_mode: str | None = None):
         rows, rank = source.shape
         hidden = output.shape[1]
         streams, remainder = divmod(normalized.shape[1], hidden)
@@ -360,7 +563,7 @@ class PreparedHyperconnectionGate:
                 raise ValueError(
                     f"mxfp8_pack_bf16_cols={self._mxfp8_pack_bf16_cols} is too small for hidden={hidden}"
                 )
-            if not (triton_base and rows >= 1):
+            if not (triton_base and _is_sm120(source.device) and rows >= 1):
                 raise ValueError(
                     "MXFP8-packed hyperconnection gate requires SM120 4-stream contiguous BF16 "
                     "tensors with positive hidden % 32 == 0 and positive rank % 32 == 0"
@@ -394,6 +597,56 @@ class PreparedHyperconnectionGate:
                 num_stages=_BPTR_4ACC_CONFIG.num_stages,
                 **self._options,
             )
+            self._fc_grid = None
+            self._fc_options = None
+            self._mxfp8_mode = None
+            self._mxfp8_options = None
+            self._mxfp8_layout = ()
+            if rows >= 128 and hidden % 64 == 0 and rank % 64 == 0:
+                fc_bm, fc_bh = 64, 64
+                self._fc_grid = (triton.cdiv(rows, fc_bm) * triton.cdiv(hidden, fc_bh), 1, 1)
+                self._fc_options = {
+                    "H": hidden,
+                    "S": streams,
+                    "R": rank,
+                    "BM": fc_bm,
+                    "BH": fc_bh,
+                    "BK": 32,
+                    "CHECK_M": rows % fc_bm != 0,
+                }
+                inv_rms_dummy = torch.ones((rows, streams), dtype=torch.float32, device=source.device)
+                gain_dummy = torch.ones((streams * hidden,), dtype=torch.float32, device=source.device)
+                warmup_triton(
+                    _hc_gate_bptr_4acc_from_combined.fn,
+                    (source, weight, normalized, inv_rms_dummy, gain_dummy, output, rows),
+                    self._fc_grid,
+                    num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
+                    num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
+                    **self._fc_options,
+                )
+                if mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only") and rows % 128 == 0:
+                    from b12x.quantization import mxfp8
+
+                    shapes = mxfp8.dense_rows_storage_shapes(rows, hidden)
+                    dtypes = (torch.float8_e4m3fn, torch.uint8, torch.uint8)
+                    self._mxfp8_layout = tuple(zip(shapes, dtypes, strict=True))
+                    self._mxfp8_mode = mxfp8_output_mode
+                    self._mxfp8_options = {
+                        **self._fc_options,
+                        "WRITE_BF16": mxfp8_output_mode == "bf16_and_mxfp8",
+                    }
+                    vals_d = torch.empty(shapes[0], dtype=dtypes[0], device=source.device)
+                    sr_d = torch.empty(shapes[1], dtype=dtypes[1], device=source.device)
+                    sm_d = torch.empty(shapes[2], dtype=dtypes[2], device=source.device)
+                    out_d = output if self._mxfp8_options["WRITE_BF16"] else torch.empty((1,), dtype=torch.bfloat16, device=source.device)
+                    warmup_triton(
+                        _hc_gate_bptr_4acc_from_combined_mxfp8.fn,
+                        (source, weight, normalized, inv_rms_dummy, gain_dummy, out_d, vals_d, sr_d, sm_d, rows),
+                        self._fc_grid,
+                        num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
+                        num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
+                        **self._mxfp8_options,
+                    )
             return
 
         self.plan = hyperconnection_gate.plan(hyperconnection_gate.Query(
@@ -455,34 +708,64 @@ class PreparedHyperconnectionGate:
         self.output = self.workspace = None
         return self
 
+    def _validate_source_and_residual(self, source: torch.Tensor, residual: torch.Tensor, label: str) -> None:
+        if (
+            source.ndim != 2
+            or tuple(source.shape) != (self.rows, self.rank)
+            or source.dtype != torch.bfloat16
+            or not source.is_contiguous()
+        ):
+            raise ValueError(
+                f"hyperconnection gate requires contiguous BF16 [{self.rows}, {self.rank}] source, "
+                f"got {tuple(source.shape)} {source.dtype}"
+            )
+        expected_residual = (self.rows, self.streams * self.hidden)
+        if (
+            residual.ndim != 2
+            or tuple(residual.shape) != expected_residual
+            or residual.dtype != torch.bfloat16
+            or not residual.is_contiguous()
+        ):
+            raise ValueError(
+                f"hyperconnection gate requires contiguous BF16 {list(expected_residual)} {label} input, "
+                f"got {tuple(residual.shape)} {residual.dtype}"
+            )
+
+    def _validate_from_combined_inputs(
+        self, source: torch.Tensor, combined: torch.Tensor, inv_rms: torch.Tensor, gain: torch.Tensor
+    ) -> None:
+        self._validate_source_and_residual(source, combined, "combined")
+        expected_inv_rms = (self.rows, self.streams)
+        if (
+            inv_rms.ndim != 2
+            or tuple(inv_rms.shape) != expected_inv_rms
+            or inv_rms.dtype != torch.float32
+            or not inv_rms.is_contiguous()
+        ):
+            raise ValueError(
+                f"hyperconnection gate requires contiguous FP32 {list(expected_inv_rms)} inv_rms, "
+                f"got {tuple(inv_rms.shape)} {inv_rms.dtype}"
+            )
+        expected_gain = (self.streams * self.hidden,)
+        if (
+            gain.ndim != 1
+            or tuple(gain.shape) != expected_gain
+            or gain.dtype != torch.float32
+            or not gain.is_contiguous()
+        ):
+            raise ValueError(
+                f"hyperconnection gate requires contiguous FP32 {list(expected_gain)} gain, "
+                f"got {tuple(gain.shape)} {gain.dtype}"
+            )
+
     def __call__(self, source, normalized):
         if self.implementation == "triton_bptr_4acc_mxfp8_packed":
             raise RuntimeError("MXFP8-packed hyperconnection gate requires call_mxfp8_packed()")
         output = torch.empty(self.output_shape, dtype=normalized.dtype, device=normalized.device)
         if self.implementation == "triton_bptr_4acc":
-            if (
-                source.ndim != 2
-                or tuple(source.shape) != (self.rows, self.rank)
-                or source.dtype != torch.bfloat16
-                or not source.is_contiguous()
-            ):
-                raise ValueError(
-                    f"hyperconnection gate requires contiguous BF16 [{self.rows}, {self.rank}] source, "
-                    f"got {tuple(source.shape)} {source.dtype}"
-                )
-            expected_norm = (self.rows, self.streams * self.hidden)
-            if (
-                normalized.ndim != 2
-                or tuple(normalized.shape) != expected_norm
-                or normalized.dtype != torch.bfloat16
-                or not normalized.is_contiguous()
-            ):
-                raise ValueError(
-                    f"hyperconnection gate requires contiguous BF16 {list(expected_norm)} normalized input, "
-                    f"got {tuple(normalized.shape)} {normalized.dtype}"
-                )
+            self._validate_source_and_residual(source, normalized, "normalized")
             torch.library.wrap_triton(_hc_gate_bptr_4acc)[self._grid](
-                source, self.weight, normalized, output, source.shape[0], **self._options,
+                source, self.weight, normalized, output, self.rows, **self._options,
             )
             return output
         workspace = torch.empty(self.workspace_shape, dtype=normalized.dtype, device=normalized.device)
@@ -496,27 +779,7 @@ class PreparedHyperconnectionGate:
             raise ValueError(
                 f"expected pack_bf16_cols={self._mxfp8_pack_bf16_cols}, got {pack_bf16_cols}"
             )
-        if (
-            source.ndim != 2
-            or tuple(source.shape) != (self.rows, self.rank)
-            or source.dtype != torch.bfloat16
-            or not source.is_contiguous()
-        ):
-            raise ValueError(
-                f"hyperconnection gate requires contiguous BF16 [{self.rows}, {self.rank}] source, "
-                f"got {tuple(source.shape)} {source.dtype}"
-            )
-        expected_norm = (self.rows, self.streams * self.hidden)
-        if (
-            normalized.ndim != 2
-            or tuple(normalized.shape) != expected_norm
-            or normalized.dtype != torch.bfloat16
-            or not normalized.is_contiguous()
-        ):
-            raise ValueError(
-                f"hyperconnection gate requires contiguous BF16 {list(expected_norm)} normalized input, "
-                f"got {tuple(normalized.shape)} {normalized.dtype}"
-            )
+        self._validate_source_and_residual(source, normalized, "normalized")
         rows = self.rows
         packed = torch.empty((rows, pack_bf16_cols), dtype=torch.bfloat16, device=normalized.device)
         if self._emit_bf16_with_mxfp8:
@@ -543,6 +806,64 @@ class PreparedHyperconnectionGate:
             ZERO_TAIL=self._zero_mxfp8_tail,
         )
         return (output if self._emit_bf16_with_mxfp8 else None), packed
+
+
+    @property
+    def supports_from_combined(self) -> bool:
+        return self.implementation == "triton_bptr_4acc" and getattr(self, "_fc_grid", None) is not None
+
+    @property
+    def outputs_mxfp8(self) -> bool:
+        return getattr(self, "_mxfp8_mode", None) is not None
+
+    def enable_bf16_output(self) -> None:
+        if getattr(self, "_mxfp8_mode", None) != "mxfp8_only":
+            return
+        self._mxfp8_mode = "bf16_and_mxfp8"
+        self._mxfp8_options = {**self._mxfp8_options, "WRITE_BF16": True}
+        dev = self.weight.device
+        src_d = torch.empty((self.rows, self.rank), dtype=torch.bfloat16, device=dev)
+        comb_d = torch.empty((self.rows, self.streams * self.hidden), dtype=torch.bfloat16, device=dev)
+        ir_d = torch.ones((self.rows, self.streams), dtype=torch.float32, device=dev)
+        g_d = torch.ones((self.streams * self.hidden,), dtype=torch.float32, device=dev)
+        out_d = torch.empty((self.rows, self.hidden), dtype=torch.bfloat16, device=dev)
+        enc_d = tuple(torch.empty(shape, dtype=dtype, device=dev) for shape, dtype in self._mxfp8_layout)
+        warmup_triton(
+            _hc_gate_bptr_4acc_from_combined_mxfp8.fn,
+            (src_d, self.weight, comb_d, ir_d, g_d, out_d, enc_d[0], enc_d[1], enc_d[2], self.rows),
+            self._fc_grid,
+            num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
+            num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
+            **self._mxfp8_options,
+        )
+
+    def call_from_combined(self, source, combined, inv_rms, gain):
+        if not self.supports_from_combined:
+            raise RuntimeError("PreparedHyperconnectionGate was not prepared for from-combined execution")
+        self._validate_from_combined_inputs(source, combined, inv_rms, gain)
+        output = torch.empty((self.rows, self.hidden), dtype=combined.dtype, device=combined.device)
+        torch.library.wrap_triton(_hc_gate_bptr_4acc_from_combined)[self._fc_grid](
+            source, self.weight, combined, inv_rms, gain, output, self.rows, **self._fc_options,
+        )
+        return output
+
+    def call_from_combined_mxfp8(self, source, combined, inv_rms, gain):
+        if not self.outputs_mxfp8:
+            raise RuntimeError("PreparedHyperconnectionGate was not prepared for from-combined MXFP8 execution")
+        self._validate_from_combined_inputs(source, combined, inv_rms, gain)
+        if self._mxfp8_options["WRITE_BF16"]:
+            output = torch.empty((self.rows, self.hidden), dtype=combined.dtype, device=combined.device)
+        else:
+            output = torch.empty((1,), dtype=combined.dtype, device=combined.device)
+        encoded = tuple(
+            torch.empty(shape, dtype=dtype, device=combined.device)
+            for shape, dtype in self._mxfp8_layout
+        )
+        torch.library.wrap_triton(_hc_gate_bptr_4acc_from_combined_mxfp8)[self._fc_grid](
+            source, self.weight, combined, inv_rms, gain, output,
+            encoded[0], encoded[1], encoded[2], self.rows, **self._mxfp8_options,
+        )
+        return output, encoded
 
 
 class PreparedShardedHyperconnectionGate:
