@@ -23,6 +23,7 @@ import triton.language as tl
 
 from hyperflare_recipes.components.grouped_convolution import _round
 from hyperflare_recipes.components.speculation import PreparedSpeculativeDistributions
+from .vocabulary_topk import _row_is_live
 
 DRAFT_CANDIDATES = 64
 BLOCK = 4096
@@ -856,27 +857,39 @@ class PreparedDraftBlockBroadcast:
     exact proposal probabilities and validity survive. No peer-dependent operation
     may consume a local proposal before finish(). Subsequent confidence features
     must be reconstructed from the canonical preceding tokens.
+
+    With ``compact=True``, ``finish()`` assumes ``active`` and ``limits`` masking
+    has already been applied by the fused draft walk and does not update ``sampled``.
     """
 
     @staticmethod
-    def broadcast_layout(batch, depth):
-        return dict(support_ids=((depth, batch, DRAFT_CANDIDATES), torch.int64),
-                    support_probabilities=((depth, batch, DRAFT_CANDIDATES), torch.float32),
-                    sampled=((depth, batch), torch.int64), valid=((depth, batch), torch.bool))
+    def broadcast_layout(batch, depth, *, support_width=DRAFT_CANDIDATES, compact=False):
+        lead = (batch, depth) if compact else (depth, batch)
+        return dict(
+            support_ids=((*lead, support_width), torch.int64),
+            support_probabilities=((*lead, support_width), torch.float32),
+            sampled=(lead, torch.int64),
+            valid=(lead, torch.bool),
+        )
 
     def __init__(self, proposals, drafts, probabilities, valid, sampled, *, runtime,
-                 session, coordinator, name, write_dense=True):
+                 session, coordinator, name, write_dense=True, support_width=DRAFT_CANDIDATES, compact=False):
         from hyperflare_recipes.components.collectives import PreparedBroadcast
 
         batch, depth = drafts.shape
-        if not proposals or len(proposals) != depth or any(p.broadcast is not None for p in proposals):
+        if type(support_width) is not int or not 1 <= support_width <= DRAFT_CANDIDATES:
+            raise ValueError(f"block proposal support_width must be in [1, {DRAFT_CANDIDATES}]")
+        if compact:
+            if write_dense or proposals:
+                raise ValueError("compact block proposal broadcast requires write_dense=False and no per-step proposals")
+        elif not proposals or len(proposals) != depth or any(p.broadcast is not None for p in proposals):
             raise ValueError("block proposal broadcast requires an unbroadcast complete proposal chain")
         if (valid.shape != drafts.shape or sampled.shape != (batch,)
                 or (write_dense and (probabilities is None or probabilities.shape[:2] != (batch, depth)))
                 or (not write_dense and probabilities is not None and probabilities.shape[:2] != (batch, depth))):
             raise ValueError("block proposal outputs must cover every request and draft position")
-        self.write_dense = bool(write_dense)
-        self.layout = self.broadcast_layout(batch, depth)
+        self.write_dense, self.compact, self.support_width = bool(write_dense), bool(compact), support_width
+        self.layout = self.broadcast_layout(batch, depth, support_width=support_width, compact=self.compact)
         examples = {key: torch.empty(shape, dtype=dtype, device=drafts.device)
                     for key, (shape, dtype) in self.layout.items()}
         for index, proposal in enumerate(proposals):
@@ -885,11 +898,29 @@ class PreparedDraftBlockBroadcast:
         self.broadcast = PreparedBroadcast(tuple(examples.values()), runtime=runtime, session=session,
             coordinator=coordinator, name=name).functional(session=session)
 
-    def begin(self, device):
-        return {key: torch.empty(shape, dtype=dtype, device=device)
-                for key, (shape, dtype) in self.layout.items()}
+    def begin(self, device, *, drafts=None, valid=None):
+        reuse = {"sampled": drafts, "valid": valid} if self.compact else {}
+        target_device = torch.device(device)
+        if target_device.type == "cuda" and target_device.index is None:
+            target_device = torch.device("cuda", torch.cuda.current_device())
+        state = {}
+        for key, (shape, dtype) in self.layout.items():
+            alias = reuse.get(key)
+            if alias is not None:
+                if (alias.shape != shape or alias.dtype != dtype
+                        or alias.device != target_device or not alias.is_contiguous()):
+                    raise ValueError(
+                        f"compact block proposal broadcast {key} requires contiguous "
+                        f"{dtype} {shape} on {target_device}"
+                    )
+                state[key] = alias
+            else:
+                state[key] = torch.empty(shape, dtype=dtype, device=target_device)
+        return state
 
     def retain(self, state, position, scratch, sampled):
+        if self.compact:
+            raise ValueError("compact block proposal broadcast does not retain per-step scratch")
         state["support_ids"][position].copy_(scratch["support_ids"])
         state["support_probabilities"][position].copy_(scratch["support_probabilities"])
         state["sampled"][position].copy_(sampled)
@@ -897,6 +928,14 @@ class PreparedDraftBlockBroadcast:
 
     def finish(self, state, drafts, probabilities, valid, sampled, active, limits, *, write_dense=None):
         self.broadcast(tuple(state.values()))
+        if self.compact:
+            if write_dense:
+                raise ValueError("compact block proposal broadcast does not write dense probabilities")
+            if state["sampled"] is not drafts:
+                drafts.copy_(state["sampled"])
+            if state["valid"] is not valid:
+                valid.copy_(state["valid"])
+            return state["support_ids"], state["support_probabilities"]
         drafts.copy_(state["sampled"].T)
         sampled.copy_(state["sampled"][-1])
         positions = torch.arange(drafts.shape[1], device=drafts.device)
@@ -910,7 +949,8 @@ class PreparedDraftBlockBroadcast:
             # unit probability mass and exact q(0) by summation over matching IDs.
             is_zero = support_ids == 0
             first_zero = is_zero & (is_zero.to(torch.int32).cumsum(-1) == 1)
-            support_probs = torch.where(is_zero & ~first_zero, 0.0, raw_probs).contiguous()
+            zero_mass = torch.where(is_zero, raw_probs, 0.0).amax(dim=-1, keepdim=True)
+            support_probs = torch.where(first_zero, zero_mass, torch.where(is_zero, 0.0, raw_probs)).contiguous()
             return support_ids, support_probs
         probabilities.zero_()
         probabilities.scatter_(2, state["support_ids"].permute(1, 0, 2),
@@ -918,17 +958,15 @@ class PreparedDraftBlockBroadcast:
         return None
 
 
-def _fused_walk_launch_config(rank_dim: int, k_pad: int) -> tuple[int, int]:
-    block_r = min(128, max(16, triton.next_power_of_2(rank_dim)))
-    num_warps = 2 if k_pad <= 16 else 4
-    return block_r, num_warps
+def _fused_walk_launch_config(rank_dim: int) -> tuple[int, int]:
+    return min(128, max(16, triton.next_power_of_2(rank_dim))), 4
 
 
 @triton.jit
 def _fused_selector_draft_walk(
     PredecessorW, SuccessorW, Features, Unary, ShortlistIds, InitialPred,
     Histogram, Slots, Generations, LiveRows, Generation, Status, TopK, Params,
-    GrammarMask, GrammarEnabled, Seed, BaseOffset,
+    GrammarMask, GrammarEnabled, Seed, BaseOffset, Active, Limits,
     OutSupportIds, OutSupportProbs, OutSampled, OutValid,
     pred_w_stride, succ_w_stride,
     feat_b_stride, feat_t_stride,
@@ -941,33 +979,18 @@ def _fused_selector_draft_walk(
     SUPPORT: tl.constexpr, K_PAD: tl.constexpr, K_OUT: tl.constexpr,
     RANK_DIM: tl.constexpr, BLOCK_R: tl.constexpr,
     RUNNING_VAL: tl.constexpr,
+    HAS_ACTIVE_LIMITS: tl.constexpr,
+    COMPACT_OUT: tl.constexpr,
 ):
     """Single persistent per-request walk fusing selector scoring and conditional draft sampling."""
     row = tl.program_id(0)
     row_i64 = row.to(tl.int64)
-    live_rows = tl.load(LiveRows)
-    slot = tl.load(Slots + row).to(tl.int64)
-    safe = tl.minimum(tl.maximum(slot, 0), CAPACITY - 1)
-    selected = (
-        (row < live_rows) & (live_rows >= 0) & (live_rows <= BATCH)
-        & (slot >= 0) & (slot < CAPACITY)
-        & (tl.load(Generation + safe) == tl.load(Generations + row))
+    live, safe = _row_is_live(
+        Slots, Generations, LiveRows, Generation, Status,
+        row, CAPACITY, BATCH, BATCH_PAD, RUNNING_VAL,
     )
-
-    # Vectorized duplicate-slot detection matching _selected_row without BATCH-unrolled register pressure.
-    b_offs = tl.arange(0, BATCH_PAD)
-    b_mask = b_offs < BATCH
-    other_slots = tl.load(Slots + b_offs, mask=b_mask, other=-1).to(tl.int64)
-    other_safe = tl.minimum(tl.maximum(other_slots, 0), CAPACITY - 1)
-    other_gens = tl.load(Generations + b_offs, mask=b_mask, other=0)
-    other_state_gens = tl.load(Generation + other_safe, mask=b_mask, other=-1)
-    other_selected = (
-        b_mask & (b_offs < live_rows) & (live_rows >= 0) & (live_rows <= BATCH)
-        & (other_slots >= 0) & (other_slots < CAPACITY)
-        & (other_state_gens == other_gens)
-    )
-    sharing = tl.sum((other_selected & (other_slots == slot)).to(tl.int32), axis=0)
-    live = selected & (sharing <= 1) & (tl.load(Status + safe) == RUNNING_VAL)
+    row_active = (tl.load(Active + row) != 0) if HAS_ACTIVE_LIMITS else True
+    row_limit = tl.load(Limits + row) if HAS_ACTIVE_LIMITS else (DEPTH + 1)
 
     temperature = tl.load(Params + safe * 6)
     top_p = tl.load(Params + safe * 6 + 1)
@@ -983,8 +1006,7 @@ def _fused_selector_draft_walk(
     )
     grammar_enabled = tl.load(GrammarEnabled + safe) != 0
     raw_top_k = tl.load(TopK + safe)
-    packed_top_k = tl.where(raw_top_k > 0, raw_top_k, V)
-    top_k = tl.minimum(tl.maximum(packed_top_k, 1), K_OUT)
+    top_k = tl.minimum(tl.maximum(tl.where(raw_top_k > 0, raw_top_k, V), 1), 64)
     temp_divisor = tl.where(temperature > 0.0, temperature, 1.0)
     seed = tl.load(Seed + row)
     base_offset = tl.load(BaseOffset + row)
@@ -993,56 +1015,40 @@ def _fused_selector_draft_walk(
     is_support = k_offs < SUPPORT
     d_offs = tl.arange(0, D_PAD)
     r_offs = tl.arange(0, BLOCK_R)
-
     prev_token = tl.load(InitialPred + row).to(tl.int64)
     prefix_tokens = tl.full((D_PAD,), -1, dtype=tl.int32)
 
     for t in range(DEPTH):
         pred_valid = (prev_token >= 0) & (prev_token < PRED_VOCAB)
         safe_pred = tl.minimum(tl.maximum(prev_token, 0), PRED_VOCAB - 1)
-
-        raw_ids = tl.load(
-            ShortlistIds + row_i64 * id_b_stride + t * id_t_stride + k_offs,
-            mask=is_support, other=0,
-        ).to(tl.int64)
-        unary_val = tl.load(
-            Unary + row_i64 * unary_b_stride + t * unary_t_stride + k_offs,
-            mask=is_support, other=-float("inf"),
-        ).to(tl.float32)
+        raw_ids = tl.load(ShortlistIds + row_i64 * id_b_stride + t * id_t_stride + k_offs, mask=is_support, other=0).to(tl.int64)
+        unary_val = tl.load(Unary + row_i64 * unary_b_stride + t * unary_t_stride + k_offs, mask=is_support, other=-float("inf")).to(tl.float32)
         cand_in_succ = is_support & pred_valid & (raw_ids >= 0) & (raw_ids < SUCC_VOCAB)
         safe_succ_ids = tl.minimum(tl.maximum(raw_ids, 0), SUCC_VOCAB - 1)
 
-        # Score only the chosen predecessor row against the K shortlisted successor rows.
+        # Score the chosen predecessor row against the K shortlisted successor rows with overlapped loads.
         acc = tl.zeros((K_PAD,), dtype=tl.float32)
         feat_base = row_i64 * feat_b_stride + t * feat_t_stride
         pred_base = safe_pred * pred_w_stride
         for r0 in tl.static_range(0, RANK_DIM, BLOCK_R):
             r_idx = r0 + r_offs
             r_valid = r_idx < RANK_DIM
-            p_val = tl.load(PredecessorW + pred_base + r_idx, mask=r_valid, other=0).to(tl.float32)
+            p_val = tl.load(PredecessorW + pred_base + r_idx, mask=r_valid, other=0, eviction_policy="evict_first").to(tl.float32)
             f_val = tl.load(Features + feat_base + r_idx, mask=r_valid, other=0).to(tl.float32)
-            coded_f32 = _round(p_val * f_val).to(tl.float32)
             s_val = tl.load(
                 SuccessorW + safe_succ_ids[:, None] * succ_w_stride + r_idx[None, :],
-                mask=is_support[:, None] & r_valid[None, :], other=0,
+                mask=is_support[:, None] & r_valid[None, :], other=0, eviction_policy="evict_first",
             ).to(tl.float32)
-            acc += tl.sum(s_val * coded_f32[None, :], axis=1)
-        corr_f32 = _round(acc).to(tl.float32)
-        score = tl.where(cand_in_succ, unary_val + corr_f32, -float("inf"))
+            acc += tl.sum(s_val * _round(p_val * f_val).to(tl.float32)[None, :], axis=1)
+        score = tl.where(cand_in_succ, unary_val + _round(acc).to(tl.float32), -float("inf"))
 
         present = is_support & (raw_ids >= 0) & (raw_ids < V)
         token_i32 = raw_ids.to(tl.int32)
         if not neutral:
             count = tl.load(Histogram + safe * hist_stride + token_i32, mask=present, other=0)
-            matches = (
-                (token_i32[:, None] == prefix_tokens[None, :])
-                & (d_offs[None, :] < t)
-                & (prefix_tokens[None, :] >= 0)
-                & (prefix_tokens[None, :] < V)
-            )
+            matches = (token_i32[:, None] == prefix_tokens[None, :]) & (d_offs[None, :] < t) & (prefix_tokens[None, :] >= 0) & (prefix_tokens[None, :] < V)
             count += tl.sum(matches.to(tl.int32), axis=1)
-            adjusted = tl.where(score > 0.0, tl.math.div_rn(score, repetition), score * repetition)
-            score = tl.where(count > 0, adjusted, score)
+            score = tl.where(count > 0, tl.where(score > 0.0, tl.math.div_rn(score, repetition), score * repetition), score)
             score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
         score = tl.math.div_rn(score, temp_divisor)
         if grammar_enabled:
@@ -1051,8 +1057,7 @@ def _fused_selector_draft_walk(
 
         has_nan = tl.max((present & (score != score)).to(tl.int32), axis=0)
         max_pre = tl.where(has_nan != 0, float("nan"), tl.max(tl.where(present, score, -float("inf")), axis=0))
-        finite_pre = (max_pre == max_pre) & (tl.abs(max_pre) < float("inf"))
-        valid_pre = live & finite_pre
+        valid_pre = live & (max_pre == max_pre) & (tl.abs(max_pre) < float("inf"))
 
         keys = tl.where(
             present,
@@ -1066,27 +1071,26 @@ def _fused_selector_draft_walk(
         s_present = sorted_keys != -9223372036854775808
         s_finite = s_present & (s_scores == s_scores) & (s_scores != float("inf")) & (s_scores != -float("inf"))
 
-        # Top-k pivot over support plus implicit -inf padding for top_k > SUPPORT.
         at_k = (k_offs == top_k - 1) & s_present
         has_at_k = tl.max(at_k.to(tl.int32), axis=0) != 0
-        pivot_nan = tl.max((at_k & (s_scores != s_scores)).to(tl.int32), axis=0) != 0
-        pivot_val = tl.max(tl.where(at_k, s_scores, -float("inf")), axis=0)
-        pivot = tl.where(has_at_k, tl.where(pivot_nan, float("nan"), pivot_val), -float("inf"))
-        if V < K_OUT:
-            is_dup = present & (
-                tl.sum(
-                    ((token_i32[:, None] == token_i32[None, :]) & present[None, :] & (k_offs[None, :] < k_offs[:, None])).to(tl.int32),
-                    axis=1,
-                ) > 0
+        at_k_has_nan = tl.max((at_k & (s_scores != s_scores)).to(tl.int32), axis=0) != 0
+        at_k_score = tl.max(tl.where(at_k, s_scores, -float("inf")), axis=0)
+        pivot = tl.where(has_at_k, tl.where(at_k_has_nan, float("nan"), at_k_score), -float("inf"))
+        if V < 64:
+            earlier_match = (
+                (token_i32[:, None] == token_i32[None, :])
+                & present[None, :]
+                & (k_offs[None, :] < k_offs[:, None])
             )
-            pool_present = V + tl.sum(is_dup.to(tl.int32), axis=0)
-            pivot = tl.where(top_k > pool_present, float("nan"), pivot)
+            is_dup = present & (tl.sum(earlier_match.to(tl.int32), axis=1) > 0)
+            dup_count = tl.sum(is_dup.to(tl.int32), axis=0)
+            pivot = tl.where(top_k > (V + dup_count), float("nan"), pivot)
         kept = s_finite & (s_scores >= pivot)
-        maximum = tl.max(tl.where(kept, s_scores, -float("inf")), axis=0)
-        weights = tl.where(kept, tl.exp(s_scores - maximum), 0.0)
+        max_kept = tl.max(tl.where(kept, s_scores, -float("inf")), axis=0)
+        weights = tl.where(kept, tl.exp(s_scores - max_kept), 0.0)
         probs = weights / tl.sum(weights, axis=0)
-        before = tl.cumsum(probs, axis=0) - probs
-        cutoff = tl.min(tl.where(kept & (before < top_p), probs, float("inf")), axis=0)
+        before_prob = tl.cumsum(probs, axis=0) - probs
+        cutoff = tl.min(tl.where(kept & (before_prob < top_p), probs, float("inf")), axis=0)
         kept &= probs >= cutoff
         probs = tl.where(kept, probs, 0.0)
         probs = probs / tl.sum(probs, axis=0)
@@ -1099,118 +1103,132 @@ def _fused_selector_draft_walk(
         step_offset = ((base_offset + (4 * t).to(tl.int64)) & tl.full((), 4294967295, dtype=tl.int64)).to(tl.uint32)
         uniform = tl.rand(seed, step_offset)
         cumulative = tl.cumsum(probs, axis=0)
-        chosen = tl.sum(((cumulative <= uniform) & kept).to(tl.int32), axis=0)
-        last = tl.max(tl.where(kept, k_offs, 0), axis=0)
-        chosen = tl.minimum(chosen, last)
-        sampled = tl.sum(tl.where(k_offs == chosen, s_tokens, 0), axis=0)
-        sampled = tl.where(valid, sampled, 0)
+        last_kept = tl.max(tl.where(kept, k_offs, 0), axis=0)
+        chosen = tl.minimum(tl.sum(((cumulative <= uniform) & kept).to(tl.int32), axis=0), last_kept)
+        sampled_token = tl.sum(tl.where(k_offs == chosen, s_tokens, 0), axis=0)
+        sampled = tl.where(valid, sampled_token, 0)
 
-        # Pad non-kept and tail slots with token zero carrying its exact kept probability (or 1.0 if invalid).
-        zero_prob = tl.sum(tl.where(kept & (s_tokens == 0), probs, 0.0), axis=0)
-        pad_prob = tl.where(valid, zero_prob, 1.0)
+        step_idx = (row_i64 * DEPTH + t) if COMPACT_OUT else (t * BATCH + row_i64)
+        sup_base = step_idx * K_OUT
         sup_ids = tl.where(valid & kept, s_tokens, 0).to(tl.int64)
-        sup_probs = tl.where(valid, tl.where(kept, probs, zero_prob), 1.0)
-        sup_base = (t * BATCH + row_i64) * K_OUT
+        if COMPACT_OUT:
+            # Deduplicated [B, D, K_OUT]: kept slots carry probs, unused carry (0, 0.0), invalid puts 1.0 at slot 0.
+            sup_probs = tl.where(valid, tl.where(kept, probs, 0.0), tl.where(k_offs == 0, 1.0, 0.0))
+        else:
+            zero_prob = tl.sum(tl.where(kept & (s_tokens == 0), probs, 0.0), axis=0)
+            pad_prob = tl.where(valid, zero_prob, 1.0)
+            sup_probs = tl.where(valid, tl.where(kept, probs, zero_prob), 1.0)
+            if K_OUT > K_PAD:
+                for tail in tl.static_range(K_PAD, K_OUT, K_PAD):
+                    tl.store(OutSupportIds + sup_base + tail + k_offs, tl.zeros((K_PAD,), dtype=tl.int64))
+                    tl.store(OutSupportProbs + sup_base + tail + k_offs, tl.full((K_PAD,), pad_prob, dtype=tl.float32))
         tl.store(OutSupportIds + sup_base + k_offs, sup_ids, mask=k_offs < K_OUT)
         tl.store(OutSupportProbs + sup_base + k_offs, sup_probs, mask=k_offs < K_OUT)
-        if K_OUT > K_PAD:
-            for tail in tl.static_range(K_PAD, K_OUT, K_PAD):
-                tl.store(OutSupportIds + sup_base + tail + k_offs, tl.zeros((K_PAD,), dtype=tl.int64))
-                tl.store(OutSupportProbs + sup_base + tail + k_offs, tl.full((K_PAD,), pad_prob, dtype=tl.float32))
-        tl.store(OutSampled + t * BATCH + row_i64, sampled.to(tl.int64))
-        tl.store(OutValid + t * BATCH + row_i64, valid)
+        tl.store(OutSampled + step_idx, sampled.to(tl.int64))
+        tl.store(OutValid + step_idx, (valid & row_active & (t < row_limit - 1)) if HAS_ACTIVE_LIMITS else valid)
 
-        # Propagate sampled token (0 on invalid step) to subsequent predecessor scoring and prefix counts.
         prev_token = sampled.to(tl.int64)
         prefix_tokens = tl.where(d_offs == t, sampled, prefix_tokens)
+
+
+def _tensor_ok(tensor, device, shape, dtypes, *, contig=True) -> bool:
+    return (
+        isinstance(tensor, torch.Tensor) and tensor.device == device and tensor.dtype in dtypes
+        and (shape is None or tensor.shape == shape)
+        and (tensor.is_contiguous() if contig else (tensor.ndim > 0 and tensor.stride(-1) == 1))
+    )
+
+
+def _selector_and_requests_ok(weights, requests) -> tuple[torch.device, int] | None:
+    if not isinstance(weights, dict) or "predecessor" not in weights or "successor" not in weights:
+        return None
+    pred_w, succ_w = weights["predecessor"], weights["successor"]
+    if (not isinstance(pred_w, torch.Tensor) or not pred_w.is_cuda
+            or not _tensor_ok(pred_w, pred_w.device, None, (torch.bfloat16,), contig=False)
+            or not _tensor_ok(succ_w, pred_w.device, None, (torch.bfloat16,), contig=False)
+            or pred_w.ndim != 2 or succ_w.ndim != 2
+            or pred_w.shape[0] <= 0 or succ_w.shape[0] <= 0 or pred_w.shape[1] <= 0 or pred_w.shape[1] != succ_w.shape[1]):
+        return None
+    device = pred_w.device
+    vocab = getattr(requests, "vocab_size", 0)
+    cap = getattr(requests, "capacity", 0)
+    if not 0 < vocab < 2**31 or cap <= 0:
+        return None
+    int_t = (torch.int32, torch.int64)
+    req_checks = (
+        (requests.histogram, (cap, vocab), (torch.int32,), False),
+        (requests.grammar_mask, (cap, triton.cdiv(vocab, 32)), (torch.int32,), False),
+        (requests.parameters, (cap, 6), (torch.float32,), True),
+        (requests.generation, (cap,), int_t, True),
+        (requests.status, (cap,), int_t, True),
+        (requests.top_k, (cap,), int_t, True),
+        (requests.grammar_enabled, (cap,), (torch.bool, torch.uint8, *int_t), True),
+    )
+    if not all(_tensor_ok(t, device, sh, dt, contig=cg) for t, sh, dt, cg in req_checks):
+        return None
+    return device, pred_w.shape[1]
+
+
+def can_prepare_fused_selector_walk(selector, batch: int, depth: int, requests) -> bool:
+    """Return True when ``selector`` and ``requests`` satisfy the compact fused draft-walk contract."""
+    support = getattr(selector, "top_k", 0)
+    if not (1 <= batch <= _MAX_FUSED_WALK_BATCH and 1 <= depth <= _MAX_FUSED_WALK_DEPTH and 1 <= support <= _MAX_FUSED_WALK_SUPPORT):
+        return False
+    weights = getattr(selector, "weights", None)
+    checked = _selector_and_requests_ok(weights, requests)
+    if checked is None:
+        return False
+    proj = weights.get("projection")
+    return isinstance(proj, torch.Tensor) and proj.ndim == 2 and _tensor_ok(proj, checked[0], (checked[1], proj.shape[1]), (torch.bfloat16,), contig=False)
 
 
 def can_fused_selector_draft_walk(
     weights, features, unary, shortlist_ids, initial_pred,
     requests, slots, generations, live_rows, seed, base_offset, block_state,
+    *, active=None, limits=None, compact: bool = False,
 ) -> bool:
-    if not isinstance(weights, dict) or "predecessor" not in weights or "successor" not in weights:
+    checked = _selector_and_requests_ok(weights, requests)
+    if checked is None or block_state is None or (active is None) != (limits is None):
         return False
-    pred_w, succ_w = weights["predecessor"], weights["successor"]
-    if (not isinstance(pred_w, torch.Tensor) or not isinstance(succ_w, torch.Tensor)
-            or not pred_w.is_cuda or not succ_w.is_cuda
-            or pred_w.dtype != torch.bfloat16 or succ_w.dtype != torch.bfloat16
-            or pred_w.ndim != 2 or succ_w.ndim != 2
-            or pred_w.stride(1) != 1 or succ_w.stride(1) != 1
-            or pred_w.shape[0] <= 0 or succ_w.shape[0] <= 0
-            or pred_w.shape[1] <= 0 or pred_w.shape[1] != succ_w.shape[1]):
+    if compact and (active is None or limits is None):
         return False
-    device = pred_w.device
-    if (features.ndim != 3 or unary.ndim != 3 or shortlist_ids.ndim != 3
-            or features.device != device or unary.device != device or shortlist_ids.device != device
-            or features.dtype != torch.bfloat16 or unary.dtype != torch.float32 or shortlist_ids.dtype != torch.int64
-            or features.stride(2) != 1 or unary.stride(2) != 1 or shortlist_ids.stride(2) != 1):
+    device, rank_dim = checked
+    if (not _tensor_ok(features, device, None, (torch.bfloat16,), contig=False)
+            or not _tensor_ok(unary, device, None, (torch.float32, torch.bfloat16), contig=False)
+            or not _tensor_ok(shortlist_ids, device, None, (torch.int64,), contig=False)
+            or features.ndim != 3 or unary.ndim != 3 or shortlist_ids.ndim != 3):
         return False
-    batch, depth, rank_dim = features.shape
+    batch, depth, feat_rank = features.shape
     support = unary.shape[2]
-    if (rank_dim != pred_w.shape[1]
-            or unary.shape[:2] != (batch, depth) or shortlist_ids.shape != (batch, depth, support)
-            or not 1 <= batch <= _MAX_FUSED_WALK_BATCH
-            or not 1 <= depth <= _MAX_FUSED_WALK_DEPTH
-            or not 1 <= support <= _MAX_FUSED_WALK_SUPPORT):
+    if (feat_rank != rank_dim or unary.shape[:2] != (batch, depth) or shortlist_ids.shape != (batch, depth, support)
+            or not (1 <= batch <= _MAX_FUSED_WALK_BATCH and 1 <= depth <= _MAX_FUSED_WALK_DEPTH and 1 <= support <= _MAX_FUSED_WALK_SUPPORT)):
         return False
-    vocab = getattr(requests, "vocab_size", 0)
-    capacity = getattr(requests, "capacity", 0)
-    if not 0 < vocab < 2**31 or capacity <= 0:
-        return False
-    req_tensors = (
-        requests.histogram, requests.generation, requests.status,
-        requests.top_k, requests.parameters, requests.grammar_mask, requests.grammar_enabled,
-    )
-    if any(not isinstance(t, torch.Tensor) or t.device != device for t in req_tensors):
-        return False
-    if (requests.histogram.shape != (capacity, vocab) or requests.histogram.dtype != torch.int32
-            or requests.histogram.stride(1) != 1
-            or requests.grammar_mask.shape != (capacity, triton.cdiv(vocab, 32))
-            or requests.grammar_mask.dtype != torch.int32 or requests.grammar_mask.stride(1) != 1
-            or requests.parameters.shape != (capacity, 6) or requests.parameters.dtype != torch.float32
-            or not requests.parameters.is_contiguous()
-            or requests.generation.shape != (capacity,) or requests.generation.dtype not in (torch.int32, torch.int64)
-            or not requests.generation.is_contiguous()
-            or requests.status.shape != (capacity,) or requests.status.dtype not in (torch.int32, torch.int64)
-            or not requests.status.is_contiguous()
-            or requests.top_k.shape != (capacity,) or requests.top_k.dtype not in (torch.int32, torch.int64)
-            or not requests.top_k.is_contiguous()
-            or requests.grammar_enabled.shape != (capacity,)
-            or requests.grammar_enabled.dtype not in (torch.bool, torch.uint8, torch.int32, torch.int64)
-            or not requests.grammar_enabled.is_contiguous()):
-        return False
-    step_checks = (
+    int_t = (torch.int32, torch.int64)
+    step_checks = [
         (initial_pred, (batch,), (torch.int64,)),
-        (slots, (batch,), (torch.int32, torch.int64)),
+        (slots, (batch,), int_t),
         (generations, (batch,), (requests.generation.dtype,)),
-        (live_rows, (1,), (torch.int32, torch.int64)),
+        (live_rows, (1,), int_t),
         (seed, (batch,), (torch.int64,)),
         (base_offset, (batch,), (torch.int64,)),
-    )
-    for tensor, shape, dtypes in step_checks:
-        if (not isinstance(tensor, torch.Tensor) or tensor.device != device
-                or tensor.shape != shape or tensor.dtype not in dtypes or not tensor.is_contiguous()):
-            return False
-    if (block_state is None
-            or not all(k in block_state for k in ("support_ids", "support_probabilities", "sampled", "valid"))):
+    ]
+    if active is not None:
+        step_checks.extend([
+            (active, (batch,), (torch.bool,)),
+            (limits, (batch,), int_t),
+        ])
+    if any(not _tensor_ok(t, device, sh, dt) for t, sh, dt in step_checks):
         return False
-    expected_state = (
-        ("support_ids", (depth, batch, DRAFT_CANDIDATES), torch.int64),
-        ("support_probabilities", (depth, batch, DRAFT_CANDIDATES), torch.float32),
-        ("sampled", (depth, batch), torch.int64),
-        ("valid", (depth, batch), torch.bool),
+    expected = PreparedDraftBlockBroadcast.broadcast_layout(
+        batch, depth, support_width=support if compact else DRAFT_CANDIDATES, compact=compact,
     )
-    for key, shape, dtype in expected_state:
-        t = block_state[key]
-        if t.device != device or t.shape != shape or t.dtype != dtype or not t.is_contiguous():
-            return False
-    return True
+    return all(key in block_state and _tensor_ok(block_state[key], device, sh, (dt,)) for key, (sh, dt) in expected.items())
 
 
 def fused_selector_draft_walk(
     weights, features, unary, shortlist_ids, initial_pred,
     requests, slots, generations, live_rows, seed, base_offset, block_state,
+    *, active=None, limits=None, compact: bool = False,
 ) -> None:
     """Execute the full sequential selector-scoring and conditional sampling walk in one launch."""
     from ignition.components.sampling import RUNNING
@@ -1221,12 +1239,18 @@ def fused_selector_draft_walk(
     batch_pad = max(2, triton.next_power_of_2(batch))
     d_pad = max(2, triton.next_power_of_2(depth))
     k_pad = max(2, triton.next_power_of_2(support))
-    block_r, num_warps = _fused_walk_launch_config(rank_dim, k_pad)
+    k_out = support if compact else DRAFT_CANDIDATES
+    has_active_limits = active is not None and limits is not None
+    if compact and not has_active_limits:
+        raise ValueError("compact fused selector draft walk requires active and limits tensors")
+    block_r, num_warps = _fused_walk_launch_config(rank_dim)
     torch.library.wrap_triton(_fused_selector_draft_walk)[(batch,)](
         pred_w, succ_w, features, unary, shortlist_ids, initial_pred,
         requests.histogram, slots, generations, live_rows,
         requests.generation, requests.status, requests.top_k, requests.parameters,
         requests.grammar_mask, requests.grammar_enabled, seed, base_offset,
+        active if has_active_limits else requests.grammar_enabled,
+        limits if has_active_limits else slots,
         block_state["support_ids"], block_state["support_probabilities"],
         block_state["sampled"], block_state["valid"],
         pred_w.stride(0), succ_w.stride(0),
@@ -1236,7 +1260,7 @@ def fused_selector_draft_walk(
         requests.histogram.stride(0), requests.grammar_mask.stride(0),
         pred_w.shape[0], succ_w.shape[0], int(requests.vocab_size),
         int(requests.capacity), batch, batch_pad, depth, d_pad,
-        support, k_pad, DRAFT_CANDIDATES, rank_dim, block_r,
-        RUNNING,
+        support, k_pad, k_out, rank_dim, block_r,
+        RUNNING, has_active_limits, compact,
         num_warps=num_warps, enable_fp_fusion=False,
     )

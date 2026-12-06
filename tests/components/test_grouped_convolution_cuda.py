@@ -79,7 +79,6 @@ def _reference_conv(x, delta, base, *, group, width, taps, side):
 )
 def test_fused_conv_residual_norm_and_2d_conv_match_qwen3_rmsnorm(rows, hidden, group, width, taps):
     """2D convolve, fused finish+residual+Qwen3RMSNorm, and standalone qwen3_rmsnorm match reference rounding."""
-    from types import SimpleNamespace
     from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
     from hyperflare_recipes.components.grouped_convolution import (
         PreparedGroupedConvolution,
@@ -143,16 +142,12 @@ def test_fused_conv_residual_norm_and_2d_conv_match_qwen3_rmsnorm(rows, hidden, 
     assert mismatches_qwen3 < mismatches_fp32w
 
     # Replay inside a CUDA graph and assert zero steady-state allocations.
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        compiled_fused()
-    out_res_buf.zero_()
-    out_norm_buf.zero_()
-    alloc_before = torch.cuda.memory_stats()["allocation.all.allocated"]
-    graph.replay()
-    torch.cuda.synchronize()
-    alloc_after = torch.cuda.memory_stats()["allocation.all.allocated"]
-    assert alloc_after == alloc_before
+    from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay
+
+    assert_cuda_graph_zero_alloc_replay(
+        compiled_fused,
+        reset=lambda: (out_res_buf.zero_(), out_norm_buf.zero_()),
+    )
     torch.testing.assert_close(out_res_buf, expected_res, atol=0, rtol=0)
     torch.testing.assert_close(out_norm_buf, expected_norm, atol=0.0625, rtol=2e-2)
 
@@ -187,14 +182,12 @@ def test_fused_conv_residual_norm_and_2d_conv_match_qwen3_rmsnorm(rows, hidden, 
 @torch.no_grad()
 def test_fused_conv_triton_mutation_metadata():
     """Triton wrapper mutation analysis sees exact output buffers and zero unintended input aliases."""
-    from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors, kernel_side_table
     from hyperflare_recipes.components.grouped_convolution import (
         _convolve_2d,
-        _convolve_residual_indexed_norm,
         _convolve_residual_norm,
-        _qwen3_indexed_rmsnorm,
         _qwen3_rmsnorm,
     )
+    from tests.components._triton_test_support import triton_mutated_tensors
 
     torch.cuda.set_device(0)
     rows, hidden, group, width, taps = 8, 256, 16, 8, 2
@@ -204,31 +197,27 @@ def test_fused_conv_triton_mutation_metadata():
     res = torch.empty_like(x)
     w = torch.empty((hidden,), dtype=torch.bfloat16, device="cuda")
     out_r = torch.empty_like(x)
+    empty_r = torch.empty((0,), dtype=torch.bfloat16, device="cuda")
     out_n = torch.empty_like(x)
     idx = torch.arange(rows, dtype=torch.int64, device="cuda")
 
-    def mutated(kernel, args):
-        arguments = dict(zip(kernel.arg_names, args))
-        constants = {name: val for name, val in arguments.items() if not isinstance(val, torch.Tensor)}
-        tensors = {name: val for name, val in arguments.items() if isinstance(val, torch.Tensor)}
-        return set(get_mutated_tensors(
-            kernel_side_table.add_kernel(kernel),
-            kernel_side_table.add_constant_args(constants),
-            tensors,
-            {},
-        ))
-
-    assert mutated(_convolve_2d, (x, delta, base, out_r, hidden, group, width, taps, hidden, delta.stride(0), hidden, 0, 256)) == {"Y"}
-    assert mutated(
+    assert triton_mutated_tensors(
+        _convolve_2d, (x, delta, base, out_r, hidden, group, width, taps, hidden, delta.stride(0), hidden, 0, 256),
+    ) == {"Y"}
+    assert triton_mutated_tensors(
         _convolve_residual_norm,
-        (x, delta, base, res, w, out_r, out_n, hidden, group, width, taps, hidden, delta.stride(0), hidden, hidden, hidden, 1, 1e-6, 256),
+        (x, delta, base, res, w, x, out_r, out_n, 0, hidden, group, width, taps, hidden, delta.stride(0), hidden, hidden, hidden, 1, 1e-6, 256, False),
     ) == {"OutResidual", "OutNorm"}
-    assert mutated(
-        _convolve_residual_indexed_norm,
-        (x, delta, base, res, w, idx, out_n, rows, hidden, group, width, taps, hidden, delta.stride(0), hidden, hidden, 1, 1e-6, 256),
+    assert triton_mutated_tensors(
+        _convolve_residual_norm,
+        (x, delta, base, res, w, idx, empty_r, out_n, rows, hidden, group, width, taps, hidden, delta.stride(0), hidden, 0, hidden, 1, 1e-6, 256, True),
     ) == {"OutNorm"}
-    assert mutated(_qwen3_rmsnorm, (x, w, out_n, hidden, hidden, hidden, 1e-6, 256)) == {"Out"}
-    assert mutated(_qwen3_indexed_rmsnorm, (x, w, idx, out_n, rows, hidden, hidden, hidden, 1e-6, 256)) == {"Out"}
+    assert triton_mutated_tensors(
+        _qwen3_rmsnorm, (x, w, x, out_n, 0, hidden, hidden, hidden, 1e-6, 256, False),
+    ) == {"Out"}
+    assert triton_mutated_tensors(
+        _qwen3_rmsnorm, (x, w, idx, out_n, rows, hidden, hidden, hidden, 1e-6, 256, True),
+    ) == {"Out"}
 
 
 @cuda
@@ -359,22 +348,14 @@ def test_prepared_draft_fused_norm_conv_forward_cuda_parity_and_graph(logit_slic
     assert (out_logits - ref_logits).norm() / ref_logits.norm() < 1e-3
     assert (out_feat.float() - ref_feat.float()).norm() / ref_feat.float().norm() < 1e-3
 
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        compiled()
-    out_hidden.zero_()
-    out_logits.zero_()
-    out_feat.zero_()
-    alloc_before = torch.cuda.memory_stats()["allocation.all.allocated"]
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.cuda.memory_stats()["allocation.all.allocated"] == alloc_before
-    first_h, first_l, first_f = out_hidden.clone(), out_logits.clone(), out_feat.clone()
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.equal(out_hidden, first_h)
-    assert torch.equal(out_logits, first_l)
-    assert torch.equal(out_feat, first_f)
+    from tests.components._triton_test_support import assert_cuda_graph_zero_alloc_replay
+
+    assert_cuda_graph_zero_alloc_replay(
+        compiled,
+        outputs=(out_hidden, out_logits, out_feat),
+        reset=lambda: (out_hidden.zero_(), out_logits.zero_(), out_feat.zero_()),
+        check_determinism=True,
+    )
 
 
 class _FusedStepModule:
@@ -395,16 +376,12 @@ class _FusedStepModule:
         self.out_idx.copy_(idx_out)
 
 
-def _run_fused_step(module):
-    module()
-
-
 @cuda
 @torch.no_grad()
 def test_fused_conv_and_qwen3_rmsnorm_aot_guards_match_across_tp_ranks():
     """Fused conv+residual+norm and qwen3_rmsnorm share AOT guards across distinct rank objects."""
-    from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
     from hyperflare_recipes.components.grouped_convolution import PreparedGroupedConvolution
+    from tests.components._triton_test_support import compile_and_check_aot_guards
 
     torch.cuda.set_device(0)
     rows, hidden, group, width, taps = 16, 2560, 16, 8, 2
@@ -432,14 +409,7 @@ def test_fused_conv_and_qwen3_rmsnorm_aot_guards_match_across_tp_ranks():
         )
 
     rank0, rank1 = make_rank(101), make_rank(202)
-    compiled = torch.compile(
-        _run_fused_step,
-        backend=lambda graph, inputs: GraphModuleSerializableCallable(graph),
-        fullgraph=True,
-        dynamic=False,
-    ).aot_compile(((rank0,), {}))
-    assert compiled.guard_check(rank0)
-    assert compiled.guard_check(rank1)
+    compiled = compile_and_check_aot_guards(rank0, rank1)
     compiled(rank0)
     compiled(rank1)
     assert torch.isfinite(rank0.out_idx).all() and torch.isfinite(rank1.out_idx).all()

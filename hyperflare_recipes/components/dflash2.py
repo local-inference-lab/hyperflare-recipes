@@ -166,53 +166,91 @@ class PreparedContext:
                 slots, session=session, name=f"{name}.{index}.write",
                 caller_owned_placeholders=True).functional()
             self.layers.append((norm, writer))
-        self._unit_scale_writers = tuple(writer for _, writer in self.layers)
+        self._fused_scatter = self._prepare_fused_scatter(pool)
 
-    def functional(self):
-        return self
+    def _prepare_fused_scatter(self, pool):
+        if not self.layers or self.value_dim != self.key_dim:
+            return None
+        base = getattr(pool, "reserved_backing", None)
+        if base is None:
+            base = getattr(pool, "backing", None)
+        if (not isinstance(base, torch.Tensor) or not base.is_cuda or base.dtype != torch.uint8
+                or base.ndim != 2 or base.shape[0] <= 0 or base.shape[1] <= 0
+                or base.stride(0) <= 0 or base.stride(1) != 1):
+            return None
+        first_norm = self.layers[0][0]
+        if not isinstance(first_norm, Qwen3RMSNorm):
+            return None
+        eps = first_norm.variance_epsilon
+        base_ptr, storage_ptr = base.data_ptr(), base.untyped_storage().data_ptr()
+        expected_shape = (base.shape[0], self.window, self.kv_heads, self.key_dim)
+        tok_stride = head_stride = None
+        k_weights_list, offset_pairs = [], []
+        for norm, writer in self.layers:
+            if (not isinstance(norm, Qwen3RMSNorm) or norm.variance_epsilon != eps
+                    or not norm.weight.is_cuda or norm.weight.device != base.device
+                    or norm.weight.dtype != torch.bfloat16 or norm.weight.shape != (self.key_dim,)
+                    or not norm.weight.is_contiguous() or type(writer) is not _FunctionalPagedKVWriter):
+                return None
+            for scale_name in ("k_scale", "v_scale"):
+                scale = writer.arguments.get(scale_name)
+                if scale is not None and (scale.numel() != 1 or float(scale.item()) != 1.0):
+                    return None
+            k_cache, v_cache = writer.arguments.get("k_cache"), writer.arguments.get("v_cache")
+            if k_cache is None or v_cache is None:
+                return None
+            pair = []
+            for cache in (k_cache, v_cache):
+                if (not cache.is_cuda or cache.device != base.device or cache.dtype != torch.float8_e4m3fn
+                        or cache.shape != expected_shape or cache.stride(0) != base.stride(0)
+                        or cache.stride(3) != 1 or cache.stride(1) < 0 or cache.stride(2) < 0
+                        or cache.untyped_storage().data_ptr() != storage_ptr):
+                    return None
+                if tok_stride is None:
+                    tok_stride, head_stride = cache.stride(1), cache.stride(2)
+                elif (cache.stride(1), cache.stride(2)) != (tok_stride, head_stride):
+                    return None
+                ring_span = (self.window - 1) * tok_stride + (self.kv_heads - 1) * head_stride + self.key_dim
+                offset = cache.data_ptr() - base_ptr
+                if offset < 0 or offset + ring_span > base.shape[1]:
+                    return None
+                pair.append(offset)
+            k_weights_list.append(norm.weight)
+            offset_pairs.append(pair)
+        k_weights = persistent_copy(torch.stack(k_weights_list, dim=0).contiguous())
+        kv_offsets = persistent_copy(torch.tensor(offset_pairs, dtype=torch.int64, device=base.device))
+        return (base, k_weights, kv_offsets, tok_stride, head_stride, eps,
+                tuple(norm for norm, _ in self.layers), tuple(writer for _, writer in self.layers))
 
     def _try_fused_kv_scatter(self, kv, rope, slots) -> bool:
-        if not self.layers or not kv.is_cuda or kv.dtype != torch.bfloat16:
-            return False
-        if self.inverse.ndim != 1 or self.inverse.numel() * 2 != self.key_dim:
-            return False
-        if (rope.device != kv.device or self.inverse.device != kv.device
+        fused = getattr(self, "_fused_scatter", None)
+        if (fused is None or not kv.is_cuda or kv.dtype != torch.bfloat16
+                or self.inverse.ndim != 1 or self.inverse.numel() * 2 != self.key_dim
+                or rope.device != kv.device or self.inverse.device != kv.device
                 or rope.ndim not in (1, 2) or rope.shape[0] != kv.shape[0]):
             return False
-        unit_writers = getattr(self, "_unit_scale_writers", None)
-        if unit_writers is None or len(unit_writers) != len(self.layers):
+        cache_base, k_weights, kv_offsets, tok_stride, head_stride, eps, orig_norms, orig_writers = fused
+        if len(self.layers) != len(orig_norms):
             return False
-        eps = None
-        k_weights, k_caches, v_caches = [], [], []
-        for (norm, writer), default_writer in zip(self.layers, unit_writers, strict=True):
-            if (not isinstance(norm, Qwen3RMSNorm)
-                    or type(writer) is not _FunctionalPagedKVWriter
-                    or writer is not default_writer):
+        for (norm, writer), orig_norm, orig_writer in zip(self.layers, orig_norms, orig_writers, strict=True):
+            if norm is not orig_norm or writer is not orig_writer or not isinstance(norm, Qwen3RMSNorm):
                 return False
-            if eps is None:
-                eps = norm.variance_epsilon
-            elif norm.variance_epsilon != eps:
-                return False
-            k_cache = writer.arguments.get("k_cache")
-            v_cache = writer.arguments.get("v_cache")
-            if k_cache is None or v_cache is None:
-                return False
-            k_weights.append(norm.weight)
-            k_caches.append(k_cache)
-            v_caches.append(v_cache)
         if not can_context_kv_qwen3_norm_rope_scatter(
-            kv, k_weights, None, slots, k_caches, v_caches,
-            kv_heads=self.kv_heads, head_dim=self.key_dim, value_dim=self.value_dim,
-            window=self.window, eps=eps,
+            kv, k_weights, None, slots, cache_base, kv_offsets,
+            kv_heads=self.kv_heads, head_dim=self.key_dim, window=self.window,
+            cache_tok_stride=tok_stride, cache_head_stride=head_stride, value_dim=self.value_dim, eps=eps,
         ):
             return False
         cos_sin = _rotary_cos_sin(rope, self.inverse, kv.dtype)
         context_kv_qwen3_norm_rope_scatter(
-            kv, k_weights, cos_sin, slots, k_caches, v_caches,
-            kv_heads=self.kv_heads, head_dim=self.key_dim,
-            window=self.window, eps=eps,
+            kv, k_weights, cos_sin, slots, cache_base, kv_offsets,
+            kv_heads=self.kv_heads, head_dim=self.key_dim, window=self.window,
+            cache_tok_stride=tok_stride, cache_head_stride=head_stride, eps=eps,
         )
         return True
+
+    def functional(self):
+        return self
 
     def __call__(self, auxiliary, counts, metadata):
         m = metadata
@@ -350,7 +388,7 @@ class DraftAttention:
         count = (a.window + self.block_size + PAGE_TOKENS - 1) // PAGE_TOKENS
         self.staging = PreparedWindowStaging(self.history_key, self.history_value, scratch.key, scratch.value,
             scratch.window_key[:rows * count], scratch.window_value[:rows * count], metadata,
-            session=session, name=name + ".staging").functional(session=session)
+            zero_pad=False, session=session, name=name + ".staging").functional(session=session)
         self.pages = persistent_copy(
             torch.arange(rows * count, device=source.device, dtype=torch.int32).view(rows, count))
         staged_key = scratch.window_key[:rows * count]
@@ -795,7 +833,7 @@ class PooledDraftAttention:
         count = (a.window + block_size + PAGE_TOKENS - 1) // PAGE_TOKENS
         self.staged_key, self.staged_value = scratch.window_key[:rows * count], scratch.window_value[:rows * count]
         self.staging = PreparedWindowStaging(self.history_key, self.history_value, scratch.key, scratch.value,
-            self.staged_key, self.staged_value, metadata, session=session, name=name + ".staging")
+            self.staged_key, self.staged_value, metadata, zero_pad=False, session=session, name=name + ".staging")
         self.pages = torch.arange(rows * count, device=source.device, dtype=torch.int32).view(rows, count)
         self.lengths = buffers.zeros(metadata.lengths.shape, metadata.lengths.dtype)
         self.attention = PreparedPagedAttention(scratch.query, self.staged_key, self.staged_value,

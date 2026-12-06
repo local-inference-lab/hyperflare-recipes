@@ -39,62 +39,35 @@ def _reference_commit(
     group = VALUE_HEADS // KEY_HEADS
     for layer_index, layer in enumerate(records.layers):
         state = expected[layer]
-        delta_layer = records.delta[layer_index]
-        keys_layer = records.keys[layer_index]
-        decay_layer = records.decay[layer_index]
+        delta_layer, keys_layer, decay_layer = records.delta[layer_index], records.keys[layer_index], records.decay[layer_index]
         for req in range(min(num_seqs, counts.numel())):
-            slot = int(slots[req].item())
-            limit = min(int(counts[req].item()), window)
+            slot, limit = int(slots[req].item()), min(int(counts[req].item()), window)
             if slot == 0 or limit <= 0:
                 continue
             cur = state[slot]
             for pos in range(limit):
-                decay = decay_layer[req, :, pos][:, None, None]
-                delta = delta_layer[req, :, pos, :][:, :, None]
-                keys = keys_layer[req, :, pos, :].repeat_interleave(group, dim=0)[:, None, :]
-                cur = cur * decay
-                cur = cur + delta * keys
+                cur = cur * decay_layer[req, :, pos][:, None, None]
+                cur = cur + delta_layer[req, :, pos, :][:, :, None] * keys_layer[req, :, pos, :].repeat_interleave(group, dim=0)[:, None, :]
             state[slot] = cur
     return expected
 
 
-def _allocate_backing(
-    num_slots: int,
-    layers: tuple[int, ...],
-    device: torch.device,
-    *,
-    seed: int = 123,
-    inter_layer_gap: int = 102400,
-    tail_pad: int = 65536,
-) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
-    """Allocate a strided byte backing with per-layer FP32 recurrent state views."""
+def _allocate_backing(num_slots: int, layers: tuple[int, ...], device: torch.device, *, seed: int = 123):
     layer_bytes = VALUE_HEADS * 128 * 128 * 4
-    layer_stride = layer_bytes + inter_layer_gap
-    row_bytes = len(layers) * layer_stride + tail_pad
-    backing = torch.zeros((num_slots, row_bytes), dtype=torch.uint8, device=device)
+    layer_stride = layer_bytes + 102400
+    backing = torch.zeros((num_slots, len(layers) * layer_stride + 65536), dtype=torch.uint8, device=device)
     gen = torch.Generator(device=device).manual_seed(seed)
-    states: dict[int, torch.Tensor] = {}
+    states = {}
     for idx, layer in enumerate(layers):
-        offset = idx * layer_stride
-        view = backing[:, offset : offset + layer_bytes].view(torch.float32).view(
-            num_slots, VALUE_HEADS, 128, 128
-        )
+        off = idx * layer_stride
+        view = backing[:, off : off + layer_bytes].view(torch.float32).view(num_slots, VALUE_HEADS, 128, 128)
         view[1:].normal_(std=0.05, generator=gen)
         states[layer] = view
     return backing, states
 
 
-def _make_records(
-    layers: tuple[int, ...],
-    rows_capacity: int,
-    width: int,
-    device: torch.device,
-    *,
-    seed: int = 456,
-) -> GDNLayerRecords:
-    records = GDNLayerRecords.allocate(
-        layers, rows_capacity, device, key_heads=KEY_HEADS, value_heads=VALUE_HEADS, width=width
-    )
+def _make_records(layers: tuple[int, ...], rows: int, width: int, device: torch.device, *, seed: int = 456):
+    records = GDNLayerRecords.allocate(layers, rows, device, key_heads=KEY_HEADS, value_heads=VALUE_HEADS, width=width)
     gen = torch.Generator(device=device).manual_seed(seed)
     records.delta.normal_(std=0.05, generator=gen)
     records.keys.normal_(std=0.1, generator=gen)
@@ -102,13 +75,7 @@ def _make_records(
     return records
 
 
-def _make_metadata(
-    batch: int,
-    width: int,
-    slots: list[int],
-    live: int,
-    device: torch.device,
-) -> SimpleNamespace:
+def _make_metadata(batch: int, width: int, slots: list[int], live: int, device: torch.device):
     state_indices = torch.zeros((batch, width), dtype=torch.int32, device=device)
     state_indices[:, 0] = torch.tensor(slots, dtype=torch.int32, device=device)
     return SimpleNamespace(
@@ -121,63 +88,49 @@ def _make_metadata(
 @pytest.mark.parametrize("batch,num_layers", [(1, 2), (4, 2), (4, 24), (32, 36)])
 def test_commit_matches_fp32_reference_across_counts_null_slots_and_inactive_rows(batch, num_layers):
     """Both single-launch and wave-chunked commit match sequential FP32 recurrence with zero spills."""
-    device = torch.device("cuda")
-    layers = tuple(range(num_layers))
-    width = 8
-    num_slots = batch + 2
+    device, layers, width, num_slots = torch.device("cuda"), tuple(range(num_layers)), 8, batch + 2
     backing, states = _allocate_backing(num_slots, layers, device, seed=100 + batch + num_layers)
     records = _make_records(layers, batch, width, device, seed=200 + batch + num_layers)
 
-    # Cover counts 0, 1, 2, 3, 7, 8, count > window (clamped), null slot 0, and inactive rows.
-    pattern = [0, 1, 2, 3, 7, 8, 9, 4, 5, 6]
+    pattern = (0, 1, 2, 3, 7, 8, 9, 4, 5, 6)
     counts_list = [pattern[i % len(pattern)] for i in range(batch)]
-    if batch == 1:
-        slots_list = [1]
-        live = 1
-    else:
-        slots_list = [0 if i == batch // 2 else i + 1 for i in range(batch)]
-        live = max(1, batch - max(1, batch // 4))
+    slots_list = [1] if batch == 1 else [0 if i == batch // 2 else i + 1 for i in range(batch)]
+    live = 1 if batch == 1 else max(1, batch - max(1, batch // 4))
+    # Poison inactive rows and null slots with NaN to verify uninitialized/stale records are never read.
+    for req in range(batch):
+        if req >= live or slots_list[req] == 0:
+            records.delta[:, req].fill_(float("nan"))
+            records.keys[:, req].fill_(float("nan"))
+            records.decay[:, req].fill_(float("nan"))
 
     metadata = _make_metadata(batch, width, slots_list, live, device)
     counts = torch.tensor(counts_list, dtype=torch.int32, device=device)
-
     expected = _reference_commit(states, records, metadata.state_indices[:, 0], counts, live, width)
     initial_states = {layer: tensor.clone() for layer, tensor in states.items()}
 
-    commit = PreparedGDNCommit(
-        backing, states, records, metadata, counts, key_heads=KEY_HEADS, value_heads=VALUE_HEADS
-    )
+    commit = PreparedGDNCommit(backing, states, records, metadata, counts, key_heads=KEY_HEADS, value_heads=VALUE_HEADS)
     commit.compiled._init_handles()
     assert commit.compiled.n_spills == 0
 
-    # Verify streaming regime uses wave-chunked launches while small batches stay single-launch.
     state_bytes = batch * num_layers * VALUE_HEADS * 128 * 128 * 4
     l2_bytes = torch.cuda.get_device_properties(device).L2_cache_size
-    if state_bytes > l2_bytes:
-        assert commit.launches is not None and len(commit.launches) > 1
-    else:
-        assert commit.launches is None
+    assert (commit.launches is not None and len(commit.launches) > 1) if state_bytes > l2_bytes else (commit.launches is None)
 
     commit()
     torch.cuda.synchronize()
-
     for layer in layers:
         torch.testing.assert_close(states[layer], expected[layer], rtol=1e-6, atol=1e-6)
         assert torch.equal(states[layer][0], torch.zeros_like(states[layer][0]))
-        # Unassigned trailing slot and inactive-row slots must remain untouched.
         assert torch.equal(states[layer][num_slots - 1], initial_states[layer][num_slots - 1])
         for req in range(live, batch):
-            slot = slots_list[req]
-            if slot != 0:
-                assert torch.equal(states[layer][slot], initial_states[layer][slot])
+            if slots_list[req] != 0:
+                assert torch.equal(states[layer][slots_list[req]], initial_states[layer][slots_list[req]])
 
 
-@pytest.mark.parametrize("count", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+@pytest.mark.parametrize("count", list(range(10)))
 def test_commit_exact_counts_single_request_with_poisoned_tail(count):
     """Peel-0 and 2-step unrolled loop respect exact count bounds and never read past limit."""
-    device = torch.device("cuda")
-    layers = (0, 1, 2)
-    width = 8
+    device, layers, width = torch.device("cuda"), (0, 1, 2), 8
     backing, states = _allocate_backing(3, layers, device, seed=300 + count)
     records = _make_records(layers, 1, width, device, seed=400 + count)
     limit = min(count, width)
@@ -187,14 +140,9 @@ def test_commit_exact_counts_single_request_with_poisoned_tail(count):
         records.decay[..., limit:].fill_(float("nan"))
     metadata = _make_metadata(1, width, [1], 1, device)
     counts = torch.tensor([count], dtype=torch.int32, device=device)
-
     expected = _reference_commit(states, records, metadata.state_indices[:, 0], counts, 1, width)
-    commit = PreparedGDNCommit(
-        backing, states, records, metadata, counts, key_heads=KEY_HEADS, value_heads=VALUE_HEADS
-    )
-    commit()
+    PreparedGDNCommit(backing, states, records, metadata, counts, key_heads=KEY_HEADS, value_heads=VALUE_HEADS)()
     torch.cuda.synchronize()
-
     for layer in layers:
         torch.testing.assert_close(states[layer], expected[layer], rtol=1e-6, atol=1e-6)
         assert not torch.isnan(states[layer]).any()
@@ -202,25 +150,20 @@ def test_commit_exact_counts_single_request_with_poisoned_tail(count):
 
 @pytest.mark.parametrize("batch,num_layers", [(1, 2), (4, 24)])
 def test_functional_dynamic_metadata_compiled_and_graph_captured(batch, num_layers):
-    """PreparedGDNCommit.functional(dynamic_metadata=True) works under compile_forward and CUDA graphs."""
+    """PreparedGDNCommit.functional(dynamic_metadata=True) works under compile_forward, fullgraph, and CUDA graphs."""
     import ignition.runtime_patches
     from ignition.preparation.compilation import compile_forward
 
     ignition.runtime_patches.apply()
-    device = torch.device("cuda")
-    layers = tuple(range(num_layers))
-    width = 8
-    num_slots = batch + 2
-    backing, states = _allocate_backing(num_slots, layers, device, seed=500 + batch + num_layers)
+    device, layers, width = torch.device("cuda"), tuple(range(num_layers)), 8
+    backing, states = _allocate_backing(batch + 2, layers, device, seed=500 + batch + num_layers)
     init_backing = backing.clone()
 
     decl_records = _make_records(layers, batch, width, device, seed=501)
     decl_metadata = _make_metadata(batch, width, list(range(1, batch + 1)), batch, device)
     decl_counts = torch.ones(batch, dtype=torch.int32, device=device)
-
     commit = PreparedGDNCommit(
-        backing, states, decl_records, decl_metadata, decl_counts,
-        key_heads=KEY_HEADS, value_heads=VALUE_HEADS,
+        backing, states, decl_records, decl_metadata, decl_counts, key_heads=KEY_HEADS, value_heads=VALUE_HEADS,
     )
     refs = [
         weakref.ref(t)
@@ -236,134 +179,80 @@ def test_functional_dynamic_metadata_compiled_and_graph_captured(batch, num_laye
     runtime_metadata = _make_metadata(batch, width, list(range(1, batch + 1)), batch, device)
     runtime_counts = torch.tensor([(i % 8) + 1 for i in range(batch)], dtype=torch.int32, device=device)
 
-    def step():
-        commit(runtime_counts, records=runtime_records, metadata=runtime_metadata)
-
-    compiled = compile_forward(step)
-    compiled()
-    torch.cuda.synchronize()
-
-    # Capture compiled forward in a CUDA graph and verify zero allocations and exact replay.
-    backing.copy_(init_backing)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    alloc_before_capture = torch.cuda.memory_allocated()
-    with torch.cuda.graph(graph):
+    for compiler in (
+        lambda: compile_forward(lambda: commit(runtime_counts, records=runtime_records, metadata=runtime_metadata)),
+        lambda: torch.compile(
+            lambda: commit(
+                runtime_counts,
+                records=GDNLayerRecords(layers, runtime_records.delta, runtime_records.keys, runtime_records.decay),
+                metadata=runtime_metadata,
+            ),
+            fullgraph=True,
+        ),
+    ):
+        compiled = compiler()
         compiled()
-    torch.cuda.synchronize()
-    alloc_after_capture = torch.cuda.memory_allocated()
-    assert alloc_after_capture == alloc_before_capture
-
-    # Replay across varied runtime counts, null slots, and active sequence counts.
-    scenarios = [
-        ([0] * batch, list(range(1, batch + 1)), batch),
-        ([(i * 3) % 9 for i in range(batch)], [0 if i == 0 else i + 1 for i in range(batch)], max(1, batch - 1)),
-        ([8] * batch, list(range(1, batch + 1)), batch),
-    ]
-    for cnt_vals, slot_vals, live_n in scenarios:
+        torch.cuda.synchronize()
         backing.copy_(init_backing)
-        runtime_counts.copy_(torch.tensor(cnt_vals, dtype=torch.int32, device=device))
-        runtime_metadata.state_indices[:, 0].copy_(torch.tensor(slot_vals, dtype=torch.int32, device=device))
-        runtime_metadata.num_seqs.fill_(live_n)
-        expected = _reference_commit(
-            states, runtime_records, runtime_metadata.state_indices[:, 0], runtime_counts, live_n, width
-        )
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
         alloc_before = torch.cuda.memory_allocated()
-        graph.replay()
+        with torch.cuda.graph(graph):
+            compiled()
         torch.cuda.synchronize()
         assert torch.cuda.memory_allocated() == alloc_before
-        for layer in layers:
-            torch.testing.assert_close(states[layer], expected[layer], rtol=1e-6, atol=1e-6)
-    graph.reset()
+
+        scenarios = (
+            ([0] * batch, list(range(1, batch + 1)), batch),
+            ([(i * 3) % 9 for i in range(batch)], [0 if i == 0 else i + 1 for i in range(batch)], max(1, batch - 1)),
+            ([8] * batch, list(range(1, batch + 1)), batch),
+        )
+        for cnt_vals, slot_vals, live_n in scenarios:
+            backing.copy_(init_backing)
+            runtime_counts.copy_(torch.tensor(cnt_vals, dtype=torch.int32, device=device))
+            runtime_metadata.state_indices[:, 0].copy_(torch.tensor(slot_vals, dtype=torch.int32, device=device))
+            runtime_metadata.num_seqs.fill_(live_n)
+            expected = _reference_commit(states, runtime_records, runtime_metadata.state_indices[:, 0], runtime_counts, live_n, width)
+            alloc_before = torch.cuda.memory_allocated()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_allocated() == alloc_before
+            for layer in layers:
+                torch.testing.assert_close(states[layer], expected[layer], rtol=1e-6, atol=1e-6)
+        graph.reset()
 
 
-def test_commit_and_commit_chunk_mutation_analysis_reports_state_only():
-    """Inductor mutation analysis sees State as the sole mutated operand for both commit kernels."""
-    from torch._higher_order_ops.triton_kernel_wrap import get_mutated_tensors, kernel_side_table
+def test_commit_mutation_analysis_reports_state_only():
+    """Inductor mutation analysis sees State as the sole mutated operand for single-launch and wave modes."""
+    from tests.components._triton_test_support import triton_mutated_tensors
 
     device = torch.device("cuda")
     dtypes = {
-        "State": torch.float32,
-        "LayerOffsets": torch.int64,
-        "Delta": torch.float32,
-        "KeyRecords": torch.float32,
-        "Decay": torch.float32,
-        "Slots": torch.int32,
-        "Counts": torch.int32,
-        "NumSeqs": torch.int32,
+        "State": torch.float32, "LayerOffsets": torch.int64, "Delta": torch.float32,
+        "KeyRecords": torch.float32, "Decay": torch.float32, "Slots": torch.int32,
+        "Counts": torch.int32, "NumSeqs": torch.int32,
     }
     kwargs = {name: torch.empty(1, dtype=dtype, device=device) for name, dtype in dtypes.items()}
-    constants = {
-        "ROWS_CAPACITY": 4,
-        "KEY_HEADS": KEY_HEADS,
-        "VALUE_HEADS": VALUE_HEADS,
-        "WINDOW": 8,
-        "RECORD_WIDTH": 8,
-        "ROWS": gdn_recovery._COMMIT_ROWS,
-        "STATE_ALIGNMENT": 4,
-        "state_stride": 1,
-        "slot_stride": 1,
+    base = {
+        "ROWS_CAPACITY": 4, "KEY_HEADS": KEY_HEADS, "VALUE_HEADS": VALUE_HEADS, "WINDOW": 8,
+        "RECORD_WIDTH": 8, "ROWS": gdn_recovery._COMMIT_ROWS, "STATE_ALIGNMENT": 4,
+        "state_stride": 1, "slot_stride": 1, "lh_start": 0,
     }
-    mut_single = set(
-        get_mutated_tensors(
-            kernel_side_table.add_kernel(gdn_recovery._commit),
-            kernel_side_table.add_constant_args(constants),
-            kwargs,
-            {},
+    for num_layers in (0, 36):
+        mutated = triton_mutated_tensors(
+            gdn_recovery._commit, constants={**base, "NUM_LAYERS": num_layers}, tensors=kwargs,
         )
-    )
-    mut_chunk = set(
-        get_mutated_tensors(
-            kernel_side_table.add_kernel(gdn_recovery._commit_chunk),
-            kernel_side_table.add_constant_args({**constants, "lh_start": 0, "NUM_LAYERS": 36}),
-            kwargs,
-            {},
-        )
-    )
-    assert mut_single == {"State"}
-    assert mut_chunk == {"State"}
+        assert mutated == {"State"}
 
 
-@pytest.mark.parametrize("batch,num_layers", [(1, 2), (4, 24)])
-def test_torch_compile_fullgraph_commit_capture(batch, num_layers):
-    """torch.compile(fullgraph=True) traces single-launch and wave-chunked commit with zero graph breaks."""
+def test_gdn_layer_records_allocate_emits_no_zero_fill_kernels():
+    """GDNLayerRecords.allocate uses uninitialized storage so speculative rounds emit no memset kernels."""
     device = torch.device("cuda")
-    width = 8
-    layers = tuple(range(num_layers))
-    backing, states = _allocate_backing(batch + 1, layers, device, seed=700 + batch + num_layers)
-    init_backing = backing.clone()
-    records = _make_records(layers, batch, width, device, seed=701 + batch)
-    slots = [1] if batch == 1 else [1, 2, 0, 4]
-    live = 1 if batch == 1 else 3
-    metadata = _make_metadata(batch, width, slots, live, device)
-    counts = torch.tensor([3] if batch == 1 else [1, 3, 7, 8], dtype=torch.int32, device=device)
-
-    commit = PreparedGDNCommit(
-        backing, states, records, metadata, counts, key_heads=KEY_HEADS, value_heads=VALUE_HEADS
-    ).functional(dynamic_metadata=True)
-
-    @torch.compile(fullgraph=True)
-    def run_compiled(c, d, k, g):
-        rec = GDNLayerRecords(layers, d, k, g)
-        commit(c, records=rec, metadata=metadata)
-
-    run_compiled(counts, records.delta, records.keys, records.decay)
     torch.cuda.synchronize()
-
-    backing.copy_(init_backing)
-    expected = _reference_commit(states, records, metadata.state_indices[:, 0], counts, live, width)
-    graph = torch.cuda.CUDAGraph()
-    torch.cuda.synchronize()
-    alloc_before = torch.cuda.memory_allocated()
-    with torch.cuda.graph(graph):
-        run_compiled(counts, records.delta, records.keys, records.decay)
-    torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() == alloc_before
-    backing.copy_(init_backing)
-    graph.replay()
-    torch.cuda.synchronize()
-    assert torch.cuda.memory_allocated() == alloc_before
-    for layer in layers:
-        torch.testing.assert_close(states[layer], expected[layer], rtol=1e-6, atol=1e-6)
-    graph.reset()
-
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+        rec = GDNLayerRecords.allocate((0, 1, 2), 4, device, key_heads=KEY_HEADS, value_heads=VALUE_HEADS, width=8)
+        torch.cuda.synchronize()
+    assert rec.delta.shape == (3, 4, VALUE_HEADS, 8, 128)
+    assert rec.keys.shape == (3, 4, KEY_HEADS, 8, 128)
+    assert rec.decay.shape == (3, 4, VALUE_HEADS, 8)
+    assert not [e for e in prof.events() if e.device_type == torch.autograd.DeviceType.CUDA]
