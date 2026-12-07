@@ -199,8 +199,7 @@ class PreparedSharedExpert(PreparedMLP):
         self.scratch = scratch
         super().__init__(source, MLPWeights(weights.gate_up, weights.down), self.gate_up,
             self.intermediate, self.projected, session=session, name=name,
-            workspace=projection_workspace, activation_mode="auto",
-            encoded=encoded if not isinstance(weights.gate_up, torch.Tensor) else None)
+            workspace=projection_workspace, activation_mode="auto", encoded=encoded)
         self.output = scratch.output
         gate_input = source if gate_source is None else gate_source
         if (gate_input.ndim != 2 or gate_input.shape[1] != hidden_size or gate_input.dtype != torch.bfloat16
@@ -317,7 +316,8 @@ class PreparedQwenMoe:
 
             register_finalizer(session, verify_prequant_a4)
         self.concurrent_shared = None
-        if (shard_source is None and source.shape[0] <= 256 and isinstance(workspace, ScratchArena)
+        if (shard_source is None and shared_encoding is None and source.shape[0] <= 256
+                and isinstance(workspace, ScratchArena)
                 and workspace is projection_workspace and workspace.overlap):
             self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                 parallel_plans=(self.router_projection.plan, self.routing.plan, self.experts.plan),

@@ -292,10 +292,6 @@ def _is_sm121(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1)
 
 
-def _is_sm12x(device: torch.device) -> bool:
-    return device.type == "cuda" and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
-
-
 @triton.autotune(configs=[_BPTR_4ACC_FROM_COMBINED_CONFIG], key=[])
 @triton.jit(do_not_specialize=["ROWS"])
 def _hc_gate_bptr_4acc_from_combined(
@@ -481,15 +477,28 @@ def _hc_gate_bptr_4acc_from_combined_mxfp8(
         tl.store(OUT_BF16 + m[:, None] * H + h[None, :], out_bf16, mask=mask, eviction_policy="evict_first")
     groups: tl.constexpr = H // 32
     local_g: tl.constexpr = BH // 32
-    xf = tl.reshape(out_bf16.to(tl.float32), (BM, local_g, 32))
+    xf = tl.reshape(tl.where(mask, out_bf16.to(tl.float32), 0.0), (BM, local_g, 32))
     amax = tl.max(tl.abs(xf), axis=2)
-    ratio = tl.where(amax > 0.0, amax * (1.0 / 448.0), 1.0)
-    exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(ratio)), -127.0), 127.0)
-    sc = tl.exp2(exp)
-    q = (xf / sc[:, :, None]).to(tl.float8e4nv)
+    raw_scale = amax * (1.0 / 448.0)
+    bits = raw_scale.to(tl.uint32, bitcast=True)
+    exp_bits = bits & 0x7F800000
+    mant = bits & 0x007FFFFF
+    rounded_bits = tl.where(
+        (mant != 0) & (exp_bits != 0x7F800000),
+        (bits + 0x00800000) & 0x7F800000,
+        bits,
+    )
+    ue8m0_i32 = tl.where(amax == 0.0, 127, ((rounded_bits >> 23) & 0xFF).to(tl.int32))
+    ue8m0_i32 = tl.minimum(tl.maximum(ue8m0_i32, 1), 254)
+    inv_scale = tl.where(
+        ue8m0_i32 == 254,
+        0x00400000,
+        (254 - ue8m0_i32) << 23,
+    ).to(tl.float32, bitcast=True)
+    q = tl.clamp(xf * inv_scale[:, :, None], -448.0, 448.0).to(tl.float8e4nv)
     tl.store(VALUES + m[:, None] * H + h[None, :], tl.reshape(q, (BM, BH)), mask=mask, eviction_policy="evict_first")
     grp = (h0 // 32) + tl.arange(0, local_g)
-    b = (exp + 127.0).to(tl.uint8)
+    b = ue8m0_i32.to(tl.uint8)
     gmask = mm[:, None] & (grp[None, :] < groups)
     if WRITE_SCALE_ROWS:
         tl.store(SCALE_ROWS + m[:, None] * groups + grp[None, :], b, mask=gmask)
@@ -502,12 +511,15 @@ def _supports_triton_gate_geometry(
     streams: int,
     device: torch.device,
 ) -> bool:
-    if not _is_sm12x(device) or streams != 4 or hidden <= 0 or hidden % 32 != 0:
-        return False
-    cap = torch.cuda.get_device_capability(device)
-    if cap == (12, 1):
-        return rank == 256
-    return rank > 0 and rank % 32 == 0
+    arch_ok = _is_sm120(device) or (_is_sm121(device) and rank == 256)
+    return (
+        arch_ok
+        and streams == 4
+        and rank > 0
+        and rank % 32 == 0
+        and hidden > 0
+        and hidden % 32 == 0
+    )
 
 
 def supports_triton_gate(
@@ -555,8 +567,15 @@ class PreparedHyperconnectionGate:
         self._mxfp8_options = None
         self._mxfp8_layout = ()
 
+        is_sm120 = _is_sm120(source.device)
+        is_sm121 = _is_sm121(source.device)
         triton_base = (
-            _supports_triton_gate_geometry(rank, hidden, streams, source.device)
+            (is_sm120 or (is_sm121 and rank == 256))
+            and streams == 4
+            and rank > 0
+            and rank % 32 == 0
+            and hidden > 0
+            and hidden % 32 == 0
             and tuple(weight.shape) == (streams * hidden, rank)
             and source.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16
@@ -575,7 +594,7 @@ class PreparedHyperconnectionGate:
                 raise ValueError(
                     f"mxfp8_pack_bf16_cols={self._mxfp8_pack_bf16_cols} is too small for hidden={hidden}"
                 )
-            if not (triton_base and _is_sm120(source.device) and rows >= 1):
+            if not (triton_base and is_sm120 and rows >= 1):
                 raise ValueError(
                     "MXFP8-packed hyperconnection gate requires SM120 4-stream contiguous BF16 "
                     "tensors with positive hidden % 32 == 0 and positive rank % 32 == 0"
@@ -588,7 +607,12 @@ class PreparedHyperconnectionGate:
         triton_eligible = allow_triton_gate and rows >= 64 and triton_base
         if triton_eligible:
             self.implementation = "triton_bptr_4acc"
-            bm = 128 if rows >= 512 else 64
+            if is_sm121:
+                bm = 64
+                evict_norm = rows >= 256
+            else:
+                bm = 128 if rows >= 512 else 64
+                evict_norm = rows >= 4096
             bh, bk = 32, 32
             self._grid = (triton.cdiv(rows, bm) * triton.cdiv(hidden, bh), 1, 1)
             self._options = {
@@ -599,7 +623,7 @@ class PreparedHyperconnectionGate:
                 "BH": bh,
                 "BK": bk,
                 "CHECK_M": rows % bm != 0,
-                "EVICT_NORM": rows >= 4096,
+                "EVICT_NORM": evict_norm,
             }
             warmup_triton(
                 _hc_gate_bptr_4acc.fn,
@@ -610,11 +634,15 @@ class PreparedHyperconnectionGate:
                 **self._options,
             )
             # Scoped to SM121 until physical SM120 parity and timing are qualified.
+            # Only warm up from-combined kernels when rows > 4096 (tiled combine-down regime)
+            # or when MXFP8 output is explicitly requested, avoiding unused compilation on
+            # smaller SM121 prefill buckets.
             if (
-                rows >= 128
+                (rows > 4096 or mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only"))
+                and rows >= 128
                 and hidden % 64 == 0
                 and rank % 64 == 0
-                and _is_sm121(source.device)
+                and is_sm121
             ):
                 fc_bm, fc_bh = 64, 64
                 self._fc_grid = (triton.cdiv(rows, fc_bm) * triton.cdiv(hidden, fc_bh), 1, 1)
@@ -879,7 +907,15 @@ class PreparedHyperconnectionGate:
         )
         return output
 
-    def call_from_combined_mxfp8(self, source, combined, inv_rms, gain):
+    def call_from_combined_mxfp8(
+        self, source: torch.Tensor, combined: torch.Tensor, inv_rms: torch.Tensor, gain: torch.Tensor,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]:
+        """Run fused from-combined gate + MXFP8 quantization.
+
+        Returns ``(bf16_or_dummy_output, (values, scale_rows_or_none, scale_mma))``.
+        ``scale_rows_or_none`` is ``None`` when prepared with ``emit_mxfp8_scale_rows=False``
+        (suitable for preencoded ``QuantizedProjection`` consumers that read only indices 0 and 2).
+        """
         if not self.outputs_mxfp8:
             raise RuntimeError("PreparedHyperconnectionGate was not prepared for from-combined MXFP8 execution")
         self._validate_from_combined_inputs(source, combined, inv_rms, gain)

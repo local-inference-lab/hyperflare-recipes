@@ -838,80 +838,21 @@ def warmup_tiled_combine_down_no_norm(
     eps: float,
     has_next_injection: bool,
     fuse_mlp: bool = False,
-) -> tuple[object, tuple[int, int, int], dict, tuple[int, int, int], dict, int, int]:
-    tokens, hidden, lowrank, out_rows = _validate_tiled_combine_down_warmup(
+) -> tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int, int]:
+    return warmup_tiled_combine_down(
         state,
         block_output,
         injection_logits,
         norm_gain,
         down_weight,
         combined,
+        None,
         bottleneck,
+        eps=eps,
         has_next_injection=has_next_injection,
+        fuse_mlp=fuse_mlp,
+        write_normalized=False,
     )
-    red_bm = 8
-    inv_rms = torch.empty((tokens, 4), dtype=torch.float32, device=state.device)
-    partial = torch.empty((tokens, 4, out_rows), dtype=torch.float32, device=state.device)
-    inj_out = torch.empty((tokens, 4), dtype=torch.bfloat16, device=state.device)
-    shared_gate = torch.zeros((tokens, 1), dtype=state.dtype, device=state.device)
-    bn0 = 256 if lowrank >= 256 else (128 if lowrank >= 128 else 64)
-    bm = 32
-    cn_kernel = _combine_norm_down_tiled_split4_no_norm
-    cn_grid = (triton.cdiv(tokens, bm) * 4, 1, 1)
-    cn_options = {
-        "EPS": float(eps),
-        "H": hidden,
-        "S": 4,
-        "DOWN_ROWS": down_weight.shape[0],
-        "OUT_ROWS": out_rows,
-        "BN0": bn0,
-        "FUSE_MLP": bool(fuse_mlp),
-        "BM": bm,
-        "BK": 64,
-        "BK_P1": 128,
-        "CHECK_M": tokens % bm != 0,
-        "enable_fp_fusion": False,
-    }
-    warmup_triton(
-        cn_kernel.fn,
-        (
-            state,
-            block_output,
-            block_output,
-            shared_gate,
-            injection_logits,
-            norm_gain,
-            down_weight,
-            combined,
-            inv_rms,
-            partial,
-            tokens,
-            injection_logits.stride(0),
-            shared_gate.stride(0),
-        ),
-        cn_grid,
-        num_warps=_TILED_DOWN_NO_NORM_CONFIG.num_warps,
-        num_stages=_TILED_DOWN_NO_NORM_CONFIG.num_stages,
-        **cn_options,
-    )
-    red_grid = (triton.cdiv(tokens, red_bm), 1, 1)
-    red_options = {
-        "OUT_ROWS": out_rows,
-        "R": lowrank,
-        "S": 4,
-        "HAS_NEXT_INJ": bool(has_next_injection),
-        "BM": red_bm,
-        "enable_fp_fusion": False,
-    }
-    warmup_triton(
-        _reduce_down_partial_silu.fn,
-        (partial, bottleneck, inj_out, tokens),
-        red_grid,
-        num_warps=_TILED_REDUCE_CONFIG.num_warps,
-        num_stages=_TILED_REDUCE_CONFIG.num_stages,
-        **red_options,
-    )
-    return cn_grid, cn_options, red_grid, red_options, out_rows, tokens
 
 
 def launch_tiled_combine_down_no_norm(
@@ -1018,13 +959,16 @@ def warmup_tiled_combine_down(
     norm_gain: torch.Tensor,
     down_weight: torch.Tensor,
     combined: torch.Tensor,
-    normalized: torch.Tensor,
+    normalized: torch.Tensor | None,
     bottleneck: torch.Tensor,
     *,
     eps: float,
     has_next_injection: bool,
     fuse_mlp: bool = False,
+    write_normalized: bool = True,
 ) -> tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int, int]:
+    if write_normalized and normalized is None:
+        raise ValueError("tiled combine_down with write_normalized=True requires normalized tensor")
     tokens, hidden, lowrank, out_rows = _validate_tiled_combine_down_warmup(
         state,
         block_output,
@@ -1034,10 +978,10 @@ def warmup_tiled_combine_down(
         combined,
         bottleneck,
         has_next_injection=has_next_injection,
-        normalized=normalized,
+        normalized=normalized if write_normalized else None,
     )
     bn0 = 256 if lowrank >= 256 else (128 if lowrank >= 128 else 64)
-    bm = 64
+    bm = 64 if write_normalized else 32
     red_bm = 8
     cn_grid = (triton.cdiv(tokens, bm) * 4, 1, 1)
     cn_options = {
@@ -1054,11 +998,18 @@ def warmup_tiled_combine_down(
         "CHECK_M": tokens % bm != 0,
         "enable_fp_fusion": False,
     }
+    cn_kernel = _combine_norm_down_tiled_split4 if write_normalized else _combine_norm_down_tiled_split4_no_norm
+    cn_cfg = _TILED_DOWN_CONFIG if write_normalized else _TILED_DOWN_NO_NORM_CONFIG
+    aux_out = (
+        normalized
+        if write_normalized
+        else torch.empty((tokens, 4), dtype=torch.float32, device=state.device)
+    )
     partial = torch.empty((tokens, 4, out_rows), dtype=torch.float32, device=state.device)
     inj_out = torch.empty((tokens, 4), dtype=torch.bfloat16, device=state.device)
     shared_gate = torch.zeros((tokens, 1), dtype=state.dtype, device=state.device)
     warmup_triton(
-        _combine_norm_down_tiled_split4.fn,
+        cn_kernel.fn,
         (
             state,
             block_output,
@@ -1068,15 +1019,15 @@ def warmup_tiled_combine_down(
             norm_gain,
             down_weight,
             combined,
-            normalized,
+            aux_out,
             partial,
             tokens,
             injection_logits.stride(0),
             shared_gate.stride(0),
         ),
         cn_grid,
-        num_warps=_TILED_DOWN_CONFIG.num_warps,
-        num_stages=_TILED_DOWN_CONFIG.num_stages,
+        num_warps=cn_cfg.num_warps,
+        num_stages=cn_cfg.num_stages,
         **cn_options,
     )
     red_grid = (triton.cdiv(tokens, red_bm), 1, 1)
@@ -1087,6 +1038,8 @@ def warmup_tiled_combine_down(
         "HAS_NEXT_INJ": bool(has_next_injection),
         "BM": red_bm,
     }
+    if not write_normalized:
+        red_options["enable_fp_fusion"] = False
     warmup_triton(
         _reduce_down_partial_silu.fn,
         (partial, bottleneck, inj_out, tokens),

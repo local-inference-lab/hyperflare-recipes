@@ -56,17 +56,17 @@ def test_sm12x_hyperconnection_gate_guard(monkeypatch):
     """SM120 enables all multiple-of-32 ranks; SM121 scopes Triton gate to measured rank=256."""
     from hyperflare_recipes.components.hyperconnection_gate import (
         _is_sm120,
-        _is_sm12x,
+        _is_sm121,
         supports_triton_gate,
     )
 
     device = torch.device("cuda:0")
-    for cap, expected_120, expected_12x in (((10, 3), False, False), ((12, 1), False, True), ((12, 0), True, True)):
+    for cap, expected_120, expected_121 in (((10, 3), False, False), ((12, 1), False, True), ((12, 0), True, False)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
         assert _is_sm120(device) is expected_120
-        assert _is_sm12x(device) is expected_12x
+        assert _is_sm121(device) is expected_121
     assert _is_sm120(torch.device("cpu")) is False
-    assert _is_sm12x(torch.device("cpu")) is False
+    assert _is_sm121(torch.device("cpu")) is False
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
     assert supports_triton_gate(64, 256, 2048, 4, device) is True
     assert supports_triton_gate(64, 320, 2560, 4, device) is False
