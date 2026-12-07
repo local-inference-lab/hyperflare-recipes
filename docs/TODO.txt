@@ -442,3 +442,10 @@
     TrellisMX offload targets. Close once locked exported-core serving passes
     on each supported SM120 topology and unsupported architectures remain
     explicitly rejected.
+
+[ ] Qualify Inkling 2 DSpark FP8 E4M3 draft KV caches on Small TP4, SM103, and
+    SM121, and measure live MTP mean accepted tokens per round against matched
+    BF16-draft cores (Mini TP1 SM120 live export/serving was validated with
+    `--no-compile`, as compiled export is blocked by pre-existing
+    `inkling2/attention.py:261`). Close when TP4/SM103/SM121 runs and
+    acceptance-rate comparisons are recorded.
