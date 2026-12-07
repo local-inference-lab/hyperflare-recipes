@@ -25,8 +25,9 @@ def test_mini_directory_resolves_loop_architecture(tmp_path):
     assert model.recipe.tensor_parallel == (1,)
     assert model.recipe.speculation.draft_tokens == 7
     assert model.recipe.max_images == 4
+    assert model.recipe.concurrency == 8
     assert (model.recipe.max_concurrency, model.recipe.prefill_chunk,
-            model.recipe.speculation.token_capacity) == (8, 8192, 64)
+            model.recipe.speculation.token_capacity) == (16, 8192, 64)
 
 
 def test_varloop_alias_and_repository_share_mini_recipe():
@@ -406,3 +407,27 @@ def test_mini_dflash2_codec_layout_covers_fp8_draft_rings():
             entry = by_offset[region.offset]
             assert entry.length == region.nbytes == 2048 * 8 * 128
             assert entry.encoding == c.CodecEncoding.BYTES
+
+
+@pytest.mark.parametrize("alias", ["inkling-2-mini", "tml-d24-varloop-research"])
+def test_mini_plans_c16_on_32gb_gpu(alias):
+    from ignition.errors import UsageError
+
+    model = resolve(alias)
+    gpu32 = replace(gpu(0, 31), total_bytes=32 << 30)
+
+    default_args = parse_args(["export", model.checkpoint.alias, "--no-mtp"], recipes=recipes())
+    default_plan = derive(model=MINI_RECIPE, gpus=(gpu32,), selected=(0,),
+                          parameters=preparation.resolve_parameters(model, default_args))
+    assert default_plan.concurrency == 8
+    assert default_plan.fits
+
+    args = parse_args(["export", model.checkpoint.alias, "--no-mtp", "--max-concurrency", "16"], recipes=recipes())
+    params = preparation.resolve_parameters(model, args)
+    plan = derive(model=MINI_RECIPE, gpus=(gpu32,), selected=(0,), parameters=params)
+    assert plan.concurrency == 16
+    assert plan.fits
+
+    over_args = parse_args(["export", model.checkpoint.alias, "--no-mtp", "--max-concurrency", "17"], recipes=recipes())
+    with pytest.raises(UsageError, match="1 through 16"):
+        preparation.resolve_parameters(model, over_args)
