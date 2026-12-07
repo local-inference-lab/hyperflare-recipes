@@ -857,7 +857,9 @@ def annotate_deepseek41_weights(
         alignment = max(64, block_size)
         if (main_rows is not None or shard.world_size == 1) and hidden_size % (lcm_shards * alignment) == 0:
             _annotate_mxfp8_dim0(draft.main_projection, lcm_shards, my_shards, unpadded=True)
-        elif main_rows is None and shard.world_size > 1:
+        elif main_rows is None and all(
+            hidden_size % (w * alignment) != 0 for w in (2, 4) if lcm_shards % w == 0
+        ):
             _annotate_tree(draft.main_projection, replicated)
         else:
             _annotate_tree(draft.main_projection, opaque)
