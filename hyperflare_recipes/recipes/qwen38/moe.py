@@ -19,7 +19,7 @@ from hyperflare_recipes.components.mlp import PreparedMLP
 from hyperflare_recipes.components.moe import PreparedRoutedExperts, PreparedRouter, RouterScratch
 from hyperflare_recipes.components.weights import MLPWeights
 from .checkpoint_schema import TEXT_PREFIX
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import persistent_cat, persistent_copy
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import register_finalizer
 
@@ -139,7 +139,7 @@ class QwenMoeWeights:
             # Pad E + 1 rows (router + shared_expert_gate) by 15 zero rows to a multiple of 16
             # (528 for Qwen3.8, 272 for Qwen4-35B) for tensor-core GEMM alignment.
             pad = torch.zeros((15, router_tmp.shape[1]), dtype=router_tmp.dtype, device=router_tmp.device)
-            router_and_gate = persistent_copy(torch.cat((router_tmp, gate_tmp, pad), dim=0))
+            router_and_gate = persistent_cat((router_tmp, gate_tmp, pad), dim=0)
             del router_tmp, gate_tmp, pad
             router = router_and_gate[:num_experts]
             shared_gate = router_and_gate[num_experts:num_experts + 1]
@@ -407,6 +407,7 @@ class PreparedQwenMoe:
                 name=f"{name}.local_shared",
                 scratch=local_shared_scratch,
                 projection_workspace=projection_workspace,
+                include_gate=not self._packed_router_gate,
             )
             if self.supports_row_shard_a4
             else None
@@ -480,10 +481,18 @@ class PreparedQwenMoe:
         """Quantize a row-sharded BF16 token slice into A4-packed (x_q, x_sf)."""
         return self.experts.a4_quant_shard(source)
 
-    def local_shared_runtime(self, source: torch.Tensor) -> torch.Tensor:
+    def local_shared_runtime(
+        self,
+        source: torch.Tensor,
+        *,
+        gate: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Run the replicated full-width shared expert on a row-sharded token slice."""
         if self.local_shared is None:
             raise RuntimeError("local_shared_runtime requires prepared replicated shared expert")
+        if gate is not None:
+            projected = self.local_shared.project_mlp_runtime(source)
+            return self.local_shared.finish_runtime(projected, gate)
         projected, gate = self.local_shared.project_runtime(source)
         return self.local_shared.finish_runtime(projected, gate)
 

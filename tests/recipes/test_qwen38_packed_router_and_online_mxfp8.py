@@ -104,6 +104,7 @@ def test_qwen_moe_weights_load_packs_router_and_gate_without_duplication(monkeyp
             return SimpleNamespace(num_experts=self.num_experts, hidden_size=8, intermediate_size=8)
 
     monkeypatch.setattr(qwen_moe, "persistent_copy", lambda tensor: tensor.clone())
+    monkeypatch.setattr(qwen_moe, "persistent_cat", lambda tensors, dim=0: torch.cat(tuple(tensors), dim=dim))
     loaded = qwen_moe.QwenMoeWeights.load(FakeLoader(16), 0, include_replicated_shared=False)
 
     assert temporary_calls == [
@@ -450,8 +451,9 @@ def test_qwen38_online_mxfp8_scope_and_planner_weights_bytes():
     base_bytes = 25_000_000_000
     for recipe, geom in ((RECIPE, QWEN38_GEOMETRY), (QWEN4_35B_RECIPE, QWEN4_35B_GEOMETRY)):
         ctx = ParameterContext(recipe=recipe, checkpoint=recipe.checkpoints[0], world_size=1)
+        router_pad_bytes = geom.num_hidden_layers * 15 * geom.hidden_size * 2
         plain = recipe.parameters
-        assert plain.adjust_weights_bytes(base_bytes, ctx) == base_bytes
+        assert plain.adjust_weights_bytes(base_bytes, ctx) == base_bytes + router_pad_bytes
 
         default_enabled = replace(
             plain,
@@ -459,7 +461,7 @@ def test_qwen38_online_mxfp8_scope_and_planner_weights_bytes():
             online_mxfp8=replace(plain.online_mxfp8, enabled=True),
         )
         assert default_enabled.online_mxfp8.effective_scope == "draft"
-        assert default_enabled.adjust_weights_bytes(base_bytes, ctx) == base_bytes
+        assert default_enabled.adjust_weights_bytes(base_bytes, ctx) == base_bytes + router_pad_bytes
         draft_manifest = default_enabled.online_mxfp8.manifest_parameters(
             ParameterContext(recipe=recipe, root=default_enabled)
         )
@@ -470,7 +472,7 @@ def test_qwen38_online_mxfp8_scope_and_planner_weights_bytes():
             speculation=replace(plain.speculation, method="dflash2"),
             online_mxfp8=replace(plain.online_mxfp8, enabled=True, scope="draft"),
         )
-        assert draft_only.adjust_weights_bytes(base_bytes, ctx) == base_bytes
+        assert draft_only.adjust_weights_bytes(base_bytes, ctx) == base_bytes + router_pad_bytes
         assert (
             "speculation.draft_body_quantization",
             ParameterScope.DRAFT_WEIGHT,
@@ -484,11 +486,8 @@ def test_qwen38_online_mxfp8_scope_and_planner_weights_bytes():
             speculation=replace(plain.speculation, method="dflash2"),
             online_mxfp8=replace(plain.online_mxfp8, enabled=True, scope="all"),
         )
-        expected_saving = (
-            ((geom.vocab_size * geom.hidden_size) * 15 // 16)
-            - geom.num_hidden_layers * 15 * geom.hidden_size * 2
-        )
-        assert all_scope.adjust_weights_bytes(base_bytes, ctx) == base_bytes - expected_saving
+        lm_head_saving = (geom.vocab_size * geom.hidden_size) * 15 // 16
+        assert all_scope.adjust_weights_bytes(base_bytes, ctx) == base_bytes + router_pad_bytes - lm_head_saving
         assert (
             "speculation.draft_body_quantization",
             ParameterScope.DRAFT_WEIGHT,
@@ -537,6 +536,17 @@ def test_prepared_moe_functional_uses_shared_router_gate_helper():
     shared_no_gate.gate_projection = None
     with pytest.raises(RuntimeError, match="include_gate=True"):
         shared_no_gate.project_runtime(source)
+
+    # Row-sharded A4 prefill reuses the packed router gate in local_shared_runtime without launching a second gate GEMM.
+    seen_local = []
+    moe.local_shared = SimpleNamespace(
+        project_runtime=lambda _src: (_ for _ in ()).throw(AssertionError("unexpected duplicate gate projection")),
+        project_mlp_runtime=lambda src: seen_local.append(("mlp", src.shape)) or (src + 1.0),
+        finish_runtime=lambda proj, g: seen_local.append(("finish", g.shape)) or (proj * g),
+    )
+    local_out = moe.local_shared_runtime(source, gate=gate)
+    assert seen_local == [("mlp", (2, 8)), ("finish", (2, 1))]
+    torch.testing.assert_close(local_out, (source + 1.0) * gate)
 
 
 @pytest.mark.skipif(

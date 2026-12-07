@@ -1604,14 +1604,28 @@ class PreparedDecoder:
 
     def _prepare_layer_ffn_shard(
         self, layer_index: int, moe, mixed_shard: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor | None] | None]:
         if self.row_shard_ffn_pack[layer_index] == "a4_routes":
             from hyperflare_recipes.components.row_shard_pack import pack_a4_routes
 
-            route_ids, route_weights, _ = moe.route_shard_runtime(mixed_shard, include_shared_gate=False)
+            packed_gate = bool(getattr(moe, "_packed_router_gate", False))
+            route_ids, route_weights, shared_gate = moe.route_shard_runtime(
+                mixed_shard, include_shared_gate=packed_gate
+            )
             x_q, x_sf = moe.a4_quant_shard_runtime(mixed_shard)
-            return pack_a4_routes(x_q, x_sf, route_ids, route_weights), mixed_shard
+            return pack_a4_routes(x_q, x_sf, route_ids, route_weights), (mixed_shard, shared_gate)
         return self._prepare_ffn_shard(moe, mixed_shard), None
+
+    @staticmethod
+    def _run_local_shared(
+        moe, shared_arg: tuple[torch.Tensor, torch.Tensor | None] | None
+    ) -> torch.Tensor | None:
+        if shared_arg is None:
+            return None
+        shared_src, shared_gate = shared_arg
+        if shared_gate is not None:
+            return moe.local_shared_runtime(shared_src, gate=shared_gate)
+        return moe.local_shared_runtime(shared_src)
 
     def _run_layer_ffn_gathered(self, layer_index: int, moe, packed_full: torch.Tensor) -> torch.Tensor:
         if self.row_shard_ffn_pack[layer_index] == "a4_routes":
@@ -1919,7 +1933,7 @@ class PreparedDecoder:
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
                 p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(att_a, ffn_a_send))
-                shared_a_sh = None if shared_src_a is None else moe.local_shared_runtime(shared_src_a)
+                shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 out_b = attention.finish_sequence_runtime(
                     *proj_b[:4], qkvz=proj_b[4], ba=proj_b[5], metadata=gdn_b,
                 )
@@ -1965,7 +1979,7 @@ class PreparedDecoder:
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
                 p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(gathered_b, ffn_a_send))
-                shared_a_sh = None if shared_src_a is None else moe.local_shared_runtime(shared_src_a)
+                shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 out_b = attention.attend_project_runtime(stage_b, gathered_b)
                 ffn_a_full = cr_ffn_0.finish(
                     p_ffn_a, out_b, dependencies=() if shared_a_sh is None else (shared_a_sh,)
@@ -2000,7 +2014,7 @@ class PreparedDecoder:
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
                 p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(att_a, ffn_a_send))
-                shared_a_sh = None if shared_src_a is None else moe.local_shared_runtime(shared_src_a)
+                shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 ffn_a_full = cr_ffn_0.finish(p_ffn_a, ffn_a_send if shared_a_sh is None else shared_a_sh)
 
             # Step 5: overlap half-B attention RS with half-A MoE.
@@ -2022,7 +2036,7 @@ class PreparedDecoder:
                 p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,))
                 if shared_a_sh is not None:
                     mlp_a = mlp_a + shared_a_sh
-                shared_b_sh = None if shared_src_b is None else moe.local_shared_runtime(shared_src_b)
+                shared_b_sh = self._run_local_shared(moe, shared_src_b)
                 res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
                 next_mixed_a_sh, next_attn_inj_a, next_ctx_a_sh = self._mix_att_shard(index + 1, res_a, norm_a)
                 ffn_b_full = cr_ffn_1.finish(
@@ -2042,7 +2056,7 @@ class PreparedDecoder:
                 p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,))
                 if shared_a_sh is not None:
                     mlp_a = mlp_a + shared_a_sh
-                shared_b_sh = None if shared_src_b is None else moe.local_shared_runtime(shared_src_b)
+                shared_b_sh = self._run_local_shared(moe, shared_src_b)
                 if self.sample and not self._single_row_final_mixer:
                     res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
                 else:

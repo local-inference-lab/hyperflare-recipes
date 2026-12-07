@@ -30,9 +30,12 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   precision); pass `--online-mxfp8-scope all` to also convert eligible BF16
   target projections (`in_proj_b`/`in_proj_a` packed into `in_proj_qkvzba` when
   `2 * local_value_heads % 32 == 0`, `indexer.index_qk_proj`, `shared_expert`
-  `gate_up`/`down_proj`, and `lm_head`, executing W8A8 with
-  `--native-dense-activations` and A16 otherwise; replicated row-shard copies
-  for `shared_expert` and `in_proj_ba` remain SM120-only). Independently of
+  `gate_up`/`down_proj`, and `lm_head`; `lm_head` uses `activation_mode="auto"`
+  so b12x may select A16 or quantized activations automatically unless
+  `--native-dense-activations` forces quantized W8A8, and `shared_expert`
+  `down_proj` can also use fused MXFP8 activation quantization from 29 rows on
+  eligible shapes; replicated row-shard copies for `shared_expert` and
+  `in_proj_ba` remain SM120-only). Independently of
   `--online-mxfp8`, BF16 MoE `gate.weight` and `shared_expert_gate.weight` pack
   with 15 zero pad rows into one `[E + 16, H]` `router_and_gate` projection per
   layer.
