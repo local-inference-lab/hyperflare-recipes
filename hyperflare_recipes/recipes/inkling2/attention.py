@@ -193,6 +193,89 @@ def rotated_verify_ring(metadata, ring, window, row_pages):
     return pages.int(), lengths.int()
 
 
+class PreparedRingWindow:
+    """Prepared Triton staging and accepted-prefix retention for local sliding-window K/V rings."""
+
+    @staticmethod
+    def staged_page_count(window, max_query_tokens):
+        return -(-(window - 1 + max_query_tokens) // PAGE_TOKENS)
+
+    def __init__(self, key_rings, value_rings, key, value, metadata, *, ring, window, tokens,
+                 mode="prefill", counts=None, staged_key=None, staged_value=None, staged_lengths=None):
+        if mode not in ("prefill", "verify"):
+            raise ValueError(f"unsupported ring window mode: {mode}")
+        self.key_rings, self.value_rings = key_rings, value_rings
+        self.ring, self.window = ring, window
+        self.kv_heads, self.dim = key.shape[1], key.shape[2]
+        row_elems = self.kv_heads * self.dim
+        block_e = triton.next_power_of_2(row_elems)
+        row_stride = key_rings.stride(0)
+        if value_rings.stride(0) != row_stride or key_rings.stride(1) != 1 or value_rings.stride(1) != 1:
+            raise ValueError("ring staging requires matching row strides and contiguous ring elements")
+        requests = metadata.lengths.numel()
+        counts = torch.empty((requests,), dtype=torch.int32, device=key.device) if counts is None else counts
+        retain_w = min(metadata.max_query_tokens, ring)
+        self._retain_opts = dict(
+            RING_LEN=ring, RING_ROW_STRIDE=row_stride, ROW_ELEMS=row_elems, MAX_TOKENS=tokens,
+            BLOCK_E=block_e, num_warps=4,
+        )
+        self._retain_grid = (requests, retain_w, 1)
+        self._retain_compiled = prepare_triton(
+            _retain_kv_kernel,
+            (key_rings.view(KV_DTYPE), value_rings.view(KV_DTYPE), key, value,
+             metadata.state_rows, metadata.starts, counts, metadata.query_start_loc),
+            self._retain_grid, **self._retain_opts,
+        ).compiled
+        self.staged_pages = 0
+        self._stage_compiled = self._stage_opts = self._stage_grid = None
+        if mode == "prefill":
+            self.staged_pages = self.staged_page_count(window, metadata.max_query_tokens)
+            count = requests * self.staged_pages
+            cap = self.staged_pages * PAGE_TOKENS
+            if staged_key is None:
+                staged_key = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
+            if staged_value is None:
+                staged_value = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
+            if staged_lengths is None:
+                staged_lengths = torch.empty((requests,), dtype=torch.int32, device=key.device)
+            self._stage_opts = dict(
+                RING_LEN=ring, RING_ROW_STRIDE=row_stride, WINDOW=window, CAPACITY=cap,
+                ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, num_warps=4,
+            )
+            self._stage_grid = (requests, cap, 1)
+            self._stage_compiled = prepare_triton(
+                _stage_kv_kernel,
+                (key_rings.view(KV_DTYPE), value_rings.view(KV_DTYPE), key, value,
+                 metadata.state_rows, metadata.starts, metadata.lengths, metadata.query_start_loc,
+                 staged_key, staged_value, staged_lengths),
+                self._stage_grid, **self._stage_opts,
+            ).compiled
+
+    def stage(self, key, value, m):
+        if self._stage_compiled is None:
+            raise RuntimeError("ring staging is only prepared in prefill mode")
+        requests = m.lengths.numel()
+        count = requests * self.staged_pages
+        staged_key = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
+        staged_value = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
+        lengths = torch.empty((requests,), dtype=torch.int32, device=key.device)
+        launch_triton(
+            _stage_kv_kernel, self._stage_compiled,
+            (self.key_rings.view(KV_DTYPE), self.value_rings.view(KV_DTYPE), key, value,
+             m.state_rows, m.starts, m.lengths, m.query_start_loc, staged_key, staged_value, lengths),
+            self._stage_grid, **self._stage_opts,
+        )
+        return staged_key, staged_value, lengths
+
+    def retain(self, key, value, counts, m):
+        launch_triton(
+            _retain_kv_kernel, self._retain_compiled,
+            (self.key_rings.view(KV_DTYPE), self.value_rings.view(KV_DTYPE), key, value,
+             m.state_rows, m.starts, counts, m.query_start_loc),
+            self._retain_grid, **self._retain_opts,
+        )
+
+
 class PreparedAttention(torch.nn.Module):
     """A rank's attention for prefill, decode or speculative verification."""
 
@@ -255,53 +338,35 @@ class PreparedAttention(torch.nn.Module):
         slots = example("inkling.attention.slots", (tokens,), torch.int64)
         requests = metadata.lengths.numel()
         self.writer = None
-        self._stage_compiled = self._stage_tail_compiled = self._retain_compiled = None
-        self._stage_opts = self._stage_tail_opts = self._retain_opts = None
-        self._stage_grid = self._stage_tail_grid = self._retain_grid = None
+        self._ring_window = None
+        self._stage_tail_compiled = self._stage_tail_opts = self._stage_tail_grid = None
         self.tail_pages = 0
         tail_arguments = {}
         tail_functional = {}
         if self.local and mode in ("prefill", "verify"):
-            row_elems = self.kv_heads * self.dim
-            block_e = triton.next_power_of_2(row_elems)
-            row_stride = cache.key_rings.stride(0)
-            if cache.value_rings.stride(0) != row_stride or cache.key_rings.stride(1) != 1 or cache.value_rings.stride(1) != 1:
-                raise ValueError("ring staging requires matching row strides and contiguous ring elements")
-            retain_w = min(metadata.max_query_tokens, self.ring)
             counts_ex = example("inkling.attention.retain_counts", (requests,), torch.int32)
-            self._retain_opts = dict(
-                RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, ROW_ELEMS=row_elems, MAX_TOKENS=tokens,
-                BLOCK_E=block_e, num_warps=4,
-            )
-            self._retain_grid = (requests, retain_w, 1)
-            self._retain_compiled = prepare_triton(
-                _retain_kv_kernel,
-                (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
-                 metadata.state_rows, metadata.starts, counts_ex, metadata.query_start_loc),
-                self._retain_grid, **self._retain_opts,
-            ).compiled
             if mode == "prefill":
-                self.staged_pages = -(-(self.window - 1 + metadata.max_query_tokens) // PAGE_TOKENS)
+                self.staged_pages = PreparedRingWindow.staged_page_count(self.window, metadata.max_query_tokens)
                 count = requests * self.staged_pages
                 cache_key = example("inkling.attention.staged_key", (count, PAGE_TOKENS, self.kv_heads, self.dim), KV_DTYPE)
                 cache_value = example("inkling.attention.staged_value", (count, PAGE_TOKENS, self.kv_heads, self.dim), KV_DTYPE)
                 pages = torch.arange(count, dtype=torch.int32, device=device).view(requests, self.staged_pages)
                 self.staged_table = pages
-                cap = self.staged_pages * PAGE_TOKENS
                 out_len = example("inkling.attention.staged_lengths", (requests,), torch.int32)
-                self._stage_opts = dict(
-                    RING_LEN=self.ring, RING_ROW_STRIDE=row_stride, WINDOW=self.window, CAPACITY=cap,
-                    ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, num_warps=4,
+                self._ring_window = PreparedRingWindow(
+                    cache.key_rings, cache.value_rings, key, value, metadata,
+                    ring=self.ring, window=self.window, tokens=tokens, mode=mode,
+                    counts=counts_ex, staged_key=cache_key, staged_value=cache_value, staged_lengths=out_len,
                 )
-                self._stage_grid = (requests, cap, 1)
-                self._stage_compiled = prepare_triton(
-                    _stage_kv_kernel,
-                    (cache.key_rings.view(KV_DTYPE), cache.value_rings.view(KV_DTYPE), key, value,
-                     metadata.state_rows, metadata.starts, metadata.lengths, metadata.query_start_loc,
-                     cache_key, cache_value, out_len),
-                    self._stage_grid, **self._stage_opts,
-                ).compiled
             else:
+                self._ring_window = PreparedRingWindow(
+                    cache.key_rings, cache.value_rings, key, value, metadata,
+                    ring=self.ring, window=self.window, tokens=tokens, mode=mode,
+                    counts=counts_ex,
+                )
+                row_elems = self.kv_heads * self.dim
+                block_e = triton.next_power_of_2(row_elems)
+                row_stride = cache.key_rings.stride(0)
                 cache_key, cache_value = cache.key, cache.value
                 pages = example("inkling.attention.verify_ring_table", (requests, self.ring // PAGE_TOKENS + 1), torch.int32)
                 self.tail_pages = -(-(PAGE_TOKENS - 1 + metadata.max_query_tokens) // PAGE_TOKENS)
@@ -400,26 +465,10 @@ class PreparedAttention(torch.nn.Module):
         return self.attend(streams, metadata)[1]
 
     def _stage_kv(self, key, value, m):
-        requests = m.lengths.numel()
-        count = requests * self.staged_pages
-        staged_key = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-        staged_value = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-        lengths = torch.empty((requests,), dtype=torch.int32, device=key.device)
-        launch_triton(
-            _stage_kv_kernel, self._stage_compiled,
-            (self.cache.key_rings.view(KV_DTYPE), self.cache.value_rings.view(KV_DTYPE), key, value,
-             m.state_rows, m.starts, m.lengths, m.query_start_loc, staged_key, staged_value, lengths),
-            self._stage_grid, **self._stage_opts,
-        )
-        return staged_key, staged_value, lengths
+        return self._ring_window.stage(key, value, m)
 
     def _retain_kv(self, key, value, counts, m):
-        launch_triton(
-            _retain_kv_kernel, self._retain_compiled,
-            (self.cache.key_rings.view(KV_DTYPE), self.cache.value_rings.view(KV_DTYPE), key, value,
-             m.state_rows, m.starts, counts, m.query_start_loc),
-            self._retain_grid, **self._retain_opts,
-        )
+        self._ring_window.retain(key, value, counts, m)
 
     def _prefill(self, v, m):
         key, value = v["key"], v["value"]

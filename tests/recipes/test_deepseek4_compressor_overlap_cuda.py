@@ -104,8 +104,8 @@ class CompressionForward:
                 self.writer(normalized, self.slots)
             else:
                 write_fp8_index_keys(normalized, self.slots, self.indexer.cache,
-                                     hadamard=getattr(self.indexer, "hadamard", True),
-                                     power_of_two=getattr(self.indexer, "key_power_of_two", True))
+                                     hadamard=self.indexer.hadamard,
+                                     power_of_two=self.indexer.key_power_of_two)
             compressed.extend((pooled, normalized))
             offset += 2 * width
         compressed.append(self.head(self.source))
@@ -196,7 +196,7 @@ def test_compression_overlap_retains_inputs_until_native_join(requests, inactive
             compressors[-1].state_scores.normal_()
         writer = PreparedCompressedCacheWriter(compressors[0].output, pool.pages["layer2.latent_page"],
             slots, page_size=64, kind="indexed", cache_format="deepseek_v4", session=session, name="writer")
-        indexer = SimpleNamespace(cache=pool.pages["layer2.index_page"])
+        indexer = SimpleNamespace(cache=pool.pages["layer2.index_page"], hadamard=True, key_power_of_two=True)
         overlap = ConcurrentGatedCompression(projection, compressors, writer, indexer=indexer,
             index_weight=head, metadata=metadata, positions=positions, frequencies=frequencies,
             angles=angles.values,

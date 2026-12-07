@@ -137,6 +137,7 @@ def test_compressor_join_carries_runtime_metadata_and_angles(monkeypatch, with_a
     op.output_layouts = (((2, 4), (4, 1), torch.float32),)
     op.weights = op.history = op.caches = op.plans = []
     op.frequencies, op.ratio, op.eps, op.stream_handle = torch.ones(4), 4, 1e-6, 9
+    op.hadamard, op.key_power_of_two = True, True
     m = SimpleNamespace(**{key: torch.ones(2, dtype=torch.int64)
         for key in ("requests", "positions", "starts", "query_start_loc", "state_rows")})
     positions, slots = torch.ones(2), torch.ones(2)

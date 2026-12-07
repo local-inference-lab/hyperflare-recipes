@@ -20,7 +20,7 @@ def _start(source: torch.Tensor, weights: list[torch.Tensor], history: list[torc
            metadata: list[torch.Tensor], positions: torch.Tensor, frequencies: torch.Tensor, angles: torch.Tensor | None,
            slots: torch.Tensor, borrowed: list[torch.Tensor], outputs: list[torch.Tensor], caches: list[torch.Tensor],
            plans: list[int], ratio: int, eps: float, stream: int,
-           hadamard: bool = True, key_power_of_two: bool = True) -> None:
+           hadamard: bool, key_power_of_two: bool) -> None:
     inputs = [source, *metadata, positions, slots]
     if angles is not None:
         inputs.append(angles)
@@ -61,7 +61,7 @@ def _start(source: torch.Tensor, weights: list[torch.Tensor], history: list[torc
 
 @_start.register_fake
 def _start_fake(source, weights, history, metadata, positions, frequencies, angles, slots, borrowed, outputs, caches,
-                plans, ratio, eps, stream, hadamard=True, key_power_of_two=True):
+                plans, ratio, eps, stream, hadamard, key_power_of_two):
     pass
 
 
@@ -85,9 +85,6 @@ class ConcurrentGatedCompression:
     Accepted-prefix history commits remain on the main stream after verification.
     """
 
-    hadamard = True
-    key_power_of_two = True
-
     def __init__(self, projection, compressors, writer, *, indexer, index_weight, metadata,
                  positions, frequencies, parallel_plans, session, workspace, angles=None):
         if not compressors or any(not c.deferred or not c.projected for c in compressors):
@@ -105,9 +102,12 @@ class ConcurrentGatedCompression:
             self.plans.append(compressor.normalize.plan.handle)
             self.side_plans.append(compressor.normalize.plan)
         self.caches = [writer.cache]
-        self.hadamard = getattr(indexer, "hadamard", True)
-        self.key_power_of_two = getattr(indexer, "key_power_of_two", True)
-        if indexer is not None:
+        if indexer is None:
+            self.hadamard = False
+            self.key_power_of_two = False
+        else:
+            self.hadamard = indexer.hadamard
+            self.key_power_of_two = indexer.key_power_of_two
             self.caches.append(indexer.cache)
             self.weights.append(index_weight.weight)
             self.outputs.append(index_weight.output)
