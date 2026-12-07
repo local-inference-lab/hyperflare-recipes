@@ -429,6 +429,8 @@ def test_gdn_l2_ring_matches_linear_prefill_bit_exact():
             conv_plan.request(name="conv", prepare_call=prep_conv),
             rec_plan.request(name="rec", prepare_call=prep_rec),
         ))
+        conv_state_lin.copy_(conv_state_init)
+        rec_state_lin.copy_(args["recurrent_state"])
         conv_plan.prepared.state.run(saved["conv_b"])
         rec_plan.prepared.state.run(saved["rec_b"])
 

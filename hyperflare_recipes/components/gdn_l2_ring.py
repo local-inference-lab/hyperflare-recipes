@@ -454,6 +454,8 @@ class PreparedGdnL2Ring:
             "caps",
             "resources",
             "programs",
+            "_prep_hist_compiled",
+            "_upd_state_compiled",
             "_conv_compiled",
             "_norm_compiled",
             "_tail_zero_compiled",
@@ -557,12 +559,12 @@ class PreparedGdnL2Ring:
 
         in_rs = int(projected.stride(0))
         ch_grid = triton.cdiv(self.channels, 128)
-        # Warmup Triton kernels and retain compiled handles for capture-safe launch.
-        sc_kernels._prepare_history_kernel.warmup(
+        # Warmup Triton kernels and initialize CUDA module handles before session freeze.
+        self._prep_hist_compiled = sc_kernels._prepare_history_kernel.warmup(
             conv_state, convolution_slots, fresh, accepted_tokens, fresh, num_seqs, gathered_conv,
             *self.state_opts, num_warps=4, grid=(self.max_seqs, ch_grid),
         )
-        sc_kernels._update_state_kernel.warmup(
+        self._upd_state_compiled = sc_kernels._update_state_kernel.warmup(
             projected, gathered_conv, query_start_loc, convolution_slots, fresh, num_seqs, conv_state,
             *self.state_opts, in_rs, num_warps=4, grid=(self.max_seqs, ch_grid),
         )
@@ -592,6 +594,16 @@ class PreparedGdnL2Ring:
             num_stages=_TAIL_ZERO_CONFIG.num_stages,
             **self.tail_zero_opts,
         )
+        for compiled in (
+            self._prep_hist_compiled,
+            self._upd_state_compiled,
+            self._conv_compiled,
+            self._norm_compiled,
+            self._tail_zero_compiled,
+        ):
+            init_handles = getattr(compiled, "_init_handles", None)
+            if init_handles is not None:
+                init_handles()
         self._warmed = True
 
     def run(
