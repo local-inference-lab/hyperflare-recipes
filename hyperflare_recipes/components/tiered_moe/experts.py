@@ -859,7 +859,7 @@ class PreparedTieredRoutedExperts:
                 and rt.expert_rate_all is not None
                 and rt.rate_bytes is not None
             )
-            wave_cap = max(1, min(E, self.s_active))
+            wave_cap = max(1, min(E, int(rt.prefill_wave_cap)))
             max_active = min(E, self.tokens * self.top_k)
             k_max = max(1, (max_active + wave_cap - 1) // wave_cap)
             pass0_ids = torch.empty_like(ids)

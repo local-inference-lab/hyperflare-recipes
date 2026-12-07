@@ -2794,3 +2794,130 @@ def test_trellismx_rate_grouped_resident_strided_init_zero_duplication_roundtrip
     assert packer_empty_sha._check_existing_trellis(rate_set, layout.rate_bytes, "") is False
     assert packer_empty_sha._check_existing_trellis(rate_set, layout.rate_bytes, "deadbeef" * 8) is True
     packer_empty_sha.close()
+
+
+def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_for_double_buffering(
+    tmp_path, monkeypatch
+):
+    """TrellisMX P8 prefill must size waves from rt.prefill_wave_cap (64) rather than s_active (128)
+    so min_bypass (128) >= 2 * wave_cap enables Cold Wave w / w+1 double-buffering."""
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+    from hyperflare_recipes.components.tiered_moe.packer import OffloadedTrellisLayer
+
+    E = 512
+    tokens = 64
+    top_k = 6
+    cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=E,
+        hidden_size=64,
+        intermediate_size=32,
+        top_k=top_k,
+        extents_dir=tmp_path / "extents",
+        predictor_mode="none",
+        s_active_decode=96,
+        s_active_prefill=128,
+    )
+    expected_wave_cap = max(1, min(E, cfg.s_active_max) // 2)
+    assert expected_wave_cap == 64
+    min_bypass = max(cfg.s_active_max, cfg.top_k * 8)
+    assert min_bypass >= 2 * expected_wave_cap
+
+    p8_rt = SimpleNamespace(
+        w13_expert_base_upload=torch.zeros((2 * E,), dtype=torch.int64),
+        w2_expert_base=torch.zeros((E,), dtype=torch.int64),
+    )
+    z = torch.zeros((1,), dtype=torch.uint8)
+    layer_meta = OffloadedTrellisLayer(
+        w13_sfb=z,
+        w2_sfb=z,
+        scale_component_packed=z,
+        ones=torch.ones((1,), dtype=torch.float32),
+        expert_rate=torch.zeros((E,), dtype=torch.int32),
+        sentinel=z,
+        zero_lut=z,
+        zero_rotation=z,
+        num_experts=E,
+        hidden_size=64,
+        intermediate_size=32,
+        global_intermediate_size=32,
+        top_k=top_k,
+        swiglu_limit=7.0,
+        layer=0,
+    )
+    layer_meta.bind_p8_runtime(p8_rt, {})
+
+    plan_calls: list[int] = []
+    wave_calls: list[tuple[int, int]] = []
+    add_calls: list[int] = []
+
+    class _StubStaged:
+        plan = "stub_plan"
+
+        def __call__(self, source, ids, weights, **kw):
+            return torch.zeros_like(source)
+
+    monkeypatch.setattr(experts_mod, "PreparedRoutedExperts", lambda *a, **kw: _StubStaged())
+    monkeypatch.setattr(
+        experts_mod,
+        "_op_trellis_tiled_plan",
+        lambda *args: plan_calls.append(int(args[21])),
+    )
+    monkeypatch.setattr(
+        experts_mod,
+        "_op_trellis_tiled_wave_prepare",
+        lambda *args: wave_calls.append((int(args[25]), int(args[26]))),
+    )
+    monkeypatch.setattr(
+        experts_mod,
+        "_op_add_bf16_if_active",
+        lambda out, part, flag, cache_dir: add_calls.append(1),
+    )
+
+    rt = SimpleNamespace(
+        stream_handle=0,
+        is_trellis_p8=True,
+        layout=SimpleNamespace(atoms_per_expert=2, atom_bytes=0, sfb_aligned_bytes=0, i_atom=0, n64_repack=False),
+        config=cfg,
+        layer_scales=(layer_meta,),
+        horizons_for_layer=lambda _layer: (-1, -1),
+        router_weights=(),
+        router_biases=(),
+        trellis_layer_experts=(object(),),
+        prefill_wave_cap=expected_wave_cap,
+        dir_meta=torch.zeros((16,), dtype=torch.int64),
+        _state_reads=[],
+        prefill_cold_experts=torch.zeros((E,), dtype=torch.int32),
+        prefill_cold_count=torch.zeros((1,), dtype=torch.int32),
+        prefill_wave_slots=torch.zeros((2 * cfg.s_active_max,), dtype=torch.int32),
+        prefill_wave_comp=torch.zeros((2 * cfg.s_active_max,), dtype=torch.int32),
+        prefill_wave_cookies=torch.zeros((2 * cfg.s_active_max,), dtype=torch.int64),
+        prefill_wave_rslots=torch.zeros((2 * cfg.s_active_max,), dtype=torch.int32),
+        prefill_wave_n_cmds=torch.zeros((2 * cfg.s_active_max,), dtype=torch.uint8),
+        prefill_active_flag=torch.zeros((1,), dtype=torch.int32),
+        active_count=torch.zeros((1,), dtype=torch.int32),
+        _active_reads=[],
+        vram_slot_byte_off=torch.zeros((E,), dtype=torch.int64),
+        ram_slot_byte_off=torch.zeros((E,), dtype=torch.int64),
+        expert_rate_all=torch.zeros((E,), dtype=torch.int32),
+        rate_bytes=torch.zeros((2,), dtype=torch.int64),
+        num_rates=2,
+        device_pool=torch.zeros((64,), dtype=torch.uint8),
+        trellis_unpack_scratch=torch.zeros((2, 64), dtype=torch.uint8),
+        cache_dir=str(tmp_path / "cache"),
+    )
+
+    src = torch.zeros((tokens, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((tokens, top_k), dtype=torch.int32)
+    wts = torch.full((tokens, top_k), 1.0 / top_k, dtype=torch.float32)
+    out = torch.zeros((tokens, 64), dtype=torch.bfloat16)
+    prepared = PreparedTieredRoutedExperts(src, rt, 0, ids, wts, out, session=None, name="l0.experts")
+    assert prepared.is_tiled_prefill is True
+    assert prepared.s_active == 128
+
+    prepared(src, ids, wts)
+
+    expected_k_max = (min(E, tokens * top_k) + expected_wave_cap - 1) // expected_wave_cap
+    assert plan_calls == [expected_wave_cap]
+    assert wave_calls == [(w, expected_wave_cap) for w in range(expected_k_max)]
+    assert len(add_calls) == expected_k_max

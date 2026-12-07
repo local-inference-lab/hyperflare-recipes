@@ -140,12 +140,21 @@ __device__ __forceinline__ void copy_trellismx_slot_range(
         for (int64_t i = start; i < v4; i += stride) {
             d4[i] = __ldg(s4 + i);
         }
-    } else {
+    } else if (((reinterpret_cast<uintptr_t>(dst_ptr) & 3u) == 0u)
+               && ((reinterpret_cast<uintptr_t>(src_ptr) & 3u) == 0u)) {
         const int64_t v1 = nbytes >> 2;
         uint32_t* d1 = reinterpret_cast<uint32_t*>(dst_ptr);
         const uint32_t* s1 = reinterpret_cast<const uint32_t*>(src_ptr);
         for (int64_t i = start; i < v1; i += stride) {
             d1[i] = __ldg(s1 + i);
+        }
+        const int64_t tail_base = v1 << 2;
+        for (int64_t b = tail_base + start; b < nbytes; b += stride) {
+            dst_ptr[b] = src_ptr[b];
+        }
+    } else {
+        for (int64_t b = start; b < nbytes; b += stride) {
+            dst_ptr[b] = src_ptr[b];
         }
     }
 }

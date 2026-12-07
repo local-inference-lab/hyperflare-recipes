@@ -1344,10 +1344,12 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     __shared__ uint32_t s_comp_slots;
     __shared__ uint64_t s_step_clock;
     __shared__ int32_t s_double_buf;
+    __shared__ int32_t s_any_valid;
 
     for (int e = tid; e < E; e += 256) s_in_wave[e] = 0;
     auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
     if (tid == 0) {
+        s_any_valid = 0;
         bool dev_c = is_dev_completions(hdr, dev_comp);
         s_is_dev = dev_c ? 1 : 0;
         s_comp = dev_c ? dev_comp : completions_ptr(hdr, dev_comp);
@@ -1395,6 +1397,16 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
                     ram_slot_comp[rs] = -1;
                     if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[rs] = 0;
                 }
+            } else {
+                wave_slots[base_off + u] = -1;
+                if (vram_slot_comp[s] == cs) {
+                    vram_slot_comp[s] = -1;
+                    if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[s] = 0;
+                }
+                if (rs >= 0 && ram_slot_comp[rs] == cs) {
+                    ram_slot_comp[rs] = -1;
+                    if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[rs] = 0;
+                }
             }
         }
         if (ok) {
@@ -1408,16 +1420,17 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
             layer_w13_base_upload[2 * e + 1] = base_u32 + proj_u32;
             layer_w2_base[e] = base_u32 + 2 * proj_u32;
             s_in_wave[e] = 1;
+            atomicOr(&s_any_valid, 1);
         } else {
             active_expert_ids[u] = e;
-            gather_src_slots[u] = 0;
+            gather_src_slots[u] = -1;
         }
     }
     __syncthreads();
 
     if (tid == 0) {
-        *active_flag = 1;
-        *active_count = w_cnt;
+        *active_flag = s_any_valid;
+        *active_count = (s_any_valid != 0) ? w_cnt : 0;
         if (s_double_buf != 0) {
             const int next_start = (wave_idx + 1) * wave_cap;
             const int next_cnt = min(wave_cap, max(0, n_cold - next_start));
@@ -1591,6 +1604,11 @@ void tiered_moe_trellis_tiled_wave_prepare(
         atoms_per_expert, 0, 0, "tiered_moe_trellis_tiled_wave_prepare", true);
     uint64_t* comp_expected_ptr = extract_comp_slot_expected_ptr(
         comp_slot_expected, dev_comp, "tiered_moe_trellis_tiled_wave_prepare");
+    if (atoms_per_expert > 1) {
+        // Pre-materialize post-wait unpack kernels before launching the blocking wait kernel
+        // so CUDA lazy module loading cannot deadlock against the concurrent host DMA stream.
+        prematerialize_trellis_unpack_kernels();
+    }
     auto stream = c10::cuda::getCurrentCUDAStream();
     int T_cap = static_cast<int>(route_ids.size(0));
     int top_k = static_cast<int>(route_ids.size(1));

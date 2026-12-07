@@ -6,6 +6,8 @@
 #include "unpack_trellismx.cuh"
 #include "unpack_w4a8.cuh"
 
+#include <atomic>
+
 namespace tiered_moe {
 
 // Invalidate directory and staging handoff state for an expert whose transfer wait failed
@@ -1639,7 +1641,7 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
     uint8_t* ram_inflight_n_cmds,
     const int32_t* active_count_ptr,
     const int32_t* active_expert_ids,
-    const int32_t* gather_src_slots,
+    int32_t* gather_src_slots,
     const int32_t* wait_comp_slots,
     const uint64_t* wait_cookies,
     const uint8_t* wait_n_cmds,
@@ -1680,6 +1682,22 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
                 if (!wait_cookie_group(
                         hdr, comp, comp_slots, static_cast<uint32_t>(cs),
                         read_n_cmds(wait_n_cmds, u), wait_cookies[u], is_dev)) {
+                    const int32_t failed_s = inflight_slot[idx];
+                    const int32_t failed_rs = ram_inflight_slot[idx];
+                    const int32_t failed_rc = ram_inflight_comp[idx];
+                    invalidate_failed_transfer(
+                        vram_slot, ram_slot, inflight_slot, inflight_is_bypass,
+                        ram_inflight_slot, ram_inflight_comp,
+                        vram_owner, ram_owner, inflight_n_cmds, ram_inflight_n_cmds,
+                        gather_src_slots, u, e, idx, cs);
+                    if (failed_s >= 0 && vram_slot_comp[failed_s] == cs) {
+                        vram_slot_comp[failed_s] = -1;
+                        if (vram_slot_n_cmds != nullptr) vram_slot_n_cmds[failed_s] = 0;
+                    }
+                    if (failed_rs >= 0 && failed_rc == cs && ram_slot_comp[failed_rs] == cs) {
+                        ram_slot_comp[failed_rs] = -1;
+                        if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[failed_rs] = 0;
+                    }
                     // Preserve existing bindings on worker abort rather than corrupting to slot 0.
                     continue;
                 }
@@ -1715,6 +1733,7 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
             }
         }
         const int32_t src_slot = gather_src_slots[u];
+        if (src_slot < 0) continue;
         const int64_t byte_off = static_cast<int64_t>(
             slot_byte_off(src_slot, slab_bytes, vram_slot_byte_off));
         const int64_t nbytes = static_cast<int64_t>(
@@ -1765,7 +1784,8 @@ __global__ void tiered_moe_unpack_trellismx_phase1_kernel(
         int k = 0;
         const int u_lim = (U < MAX_STAGING_SLOTS) ? U : MAX_STAGING_SLOTS;
         for (int u = 0; u < u_lim; ++u) {
-            if (vram_slot_needs_unpack[gather_src_slots[u]] != 0) {
+            const int32_t s = gather_src_slots[u];
+            if (s >= 0 && vram_slot_needs_unpack[s] != 0) {
                 s_u_list[k++] = u;
                 if (k >= scratch_slots) break;
             }
@@ -1825,7 +1845,8 @@ __global__ void tiered_moe_unpack_trellismx_phase2_kernel(
         int k = 0;
         const int u_lim = (U < MAX_STAGING_SLOTS) ? U : MAX_STAGING_SLOTS;
         for (int u = 0; u < u_lim; ++u) {
-            if (vram_slot_needs_unpack[gather_src_slots[u]] != 0) {
+            const int32_t s = gather_src_slots[u];
+            if (s >= 0 && vram_slot_needs_unpack[s] != 0) {
                 s_u_list[k++] = u;
                 if (k >= scratch_slots) break;
             }
@@ -1887,7 +1908,8 @@ __global__ void tiered_moe_unpack_trellismx_overflow_kernel(
         int ov = 0;
         const int u_lim = (U < MAX_STAGING_SLOTS) ? U : MAX_STAGING_SLOTS;
         for (int u = 0; u < u_lim; ++u) {
-            if (vram_slot_needs_unpack[gather_src_slots[u]] != 0) {
+            const int32_t s = gather_src_slots[u];
+            if (s >= 0 && vram_slot_needs_unpack[s] != 0) {
                 if (seen >= scratch_slots) {
                     s_overflow_u[ov++] = u;
                 }
@@ -1959,9 +1981,11 @@ __global__ void tiered_moe_finish_trellismx_unpack_kernel(
     const int U = *active_count_ptr;
     if (U <= 0) return;
 
+    const int u_lim = (U < MAX_STAGING_SLOTS) ? U : MAX_STAGING_SLOTS;
     bool any_unpacked = false;
-    for (int u = 0; u < U; ++u) {
-        if (vram_slot_needs_unpack[gather_src_slots[u]] != 0) {
+    for (int u = 0; u < u_lim; ++u) {
+        const int32_t s = gather_src_slots[u];
+        if (s >= 0 && vram_slot_needs_unpack[s] != 0) {
             any_unpacked = true;
             break;
         }
@@ -1988,9 +2012,9 @@ __global__ void tiered_moe_finish_trellismx_unpack_kernel(
     uint64_t tail = start_tail;
     uint64_t cached_head = do_wb ? ld_acquire_sys_u64(&hdr->cmd_head) : 0ULL;
 
-    for (int u = 0; u < U; ++u) {
+    for (int u = 0; u < u_lim; ++u) {
         const int32_t s = gather_src_slots[u];
-        if (vram_slot_needs_unpack[s] == 0) continue;
+        if (s < 0 || vram_slot_needs_unpack[s] == 0) continue;
         vram_slot_needs_unpack[s] = 0;
 
         if (!do_wb) continue;
@@ -2043,6 +2067,24 @@ __global__ void tiered_moe_finish_trellismx_unpack_kernel(
     }
 }
 
+void prematerialize_trellis_unpack_kernels() {
+    static std::atomic<uint64_t> p8_unpack_loaded_mask{0};
+    int cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
+        const uint64_t bit = uint64_t{1} << cur_dev;
+        if ((p8_unpack_loaded_mask.load(std::memory_order_acquire) & bit) == 0) {
+            cudaFuncAttributes attr{};
+            bool ok = (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_phase1_kernel) == cudaSuccess);
+            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_phase2_kernel) == cudaSuccess);
+            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_overflow_kernel) == cudaSuccess);
+            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_finish_trellismx_unpack_kernel) == cudaSuccess);
+            if (ok) {
+                p8_unpack_loaded_mask.fetch_or(bit, std::memory_order_release);
+            }
+        }
+    }
+}
+
 void launch_trellis_unpack_active(
     torch::Tensor control,
     torch::Tensor dev_comp,
@@ -2091,21 +2133,6 @@ void launch_trellis_unpack_active(
     const int scratch_slots = static_cast<int>(unpack_scratch->size(0));
     const int64_t scratch_stride = static_cast<int64_t>(unpack_scratch->size(1)) * unpack_scratch->element_size();
     const int grid_blocks = (scratch_slots > 192) ? scratch_slots : 192;
-    static uint64_t p8_unpack_loaded_mask = 0;
-    int cur_dev = 0;
-    if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
-        const uint64_t bit = uint64_t{1} << cur_dev;
-        if ((p8_unpack_loaded_mask & bit) == 0) {
-            cudaFuncAttributes attr{};
-            bool ok = (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_phase1_kernel) == cudaSuccess);
-            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_phase2_kernel) == cudaSuccess);
-            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_overflow_kernel) == cudaSuccess);
-            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_finish_trellismx_unpack_kernel) == cudaSuccess);
-            if (ok) {
-                p8_unpack_loaded_mask |= bit;
-            }
-        }
-    }
     auto stream = c10::cuda::getCurrentCUDAStream();
     CanonicalAtomConfig atom_cfg{atoms_per_expert, 0u, 0u};
     tiered_moe_unpack_trellismx_phase1_kernel<<<grid_blocks, 256, 0, stream>>>(
@@ -2221,21 +2248,7 @@ void tiered_moe_wait_and_bind_p8(
             unpack_scratch->is_contiguous() && unpack_scratch->dim() == 2 && unpack_scratch->size(0) > 0,
             "unpack_scratch must be a contiguous 2D [scratch_slots, max_slab_bytes] uint8 CUDA tensor");
         // Pre-materialize post-wait unpack kernels before wait kernel launches to avoid lazy loading deadlock.
-        static uint64_t p8_unpack_loaded_mask = 0;
-        int cur_dev = 0;
-        if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
-            const uint64_t bit = uint64_t{1} << cur_dev;
-            if ((p8_unpack_loaded_mask & bit) == 0) {
-                cudaFuncAttributes attr{};
-                bool ok = (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_phase1_kernel) == cudaSuccess);
-                ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_phase2_kernel) == cudaSuccess);
-                ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_overflow_kernel) == cudaSuccess);
-                ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_finish_trellismx_unpack_kernel) == cudaSuccess);
-                if (ok) {
-                    p8_unpack_loaded_mask |= bit;
-                }
-            }
-        }
+        prematerialize_trellis_unpack_kernels();
     }
 
     auto stream = c10::cuda::getCurrentCUDAStream();

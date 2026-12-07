@@ -198,6 +198,8 @@ void tiered_moe_wait_and_bind_p8(
     c10::optional<torch::Tensor> comp_slot_expected = c10::nullopt
 );
 
+void prematerialize_trellis_unpack_kernels();
+
 void launch_trellis_unpack_active(
     torch::Tensor control,
     torch::Tensor dev_comp,

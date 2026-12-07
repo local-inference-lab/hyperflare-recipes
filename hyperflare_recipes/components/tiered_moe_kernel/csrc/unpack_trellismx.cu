@@ -7,6 +7,7 @@
 #include "unpack_trellismx.cuh"
 
 #include <c10/cuda/CUDAStream.h>
+#include <algorithm>
 
 namespace tiered_moe {
 
@@ -60,8 +61,11 @@ void tiered_moe_unpack_trellismx_from_atoms(
     TORCH_CHECK(
         (slab_bytes % (3LL * static_cast<int64_t>(atoms_per_expert) * k_tiles * 4LL)) == 0,
         "slab_bytes must divide evenly into 3 * atoms_per_expert * (hidden_size / 16) * 4");
+    const int grid_blocks = std::min(
+        192,
+        std::max(1, static_cast<int>((raw_total + 4095LL) / 4096LL)));
     auto stream = c10::cuda::getCurrentCUDAStream();
-    unpack_trellismx_from_atoms_kernel<<<752, 256, 0, stream>>>(
+    unpack_trellismx_from_atoms_kernel<<<grid_blocks, 256, 0, stream>>>(
         reinterpret_cast<const uint8_t*>(raw_slabs.data_ptr()),
         reinterpret_cast<uint8_t*>(dst_slabs.data_ptr()),
         count,
