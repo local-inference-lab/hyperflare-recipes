@@ -201,6 +201,7 @@ class DraftProposalState:
     support_ids: torch.Tensor | None = None
     support_probabilities: torch.Tensor | None = None
     early_embed_prefetched: bool = False
+    limits: torch.Tensor | None = None
 
 
 class PreparedParallelDraftRound:
@@ -259,6 +260,7 @@ class PreparedParallelDraftRound:
             pool=o.pool,
             verification_width=w,
             target_token_capacity=tokens,
+            validate_query_lengths=True,
             page_tokens=o.page_tokens,
         )
         self.validation = PreparedAllReduce(
@@ -1198,6 +1200,7 @@ class PreparedParallelDraftRound:
             offsets, draft_tile_masses, confidence=draft_confidence,
             support_ids=draft_support_ids, support_probabilities=draft_support_probs,
             early_embed_prefetched=early_embed_prefetched,
+            limits=limits,
         )
         if advance_rng and self.draft is not None and not fused_commit:
             self.commit_draft_rng(proposal=proposal)
@@ -1235,8 +1238,20 @@ class PreparedParallelDraftRound:
         slots = o.inputs.row_slot_ids[:b].long()
         safe = slots.clamp(0, o.requests.capacity - 1)
         active = proposal.active if proposal_valid is None else proposal.active & proposal_valid
-        query_limits = o.inputs.query_lengths[:b] if token_limits is None else token_limits
+        if token_limits is not None:
+            query_limits = token_limits
+        elif proposal_valid is None and proposal.limits is not None:
+            query_limits = proposal.limits
+        else:
+            query_limits = o.inputs.query_lengths[:b]
+        valid_limits = (query_limits > 0) & (query_limits <= w)
+        active = active & valid_limits
         limits = torch.where(active, query_limits, 0)
+        if self.target_token_capacity < b * w:
+            fits_capacity = limits.sum() <= self.target_token_capacity
+            active = active & fits_capacity
+            limits = torch.where(active, limits, 0)
+        limits = limits.to(torch.int32)
         states = o.inputs.request_state_rows[safe, 0]
         metadata = Metadata.pack(proposal.before, limits, states, o.inputs.page_tables[safe],
             proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
@@ -1273,16 +1288,15 @@ class PreparedParallelDraftRound:
             pending_context = self.context.start_prepare(auxiliary, metadata)
         elif getattr(self, "overlap_context_main", False):
             pending_context = self.context.start_prepare_main(auxiliary)
-        limit_kwargs = {} if token_limits is None else {"token_limits": query_limits}
         if self.vocabulary_parallel:
             target_tile_masses = torch.empty(self.target_mass_shape, dtype=torch.float32, device=logits.device)
             if use_compact:
                 target_probabilities, target_valid, _ = target.run(logits, proposal.drafts,
-                    tile_masses=target_tile_masses, token_limits=query_limits,
+                    tile_masses=target_tile_masses, token_limits=limits,
                     sample_indices=metadata.sample_indices, sample_limits=metadata.lengths)
             else:
                 target_probabilities, target_valid, _ = target.run(logits.view(b, w, -1), proposal.drafts,
-                    tile_masses=target_tile_masses, token_limits=query_limits)
+                    tile_masses=target_tile_masses, token_limits=limits)
             if proposal.tile_masses is None:
                 if w > 1:
                     raise ValueError(
@@ -1293,14 +1307,14 @@ class PreparedParallelDraftRound:
                 draft_masses = proposal.tile_masses
             if use_compact:
                 acceptance = verify.run(probabilities, proposal.drafts, target_probabilities, proposal.valid, target_valid,
-                    token_limits=query_limits, draft_tile_masses=draft_masses, target_tile_masses=target_tile_masses,
+                    token_limits=limits, draft_tile_masses=draft_masses, target_tile_masses=target_tile_masses,
                     sample_indices=metadata.sample_indices, sample_limits=metadata.lengths)
             else:
                 acceptance = verify.run(probabilities, proposal.drafts, target_probabilities, proposal.valid, target_valid,
-                    token_limits=query_limits, draft_tile_masses=draft_masses, target_tile_masses=target_tile_masses)
+                    token_limits=limits, draft_tile_masses=draft_masses, target_tile_masses=target_tile_masses)
         elif self.sparse_verification:
             target_ids, target_probs, target_valid = target.run(
-                logits.view(b, w, -1), proposal.drafts, **limit_kwargs
+                logits.view(b, w, -1), proposal.drafts, token_limits=limits
             )
             acceptance = verify.run(
                 proposal.support_ids,
@@ -1310,7 +1324,7 @@ class PreparedParallelDraftRound:
                 target_probs,
                 draft_valid=proposal.valid,
                 target_valid=target_valid,
-                **limit_kwargs,
+                token_limits=limits,
             )
         else:
             target_scratch = {name: torch.empty(shape, dtype=dtype, device=logits.device)
@@ -1321,18 +1335,18 @@ class PreparedParallelDraftRound:
                 for name, (shape, dtype) in verify.layout.items()
                 if not (consume_inputs and name in ("safe_draft_probs", "safe_target_probs"))
             }
-            target.run(target_scratch, logits.view(b, w, -1), candidates=proposal.drafts, **limit_kwargs)
+            target.run(target_scratch, logits.view(b, w, -1), candidates=proposal.drafts, token_limits=limits)
             verify_kwargs = {"consume_inputs": True} if consume_inputs else {}
             acceptance = verify.run(verify_scratch, probabilities, target_scratch["probabilities"],
                 target_scratch["valid"], disjoint=True, drafts=proposal.drafts, draft_valid=proposal.valid,
-                **verify_kwargs, **limit_kwargs)
-        if proposal_valid is not None:
-            acceptance.valid.logical_and_(proposal_valid)
+                **verify_kwargs, token_limits=limits)
+        acceptance.valid.logical_and_(active)
         if use_compact:
             committed = commit(logits, acceptance=acceptance, inputs=proposal.candidates,
-                               sample_indices=metadata.sample_indices, **limit_kwargs)
+                               sample_indices=metadata.sample_indices, token_limits=limits)
         else:
-            committed = commit(logits.view(b, w, -1), acceptance=acceptance, inputs=proposal.candidates, **limit_kwargs)
+            committed = commit(logits.view(b, w, -1), acceptance=acceptance, inputs=proposal.candidates,
+                               token_limits=limits)
         counts = committed.emitted_count
         if w > 1:
             self.decoder.commit(counts, records, metadata)

@@ -333,6 +333,7 @@ class PreparedBatch:
         pool,
         verification_width=1,
         target_token_capacity=None,
+        validate_query_lengths=None,
         input_vocabulary=None,
         validate_prefill=None,
         page_tokens=PAGE_TOKENS,
@@ -353,8 +354,18 @@ class PreparedBatch:
         self.pool = pool
         self.page_tokens = page_tokens
         self.verification_width = verification_width
-        self.target_token_capacity = self.rows * verification_width if target_token_capacity is None else target_token_capacity
-        if not self.rows <= self.target_token_capacity <= self.rows * verification_width:
+        if validate_query_lengths is None:
+            self.validate_query_lengths = mode == "prefill" or verification_width > 1
+        else:
+            self.validate_query_lengths = bool(validate_query_lengths)
+            if (mode == "prefill" or verification_width > 1) and not self.validate_query_lengths:
+                raise ValueError("prefill and multi-token verification batches must validate query_lengths")
+        self.target_token_capacity = (
+            self.rows * self.verification_width
+            if target_token_capacity is None
+            else target_token_capacity
+        )
+        if not self.rows <= self.target_token_capacity <= self.rows * self.verification_width:
             raise ValueError("target token capacity must fit the request rows and verification width")
         self.input_vocabulary = requests.vocab_size if input_vocabulary is None else input_vocabulary
         self.validate_prefill = validate_prefill
@@ -401,7 +412,7 @@ class PreparedBatch:
         duplicate = ((slots[:, None] == slots[None, :]) & resident[:, None] & resident[None, :]).sum(1) > 1
         lengths = (
             b.query_lengths[: self.rows]
-            if self.mode == "prefill" or self.verification_width > 1
+            if self.validate_query_lengths
             else torch.ones_like(safe)
         )
         lengths_i64 = lengths.long()
@@ -414,9 +425,10 @@ class PreparedBatch:
             else (self.tokens if self.mode == "prefill" else self.verification_width)
         )
         live_rows_valid = (b.live_rows >= 0) & (b.live_rows <= self.rows)
-        valid = ~duplicate & live_rows_valid & (lengths_i64 > 0) & (lengths_i64 <= capacity)
+        length_valid = (lengths_i64 > 0) & (lengths_i64 <= capacity)
+        valid = ~duplicate & live_rows_valid & length_valid
         if self.mode == "decode":
-            offered = torch.where(resident & (r.status[safe] == RUNNING), nonneg_lengths, 0)
+            offered = torch.where(resident & (r.status[safe] == RUNNING) & length_valid, lengths_i64, 0)
             valid &= offered.sum() <= self.target_token_capacity
         elif self.rows > 1:
             source_lengths = torch.where(submitted, nonneg_lengths, 0)
