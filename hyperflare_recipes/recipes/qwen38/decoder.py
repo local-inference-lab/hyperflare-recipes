@@ -167,8 +167,8 @@ class ModelWeights:
                                    tuple(extents.get(f"{name}.weight") for name in selected), temporary=temporary)
                 packed_down_projection(tree.get_submodule(prefix))
 
-            parameters((f"{TEXT_PREFIX}.embed_tokens.weight", "lm_head.weight"),
-                       (None, slice(*shard.partition(g.vocab_size))))
+            parameters((f"{TEXT_PREFIX}.embed_tokens.weight",))
+            parameters(("lm_head.weight",), (slice(*shard.partition(g.vocab_size)),), temporary=online_mxfp8)
             hyperconnection(f"{TEXT_PREFIX}.hyper_connection_mixer")
             for layer in range(g.num_hidden_layers):
                 prefix = f"{TEXT_PREFIX}.layers.{layer}"

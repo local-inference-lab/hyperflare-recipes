@@ -291,11 +291,14 @@ class OnlineMXFP8Parameters(ParameterGroup):
     default_scope: str = "all"
     supported_scopes: tuple[str, ...] = ("all",)
     inherit_dflash2_draft_body: bool = True
+    draft_body_scopes: tuple[str, ...] = ("all",)
     requires_speculation: bool = False
 
     def __post_init__(self):
         if self.default_scope not in self.supported_scopes:
             raise ValueError("online MXFP8 default_scope must belong to supported_scopes")
+        if any(scope not in self.supported_scopes for scope in self.draft_body_scopes):
+            raise ValueError("online MXFP8 draft_body_scopes must belong to supported_scopes")
         if type(self.requires_speculation) is not bool:
             raise TypeError("online MXFP8 requires_speculation must be a boolean")
 
@@ -363,7 +366,7 @@ class OnlineMXFP8Parameters(ParameterGroup):
             and root.speculation is not None
             and root.speculation.method in body_methods
             and self.enabled
-            and eff_scope == "all"
+            and eff_scope in self.draft_body_scopes
         ):
             explicit_body = None if draft_quant is None else draft_quant.draft_body_quantization
             if explicit_body is None:

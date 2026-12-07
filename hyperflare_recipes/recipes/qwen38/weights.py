@@ -147,6 +147,7 @@ class QwenWeightLoader(DirectWeightLoader):
     layer of GPU staging for partitioning and native-layout preparation.
     """
 
+    # Class default preserved for lightweight test subclasses that bypass __init__.
     online_mxfp8: bool = False
 
     def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,

@@ -700,6 +700,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
             converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
             draft_head = converters[config.draft_head_quantization](head)
+            del head
     if target_online_mxfp8 and weights.tree.lm_head.weight.dtype == torch.bfloat16:
         from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
 
@@ -720,6 +721,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         weights.tree.lm_head.weight = torch.nn.Parameter(
             torch.empty(0, dtype=torch.bfloat16, device="meta"), requires_grad=False,
         )
+        del bf16_head
         delta_bytes = target_head_bytes - bf16_head_bytes
         weights = replace(
             weights,

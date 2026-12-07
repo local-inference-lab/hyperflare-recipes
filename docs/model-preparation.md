@@ -567,11 +567,11 @@ snapshots and restored with the target's GDN, QSA, PLE, and position state.
 Mixed prefill and YaRN contexts above the pinned draft's 262,144-token
 `max_position_embeddings` are rejected; separate prefill and verification graphs
 retain the same target arithmetic. `--online-mxfp8` converts eligible BF16
-projections in both the DFlash2 draft and the target model to MXFP8 during
-loading by default (`--online-mxfp8-scope all`); pass `--online-mxfp8-scope draft`
-to convert only the DFlash2 draft while keeping target and `lm_head` weights at
-checkpoint precision. Under `all`, target conversions cover GDN
-`in_proj_b`/`in_proj_a` packed into `in_proj_qkvzba` when `2 * local_value_heads`
+projections in the DFlash2 draft to MXFP8 during loading by default
+(`--online-mxfp8-scope draft`), keeping target and `lm_head` weights at
+checkpoint precision; pass `--online-mxfp8-scope all` to also convert eligible
+BF16 projections in the target model and `lm_head`. Under `all`, target
+conversions cover GDN `in_proj_b`/`in_proj_a` packed into `in_proj_qkvzba` when `2 * local_value_heads`
 is divisible by 32 (Qwen3.8 TP1 and Qwen4-35B TP1/TP2; other TP counts retain
 BF16 `in_proj_ba`), QSA `indexer.index_qk_proj`, `shared_expert`
 `gate_up`/`down_proj`, and `lm_head` (reusing `draft_head` when

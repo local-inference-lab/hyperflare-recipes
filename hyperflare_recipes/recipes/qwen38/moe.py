@@ -131,6 +131,7 @@ class QwenMoeWeights:
             and router_tmp.dtype == torch.bfloat16
             and gate_tmp.dtype == torch.bfloat16
             and router_tmp.ndim == 2
+            and router_tmp.shape[0] % 16 == 0
             and gate_tmp.shape == (1, router_tmp.shape[1])
             and router_tmp.device == gate_tmp.device
         ):
@@ -299,6 +300,8 @@ class PreparedSharedExpert(PreparedMLP):
         return super().__call__(source)
 
     def project_runtime(self, source):
+        if self.gate_projection is None:
+            raise RuntimeError("PreparedSharedExpert.project_runtime requires include_gate=True")
         return super().__call__(source), self.gate_projection(source)
 
     @staticmethod
@@ -374,6 +377,7 @@ class PreparedQwenMoe:
             self.router_projection = UnquantizedProjection(route_in, weights.router_and_gate, combined_logits,
                 session=session, name=f"{name}.router_and_gate")
             routing_logits = combined_logits[:, :num_experts]
+            self.router_logits = routing_logits
         else:
             self.router_projection = UnquantizedProjection(route_in, weights.router, self.router_logits[:route_tokens],
                 session=session, name=f"{name}.router")
@@ -448,19 +452,28 @@ class PreparedQwenMoe:
         self.routed_output = self.output = None
         return self
 
-    def route_shard_runtime(self, shard_source: torch.Tensor, *, include_shared_gate: bool = True):
+    def _project_router_logits(
+        self,
+        source: torch.Tensor,
+        *,
+        include_shared_gate: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self._packed_router_gate:
-            combined = self.router_projection(shard_source)
-            routes = self.routing(combined[:, :self.num_experts])
+            combined = self.router_projection(source)
+            logits = combined[:, :self.num_experts]
             gate = (
                 combined[:, self.num_experts:self.num_experts + 1]
                 if include_shared_gate
                 else None
             )
-            return routes.ids, routes.weights, gate
-        logits = self.router_projection(shard_source)
+            return logits, gate
+        return self.router_projection(source), None
+
+    def route_shard_runtime(self, shard_source: torch.Tensor, *, include_shared_gate: bool = True):
+        logits, gate = self._project_router_logits(shard_source, include_shared_gate=include_shared_gate)
         routes = self.routing(logits)
-        gate = self.shared.gate_projection(shard_source) if include_shared_gate else None
+        if not self._packed_router_gate and include_shared_gate:
+            gate = self.shared.gate_projection(shard_source)
         return routes.ids, routes.weights, gate
 
     def a4_quant_shard_runtime(self, source: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -509,12 +522,9 @@ class PreparedQwenMoe:
                 projected, gate = self.shared.project_runtime(source)
         else:
             pending = self.concurrent_shared.start(source)
+        logits, packed_gate = self._project_router_logits(source)
         if self._packed_router_gate:
-            combined = self.router_projection(source)
-            logits = combined[:, :self.num_experts]
-            gate = combined[:, self.num_experts:self.num_experts + 1]
-        else:
-            logits = self.router_projection(source)
+            gate = packed_gate
         routes = (self.routing(logits) if num_valid_tokens is None
                   else self.routing(logits, num_valid_tokens=num_valid_tokens))
         return routes, projected, gate, pending

@@ -83,10 +83,13 @@ def test_qwen_moe_weights_load_packs_router_and_gate_without_duplication(monkeyp
         force_moe_decode_a16 = False
         online_mxfp8 = False
 
+        def __init__(self, num_experts: int = 16):
+            self.num_experts = num_experts
+
         def load_tensor(self, name, *, temporary=False):
             temporary_calls.append((name, temporary))
             if name.endswith(".gate.weight"):
-                return torch.ones((4, 8), dtype=torch.bfloat16)
+                return torch.ones((self.num_experts, 8), dtype=torch.bfloat16)
             if name.endswith(".shared_expert_gate.weight"):
                 return torch.full((1, 8), 2.0, dtype=torch.bfloat16)
             raise AssertionError(name)
@@ -98,22 +101,27 @@ def test_qwen_moe_weights_load_packs_router_and_gate_without_duplication(monkeyp
             return torch.zeros((8, 8), dtype=torch.bfloat16)
 
         def load_experts(self, layer, **kwargs):
-            return SimpleNamespace(num_experts=4, hidden_size=8, intermediate_size=8)
+            return SimpleNamespace(num_experts=self.num_experts, hidden_size=8, intermediate_size=8)
 
     monkeypatch.setattr(qwen_moe, "persistent_copy", lambda tensor: tensor.clone())
-    loaded = qwen_moe.QwenMoeWeights.load(FakeLoader(), 0, include_replicated_shared=False)
+    loaded = qwen_moe.QwenMoeWeights.load(FakeLoader(16), 0, include_replicated_shared=False)
 
     assert temporary_calls == [
         ("model.language_model.layers.0.mlp.gate.weight", True),
         ("model.language_model.layers.0.mlp.shared_expert_gate.weight", True),
     ]
     assert loaded.router_and_gate is not None
-    assert loaded.router_and_gate.shape == (20, 8)
+    assert loaded.router_and_gate.shape == (32, 8)
     assert loaded.router.data_ptr() == loaded.router_and_gate.data_ptr()
-    assert loaded.shared.gate.data_ptr() == loaded.router_and_gate[4:5].data_ptr()
-    assert torch.equal(loaded.router, torch.ones((4, 8), dtype=torch.bfloat16))
+    assert loaded.shared.gate.data_ptr() == loaded.router_and_gate[16:17].data_ptr()
+    assert torch.equal(loaded.router, torch.ones((16, 8), dtype=torch.bfloat16))
     assert torch.equal(loaded.shared.gate, torch.full((1, 8), 2.0, dtype=torch.bfloat16))
-    assert torch.equal(loaded.router_and_gate[5:], torch.zeros((15, 8), dtype=torch.bfloat16))
+    assert torch.equal(loaded.router_and_gate[17:], torch.zeros((15, 8), dtype=torch.bfloat16))
+
+    # Non-multiple-of-16 expert counts skip packing and keep separate router/gate tensors.
+    unaligned = qwen_moe.QwenMoeWeights.load(FakeLoader(4), 0, include_replicated_shared=False)
+    assert unaligned.router_and_gate is None
+    assert unaligned.router.shape == (4, 8) and unaligned.shared.gate.shape == (1, 8)
 
 
 def test_load_gdn_projections_online_mxfp8_uses_persistent_cat_and_checks_finite(monkeypatch):
@@ -425,21 +433,37 @@ def test_shared_mxfp8_lm_head_and_draft_head_export_declaration():
 def test_qwen38_online_mxfp8_scope_and_planner_weights_bytes():
     from dataclasses import replace
 
+    from hyperflare_recipes.parameters import OnlineMXFP8Parameters
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY, QWEN38_GEOMETRY
     from hyperflare_recipes.recipes.qwen38.recipe import (
         QWEN4_35B_RECIPE,
         RECIPE,
     )
-    from ignition.parameters import ParameterContext
+    from ignition.parameters import ParameterContext, ParameterScope
 
     assert RECIPE.parameters.online_mxfp8.supported_scopes == ("all", "draft")
-    assert RECIPE.parameters.online_mxfp8.default_scope == "all"
+    assert RECIPE.parameters.online_mxfp8.default_scope == "draft"
+    assert RECIPE.parameters.online_mxfp8.draft_body_scopes == ("all", "draft")
     assert QWEN4_35B_RECIPE.parameters.online_mxfp8.supported_scopes == ("all", "draft")
+    assert QWEN4_35B_RECIPE.parameters.online_mxfp8.default_scope == "draft"
 
     base_bytes = 25_000_000_000
-    for recipe in (RECIPE, QWEN4_35B_RECIPE):
+    for recipe, geom in ((RECIPE, QWEN38_GEOMETRY), (QWEN4_35B_RECIPE, QWEN4_35B_GEOMETRY)):
         ctx = ParameterContext(recipe=recipe, checkpoint=recipe.checkpoints[0], world_size=1)
         plain = recipe.parameters
         assert plain.adjust_weights_bytes(base_bytes, ctx) == base_bytes
+
+        default_enabled = replace(
+            plain,
+            speculation=replace(plain.speculation, method="dflash2"),
+            online_mxfp8=replace(plain.online_mxfp8, enabled=True),
+        )
+        assert default_enabled.online_mxfp8.effective_scope == "draft"
+        assert default_enabled.adjust_weights_bytes(base_bytes, ctx) == base_bytes
+        draft_manifest = default_enabled.online_mxfp8.manifest_parameters(
+            ParameterContext(recipe=recipe, root=default_enabled)
+        )
+        assert ("speculation.draft_body_quantization", ParameterScope.DRAFT_WEIGHT, "mxfp8") in draft_manifest
 
         draft_only = replace(
             plain,
@@ -447,14 +471,40 @@ def test_qwen38_online_mxfp8_scope_and_planner_weights_bytes():
             online_mxfp8=replace(plain.online_mxfp8, enabled=True, scope="draft"),
         )
         assert draft_only.adjust_weights_bytes(base_bytes, ctx) == base_bytes
+        assert (
+            "speculation.draft_body_quantization",
+            ParameterScope.DRAFT_WEIGHT,
+            "mxfp8",
+        ) in draft_only.online_mxfp8.manifest_parameters(
+            ParameterContext(recipe=recipe, root=draft_only)
+        )
 
         all_scope = replace(
             plain,
             speculation=replace(plain.speculation, method="dflash2"),
             online_mxfp8=replace(plain.online_mxfp8, enabled=True, scope="all"),
         )
-        adjusted = all_scope.adjust_weights_bytes(base_bytes, ctx)
-        assert 0 < adjusted < base_bytes
+        expected_saving = (
+            ((geom.vocab_size * geom.hidden_size) * 15 // 16)
+            - geom.num_hidden_layers * 15 * geom.hidden_size * 2
+        )
+        assert all_scope.adjust_weights_bytes(base_bytes, ctx) == base_bytes - expected_saving
+        assert (
+            "speculation.draft_body_quantization",
+            ParameterScope.DRAFT_WEIGHT,
+            "mxfp8",
+        ) in all_scope.online_mxfp8.manifest_parameters(
+            ParameterContext(recipe=recipe, root=all_scope)
+        )
+
+    # Default draft_body_scopes=("all",) preserves narrow behavior for non-Qwen38 recipes (e.g. Kimi31).
+    narrow = OnlineMXFP8Parameters(enabled=True, scope="kda-input", default_scope="kda-input", supported_scopes=("all", "kda-input"))
+    narrow_root = SimpleNamespace(speculation=SimpleNamespace(method="dflash2"), draft_quantization=None)
+    assert (
+        "speculation.draft_body_quantization",
+        ParameterScope.DRAFT_WEIGHT,
+        "mxfp8",
+    ) not in narrow.manifest_parameters(ParameterContext(root=narrow_root))
 
 
 def test_prepared_moe_functional_uses_shared_router_gate_helper():
@@ -478,6 +528,15 @@ def test_prepared_moe_functional_uses_shared_router_gate_helper():
     out = moe._functional(source)
     expected = torch.ones_like(source) * torch.sigmoid(combined[:, 4:5]) + 2.0
     torch.testing.assert_close(out, expected)
+
+    ids, weights, gate = moe.route_shard_runtime(source, include_shared_gate=True)
+    torch.testing.assert_close(gate, combined[:, 4:5])
+    assert ids.shape == (2, 2) and weights.shape == (2, 2)
+
+    shared_no_gate = qwen_moe.PreparedSharedExpert.__new__(qwen_moe.PreparedSharedExpert)
+    shared_no_gate.gate_projection = None
+    with pytest.raises(RuntimeError, match="include_gate=True"):
+        shared_no_gate.project_runtime(source)
 
 
 @pytest.mark.skipif(
