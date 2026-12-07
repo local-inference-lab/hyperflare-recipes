@@ -140,7 +140,8 @@ class ModelWeights:
         )
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
                               force_moe_decode_a16=force_moe_decode_a16,
-                              expert_scale_compression=expert_scale_compression) as loader:
+                              expert_scale_compression=expert_scale_compression,
+                              tiered=tiered_packer is not None) as loader:
             def parameters(paths, extents=None, *, temporary=False):
                 for path, value in zip(paths, loader.load_tensors(paths, extents=extents, temporary=temporary), strict=True):
                     parent, _, attribute = path.rpartition(".")

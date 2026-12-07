@@ -6,13 +6,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
+import hashlib
 import json
+import os
 from pathlib import Path
 import struct
+import tempfile
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
+from safetensors.torch import load as decode_tensors, save as encode_tensors
 
 from b12x.moe import fused_moe
 from hyperflare_recipes.components.tiered_moe.ops import temporary_expert_loading
@@ -455,12 +459,29 @@ class OffloadedLayerScales:
         object.__setattr__(self, "_runtime", runtime)
 
 
-class TieredExpertExtentPacker:
-    """Streams one MoE layer at a time into 4 KiB-aligned external extent segments.
+def _verify_extent(path: Path) -> None:
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != path.stem:
+            raise ValueError(f"expert extent digest differs: {path}")
 
-    Reuses previously serialized segments when ``extents_manifest.json`` matches
-    the layer count, expert count, and slab byte geometry.
-    """
+
+def _publish_extent(directory: Path, payload: bytes | memoryview) -> Path:
+    """Share identical bytes across exports without changing any published file."""
+    path = directory / (hashlib.sha256(payload).hexdigest() + ".bin")
+    if not path.exists():
+        with tempfile.TemporaryDirectory(dir=directory) as scratch:
+            temporary = Path(scratch) / "extent"
+            temporary.write_bytes(payload)
+            os.replace(temporary, path)
+            return path
+    _verify_extent(path)
+    return path
+
+
+class TieredExpertExtentPacker:
+    """Pack each layer into an immutable segment with 4 KiB-aligned expert slabs."""
+
+    _scale_fields = ("a1_gscale", "w1_alphas", "a2_gscale", "w2_alphas")
 
     def __init__(self, config: TieredMoeConfig) -> None:
         self.config = config
@@ -468,93 +489,70 @@ class TieredExpertExtentPacker:
         self.extents_dir.mkdir(parents=True, exist_ok=True)
         self.layout: ExpertSlabLayout | None = None
         self.layer_scales: list[OffloadedLayerScales] = []
-        self._reuse_existing = False
-        self._manifest_path = self.extents_dir / "extents_manifest.json"
-        self._dir_path = self.extents_dir / "directory.bin"
-        self._scales_path = self.extents_dir / "layer_scales.pt"
-        self._cached_scales_cpu: list[dict[str, torch.Tensor]] | None = None
-        self._scales_to_save: list[dict[str, torch.Tensor]] = []
         self._seg_paths: list[Path] = []
-        self._cur_seg_file: Any = None
-        self._cur_seg_idx = -1
-        self._cur_seg_offset = 0
-        self._dir_entries: list[tuple[int, int, int]] = []
-        self._existing_dir_entries: list[tuple[int, int, int]] | None = None
-        self._resident_layers: list[tuple[fused_moe.PreparedExperts, int, int]] = []
-        self._finalized = False
-
-    def _check_existing(self, layout: ExpertSlabLayout) -> bool:
-        if not (self._manifest_path.exists() and self._dir_path.exists()):
-            return False
-        try:
-            meta = json.loads(self._manifest_path.read_text())
-        except Exception:
-            return False
-        if (
-            meta.get("num_layers") != self.config.num_layers
-            or meta.get("num_experts") != self.config.num_experts
-            or meta.get("intermediate_size", self.config.intermediate_size) != self.config.intermediate_size
-            or meta.get("rank", 0) != self.config.rank
-            or meta.get("world_size", 1) != self.config.world_size
-            or meta.get("slab_bytes") != layout.slab_bytes
-            or meta.get("b_w1") != layout.b_w1
-            or meta.get("b_w2") != layout.b_w2
-            or meta.get("b_w1s") != layout.b_w1s
-            or meta.get("b_w2s") != layout.b_w2s
-        ):
-            return False
-        segs = [self.extents_dir / name for name in meta.get("segments", ())]
-        if not segs or not all(p.exists() for p in segs):
-            return False
-        expected_dir_bytes = self.config.num_layers * self.config.num_experts * 24
-        if self._dir_path.stat().st_size != expected_dir_bytes:
-            return False
-        if self._scales_path.exists():
-            try:
-                loaded = torch.load(self._scales_path, map_location="cpu", weights_only=True)
-                if isinstance(loaded, list) and len(loaded) == self.config.num_layers:
-                    self._cached_scales_cpu = loaded
-            except Exception:
-                self._cached_scales_cpu = None
-        self._seg_paths = segs
-        raw_dir = self._dir_path.read_bytes()
-        self._existing_dir_entries = [
-            (seg_idx, rel_off, nbytes)
-            for seg_idx, _pad, rel_off, nbytes in struct.iter_unpack("<IIQQ", raw_dir)
-        ]
-        return True
+        self._resident_layers: list[fused_moe.PreparedExperts] = []
 
     def can_reuse_cached_scales(self, layer_idx: int) -> bool:
-        """Return True when segments and layer scales are already verified on disk (layer_idx >= 1)."""
-        return (
-            layer_idx > 0
-            and self._reuse_existing
-            and self._cached_scales_cpu is not None
-            and self.layout is not None
-        )
+        """Rank negotiation without checkpoint content identity always selects cold loading."""
+        return False
 
-    def load_cached_layer(self, layer_idx: int, *, device: torch.device) -> OffloadedLayerScales:
-        """Fast-path layer ingest when verified external extents and layer scales already exist."""
-        if not self.can_reuse_cached_scales(layer_idx):
-            raise RuntimeError(f"cached layer scales unavailable for layer {layer_idx}")
-        if layer_idx != len(self.layer_scales):
-            raise ValueError(f"layers must be ingested in order: expected {len(self.layer_scales)}, got {layer_idx}")
-        assert self._cached_scales_cpu is not None and self.layout is not None
-        entry = self._cached_scales_cpu[layer_idx]
-        scales = OffloadedLayerScales(
-            a1_gscale=persistent_copy(entry["a1_gscale"].to(device=device, dtype=torch.float32).contiguous()),
-            w1_alphas=persistent_copy(entry["w1_alphas"].to(device=device, dtype=torch.float32).contiguous()),
-            a2_gscale=persistent_copy(entry["a2_gscale"].to(device=device, dtype=torch.float32).contiguous()),
-            w2_alphas=persistent_copy(entry["w2_alphas"].to(device=device, dtype=torch.float32).contiguous()),
-            num_experts=self.config.num_experts,
-            hidden_size=self.config.hidden_size,
-            intermediate_size=self.config.intermediate_size,
-            layer=layer_idx,
-        )
-        for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas):
-            record_numeric_tensor(t)
-        self.layer_scales.append(scales)
-        return scales
+    def _layout_digest(self) -> bytes:
+        def encode(value):
+            if isinstance(value, type):
+                return {"type": [value.__module__, value.__qualname__]}
+            if is_dataclass(value):
+                return [type(value), {field.name: getattr(value, field.name) for field in fields(value)}]
+            if isinstance(value, frozenset):
+                return sorted(value)
+            if isinstance(value, torch.dtype):
+                return str(value)
+            raise TypeError(f"unsupported expert layout field: {type(value).__qualname__}")
+
+        assert self.layout is not None
+        descriptor = (self.config.num_experts, self.layout)
+        return hashlib.sha256(json.dumps(descriptor, default=encode, sort_keys=True, separators=(",", ":")).encode()).digest()
+
+    def _restore_record(self, record, layer_idx, device):
+        template = self.layer_scales[0]
+        max_size = 96 + 4096 + sum(getattr(template, name).nbytes for name in self._scale_fields)
+        with record.open("rb") as stream:
+            saved = stream.read(max_size + 1)
+        if len(saved) > max_size:
+            raise ValueError(f"expert scale record size exceeds layer zero payload and header budget: {record}")
+        checksum, body = saved[:32], saved[32:]
+        if len(body) <= 64 or hashlib.sha256(record.name.encode() + body).digest() != checksum:
+            raise ValueError(f"invalid expert scale record: {record}")
+        segment = self.extents_dir / (body[:32].hex() + ".bin")
+        if not segment.is_file():
+            return None
+        if body[32:64] != self._layout_digest():
+            raise ValueError(f"expert scale record layout differs: {record}")
+        assert self.layout is not None
+        if segment.stat().st_size != self.config.num_experts * self.layout.slab_bytes:
+            raise ValueError(f"expert segment length differs from staging layout: {segment}")
+        _verify_extent(segment)
+        saved_tensors = decode_tensors(body[64:])
+        if saved_tensors.keys() != set(self._scale_fields) or any(
+            tensor.dtype != torch.float32 or tensor.shape != getattr(template, name).shape
+            for name, tensor in saved_tensors.items()
+        ):
+            raise ValueError(f"expert scale tensors differ from layer zero: {record}")
+        tensors = {name: persistent_copy(saved_tensors[name].to(device=device)) for name in self._scale_fields}
+        for tensor in tensors.values():
+            record_numeric_tensor(tensor)
+        scales = OffloadedLayerScales(**tensors, num_experts=template.num_experts,
+                                      hidden_size=template.hidden_size, intermediate_size=template.intermediate_size,
+                                      layer=layer_idx)
+        return scales, segment, self.layout
+
+    def _save_record(self, record, scales, segment):
+        tensors = {name: getattr(scales, name).detach().cpu().contiguous().clone()
+                   for name in self._scale_fields}
+        body = bytes.fromhex(segment.stem) + self._layout_digest() + encode_tensors(tensors)
+        with tempfile.TemporaryDirectory(dir=self.extents_dir) as scratch:
+            temporary = Path(scratch) / "record"
+            temporary.write_bytes(hashlib.sha256(record.name.encode() + body).digest() + body)
+            os.replace(temporary, record)
 
     def load_or_ingest(
         self,
@@ -562,41 +560,51 @@ class TieredExpertExtentPacker:
         load_fn: Callable[[], fused_moe.PreparedExperts],
         *,
         device: torch.device,
+        source_identity: Callable[[], str | None] | None = None,
     ) -> OffloadedLayerScales:
-        """Reuse verified cached scales or stream-load, pack, and release one MoE layer."""
-        if self.can_reuse_cached_scales(layer_idx):
-            return self.load_cached_layer(layer_idx, device=device)
+        """Stream-load the checkpoint scales and packed planes for one layer."""
+        self._check_offload_layer(layer_idx)
+        identity = source_identity() if layer_idx and source_identity is not None else None
+        record = None
+        if identity is not None:
+            key = hashlib.sha256(bytes.fromhex(identity) + struct.pack("<I", layer_idx)).hexdigest()
+            record = self.extents_dir / f"source-v3-{key}.cache"
+            if record.is_file():
+                restored = self._restore_record(record, layer_idx, device)
+                if restored is not None:
+                    if source_identity() != identity:
+                        raise ValueError("expert source identity changed during restore")
+                    return self._commit_layer(*restored)
         with temporary_expert_loading():
             full_experts = load_fn()
         try:
-            return self.ingest_layer(layer_idx, full_experts, device=device)
+            scales, segment, layout = self._pack_layer(layer_idx, full_experts, device=device)
+            if record is not None:
+                if source_identity() != identity:
+                    raise ValueError("expert source identity changed during packing")
+                self._save_record(record, scales, segment)
+            return self._commit_layer(scales, segment, layout)
         finally:
             del full_experts
             torch.cuda.empty_cache()
-
-    def _open_next_segment(self) -> None:
-        if self._cur_seg_file is not None:
-            self._cur_seg_file.close()
-        self._cur_seg_idx += 1
-        seg_path = self.extents_dir / f"seg_{self._cur_seg_idx:03d}.bin"
-        self._seg_paths.append(seg_path)
-        self._cur_seg_file = seg_path.open("wb")
-        self._cur_seg_offset = 0
 
     def ingest_layer(
         self, layer_idx: int, prepared: fused_moe.PreparedExperts, *, device: torch.device,
     ) -> OffloadedLayerScales:
         """Extract resident scales, write packed 4 KiB-aligned slabs for one layer, and let caller free GPU weights."""
+        return self._commit_layer(*self._pack_layer(layer_idx, prepared, device=device))
+
+    def _check_offload_layer(self, layer_idx: int) -> None:
+        if self._resident_layers:
+            raise ValueError("resident and offloaded layers require separate packers")
         if layer_idx != len(self.layer_scales):
             raise ValueError(f"layers must be ingested in order: expected {len(self.layer_scales)}, got {layer_idx}")
-        impl = prepared._impl
-        if (
-            impl.nvfp4_csf is not None
-            or getattr(impl, "mxfp4_csf", None) is not None
-            or getattr(impl, "mxfp4_csf_inline", None) is not None
-        ):
-            raise ValueError("tiered MoE packer requires unpacked 4-tensor b12x FP4 PreparedExperts (no CSF scales)")
 
+    def _pack_layer(
+        self, layer_idx: int, prepared: fused_moe.PreparedExperts, *, device: torch.device,
+    ) -> tuple[OffloadedLayerScales, Path, ExpertSlabLayout]:
+        self._check_offload_layer(layer_idx)
+        impl = prepared._impl
         rep_spec: _RepresentationSpec | None = None
         if impl.representation is not None:
             rep = impl.representation
@@ -644,6 +652,33 @@ class TieredExpertExtentPacker:
                 scalar_meta=scalar_meta,
             )
 
+        segment, layout = self._pack_planes(layer_idx, prepared, rep_spec)
+        scales = OffloadedLayerScales(
+            a1_gscale=persistent_copy(impl.a1_gscale.detach().to(device=device, dtype=torch.float32).contiguous()),
+            w1_alphas=persistent_copy(impl.w1_alphas.detach().to(device=device, dtype=torch.float32).contiguous()),
+            a2_gscale=persistent_copy(impl.a2_gscale.detach().to(device=device, dtype=torch.float32).contiguous()),
+            w2_alphas=persistent_copy(impl.w2_alphas.detach().to(device=device, dtype=torch.float32).contiguous()),
+            num_experts=prepared.num_experts,
+            hidden_size=prepared.hidden_size,
+            intermediate_size=prepared.intermediate_size,
+            layer=layer_idx,
+        )
+        for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas):
+            record_numeric_tensor(t)
+        return scales, segment, layout
+
+    def _pack_planes(
+        self, layer_idx: int, prepared: fused_moe.PreparedExperts,
+        rep_spec: _RepresentationSpec | None = None, *, resident: bool = False,
+    ) -> tuple[Path, ExpertSlabLayout]:
+        impl = prepared._impl
+        if (
+            impl.nvfp4_csf is not None
+            or getattr(impl, "mxfp4_csf", None) is not None
+            or getattr(impl, "mxfp4_csf_inline", None) is not None
+        ):
+            raise ValueError("tiered MoE packer requires unpacked 4-tensor b12x FP4 PreparedExperts (no CSF scales)")
+
         w1 = impl.w1_fp4.contiguous()
         w2 = impl.w2_fp4.contiguous()
         w1s = impl.w1_blockscale.contiguous()
@@ -661,181 +696,59 @@ class TieredExpertExtentPacker:
         raw_total = b_w1 + b_w2 + b_w1s + b_w2s
         slab_bytes = _round_up(raw_total, ALIGN_4K)
 
-        if self.layout is None:
-            self.layout = ExpertSlabLayout(
-                b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
-                w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
-                w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
-                w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
-                template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
-                template_rep_spec=rep_spec,
-            )
-            self._reuse_existing = self._check_existing(self.layout)
-
-        # Persist tiny FP32 per-expert scales in VRAM (~8 KiB/layer).
-        scales = OffloadedLayerScales(
-            a1_gscale=persistent_copy(impl.a1_gscale.detach().to(device=device, dtype=torch.float32).contiguous()),
-            w1_alphas=persistent_copy(impl.w1_alphas.detach().to(device=device, dtype=torch.float32).contiguous()),
-            a2_gscale=persistent_copy(impl.a2_gscale.detach().to(device=device, dtype=torch.float32).contiguous()),
-            w2_alphas=persistent_copy(impl.w2_alphas.detach().to(device=device, dtype=torch.float32).contiguous()),
-            num_experts=prepared.num_experts,
-            hidden_size=prepared.hidden_size,
-            intermediate_size=prepared.intermediate_size,
-            layer=layer_idx,
+        layout = ExpertSlabLayout(
+            b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
+            w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
+            w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
+            w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
+            template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
+            template_rep_spec=rep_spec,
         )
-        for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas):
-            record_numeric_tensor(t)
+        if self.layout is not None:
+            first = self.layout
+            if resident:
+                if (b_w1, b_w2, b_w1s, b_w2s) != (first.b_w1, first.b_w2, first.b_w1s, first.b_w2s):
+                    raise ValueError(f"resident layer {layer_idx} slab geometry differs from layer zero")
+            elif layout != first:
+                raise ValueError(f"expert layer {layer_idx} differs from the shared staging layout")
+
+        w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
+        w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
+        w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
+        w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
+        packed = torch.zeros((E, slab_bytes), dtype=torch.uint8)
+        packed[:, 0:b_w1].copy_(w1_cpu)
+        packed[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
+        packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
+        packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
+
+        segment = _publish_extent(self.extents_dir, memoryview(packed.numpy()))
+        return segment, layout
+
+    def _commit_layer(self, scales: OffloadedLayerScales, segment: Path, layout: ExpertSlabLayout) -> OffloadedLayerScales:
+        if self.layout is None:
+            self.layout = layout
         self.layer_scales.append(scales)
-        if not self._reuse_existing or self._cached_scales_cpu is None:
-            self._scales_to_save.append({
-                "a1_gscale": scales.a1_gscale.detach().cpu(),
-                "w1_alphas": scales.w1_alphas.detach().cpu(),
-                "a2_gscale": scales.a2_gscale.detach().cpu(),
-                "w2_alphas": scales.w2_alphas.detach().cpu(),
-            })
-
-        if not self._reuse_existing:
-            if self._cur_seg_file is None or (self._cur_seg_offset + E * slab_bytes > SEGMENT_TARGET_BYTES and self._cur_seg_offset > 0):
-                self._open_next_segment()
-
-            w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
-            w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
-            w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
-            w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
-            packed = torch.zeros((E, slab_bytes), dtype=torch.uint8)
-            packed[:, 0:b_w1].copy_(w1_cpu)
-            packed[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
-            packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
-            packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
-
-            self._cur_seg_file.write(memoryview(packed.numpy()))
-            for e in range(E):
-                self._dir_entries.append((self._cur_seg_idx, self._cur_seg_offset + e * slab_bytes, slab_bytes))
-            self._cur_seg_offset += E * slab_bytes
-
+        self._seg_paths.append(segment)
         return scales
 
     def attach_resident_layer(
         self, layer_idx: int, prepared: fused_moe.PreparedExperts,
     ) -> tuple[int, int]:
-        """Bind one resident MoE layer to 4 KiB-aligned slab segments for strided initialization.
-
-        Reuses and spot-verifies existing segments in ``extents_dir`` when ``extents_manifest.json``
-        matches; otherwise packs the resident layer into the same 4 KiB-aligned slab format produced
-        by :meth:`ingest_layer` so resident and offloaded exports share one set of slab payloads.
-        """
-        if layer_idx != len(self._resident_layers):
-            raise ValueError(
-                f"resident layers must be attached in order: expected {len(self._resident_layers)}, got {layer_idx}"
-            )
+        """Bind resident tensors to immutable, byte-verified slabs for strided initialization."""
+        if self.layer_scales:
+            raise ValueError("resident and offloaded layers require separate packers")
+        if layer_idx != len(self._seg_paths):
+            raise ValueError(f"resident layers must be attached in order: expected {len(self._seg_paths)}, got {layer_idx}")
         impl = prepared._impl
-        if (
-            impl.nvfp4_csf is not None
-            or getattr(impl, "mxfp4_csf", None) is not None
-            or getattr(impl, "mxfp4_csf_inline", None) is not None
-        ):
-            raise ValueError("shared slab extents require unpacked 4-tensor b12x FP4 PreparedExperts (no CSF scales)")
-
-        w1 = impl.w1_fp4
-        w2 = impl.w2_fp4
-        w1s = impl.w1_blockscale
-        w2s = impl.w2_blockscale
-        if not (w1.is_contiguous() and w2.is_contiguous() and w1s.is_contiguous() and w2s.is_contiguous()):
+        if not all(plane.is_contiguous() for plane in (impl.w1_fp4, impl.w2_fp4, impl.w1_blockscale, impl.w2_blockscale)):
             raise ValueError(f"resident routed expert tensors at layer {layer_idx} must be contiguous for strided init")
-        E = int(w1.shape[0])
-        if E != self.config.num_experts:
-            raise ValueError(f"expert count mismatch at layer {layer_idx}: expected {self.config.num_experts}, got {E}")
-
-        b_w1 = w1[0].numel() * w1.element_size()
-        b_w2 = w2[0].numel() * w2.element_size()
-        b_w1s = w1s[0].numel() * w1s.element_size()
-        b_w2s = w2s[0].numel() * w2s.element_size()
-        if any(b % 16 != 0 for b in (b_w1, b_w2, b_w1s, b_w2s)):
-            raise ValueError(f"per-expert tensor sizes must be 16-byte aligned: {(b_w1, b_w2, b_w1s, b_w2s)}")
-        raw_total = b_w1 + b_w2 + b_w1s + b_w2s
-        slab_bytes = _round_up(raw_total, ALIGN_4K)
-
+        segment, layout = self._pack_planes(layer_idx, prepared, resident=True)
         if self.layout is None:
-            self.layout = ExpertSlabLayout(
-                b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
-                w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
-                w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
-                w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
-                template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
-            )
-            self._reuse_existing = self._check_existing(self.layout)
-        elif (b_w1, b_w2, b_w1s, b_w2s, slab_bytes) != (
-            self.layout.b_w1, self.layout.b_w2, self.layout.b_w1s, self.layout.b_w2s, self.layout.slab_bytes,
-        ):
-            raise ValueError(
-                f"layer {layer_idx} slab geometry {(b_w1, b_w2, b_w1s, b_w2s, slab_bytes)} "
-                f"differs from layer 0 {(self.layout.b_w1, self.layout.b_w2, self.layout.b_w1s, self.layout.b_w2s, self.layout.slab_bytes)}"
-            )
-
-        if not self._reuse_existing or self._cached_scales_cpu is None:
-            self._scales_to_save.append({
-                "a1_gscale": impl.a1_gscale.detach().to(device="cpu", dtype=torch.float32).contiguous(),
-                "w1_alphas": impl.w1_alphas.detach().to(device="cpu", dtype=torch.float32).contiguous(),
-                "a2_gscale": impl.a2_gscale.detach().to(device="cpu", dtype=torch.float32).contiguous(),
-                "w2_alphas": impl.w2_alphas.detach().to(device="cpu", dtype=torch.float32).contiguous(),
-            })
-
-        if self._reuse_existing:
-            assert self._existing_dir_entries is not None
-            base_idx = layer_idx * E
-            seg_idx, base_offset, first_nbytes = self._existing_dir_entries[base_idx]
-            if first_nbytes != slab_bytes or seg_idx >= len(self._seg_paths):
-                raise ValueError(f"existing directory entry for layer {layer_idx} has incompatible slab size or segment")
-            for e in range(E):
-                entry_seg, entry_off, entry_len = self._existing_dir_entries[base_idx + e]
-                if entry_seg != seg_idx or entry_off != base_offset + e * slab_bytes or entry_len != slab_bytes:
-                    raise ValueError(
-                        f"existing slab directory at layer {layer_idx} expert {e} is not contiguous in segment {seg_idx}"
-                    )
-            seg_path = self._seg_paths[seg_idx]
-            check_experts = (0, E - 1) if E > 1 else (0,)
-            with seg_path.open("rb") as sf:
-                for e in check_experts:
-                    sf.seek(base_offset + e * slab_bytes)
-                    disk_slab = sf.read(raw_total)
-                    if len(disk_slab) != raw_total:
-                        raise ValueError(
-                            f"existing slab segment {seg_path} truncated at layer {layer_idx} expert {e}"
-                        )
-                    expected = torch.empty((raw_total,), dtype=torch.uint8)
-                    expected[0:b_w1].copy_(w1[e].reshape(-1).view(torch.uint8).cpu())
-                    expected[b_w1 : b_w1 + b_w2].copy_(w2[e].reshape(-1).view(torch.uint8).cpu())
-                    expected[b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s[e].reshape(-1).view(torch.uint8).cpu())
-                    expected[b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s[e].reshape(-1).view(torch.uint8).cpu())
-                    if bytes(expected.numpy()) != disk_slab:
-                        raise ValueError(
-                            f"existing slab segment {seg_path} does not match resident weights at "
-                            f"layer {layer_idx} expert {e}; use a fresh --offload-extents-dir"
-                        )
-        else:
-            if (
-                self._cur_seg_file is None
-                or (self._cur_seg_offset + E * slab_bytes > SEGMENT_TARGET_BYTES and self._cur_seg_offset > 0)
-            ):
-                self._open_next_segment()
-            seg_idx = self._cur_seg_idx
-            base_offset = self._cur_seg_offset
-            w1_cpu = w1.reshape(-1).view(torch.uint8).reshape(E, b_w1).cpu()
-            w2_cpu = w2.reshape(-1).view(torch.uint8).reshape(E, b_w2).cpu()
-            w1s_cpu = w1s.reshape(-1).view(torch.uint8).reshape(E, b_w1s).cpu()
-            w2s_cpu = w2s.reshape(-1).view(torch.uint8).reshape(E, b_w2s).cpu()
-            packed = torch.zeros((E, slab_bytes), dtype=torch.uint8)
-            packed[:, 0:b_w1].copy_(w1_cpu)
-            packed[:, b_w1 : b_w1 + b_w2].copy_(w2_cpu)
-            packed[:, b_w1 + b_w2 : b_w1 + b_w2 + b_w1s].copy_(w1s_cpu)
-            packed[:, b_w1 + b_w2 + b_w1s : raw_total].copy_(w2s_cpu)
-            self._cur_seg_file.write(memoryview(packed.numpy()))
-            for e in range(E):
-                self._dir_entries.append((seg_idx, base_offset + e * slab_bytes, slab_bytes))
-            self._cur_seg_offset += E * slab_bytes
-
-        self._resident_layers.append((prepared, seg_idx, base_offset))
-        return seg_idx, base_offset
+            self.layout = layout
+        self._seg_paths.append(segment)
+        self._resident_layers.append(prepared)
+        return layer_idx, 0
 
     def build_strided_initializers(self, *, channel_name: str = "tiered_moe") -> tuple[Any, ...]:
         """Build one StridedInitializerSpec per attached resident layer referencing finalized slab files."""
@@ -847,7 +760,7 @@ class TieredExpertExtentPacker:
         E = self.config.num_experts
         b_w1, b_w2, b_w1s, b_w2s = layout.b_w1, layout.b_w2, layout.b_w1s, layout.b_w2s
         specs: list[StridedInitializerSpec] = []
-        for layer_idx, (prepared, seg_idx, base_offset) in enumerate(self._resident_layers):
+        for layer_idx, prepared in enumerate(self._resident_layers):
             impl = prepared._impl
             w1, w2, w1s, w2s = impl.w1_fp4, impl.w2_fp4, impl.w1_blockscale, impl.w2_blockscale
             if not (w1.is_contiguous() and w2.is_contiguous() and w1s.is_contiguous() and w2s.is_contiguous()):
@@ -878,46 +791,21 @@ class TieredExpertExtentPacker:
             )
             specs.append(
                 StridedInitializerSpec(
-                    source_path=str(seg_paths[seg_idx].resolve()),
-                    source_offset=base_offset,
+                    source_path=str(seg_paths[layer_idx].resolve()),
+                    source_offset=0,
                     record_stride=layout.slab_bytes,
                     record_count=E,
                     fields=fields,
-                    payload_name=f"extents-{channel_name}-seg-{seg_idx}",
+                    payload_name=f"extents-{channel_name}-seg-{layer_idx}",
                 )
             )
         return tuple(specs)
 
     def finalize(self) -> tuple[Path, tuple[Path, ...], ExpertSlabLayout]:
-        """Flush segment files and write the packed 24-byte little-endian directory."""
-        if self._finalized:
-            assert self.layout is not None
-            return self._dir_path, tuple(self._seg_paths), self.layout
-        attached = max(len(self.layer_scales), len(self._resident_layers))
-        if self.layout is None or attached != self.config.num_layers:
-            raise RuntimeError(f"expected {self.config.num_layers} ingested layers, found {attached}")
-        if not self._reuse_existing:
-            if self._cur_seg_file is not None:
-                self._cur_seg_file.flush()
-                self._cur_seg_file.close()
-                self._cur_seg_file = None
-            with self._dir_path.open("wb") as df:
-                for seg_idx, rel_off, nbytes in self._dir_entries:
-                    df.write(struct.pack("<IIQQ", seg_idx, 0, rel_off, nbytes))
-            self._manifest_path.write_text(json.dumps({
-                "num_layers": self.config.num_layers,
-                "num_experts": self.config.num_experts,
-                "intermediate_size": self.config.intermediate_size,
-                "rank": self.config.rank,
-                "world_size": self.config.world_size,
-                "slab_bytes": self.layout.slab_bytes,
-                "b_w1": self.layout.b_w1,
-                "b_w2": self.layout.b_w2,
-                "b_w1s": self.layout.b_w1s,
-                "b_w2s": self.layout.b_w2s,
-                "segments": [p.name for p in self._seg_paths],
-            }, indent=2))
-        if len(self._scales_to_save) == self.config.num_layers and not self._scales_path.exists():
-            torch.save(self._scales_to_save, self._scales_path)
-        self._finalized = True
-        return self._dir_path, tuple(self._seg_paths), self.layout
+        """Publish the packed 24-byte little-endian directory for these segments."""
+        if self.layout is None or len(self._seg_paths) != self.config.num_layers:
+            raise RuntimeError(f"expected {self.config.num_layers} ingested layers, found {len(self._seg_paths)}")
+        size = self.layout.slab_bytes
+        directory = b"".join(struct.pack("<IIQQ", layer, 0, expert * size, size)
+                             for layer in range(self.config.num_layers) for expert in range(self.config.num_experts))
+        return _publish_extent(self.extents_dir, directory), tuple(self._seg_paths), self.layout

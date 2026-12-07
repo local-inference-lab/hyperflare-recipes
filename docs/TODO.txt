@@ -436,3 +436,16 @@
 [ ] Qualify multi-host RoCE sharded QSA on `Qwen4-35B-A3B` RoCE, TP4 RoCE,
     SM120, and SM103. Close when `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py`
     and exported-core serving pass numerical parity on each target.
+
+[ ] Bind GLM-5.3 and DeepSeek-V4.1 tiered expert packing to the loaded checkpoint
+    bytes and packing options. Verify that repeat exports skip unchanged layers
+    and that replacing an expert shard forces a repack on each affected rank.
+
+[ ] Define retention for content-addressed expert extents and scale records.
+    Reclaim unused files without deleting segments referenced by an exported
+    core or a concurrent preparation.
+
+[ ] Pin one checkpoint snapshot across the children of a unified local export.
+    Until then, keep the entire checkpoint unchanged until both exports finish.
+    Verify that replacing weights or scales between children cannot publish a
+    combined core with different model weights in its deployments.

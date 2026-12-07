@@ -40,6 +40,27 @@ def _scalars():
     return values
 
 
+@pytest.mark.parametrize("prefix, header", [(b"\0", b""), (bytes.fromhex("0200000000000000"), b"{")])
+def test_expert_identity_rejects_short_header(tmp_path, prefix, header):
+    import hashlib
+    from types import SimpleNamespace
+    from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointError, expert_payload_identity, file_version
+
+    path = tmp_path / "model.safetensors"
+    path.write_bytes(prefix + header)
+    metadata = {}
+    for name in ("config.json", "model.safetensors.index.json"):
+        (tmp_path / name).write_bytes(b"{}")
+        metadata[name] = hashlib.sha256(b"{}").hexdigest()
+    shard = SimpleNamespace(path=path.name, header_size=int.from_bytes(prefix, "little"),
+                            header_sha256=hashlib.sha256(header).hexdigest())
+    tensor = SimpleNamespace(shard=path.name, component="decoder_experts", offset=10, nbytes=1)
+    manifest = SimpleNamespace(snapshot=tmp_path, tensors={"expert": tensor}, shards=[shard],
+                               headers_sha256="0" * 64, metadata_sha256=metadata)
+    with path.open("rb") as source, pytest.raises(CheckpointError, match="header changed"):
+        expert_payload_identity(manifest, {path.name: (source.fileno(), file_version(os.fstat(source.fileno())))})
+
+
 def test_expert_scale_vectors_preserve_order_and_per_expert_values():
     values = _expert_scale_vectors(_scalars(), 0, (5, 3))
     torch.testing.assert_close(values[0], torch.tensor([.02, .01]), rtol=0, atol=0)

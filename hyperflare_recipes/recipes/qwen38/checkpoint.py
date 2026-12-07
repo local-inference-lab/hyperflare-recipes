@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
 import math
+import os
 from pathlib import Path
 from types import MappingProxyType
 
@@ -304,6 +305,61 @@ def _inspect_frontend_assets(
             )
         fingerprints[name] = digest
     return fingerprints
+
+
+def file_version(status):
+    return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+
+def _contiguous_ranges(ranges):
+    ordered = iter(sorted(ranges))
+    start, length = next(ordered)
+    for offset, size in ordered:
+        if offset == start + length:
+            length += size
+        else:
+            yield start, length
+            start, length = offset, size
+    yield start, length
+
+
+def expert_payload_identity(manifest: CheckpointManifest, opened_shards) -> str:
+    digest = hashlib.sha256(bytes.fromhex(manifest.headers_sha256))
+    for name in ("config.json", "model.safetensors.index.json"):
+        with (manifest.snapshot / name).open("rb") as stream:
+            actual = hashlib.file_digest(stream, "sha256")
+        if actual.hexdigest() != manifest.metadata_sha256[name]:
+            raise CheckpointError(f"checkpoint metadata changed after inspection: {name}")
+        digest.update(actual.digest())
+    ranges = {}
+    for tensor in manifest.tensors.values():
+        if tensor.component == "decoder_experts":
+            ranges.setdefault(tensor.shard, []).append((tensor.offset, tensor.nbytes))
+    if ranges.keys() != opened_shards.keys():
+        raise CheckpointError("expert sources differ from the inspected checkpoint")
+    for shard in manifest.shards:
+        if shard.path not in ranges:
+            continue
+        _, version = opened_shards[shard.path]
+        with (manifest.snapshot / shard.path).open("rb") as stream:
+            if file_version(os.fstat(stream.fileno())) != version:
+                raise CheckpointError(f"expert source differs from the open weight session: {shard.path}")
+            prefix = stream.read(8)
+            if len(prefix) != 8 or int.from_bytes(prefix, "little") != shard.header_size:
+                raise CheckpointError(f"expert source header changed after inspection: {shard.path}")
+            header = stream.read(shard.header_size)
+            if len(header) != shard.header_size or hashlib.sha256(header).hexdigest() != shard.header_sha256:
+                raise CheckpointError(f"expert source header changed after inspection: {shard.path}")
+            digest.update(shard.path.encode() + b"\0")
+            for offset, length in _contiguous_ranges(ranges[shard.path]):
+                stream.seek(offset)
+                while length:
+                    chunk = stream.read(min(1 << 20, length))
+                    if not chunk:
+                        raise CheckpointError(f"truncated expert tensor: {shard.path}")
+                    digest.update(chunk)
+                    length -= len(chunk)
+    return digest.hexdigest()
 
 
 def inspect_qwen38_checkpoint(snapshot: str | Path) -> CheckpointManifest:

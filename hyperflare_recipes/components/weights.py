@@ -870,6 +870,11 @@ class DirectWeightLoader:
                                   physical_bytes=stats["physical_bytes"],
                                   load_seconds=monotonic() - started))
 
+    def _needs_checkpoint_values(self, entry):
+        return (entry.name.endswith((".weight_scale_2", ".input_scale", ".weight_global_scale",
+                                     ".input_global_scale", "_weight_scale_2", "_input_scale"))
+                or (entry.name.endswith(".weight_scale") and prod(entry.shape) == 1))
+
     def __enter__(self):
         import torch
         from b12x.loader import DirectWeightSession
@@ -915,12 +920,7 @@ class DirectWeightLoader:
                     paths(),
                     index_path=self.manifest.index_path,
                     skip=lambda name: name not in selected,
-                    needs_values=lambda entry: (
-                        entry.name.endswith((
-                            ".weight_scale_2", ".input_scale", ".weight_global_scale", ".input_global_scale",
-                            "_weight_scale_2", "_input_scale"))
-                        or (entry.name.endswith(".weight_scale") and prod(entry.shape) == 1)
-                    ),
+                    needs_values=self._needs_checkpoint_values,
                 ))
             if self._sources.keys() != selected:
                 raise ValueError("direct loader tensor coverage differs from the inspected checkpoint")

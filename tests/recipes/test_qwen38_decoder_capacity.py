@@ -618,10 +618,11 @@ def test_qwen_replicated_row_shard_fail_closed_gates(monkeypatch):
             force_moe_decode_a16=a16,
             load_tensor=lambda name: f"tensor:{name}",
             load_experts=lambda layer, scale_scratch=None: f"experts:{layer}",
+            expert_extent_identity=lambda: None,
         )
 
     # Tiered MoE offload disables shared_replicated even on SM120.
-    tiered = SimpleNamespace(load_or_ingest=lambda layer, fn, device=None: f"tiered:{layer}")
+    tiered = SimpleNamespace(load_or_ingest=lambda layer, fn, *, device, source_identity: f"tiered:{layer}")
     assert QwenMoeWeights.load(make_moe_loader(), 1, tiered_packer=tiered).shared_replicated is None
     # force_moe_decode_a16=False disables shared_replicated.
     assert QwenMoeWeights.load(make_moe_loader(a16=False), 1).shared_replicated is None

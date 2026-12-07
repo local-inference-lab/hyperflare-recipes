@@ -93,6 +93,7 @@ class QwenMoeWeights:
         experts = (
             tiered_packer.load_or_ingest(
                 layer, lambda: loader.load_experts(layer, scale_scratch=scale_scratch), device=loader.device,
+                source_identity=loader.expert_extent_identity,
             )
             if tiered_packer is not None
             else loader.load_experts(layer, scale_scratch=scale_scratch)

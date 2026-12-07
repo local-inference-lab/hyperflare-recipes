@@ -7,14 +7,18 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
+import json
 from math import isfinite
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ignition.preparation.checkpoint import CheckpointError
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.components.weights import DirectWeightLoader
-from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
+from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest, expert_payload_identity, file_version
 from .checkpoint_schema import TEXT_PREFIX
 from .geometry import QWEN38_GEOMETRY, QwenGeometry
 
@@ -148,14 +152,71 @@ class QwenWeightLoader(DirectWeightLoader):
     """
 
     def __init__(self, *args, shard=TensorParallelShard(0, 1), force_moe_decode_a16=False,
-                 expert_scale_compression=None, **kwargs):
+                 expert_scale_compression=None, tiered=False, **kwargs):
         super().__init__(*args, **kwargs)
         if expert_scale_compression not in (None, "csf"):
             raise ValueError("Qwen expert scale compression must be None or 'csf'")
         self.shard = shard
         self.force_moe_decode_a16 = force_moe_decode_a16
         self.expert_scale_compression = expert_scale_compression
+        self._tiered = tiered
         self.geometry = getattr(self.manifest, "geometry", QWEN38_GEOMETRY)
+
+    def __enter__(self):
+        from ignition.preparation.checkpoint_source import source_for
+        from ignition.preparation.quantization import quantized_layers
+
+        if self._stack is not None:
+            raise RuntimeError("weight loader context is already open")
+        self._extent_digest = None
+        self._expert_shards = None
+        if (self._tiered and self.shard.world_size == 1 and self.prefixes is None
+                and source_for(self.manifest.snapshot) is None):
+            self._expert_shards = {}
+            self._metadata_versions = self._metadata_file_versions()
+            config = (self.manifest.snapshot / "config.json").read_bytes()
+            if hashlib.sha256(config).hexdigest() != self.manifest.metadata_sha256["config.json"]:
+                raise CheckpointError("checkpoint metadata changed after inspection: config.json")
+            self.quantization = quantized_layers(json.loads(config))
+            shards = {tensor.shard for tensor in self.manifest.tensors.values() if tensor.component == "decoder_experts"}
+            self._expected_shards = {shard: file_version((self.manifest.snapshot / shard).stat()) for shard in shards}
+        return super().__enter__()
+
+    def _needs_checkpoint_values(self, entry):
+        if self._expert_shards is not None:
+            tensor = self.manifest.tensors[entry.name]
+            if tensor.component == "decoder_experts":
+                if (entry.offset, entry.nbytes, entry.shape) != (tensor.offset, tensor.nbytes, tensor.shape):
+                    raise CheckpointError(f"expert source range differs from inspection: {entry.name}")
+                if tensor.shard not in self._expert_shards:
+                    version = file_version(os.fstat(entry.fd))
+                    if version != self._expected_shards[tensor.shard]:
+                        raise CheckpointError(f"expert source changed while opening: {tensor.shard}")
+                    self._expert_shards[tensor.shard] = entry.fd, version
+                elif self._expert_shards[tensor.shard][0] != entry.fd:
+                    raise CheckpointError(f"expert source spans different open files: {tensor.shard}")
+        return super()._needs_checkpoint_values(entry)
+
+    def _metadata_file_versions(self):
+        return tuple(file_version((self.manifest.snapshot / name).stat())
+                     for name in ("config.json", "model.safetensors.index.json"))
+
+    def expert_extent_identity(self) -> str | None:
+        import torch
+        from ignition.preparation.source_identity import source_identity
+
+        self._require_open()
+        if not self._expert_shards:
+            return None
+        if self._extent_digest is None:
+            identity = (expert_payload_identity(self.manifest, self._expert_shards), self.force_moe_decode_a16,
+                        torch.cuda.get_device_capability(self.device), torch.__version__, torch.version.cuda,
+                        source_identity(extra_roots=(("extent-recipe", Path(__file__).resolve().parents[2]),)))
+            self._extent_digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        if (self._metadata_versions != self._metadata_file_versions() or
+                any(file_version(os.fstat(fd)) != version for fd, version in self._expert_shards.values())):
+            raise CheckpointError("expert checkpoint source changed during preparation")
+        return self._extent_digest
 
     def _selected_names(self):
         return {

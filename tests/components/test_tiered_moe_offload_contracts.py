@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import create_autospec
 import dataclasses
 
 import pytest
@@ -56,6 +57,23 @@ def _dummy_scales(layer: int = 0) -> OffloadedLayerScales:
     )
 
 
+@dataclass(frozen=True)
+class _FakeGeometry:
+    num_experts: int
+
+
+@dataclass(frozen=True)
+class _FakeImplPlan:
+    num_experts: int
+    w13_layout: str = "w13"
+
+
+@dataclass(frozen=True)
+class _FakeOuterPlan:
+    geometry: _FakeGeometry
+    _impl: _FakeImplPlan
+
+
 def _fake_prepared_experts(num_experts: int = 4, seed: int = 0):
     gen = torch.Generator().manual_seed(seed)
     w1 = torch.randint(0, 256, (num_experts, 16, 16), dtype=torch.uint8, generator=gen)
@@ -66,19 +84,6 @@ def _fake_prepared_experts(num_experts: int = 4, seed: int = 0):
     w1a = torch.linspace(2.0 + seed, 3.0 + seed, num_experts, dtype=torch.float32)
     a2g = torch.linspace(3.0 + seed, 4.0 + seed, num_experts, dtype=torch.float32)
     w2a = torch.linspace(4.0 + seed, 5.0 + seed, num_experts, dtype=torch.float32)
-
-    @dataclass(frozen=True)
-    class _FakeGeometry:
-        num_experts: int
-
-    @dataclass(frozen=True)
-    class _FakeImplPlan:
-        num_experts: int
-
-    @dataclass(frozen=True)
-    class _FakeOuterPlan:
-        geometry: _FakeGeometry
-        _impl: _FakeImplPlan
 
     impl_plan = _FakeImplPlan(num_experts=num_experts)
     outer_plan = _FakeOuterPlan(geometry=_FakeGeometry(num_experts=num_experts), _impl=impl_plan)
@@ -341,31 +346,22 @@ def test_tiered_moe_attachment_enabled_configures_and_merges_export_kwargs(tmp_p
     assert closed == [True]
 
 
-def test_packer_load_or_ingest_uses_cache_fast_path_or_streams_and_cleans_up(tmp_path, monkeypatch):
+def test_packer_load_or_ingest_streams_and_cleans_up(tmp_path, monkeypatch):
     cfg = TieredMoeConfig(
         num_layers=2, num_experts=4, hidden_size=64, intermediate_size=32, top_k=2,
         extents_dir=tmp_path / "extents",
     )
     packer = TieredExpertExtentPacker(cfg)
-    cached_scales = _dummy_scales(layer=1)
-    ingested_scales = _dummy_scales(layer=0)
     calls = []
 
-    monkeypatch.setattr(packer, "can_reuse_cached_scales", lambda idx: idx == 1)
-    monkeypatch.setattr(packer, "load_cached_layer", lambda idx, device: calls.append(("cached", idx)) or cached_scales)
-    monkeypatch.setattr(packer, "ingest_layer", lambda idx, full, device: calls.append(("ingest", idx, full)) or ingested_scales)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(("empty_cache",)))
+    def load():
+        calls.append("load")
+        return _fake_prepared_experts()
 
-    out0 = packer.load_or_ingest(0, lambda: calls.append(("load_fn", 0)) or "full_l0", device=torch.device("cpu"))
-    assert out0 is ingested_scales
-    assert calls == [("load_fn", 0), ("ingest", 0, "full_l0"), ("empty_cache",)]
-
-    calls.clear()
-    out1 = packer.load_or_ingest(
-        1, lambda: pytest.fail("load_fn must not run when cached scales exist"), device=torch.device("cpu"),
-    )
-    assert out1 is cached_scales
-    assert calls == [("cached", 1)]
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append(("cleanup", len(packer.layer_scales))))
+    scales = packer.load_or_ingest(0, load, device=torch.device("cpu"))
+    assert scales is packer.layer_scales[0]
+    assert calls == ["load", ("cleanup", 1)]
 
 
 def test_packer_ingest_finalize_and_reuse_existing_roundtrip(tmp_path):
@@ -383,17 +379,17 @@ def test_packer_ingest_finalize_and_reuse_existing_roundtrip(tmp_path):
     dir_path, seg_paths, layout = packer.finalize()
 
     assert layout.slab_bytes == ALIGN_4K
-    assert len(seg_paths) == 1
+    assert len(seg_paths) == 2
     assert dir_path.stat().st_size == 2 * 4 * 24
 
-    seg_bytes = seg_paths[0].read_bytes()
-    assert len(seg_bytes) == 2 * 4 * layout.slab_bytes
+    seg_bytes = seg_paths[1].read_bytes()
+    assert len(seg_bytes) == 4 * layout.slab_bytes
     for idx in range(8):
         seg_idx, pad, rel_off, nbytes = struct.unpack("<IIQQ", dir_path.read_bytes()[idx * 24 : (idx + 1) * 24])
-        assert (seg_idx, pad, rel_off, nbytes) == (0, 0, idx * layout.slab_bytes, layout.slab_bytes)
+        assert (seg_idx, pad, rel_off, nbytes) == (idx // 4, 0, idx % 4 * layout.slab_bytes, layout.slab_bytes)
 
     # Verify packed byte layout for layer 1, expert 2.
-    off = (4 + 2) * layout.slab_bytes
+    off = 2 * layout.slab_bytes
     raw = seg_bytes[off : off + layout.b_w1 + layout.b_w2 + layout.b_w1s + layout.b_w2s]
     expected = torch.cat([
         l1._impl.w1_fp4[2].reshape(-1),
@@ -403,12 +399,10 @@ def test_packer_ingest_finalize_and_reuse_existing_roundtrip(tmp_path):
     ]).numpy().tobytes()
     assert raw == expected
 
-    # Second packer over the same directory reuses segments and cached scales for layer >= 1.
+    # Identical planes resolve to the same immutable segments.
     packer2 = TieredExpertExtentPacker(cfg)
     s0_reuse = packer2.ingest_layer(0, l0, device=torch.device("cpu"))
-    assert packer2._reuse_existing is True
-    assert packer2.can_reuse_cached_scales(1) is True
-    s1_reuse = packer2.load_cached_layer(1, device=torch.device("cpu"))
+    s1_reuse = packer2.ingest_layer(1, l1, device=torch.device("cpu"))
     assert torch.equal(s0_reuse.a1_gscale, s0.a1_gscale)
     assert torch.equal(s1_reuse.w2_alphas, s1.w2_alphas)
     dir_path2, seg_paths2, layout2 = packer2.finalize()
@@ -925,6 +919,333 @@ def test_kimi31_tp8_offload_parameter_contracts_and_dict_runtime_recovery(tmp_pa
     assert TieredMoeRuntime.from_weights(fake_weights) is sentinel_rt
 
 
+def test_rank_extents_preserve_both_exports_when_one_shard_changes(tmp_path):
+    params = TieredMoeOffloadParameters(enabled=True, predictor_mode="direct", extents_dir=str(tmp_path))
+
+    def export(rank, seeds):
+        packer = TieredMoeAttachment.configure(
+            params, model_tag="kimi3", num_layers=2, num_experts=4, hidden_size=64,
+            intermediate_size=32, top_k=2, kernel_cache=tmp_path, rank=rank, world_size=2,
+            s_active_decode=4, s_active_prefill=4,
+        ).packer
+        expected = []
+        for layer, seed in enumerate(seeds):
+            if layer == 1:
+                assert not packer.can_reuse_cached_scales(layer)
+            experts = _fake_prepared_experts(seed=seed)
+            packer.load_or_ingest(layer, lambda: experts, device=torch.device("cpu"))
+            planes = experts._impl
+            for expert in range(4):
+                expected.append(b"".join(plane[expert].numpy().tobytes() for plane in (
+                    planes.w1_fp4, planes.w2_fp4, planes.w1_blockscale, planes.w2_blockscale,
+                )))
+        directory, segments, _ = packer.finalize()
+        return directory, segments, expected
+
+    def verify(artifacts):
+        for directory, segments, expected in artifacts:
+            entries = struct.iter_unpack("<IIQQ", directory.read_bytes())
+            for (segment, _, offset, size), payload in zip(entries, expected, strict=True):
+                assert len(payload) <= size
+                with segments[segment].open("rb") as stream:
+                    stream.seek(offset)
+                    assert stream.read(len(payload)) == payload
+
+    original = [export(0, (11, 29)), export(1, (13, 31))]
+    verify(original)
+    repeated = [export(0, (11, 41)), export(1, (13, 31))]
+    verify(original + repeated)
+
+
+def test_same_shape_checkpoints_keep_their_own_experts(tmp_path):
+    cfg = TieredMoeConfig(num_layers=2, num_experts=4, hidden_size=64,
+                          intermediate_size=32, top_k=2, extents_dir=tmp_path)
+    cpu = torch.device("cpu")
+
+    def export(second_seed):
+        packer = TieredExpertExtentPacker(cfg)
+        for i, seed in enumerate((11, second_seed)):
+            layer = _fake_prepared_experts(num_experts=4, seed=seed)
+            scales = packer.load_or_ingest(i, lambda: layer, device=cpu)
+        directory, segments, _ = packer.finalize()
+        seg, _, offset, _ = struct.unpack_from("<IIQQ", directory.read_bytes(), 4 * 24)
+        expected = layer._impl.w1_fp4[0].numpy().tobytes()
+        with segments[seg].open("rb") as stream:
+            stream.seek(offset)
+            assert stream.read(len(expected)) == expected
+        assert torch.equal(scales.w2_alphas, layer._impl.w2_alphas)
+        return segments[seg], offset, expected
+
+    first_path, offset, expected = export(29)
+    second_path, _, _ = export(41)
+    assert second_path != first_path
+    with first_path.open("rb") as stream:
+        stream.seek(offset)
+        assert stream.read(len(expected)) == expected
+    assert export(29)[0] == first_path
+
+
+@pytest.mark.parametrize("shape", [(4, 256, 16), (4, 8, 32)])
+def test_reject_layer_incompatible_with_shared_staging_layout(tmp_path, shape):
+    config = TieredMoeConfig(num_layers=2, num_experts=4, hidden_size=64,
+                             intermediate_size=32, top_k=2, extents_dir=tmp_path)
+    packer = TieredExpertExtentPacker(config)
+    device = torch.device("cpu")
+    packer.load_or_ingest(0, _fake_prepared_experts, device=device)
+    layer = _fake_prepared_experts()
+    layer._impl.w1_fp4 = torch.zeros(shape, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="shared staging layout"):
+        packer.load_or_ingest(1, lambda: layer, device=device, source_identity=lambda: "11" * 32)
+    assert not list(tmp_path.glob("source-*.cache"))
+
+
+@pytest.mark.parametrize("failure", ["damaged_segment", "changed_source", "changed_during_restore"])
+def test_rejected_last_layer_cannot_finalize(tmp_path, failure):
+    config = TieredMoeConfig(num_layers=2, num_experts=4, hidden_size=64,
+                             intermediate_size=32, top_k=2, extents_dir=tmp_path)
+    packer = TieredExpertExtentPacker(config)
+    device = torch.device("cpu")
+    layer = _fake_prepared_experts(seed=11)
+    packer.ingest_layer(0, layer, device=device)
+    if failure == "damaged_segment":
+        segment, = tmp_path.glob("*.bin")
+        segment.write_bytes(bytes(segment.stat().st_size))
+        with pytest.raises(ValueError, match="extent digest"):
+            packer.ingest_layer(1, layer, device=device)
+    elif failure == "changed_during_restore":
+        writer = TieredExpertExtentPacker(config)
+        writer.ingest_layer(0, layer, device=device)
+        writer.load_or_ingest(1, lambda: layer, device=device, source_identity=lambda: "11" * 32)
+        identities = iter(("11" * 32, "22" * 32))
+        with pytest.raises(ValueError, match="source identity changed"):
+            packer.load_or_ingest(1, lambda: pytest.fail("unexpected cold load"), device=device,
+                                  source_identity=identities.__next__)
+    else:
+        identities = iter(("11" * 32, "22" * 32))
+        with pytest.raises(ValueError, match="source identity changed"):
+            packer.load_or_ingest(1, lambda: layer, device=device, source_identity=identities.__next__)
+    with pytest.raises(RuntimeError, match="expected 2 ingested layers"):
+        packer.finalize()
+
+
+@pytest.mark.parametrize("mismatch", ["layout", "gate order", "oversized", "segment length", "missing", "extra", "dtype", "shape"])
+def test_warm_record_checks_storage_before_committing_layer(tmp_path, monkeypatch, mismatch):
+    from hyperflare_recipes.components.tiered_moe import packer as offload
+
+    config = TieredMoeConfig(num_layers=2, num_experts=4, hidden_size=64,
+                             intermediate_size=32, top_k=2, extents_dir=tmp_path)
+    cpu = torch.device("cpu")
+    writer = TieredExpertExtentPacker(config)
+    writer.ingest_layer(0, _fake_prepared_experts(), device=cpu)
+    identity = lambda: "ab" * 32
+    with monkeypatch.context() as patch:
+        if mismatch == "segment length":
+            save = writer._save_record
+            short = offload._publish_extent(tmp_path, b"short segment")
+            patch.setattr(writer, "_save_record", lambda path, scales, segment: save(path, scales, short))
+        elif mismatch in ("missing", "extra", "dtype", "shape"):
+            encode = offload.encode_tensors
+
+            def encode_incompatible(tensors):
+                if mismatch == "missing":
+                    del tensors["w2_alphas"]
+                elif mismatch == "extra":
+                    tensors["other"] = torch.ones(1)
+                elif mismatch == "dtype":
+                    tensors["w2_alphas"] = tensors["w2_alphas"].double()
+                else:
+                    tensors["w2_alphas"] = tensors["w2_alphas"].unsqueeze(0)
+                return encode(tensors)
+
+            patch.setattr(offload, "encode_tensors", encode_incompatible)
+        writer.load_or_ingest(1, _fake_prepared_experts, device=cpu, source_identity=identity)
+
+    reader = TieredExpertExtentPacker(config)
+    first = _fake_prepared_experts()
+    if mismatch == "layout":
+        first._impl.w1_fp4 = first._impl.w1_fp4.reshape(4, 8, 32)
+    elif mismatch == "gate order":
+        first._impl.plan = dataclasses.replace(first._impl.plan, w13_layout="w31")
+        first.plan = dataclasses.replace(first.plan, _impl=first._impl.plan)
+    elif mismatch == "oversized":
+        record, = tmp_path.glob("*.cache")
+        with record.open("ab") as stream:
+            stream.truncate(1 << 20)
+        monkeypatch.setattr(Path, "read_bytes", lambda path: pytest.fail(f"unbounded read of {path}"))
+    reader.ingest_layer(0, first, device=cpu)
+    with pytest.raises(ValueError, match="layout|segment length|scale tensor|record size"):
+        reader.load_or_ingest(1, lambda: pytest.fail("unexpected cold load"), device=cpu, source_identity=identity)
+    with pytest.raises(RuntimeError, match="expected 2 ingested layers"):
+        reader.finalize()
+
+
+def test_extent_publication_on_a_volume_without_hard_links(tmp_path, monkeypatch):
+    import os
+    from hyperflare_recipes.components.tiered_moe.packer import _publish_extent
+
+    def no_hard_links(*args):
+        raise PermissionError("hard links unavailable")
+
+    monkeypatch.setattr(os, "link", no_hard_links)
+    first = _publish_extent(tmp_path, b"first")
+    second = _publish_extent(tmp_path, b"second")
+    assert _publish_extent(tmp_path, b"first") == first
+    assert (first.read_bytes(), second.read_bytes()) == (b"first", b"second")
+
+
+def test_warm_extent_reuse_requires_matching_source_bytes(tmp_path, monkeypatch):
+    import hashlib
+    from contextlib import AbstractContextManager
+    from ignition.preparation.checkpoint import CheckpointError
+    from ignition.preparation.source_identity import source_identity
+    from hyperflare_recipes.recipes.qwen38.decoder import ModelWeights
+    from hyperflare_recipes.recipes.qwen38.weights import QwenWeightLoader
+
+    class CpuWeightSession(AbstractContextManager):
+        def __init__(self, **kwargs):
+            self.stream = None
+
+        def weights(self, paths, *, needs_values, **kwargs):
+            path, = paths
+            self.stream = (source_override or path).open("rb")
+            entry = SimpleNamespace(name="expert", fd=self.stream.fileno(), shape=(1,), offset=entry_offset, nbytes=1)
+            needs_values(entry)
+            yield entry.name, torch.empty(1)
+
+        def __exit__(self, *exc):
+            self.stream.close()
+
+    monkeypatch.setattr("b12x.loader.DirectWeightSession", CpuWeightSession)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    monkeypatch.setattr("ignition.preparation.source_identity.source_identity",
+                        create_autospec(source_identity, return_value="test-code"))
+
+    shard = tmp_path / "model.safetensors"
+    source_config = b'{"quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION","quantized_layers":{}}}'
+    metadata = {}
+    for name, data in (("config.json", source_config), ("model.safetensors.index.json", b"{}")):
+        (tmp_path / name).write_bytes(data)
+        metadata[name] = hashlib.sha256(data).hexdigest()
+    header = struct.pack("<Q", 2) + b"{}"
+    source_override = None
+    entry_offset = 10
+    manifest = SimpleNamespace(snapshot=tmp_path, metadata_path=tmp_path, index_path=None, tensors={"expert": SimpleNamespace(
+        component="decoder_experts", shard=shard.name, offset=10, nbytes=1, shape=(1,))}, headers_sha256="0" * 64,
+        shards=(SimpleNamespace(path=shard.name, header_size=2, header_sha256=hashlib.sha256(b"{}").hexdigest()),),
+        metadata_sha256=metadata)
+    config = TieredMoeConfig(num_layers=2, num_experts=4, hidden_size=64,
+                             intermediate_size=32, top_k=2, extents_dir=tmp_path / "packed")
+
+    def export(seed, force_a16=False, excluded=0):
+        shard.write_bytes(header + bytes([seed, excluded]))
+        packer = TieredExpertExtentPacker(config)
+        loads = []
+        with QwenWeightLoader(manifest, "cuda:0", tiered=True, force_moe_decode_a16=force_a16) as loader:
+            for index, layer_seed in enumerate((11, seed)):
+                layer = _fake_prepared_experts(num_experts=4, seed=layer_seed)
+
+                def load():
+                    loads.append(index)
+                    return layer
+
+                scales = packer.load_or_ingest(index, load, device=torch.device("cpu"),
+                                               source_identity=loader.expert_extent_identity)
+                assert torch.equal(scales.w2_alphas, layer._impl.w2_alphas)
+        directory, segments, _ = packer.finalize()
+        return loads, directory.read_bytes(), segments
+
+    def packed_files():
+        return {path.name: path.read_bytes() for path in config.extents_dir.iterdir()}
+
+    cold, directory, first = export(29)
+    assert cold == [0, 1]
+    saved = packed_files()
+    assert any(name.endswith(".cache") for name in saved)
+    with QwenWeightLoader(manifest, "cuda:0", expert_scale_compression="csf") as resident:
+        assert resident.expert_extent_identity() is None
+    with pytest.raises(ValueError, match="cannot accompany tiered MoE offload"):
+        ModelWeights.load(manifest, torch.device("cuda:0"), expert_scale_compression="csf",
+                          tiered_packer=TieredExpertExtentPacker(config))
+    assert packed_files() == saved
+    assert export(29) == ([0], directory, first)
+    assert export(29, excluded=77) == ([0], directory, first)
+    source_override = tmp_path / "other.safetensors"
+    source_override.write_bytes(header + bytes([83, 0]))
+    with pytest.raises(CheckpointError, match="source"):
+        export(29)
+    source_override = None
+    entry_offset = 11
+    with pytest.raises(CheckpointError, match="expert source"):
+        export(29)
+    entry_offset = 10
+    with QwenWeightLoader(manifest, "cuda:0", tiered=True) as loader:
+        (tmp_path / "config.json").write_bytes(source_config.replace(b'"quantized_layers":{}', b'"quantized_layers":{"other":{}}'))
+        assert loader.quantization == {}
+        with pytest.raises(CheckpointError, match="metadata|source"):
+            loader.expert_extent_identity()
+    (tmp_path / "config.json").write_bytes(source_config)
+    assert export(29, force_a16=True)[0] == [0, 1]
+    changed, _, second = export(41)
+    assert changed == [0, 1] and second[1] != first[1]
+    assert export(29) == ([0], directory, first)
+    first[1].write_bytes(bytes(first[1].stat().st_size))
+    with pytest.raises(ValueError, match="extent digest"):
+        export(29)
+    first[0].write_bytes(bytes(first[0].stat().st_size))
+    with pytest.raises(ValueError, match="extent digest"):
+        export(41)
+
+
+@pytest.mark.parametrize("mode", ("explicit", "default", "unified"))
+def test_requantized_checkpoint_preserves_both_exports(tmp_path, mode):
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from safetensors.torch import load_file, save_file
+
+    checkpoint = tmp_path / "model.safetensors"
+    params = TieredMoeOffloadParameters(enabled=True, offload_only=mode != "unified", predictor_mode="direct",
+                                        extents_dir=str(tmp_path / "extents") if mode != "default" else None)
+    options = dict(model_tag="qwen38", num_layers=1, num_experts=4, hidden_size=64, intermediate_size=32,
+                   top_k=2, kernel_cache=tmp_path, s_active_decode=4, s_active_prefill=4)
+    original = _fake_prepared_experts()._impl.w1_fp4
+    revised = original.clone()
+    revised[1, 0, 0] ^= 255
+
+    def export(weights):
+        save_file({"w1": weights}, checkpoint)
+        key = TieredMoeAttachment.checkpoint_key_for(inspect_indexed_checkpoint(tmp_path))
+        def load():
+            layer = _fake_prepared_experts()
+            layer._impl.w1_fp4 = load_file(checkpoint)["w1"]
+            return layer
+
+        resident = None
+        offload = params
+        if mode == "unified":
+            resident_variant, offload_variant = params.unified_export_variants(None, kernel_cache=tmp_path)
+            resident_params, offload = resident_variant[1], offload_variant[1]
+            resident = TieredMoeAttachment.configure(resident_params, checkpoint_key=key, **options).slab_packer
+            resident.attach_resident_layer(0, load())
+        packer = TieredMoeAttachment.configure(offload, checkpoint_key=key, **options).packer
+        packer.load_or_ingest(0, load, device=torch.device("cpu"))
+        directory, segments, _ = packer.finalize()
+        segment, _, offset, _ = struct.unpack_from("<IIQQ", directory.read_bytes(), 24)
+        locations = [(segments[segment], offset)]
+        if resident is not None:
+            spec, = resident.build_strided_initializers()
+            locations.insert(0, (Path(spec.source_path), spec.source_offset + spec.record_stride))
+            assert locations[0] == locations[1]
+        return key, packer.extents_dir, locations
+
+    first_key, first_dir, first = export(original)
+    second_key, second_dir, second = export(revised)
+    assert first_key == second_key and first_dir == second_dir
+    for locations, expected in ((second, revised), (first, original)):
+        for path, offset in locations:
+            with path.open("rb") as stream:
+                stream.seek(offset)
+                assert stream.read(expected[1].numel()) == expected[1].numpy().tobytes()
+
+
 def test_tiered_moe_offload_deployment_scope_and_shared_resident_slabs(tmp_path):
     from dataclasses import fields
     from ignition.parameters import ParameterScope
@@ -971,16 +1292,18 @@ def test_tiered_moe_offload_deployment_scope_and_shared_resident_slabs(tmp_path)
     dir_off, segs_off, layout_off = offload_packer.finalize()
     assert layout_off.slab_bytes == 4096
 
+    layers[1].plan = "different-resident-kernel-plan"
     resident_packer = TieredExpertExtentPacker(cfg_a)
     for idx, layer in enumerate(layers):
         seg_idx, base_off = resident_packer.attach_resident_layer(idx, layer)
-        assert seg_idx == 0
-        assert base_off == idx * E * 4096
+        assert (seg_idx, base_off) == (idx, 0)
     specs = resident_packer.build_strided_initializers()
     assert len(specs) == 2
     assert specs[0].source_path == str(segs_off[0].resolve())
     assert specs[0].source_offset == 0
-    assert specs[1].source_offset == E * 4096
+    assert specs[1].source_path == str(segs_off[1].resolve())
+    assert specs[1].source_offset == 0
+    assert specs[1].payload_name == "extents-tiered_moe-seg-1"
     assert specs[0].record_stride == 4096
     assert specs[0].record_count == E
     assert specs[0].payload_name == "extents-tiered_moe-seg-0"
@@ -1002,14 +1325,13 @@ def test_tiered_moe_offload_deployment_scope_and_shared_resident_slabs(tmp_path)
     dir_res, segs_res, _ = fresh_resident.finalize()
     assert dir_res.read_bytes() == dir_off.read_bytes()
     assert len(segs_res) == len(segs_off)
-    assert segs_res[0].read_bytes() == segs_off[0].read_bytes()
+    assert [p.read_bytes() for p in segs_res] == [p.read_bytes() for p in segs_off]
 
-    # 3. Spot-check rejects a modified segment file.
     tampered = bytearray(segs_off[0].read_bytes())
-    tampered[0] ^= 0xFF
+    tampered[layout_off.slab_bytes] ^= 0xFF
     segs_off[0].write_bytes(bytes(tampered))
     bad_packer = TieredExpertExtentPacker(cfg_a)
-    with pytest.raises(ValueError, match="does not match resident weights"):
+    with pytest.raises(ValueError, match="extent digest"):
         bad_packer.attach_resident_layer(0, layers[0])
 
 
