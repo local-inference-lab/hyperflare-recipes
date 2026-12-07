@@ -17,7 +17,6 @@ import pytest
 from ignition import planning
 from ignition.cli import environment, main as _cli_main, serve
 from ignition.cli.config import Configuration
-from ignition.preparation.execution import GraphSignature
 from ignition.preparation.model import PreparedModel
 from hyperflare_recipes.recipes import ResolvedModel, recipes, resolve
 from ignition.declaration import RankUsage
@@ -42,10 +41,7 @@ class Prepared:
             tolist=lambda: [plan.live_rows + plan.snapshots + 1, pages or plan.pages]))}
         packed = bool(plan.speculation is not None and plan.speculation.packed_verification)
         self.signatures = (
-            {"speculative1x2p2": GraphSignature(
-                "speculative", 1, 2, packed_token_capacity=2,
-                confidence_width=1 if plan.speculation.draft_prefix_selection == "gpu" else 0,
-            )}
+            {"speculative1x2p2": types.SimpleNamespace(packed_token_capacity=2)}
             if packed else {}
         )
 
