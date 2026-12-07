@@ -468,13 +468,20 @@ class PreparedHyperconnection:
     @property
     def produces_mxfp8_mix(self) -> bool:
         following = getattr(self, "following", None)
-        if following is None:
-            return False
-        has_nn = (
-            getattr(self, "_triton_tiled_combine_down_no_norm", None) is not None
-            or getattr(self, "_triton_tiled_combine_down_no_norm_mlp", None) is not None
+        return (
+            following is not None
+            and getattr(self, "_triton_tiled_combine_down_no_norm", None) is not None
+            and getattr(following.gate, "outputs_mxfp8", False)
         )
-        return has_nn and getattr(following.gate, "outputs_mxfp8", False)
+
+    @property
+    def produces_mxfp8_mix_mlp(self) -> bool:
+        following = getattr(self, "following", None)
+        return (
+            following is not None
+            and getattr(self, "_triton_tiled_combine_down_no_norm_mlp", None) is not None
+            and getattr(following.gate, "outputs_mxfp8", False)
+        )
 
     def _launch_no_norm_combine_mix(
         self,
@@ -533,11 +540,14 @@ class PreparedHyperconnection:
         return combined, self.following.gate(bottleneck, normalized), next_injection
 
     def combine_mix_mxfp8_runtime(self, residual, block_output, injection):
+        spec = getattr(self, "_triton_tiled_combine_down_no_norm", None)
+        if spec is None:
+            raise RuntimeError("combine_mix_mxfp8_runtime requires prepared no-norm tiled combine-down")
         return self._launch_no_norm_combine_mix(
             residual,
             block_output,
             injection,
-            spec=self._triton_tiled_combine_down_no_norm,
+            spec=spec,
             mxfp8=True,
         )
 
@@ -578,11 +588,14 @@ class PreparedHyperconnection:
         return combined, self.following.gate(bottleneck, normalized), next_injection
 
     def combine_mix_mlp_mxfp8_runtime(self, residual, routed, shared_projected, shared_gate, injection):
+        spec = getattr(self, "_triton_tiled_combine_down_no_norm_mlp", None)
+        if spec is None:
+            raise RuntimeError("combine_mix_mlp_mxfp8_runtime requires prepared no-norm tiled MLP combine-down")
         return self._launch_no_norm_combine_mix(
             residual,
             routed,
             injection,
-            spec=self._triton_tiled_combine_down_no_norm_mlp,
+            spec=spec,
             shared_projected=shared_projected,
             shared_gate=shared_gate,
             mxfp8=True,

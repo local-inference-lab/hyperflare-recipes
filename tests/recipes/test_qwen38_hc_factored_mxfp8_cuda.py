@@ -367,10 +367,13 @@ def test_decoder_can_stage_excludes_mxfp8_hc_and_sm120_skips_from_combined(monke
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
     monkeypatch.setattr(torch, "ones", lambda *a, **kw: _FakeCudaTensor(a[0], dtype=kw.get("dtype", torch.float32)))
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeCudaTensor(a[0], dtype=kw.get("dtype", torch.float32)))
     gate_sm121 = PreparedHyperconnectionGate(
         source, weight, norm, out, ws, session=None, name="g121", allow_triton_gate=True
     )
     assert gate_sm121.supports_from_combined is True
+    assert gate_sm121._fc_options["WRITE_MXFP8"] is False
+    assert gate_sm121._fc_options["WRITE_BF16"] is True
 
     # Small SM121 buckets (<= 4096) without MXFP8 skip unused from-combined warmup.
     gate_sm121_small = PreparedHyperconnectionGate(
@@ -400,14 +403,18 @@ def test_decoder_can_stage_excludes_mxfp8_hc_and_sm120_skips_from_combined(monke
         "dense_rows_storage_shapes",
         lambda r, h: ((r, h), (r, h // 32), (r // 128, h // 128, 32, 4, 4)),
     )
-    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeCudaTensor(a[0], dtype=kw.get("dtype", torch.float32)))
     gate_no_sr = PreparedHyperconnectionGate(
         source, weight, norm, out, ws,
         session=None, name="g121_nosr", allow_triton_gate=True,
         mxfp8_output_mode="mxfp8_only", emit_mxfp8_scale_rows=False,
     )
     assert gate_no_sr.outputs_mxfp8 is True
+    assert gate_no_sr._mxfp8_options["WRITE_MXFP8"] is True
+    assert gate_no_sr._mxfp8_options["WRITE_BF16"] is False
     assert gate_no_sr._mxfp8_options["WRITE_SCALE_ROWS"] is False
+    gate_no_sr.enable_bf16_output()
+    assert gate_no_sr._mxfp8_mode == "bf16_and_mxfp8"
+    assert gate_no_sr._mxfp8_options["WRITE_BF16"] is True
 
 
 def test_prepared_hc_and_moe_mxfp8_runtime_wiring(monkeypatch):
@@ -437,21 +444,37 @@ def test_prepared_hc_and_moe_mxfp8_runtime_wiring(monkeypatch):
         down=SimpleNamespace(weight=torch.zeros((260, 512), dtype=torch.bfloat16)),
         gate=_FakeGate(),
     )
-    hc = object.__new__(hc_mod.PreparedHyperconnection)
-    hc.following = following
-    hc._triton_tiled_combine_down_no_norm = ("spec",)
-    hc._triton_tiled_combine_down_no_norm_mlp = ("spec_mlp",)
+    hc_attn = object.__new__(hc_mod.PreparedHyperconnection)
+    hc_attn.following = following
+    hc_attn._triton_tiled_combine_down_no_norm = ("spec",)
+    hc_attn._triton_tiled_combine_down_no_norm_mlp = None
 
-    assert hc.produces_mxfp8_mix is True
-    res, mixed, enc, next_inj = hc.combine_mix_mxfp8_runtime(
+    assert hc_attn.produces_mxfp8_mix is True
+    assert hc_attn.produces_mxfp8_mix_mlp is False
+    res, mixed, enc, next_inj = hc_attn.combine_mix_mxfp8_runtime(
         torch.zeros((4, 512), dtype=torch.bfloat16),
         torch.zeros((4, 128), dtype=torch.bfloat16),
         torch.zeros((4, 4), dtype=torch.bfloat16),
     )
     assert enc == ("v", "sr", "sm")
     assert seen_calls[-1] == ("no_norm", False, False)
+    with pytest.raises(RuntimeError, match="combine_mix_mlp_mxfp8_runtime"):
+        hc_attn.combine_mix_mlp_mxfp8_runtime(
+            torch.zeros((4, 512), dtype=torch.bfloat16),
+            torch.zeros((4, 128), dtype=torch.bfloat16),
+            torch.zeros((4, 128), dtype=torch.bfloat16),
+            torch.zeros((4, 1), dtype=torch.bfloat16),
+            torch.zeros((4, 4), dtype=torch.bfloat16),
+        )
 
-    res2, mixed2, enc2, next_inj2 = hc.combine_mix_mlp_mxfp8_runtime(
+    hc_mlp = object.__new__(hc_mod.PreparedHyperconnection)
+    hc_mlp.following = following
+    hc_mlp._triton_tiled_combine_down_no_norm = None
+    hc_mlp._triton_tiled_combine_down_no_norm_mlp = ("spec_mlp",)
+
+    assert hc_mlp.produces_mxfp8_mix is False
+    assert hc_mlp.produces_mxfp8_mix_mlp is True
+    res2, mixed2, enc2, next_inj2 = hc_mlp.combine_mix_mlp_mxfp8_runtime(
         torch.zeros((4, 512), dtype=torch.bfloat16),
         torch.zeros((4, 128), dtype=torch.bfloat16),
         torch.zeros((4, 128), dtype=torch.bfloat16),
@@ -460,6 +483,12 @@ def test_prepared_hc_and_moe_mxfp8_runtime_wiring(monkeypatch):
     )
     assert enc2 == ("v", "sr", "sm")
     assert seen_calls[-1] == ("no_norm", True, True)
+    with pytest.raises(RuntimeError, match="combine_mix_mxfp8_runtime"):
+        hc_mlp.combine_mix_mxfp8_runtime(
+            torch.zeros((4, 512), dtype=torch.bfloat16),
+            torch.zeros((4, 128), dtype=torch.bfloat16),
+            torch.zeros((4, 4), dtype=torch.bfloat16),
+        )
     assert len(gate_calls) == 2
 
     # 2. PreparedQwenMoe forwards shared_encoded_bases to shared.project_runtime when accepts_encoded.
@@ -481,3 +510,248 @@ def test_prepared_hc_and_moe_mxfp8_runtime_wiring(monkeypatch):
     moe.parts_runtime(src, shared_encoded_bases=("v", "sr", "sm"))
     moe(src, shared_encoded_bases=("v2", "sr2", "sm2"))
     assert seen_shared_enc == [("v", "sr", "sm"), ("v2", "sr2", "sm2")]
+
+
+def test_prepared_decoder_sm121_hc_mxfp8_dispatch_and_capture_context(monkeypatch):
+    """PreparedDecoder wires SM121 HC MXFP8 modes, layer-0/1 shared encoding, tiered cache-only, and DFlash2 taps."""
+    import b12x.gemm.blockscaled as blockscaled_mod
+    import b12x.quantization.mxfp8 as b12x_mxfp8
+    import hyperflare_recipes.components.dflash2 as dflash2_mod
+    import hyperflare_recipes.components.embedding as emb_mod
+    import hyperflare_recipes.components.gated_delta as gdn_mod
+    import hyperflare_recipes.components.hyperconnection_gate as gate_mod
+    import hyperflare_recipes.components.tiered_moe_offload as tiered_mod
+    import hyperflare_recipes.recipes.qwen38.attention as attn_mod
+    import hyperflare_recipes.recipes.qwen38.decoder as dec_mod
+    import hyperflare_recipes.recipes.qwen38.hyperconnection as hc_mod
+    import hyperflare_recipes.recipes.qwen38.moe as moe_mod
+    import hyperflare_recipes.recipes.qwen38.ple as ple_mod
+    import ignition.components.sampling as sampling_mod
+    import ignition.preparation.examples as examples_mod
+
+    class _FakeMXFP8Weight:
+        pass
+
+    monkeypatch.setattr(blockscaled_mod, "MXFP8LinearWeight", _FakeMXFP8Weight)
+    monkeypatch.setattr(gate_mod, "_is_sm121", lambda _dev: True)
+    monkeypatch.setattr(
+        b12x_mxfp8,
+        "dense_rows_storage_shapes",
+        lambda rows, cols: ((rows, cols), (rows, cols // 32), (rows, cols // 32)),
+    )
+    monkeypatch.setattr(b12x_mxfp8, "dense_rows_from_bases", lambda v, sr, sm: ("mxfp8_example", v.shape))
+
+    records: dict[str, list] = {"hc": [], "attn": [], "moe": [], "enable_bf16": []}
+
+    class _FakeGateObj:
+        def __init__(self, name, mode):
+            self.name = name
+            self.mode = mode
+
+        def enable_bf16_output(self):
+            records["enable_bf16"].append(self.name)
+            if self.mode == "mxfp8_only":
+                self.mode = "bf16_and_mxfp8"
+
+    class _FakeHC:
+        def __init__(self, module, scratch, *, name, mxfp8_output_mode=None, emit_mxfp8_scale_rows=True, **_kw):
+            self.name = name
+            self.norm_gain = torch.ones(512)
+            self.eps = 1e-6
+            self.gate = _FakeGateObj(name, mxfp8_output_mode)
+            records["hc"].append((name, mxfp8_output_mode, emit_mxfp8_scale_rows))
+
+        def prepare_combine_norm(self, following, **_kw):
+            self.following = following
+
+    all_inputs_encoded_flag = {"value": True}
+
+    class _FakeAttn:
+        def __init__(self, *_args, name, input_encoded=None, cache_only=False, **_kw):
+            self.name = name
+            self.all_inputs_encoded = all_inputs_encoded_flag["value"]
+            self.accepts_input_encoded = True
+            records["attn"].append((name, input_encoded is not None, cache_only))
+
+    class _FakeMoe:
+        def __init__(self, *_args, name, shared_encoding=None, **_kw):
+            self.name = name
+            self.experts = SimpleNamespace(reduces_into_shared=False)
+            records["moe"].append((name, shared_encoding is not None))
+
+    class _FakePLE:
+        def __init__(self, *_args, **_kw):
+            pass
+
+        def prepare_residual_norm(self, *_args, **_kw):
+            pass
+
+    class _FakeCompletion:
+        def __init__(self, *_args, **_kw):
+            pass
+
+        def prepare(self):
+            pass
+
+    class _FakeContextCapture:
+        def __init__(self, _meta, width, window, **_kw):
+            self.shape = (window, width)
+            self.device = torch.device("cpu")
+
+    monkeypatch.setattr(emb_mod, "PreparedEmbedding", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(gdn_mod, "PreparedGDN", _FakeAttn)
+    monkeypatch.setattr(attn_mod, "PreparedAttention", _FakeAttn)
+    monkeypatch.setattr(hc_mod, "PreparedHyperconnection", _FakeHC)
+    monkeypatch.setattr(moe_mod, "PreparedQwenMoe", _FakeMoe)
+    monkeypatch.setattr(ple_mod, "PreparedPLE", _FakePLE)
+    monkeypatch.setattr(sampling_mod, "PreparedCompletion", _FakeCompletion)
+    monkeypatch.setattr(dflash2_mod, "PreparedContextCapture", _FakeContextCapture)
+    monkeypatch.setattr(
+        examples_mod,
+        "declaration_tensor",
+        lambda _ex, _k, shape, dtype, dev: torch.zeros(shape, dtype=dtype, device=dev),
+    )
+
+    tokens, hidden, lowrank = 8192, 128, 256
+    geometry = SimpleNamespace(
+        num_hidden_layers=4,
+        hidden_size=hidden,
+        residual_width=4 * hidden,
+        hc_lowrank=lowrank,
+        hc_count=4,
+        linear_num_value_heads=8,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=128,
+        vocab_size=256,
+        dflash_capture_mixed_input=True,
+    )
+
+    def _make_inputs(tiered_runtime):
+        monkeypatch.setattr(tiered_mod.TieredMoeRuntime, "from_weights", staticmethod(lambda _w: tiered_runtime))
+        fake_layers = []
+        fake_layer_weights = []
+        for idx in range(4):
+            hc_mod_stub = SimpleNamespace(input_mix_weight_down=SimpleNamespace(weight=torch.zeros((lowrank, 4 * hidden))))
+            ple_stub = SimpleNamespace(
+                key_proj=SimpleNamespace(weight=torch.zeros((1, 1))),
+                value_proj=SimpleNamespace(weight=torch.zeros((1, 1))),
+            )
+            fake_layers.append(
+                SimpleNamespace(
+                    attn_hyper_connection=hc_mod_stub,
+                    mlp_hyper_connection=hc_mod_stub,
+                    self_attn=SimpleNamespace(),
+                    linear_attn=SimpleNamespace(),
+                    ple=ple_stub,
+                )
+            )
+            if idx % 4 == 3:
+                attn_w = {"qkv_proj": _FakeMXFP8Weight(), "indexer.index_qk_proj": _FakeMXFP8Weight()}
+            else:
+                attn_w = {"qkv_proj": _FakeMXFP8Weight(), "out_proj": object()}
+            moe_w = SimpleNamespace(shared=SimpleNamespace(gate_up=_FakeMXFP8Weight()))
+            fake_layer_weights.append(SimpleNamespace(attention=attn_w, moe=moe_w))
+
+        weights = SimpleNamespace(
+            geometry=geometry,
+            shard=None,
+            layers=fake_layer_weights,
+            tree=SimpleNamespace(
+                model=SimpleNamespace(
+                    language_model=SimpleNamespace(
+                        layers=fake_layers,
+                        embed_tokens=SimpleNamespace(weight=torch.zeros((16, hidden))),
+                        hyper_connection_mixer=SimpleNamespace(),
+                    )
+                ),
+                lm_head=SimpleNamespace(weight=torch.zeros((16, hidden))),
+            ),
+        )
+        scratch = SimpleNamespace(
+            hidden=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+            sample_hidden=torch.zeros((1, hidden), dtype=torch.bfloat16),
+            residual=torch.zeros((tokens, 4 * hidden), dtype=torch.bfloat16),
+            embedding=SimpleNamespace(),
+            ple=SimpleNamespace(),
+            qsa=SimpleNamespace(),
+            gdn=SimpleNamespace(),
+            moe=SimpleNamespace(),
+            hyperconnection=SimpleNamespace(block_input=torch.zeros((tokens, hidden), dtype=torch.bfloat16)),
+        )
+        state = SimpleNamespace(
+            mode="prefill",
+            tokens=tokens,
+            rows=1,
+            ple=SimpleNamespace(token_ids=torch.zeros((tokens,), dtype=torch.int32)),
+            gdn=SimpleNamespace(num_tokens=torch.tensor([tokens], dtype=torch.int32)),
+            qsa=SimpleNamespace(),
+            pool=SimpleNamespace(
+                gdn=[None] * 4,
+                ple_convolution=None,
+                layout=SimpleNamespace(speculative_tokens=0),
+            ),
+            requests=None,
+            inputs=SimpleNamespace(
+                row_slot_ids=torch.zeros((1,), dtype=torch.int32),
+                row_generations=torch.zeros((1,), dtype=torch.int32),
+                live_rows=torch.ones((1,), dtype=torch.int32),
+                sample_enabled=torch.zeros((1,), dtype=torch.int32),
+            ),
+            prepare_rope_delta=lambda: None,
+            prepare_residual=lambda *_a, **_kw: None,
+        )
+        return weights, scratch, state
+
+    # Case 1: tiered_moe active -> layer 3 (cache_only) attn_hc promotes to bf16_and_mxfp8;
+    # layers 0/1 skip attention encoding but still prepare mlp_hc bf16_and_mxfp8 + shared_encoding.
+    w1, s1, st1 = _make_inputs(tiered_runtime=object())
+    dec1 = dec_mod.PreparedDecoder(
+        w1, s1, st1, [None] * 4, None, None, SimpleNamespace(overlap=False),
+        None, None, None, session=None, name="dec", sample=False,
+    )
+    assert dec1.last_layer_cache_only is True
+    assert records["hc"] == [
+        ("dec.layer0.attn_hc", None, False),
+        ("dec.layer0.mlp_hc", "bf16_and_mxfp8", False),
+        ("dec.layer1.attn_hc", None, False),
+        ("dec.layer1.mlp_hc", "bf16_and_mxfp8", False),
+        ("dec.layer2.attn_hc", "mxfp8_only", False),
+        ("dec.layer2.mlp_hc", "bf16_and_mxfp8", False),
+        ("dec.layer3.attn_hc", "bf16_and_mxfp8", False),
+    ]
+    assert records["attn"] == [
+        ("dec.layer0.gdn", False, False),
+        ("dec.layer1.gdn", False, False),
+        ("dec.layer2.gdn", True, False),
+        ("dec.layer3.qsa", True, True),
+    ]
+    assert records["moe"] == [
+        ("dec.layer0.moe", True),
+        ("dec.layer1.moe", True),
+        ("dec.layer2.moe", True),
+    ]
+
+    # Case 2: DFlash2 mixed-input capture_context promotes layers[tap + 1][0].gate from mxfp8_only.
+    draft_cfg = SimpleNamespace(target_layers=(1,), attention=SimpleNamespace(window=16))
+    dec1.capture_context(None, draft_cfg)
+    assert records["enable_bf16"] == ["dec.layer2.attn_hc"]
+    assert dec1.layers[2][0].gate.mode == "bf16_and_mxfp8"
+
+    # Case 3: tiered_moe=None -> layer 3 cache_only stays mxfp8_only.
+    for bucket in records.values():
+        bucket.clear()
+    w2, s2, st2 = _make_inputs(tiered_runtime=None)
+    dec_mod.PreparedDecoder(
+        w2, s2, st2, [None] * 4, None, None, SimpleNamespace(overlap=False),
+        None, None, None, session=None, name="dec2", sample=False,
+    )
+    assert ("dec2.layer3.attn_hc", "mxfp8_only", False) in records["hc"]
+
+    # Case 4: attention.all_inputs_encoded=False raises RuntimeError when attn_mxfp8_mode is set.
+    all_inputs_encoded_flag["value"] = False
+    w3, s3, st3 = _make_inputs(tiered_runtime=None)
+    with pytest.raises(RuntimeError, match="requires attention.all_inputs_encoded=True"):
+        dec_mod.PreparedDecoder(
+            w3, s3, st3, [None] * 4, None, None, SimpleNamespace(overlap=False),
+            None, None, None, session=None, name="dec3", sample=False,
+        )

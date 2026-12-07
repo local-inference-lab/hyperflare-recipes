@@ -300,90 +300,6 @@ def _hc_gate_bptr_4acc_from_combined(
     COMBINED,
     INV_RMS,
     GAIN,
-    OUT,
-    ROWS,
-    H: tl.constexpr,
-    S: tl.constexpr,
-    R: tl.constexpr,
-    BM: tl.constexpr,
-    BH: tl.constexpr,
-    BK: tl.constexpr,
-    CHECK_M: tl.constexpr,
-):
-    """Pipelined 4-accumulator gate applying RMSNorm scaling inline from COMBINED + INV_RMS + GAIN."""
-    pid = tl.program_id(0)
-    num_n = tl.cdiv(H, BH)
-    pid_m = pid // num_n
-    pid_n = pid % num_n
-
-    m0 = pid_m * BM
-    h0 = pid_n * BH
-    x_ptr = tl.make_block_ptr(X, (ROWS, R), (R, 1), (m0, 0), (BM, BK), (1, 0))
-    w0_ptr = tl.make_block_ptr(WEIGHT + 0 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
-    w1_ptr = tl.make_block_ptr(WEIGHT + 1 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
-    w2_ptr = tl.make_block_ptr(WEIGHT + 2 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
-    w3_ptr = tl.make_block_ptr(WEIGHT + 3 * H * R, (R, H), (1, R), (0, h0), (BK, BH), (0, 1))
-    acc0 = tl.zeros((BM, BH), dtype=tl.float32)
-    acc1 = tl.zeros((BM, BH), dtype=tl.float32)
-    acc2 = tl.zeros((BM, BH), dtype=tl.float32)
-    acc3 = tl.zeros((BM, BH), dtype=tl.float32)
-    for _ in range(R // BK):
-        if CHECK_M:
-            x = tl.load(x_ptr, boundary_check=(0,), padding_option="zero")
-        else:
-            x = tl.load(x_ptr)
-        acc0 = tl.dot(x, tl.load(w0_ptr), acc0)
-        acc1 = tl.dot(x, tl.load(w1_ptr), acc1)
-        acc2 = tl.dot(x, tl.load(w2_ptr), acc2)
-        acc3 = tl.dot(x, tl.load(w3_ptr), acc3)
-        x_ptr = tl.advance(x_ptr, (0, BK))
-        w0_ptr = tl.advance(w0_ptr, (BK, 0))
-        w1_ptr = tl.advance(w1_ptr, (BK, 0))
-        w2_ptr = tl.advance(w2_ptr, (BK, 0))
-        w3_ptr = tl.advance(w3_ptr, (BK, 0))
-
-    m = (m0 + tl.arange(0, BM)).to(tl.int64)
-    h = h0 + tl.arange(0, BH)
-    mm = m < ROWS
-    mh = h < H
-    mask = mm[:, None] & mh[None, :]
-    m_base = m[:, None] * (S * H)
-
-    ir0 = tl.load(INV_RMS + m * S + 0, mask=mm, other=0.0)[:, None]
-    ir1 = tl.load(INV_RMS + m * S + 1, mask=mm, other=0.0)[:, None]
-    ir2 = tl.load(INV_RMS + m * S + 2, mask=mm, other=0.0)[:, None]
-    ir3 = tl.load(INV_RMS + m * S + 3, mask=mm, other=0.0)[:, None]
-
-    gn0 = tl.load(GAIN + 0 * H + h, mask=mh, other=0.0)[None, :]
-    gn1 = tl.load(GAIN + 1 * H + h, mask=mh, other=0.0)[None, :]
-    gn2 = tl.load(GAIN + 2 * H + h, mask=mh, other=0.0)[None, :]
-    gn3 = tl.load(GAIN + 3 * H + h, mask=mh, other=0.0)[None, :]
-
-    n0 = (tl.load(COMBINED + m_base + (0 * H + h)[None, :], mask, other=0.0).to(tl.float32) * ir0 * gn0).to(tl.bfloat16).to(tl.float32)
-    n1 = (tl.load(COMBINED + m_base + (1 * H + h)[None, :], mask, other=0.0).to(tl.float32) * ir1 * gn1).to(tl.bfloat16).to(tl.float32)
-    n2 = (tl.load(COMBINED + m_base + (2 * H + h)[None, :], mask, other=0.0).to(tl.float32) * ir2 * gn2).to(tl.bfloat16).to(tl.float32)
-    n3 = (tl.load(COMBINED + m_base + (3 * H + h)[None, :], mask, other=0.0).to(tl.float32) * ir3 * gn3).to(tl.bfloat16).to(tl.float32)
-
-    g0 = tl.sigmoid(acc0.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-    g1 = tl.sigmoid(acc1.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-    g2 = tl.sigmoid(acc2.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-    g3 = tl.sigmoid(acc3.to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16).to(tl.float32)
-
-    total = (g0 * n0).to(tl.bfloat16).to(tl.float32)
-    total += (g1 * n1).to(tl.bfloat16).to(tl.float32)
-    total += (g2 * n2).to(tl.bfloat16).to(tl.float32)
-    total += (g3 * n3).to(tl.bfloat16).to(tl.float32)
-    tl.store(OUT + m[:, None] * H + h[None, :], (total * (1.0 / S)).to(tl.bfloat16), mask=mask)
-
-
-@triton.autotune(configs=[_BPTR_4ACC_FROM_COMBINED_CONFIG], key=[])
-@triton.jit(do_not_specialize=["ROWS"])
-def _hc_gate_bptr_4acc_from_combined_mxfp8(
-    X,
-    WEIGHT,
-    COMBINED,
-    INV_RMS,
-    GAIN,
     OUT_BF16,
     VALUES,
     SCALE_ROWS,
@@ -396,10 +312,11 @@ def _hc_gate_bptr_4acc_from_combined_mxfp8(
     BH: tl.constexpr,
     BK: tl.constexpr,
     CHECK_M: tl.constexpr,
-    WRITE_BF16: tl.constexpr,
-    WRITE_SCALE_ROWS: tl.constexpr = True,
+    WRITE_BF16: tl.constexpr = True,
+    WRITE_MXFP8: tl.constexpr = False,
+    WRITE_SCALE_ROWS: tl.constexpr = False,
 ):
-    """Pipelined 4-accumulator gate with fused MXFP8 quantization epilogue."""
+    """Pipelined 4-accumulator gate applying RMSNorm inline with optional fused MXFP8 quantization."""
     pid = tl.program_id(0)
     num_m = tl.cdiv(ROWS, BM)
     num_n = tl.cdiv(H, BH)
@@ -475,34 +392,40 @@ def _hc_gate_bptr_4acc_from_combined_mxfp8(
     out_bf16 = (total * (1.0 / S)).to(tl.bfloat16)
     if WRITE_BF16:
         tl.store(OUT_BF16 + m[:, None] * H + h[None, :], out_bf16, mask=mask, eviction_policy="evict_first")
-    groups: tl.constexpr = H // 32
-    local_g: tl.constexpr = BH // 32
-    xf = tl.reshape(tl.where(mask, out_bf16.to(tl.float32), 0.0), (BM, local_g, 32))
-    amax = tl.max(tl.abs(xf), axis=2)
-    raw_scale = amax * (1.0 / 448.0)
-    bits = raw_scale.to(tl.uint32, bitcast=True)
-    exp_bits = bits & 0x7F800000
-    mant = bits & 0x007FFFFF
-    rounded_bits = tl.where(
-        (mant != 0) & (exp_bits != 0x7F800000),
-        (bits + 0x00800000) & 0x7F800000,
-        bits,
-    )
-    ue8m0_i32 = tl.where(amax == 0.0, 127, ((rounded_bits >> 23) & 0xFF).to(tl.int32))
-    ue8m0_i32 = tl.minimum(tl.maximum(ue8m0_i32, 1), 254)
-    inv_scale = tl.where(
-        ue8m0_i32 == 254,
-        0x00400000,
-        (254 - ue8m0_i32) << 23,
-    ).to(tl.float32, bitcast=True)
-    q = tl.clamp(xf * inv_scale[:, :, None], -448.0, 448.0).to(tl.float8e4nv)
-    tl.store(VALUES + m[:, None] * H + h[None, :], tl.reshape(q, (BM, BH)), mask=mask, eviction_policy="evict_first")
-    grp = (h0 // 32) + tl.arange(0, local_g)
-    b = ue8m0_i32.to(tl.uint8)
-    gmask = mm[:, None] & (grp[None, :] < groups)
-    if WRITE_SCALE_ROWS:
-        tl.store(SCALE_ROWS + m[:, None] * groups + grp[None, :], b, mask=gmask)
-    tl.store(SCALE_MMA + _mxfp8_scale_offset(m[:, None], grp[None, :], groups), b, mask=gmask)
+    if WRITE_MXFP8:
+        groups: tl.constexpr = H // 32
+        local_g: tl.constexpr = BH // 32
+        xf = tl.reshape(tl.where(mask, out_bf16.to(tl.float32), 0.0), (BM, local_g, 32))
+        amax = tl.max(tl.abs(xf), axis=2)
+        raw_scale = amax * (1.0 / 448.0)
+        bits = raw_scale.to(tl.uint32, bitcast=True)
+        exp_bits = bits & 0x7F800000
+        mant = bits & 0x007FFFFF
+        rounded_bits = tl.where(
+            (mant != 0) & (exp_bits != 0x7F800000),
+            (bits + 0x00800000) & 0x7F800000,
+            bits,
+        )
+        ue8m0_i32 = tl.where(amax == 0.0, 127, ((rounded_bits >> 23) & 0xFF).to(tl.int32))
+        ue8m0_i32 = tl.minimum(tl.maximum(ue8m0_i32, 1), 254)
+        inv_scale = tl.where(
+            ue8m0_i32 == 254,
+            0x00400000,
+            (254 - ue8m0_i32) << 23,
+        ).to(tl.float32, bitcast=True)
+        q = tl.clamp(xf * inv_scale[:, :, None], -448.0, 448.0).to(tl.float8e4nv)
+        tl.store(
+            VALUES + m[:, None] * H + h[None, :],
+            tl.reshape(q, (BM, BH)),
+            mask=mask,
+            eviction_policy="evict_first",
+        )
+        grp = (h0 // 32) + tl.arange(0, local_g)
+        b = ue8m0_i32.to(tl.uint8)
+        gmask = mm[:, None] & (grp[None, :] < groups)
+        if WRITE_SCALE_ROWS:
+            tl.store(SCALE_ROWS + m[:, None] * groups + grp[None, :], b, mask=gmask)
+        tl.store(SCALE_MMA + _mxfp8_scale_offset(m[:, None], grp[None, :], groups), b, mask=gmask)
 
 
 def _supports_triton_gate_geometry(
@@ -654,12 +577,21 @@ class PreparedHyperconnectionGate:
                     "BH": fc_bh,
                     "BK": 32,
                     "CHECK_M": rows % fc_bm != 0,
+                    "WRITE_BF16": True,
+                    "WRITE_MXFP8": False,
+                    "WRITE_SCALE_ROWS": False,
                 }
                 inv_rms_dummy = torch.ones((rows, streams), dtype=torch.float32, device=source.device)
                 gain_dummy = torch.ones((streams * hidden,), dtype=torch.float32, device=source.device)
+                dummy_vals = torch.empty((1,), dtype=torch.float8_e4m3fn, device=source.device)
+                dummy_sr = torch.empty((1,), dtype=torch.uint8, device=source.device)
+                dummy_sm = torch.empty((1,), dtype=torch.uint8, device=source.device)
                 warmup_triton(
                     _hc_gate_bptr_4acc_from_combined.fn,
-                    (source, weight, normalized, inv_rms_dummy, gain_dummy, output, rows),
+                    (
+                        source, weight, normalized, inv_rms_dummy, gain_dummy,
+                        output, dummy_vals, dummy_sr, dummy_sm, rows,
+                    ),
                     self._fc_grid,
                     num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
                     num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
@@ -679,6 +611,7 @@ class PreparedHyperconnectionGate:
                     self._mxfp8_options = {
                         **self._fc_options,
                         "WRITE_BF16": mxfp8_output_mode == "bf16_and_mxfp8",
+                        "WRITE_MXFP8": True,
                         "WRITE_SCALE_ROWS": bool(emit_mxfp8_scale_rows),
                     }
                     vals_d = torch.empty(shapes[0], dtype=dtypes[0], device=source.device)
@@ -690,7 +623,7 @@ class PreparedHyperconnectionGate:
                     sm_d = torch.empty(shapes[2], dtype=dtypes[2], device=source.device)
                     out_d = output if self._mxfp8_options["WRITE_BF16"] else torch.empty((1,), dtype=torch.bfloat16, device=source.device)
                     warmup_triton(
-                        _hc_gate_bptr_4acc_from_combined_mxfp8.fn,
+                        _hc_gate_bptr_4acc_from_combined.fn,
                         (source, weight, normalized, inv_rms_dummy, gain_dummy, out_d, vals_d, sr_d, sm_d, rows),
                         self._fc_grid,
                         num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
@@ -878,14 +811,26 @@ class PreparedHyperconnectionGate:
         src_d = torch.empty((self.rows, self.rank), dtype=torch.bfloat16, device=dev)
         comb_d = (
             self.workspace
-            if self.workspace is not None and tuple(self.workspace.shape) == (self.rows, self.streams * self.hidden)
+            if (
+                self.workspace is not None
+                and tuple(self.workspace.shape) == (self.rows, self.streams * self.hidden)
+                and self.workspace.dtype == torch.bfloat16
+                and self.workspace.device == dev
+                and self.workspace.is_contiguous()
+            )
             else torch.empty((self.rows, self.streams * self.hidden), dtype=torch.bfloat16, device=dev)
         )
         ir_d = torch.ones((self.rows, self.streams), dtype=torch.float32, device=dev)
         g_d = torch.ones((self.streams * self.hidden,), dtype=torch.float32, device=dev)
         out_d = (
             self.output
-            if self.output is not None
+            if (
+                self.output is not None
+                and tuple(self.output.shape) == (self.rows, self.hidden)
+                and self.output.dtype == torch.bfloat16
+                and self.output.device == dev
+                and self.output.is_contiguous()
+            )
             else torch.empty((self.rows, self.hidden), dtype=torch.bfloat16, device=dev)
         )
         (vals_shape, vals_dt), (sr_shape, sr_dt), (sm_shape, sm_dt) = self._mxfp8_layout
@@ -897,7 +842,7 @@ class PreparedHyperconnectionGate:
         )
         sm_d = torch.empty(sm_shape, dtype=sm_dt, device=dev)
         warmup_triton(
-            _hc_gate_bptr_4acc_from_combined_mxfp8.fn,
+            _hc_gate_bptr_4acc_from_combined.fn,
             (src_d, self.weight, comb_d, ir_d, g_d, out_d, vals_d, sr_d, sm_d, self.rows),
             self._fc_grid,
             num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
@@ -910,8 +855,12 @@ class PreparedHyperconnectionGate:
             raise RuntimeError("PreparedHyperconnectionGate was not prepared for from-combined execution")
         self._validate_from_combined_inputs(source, combined, inv_rms, gain)
         output = torch.empty((self.rows, self.hidden), dtype=combined.dtype, device=combined.device)
+        dummy_vals = torch.empty((1,), dtype=torch.float8_e4m3fn, device=combined.device)
+        dummy_sr = torch.empty((1,), dtype=torch.uint8, device=combined.device)
+        dummy_sm = torch.empty((1,), dtype=torch.uint8, device=combined.device)
         torch.library.wrap_triton(_hc_gate_bptr_4acc_from_combined)[self._fc_grid](
-            source, self.weight, combined, inv_rms, gain, output, self.rows, **self._fc_options,
+            source, self.weight, combined, inv_rms, gain,
+            output, dummy_vals, dummy_sr, dummy_sm, self.rows, **self._fc_options,
         )
         return output
 
@@ -940,7 +889,7 @@ class PreparedHyperconnectionGate:
             else torch.empty((1,), dtype=sr_dt, device=combined.device)
         )
         scale_mma = torch.empty(sm_shape, dtype=sm_dt, device=combined.device)
-        torch.library.wrap_triton(_hc_gate_bptr_4acc_from_combined_mxfp8)[self._fc_grid](
+        torch.library.wrap_triton(_hc_gate_bptr_4acc_from_combined)[self._fc_grid](
             source, self.weight, combined, inv_rms, gain, output,
             values, scale_rows, scale_mma, self.rows, **self._mxfp8_options,
         )

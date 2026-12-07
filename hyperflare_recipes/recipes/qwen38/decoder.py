@@ -2470,7 +2470,7 @@ class PreparedDecoder:
                         mixed, num_valid_tokens=moe_valid, pending_pred_out=defer_pred,
                         **moe_enc_kwargs,
                     )
-                    if getattr(mlp_hc, "produces_mxfp8_mix", False):
+                    if getattr(mlp_hc, "produces_mxfp8_mix_mlp", False):
                         residual, next_mixed, next_encoded, next_inj = mlp_hc.combine_mix_mlp_mxfp8_runtime(
                             residual, routed, shared_projected, shared_gate, injection
                         )

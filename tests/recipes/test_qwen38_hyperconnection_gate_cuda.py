@@ -267,16 +267,14 @@ def test_prepared_hyperconnection_mix_runtime_compiled_parity(rows: int, has_inj
 
 
 def test_sm120_combine_norm_guard_and_thresholds(monkeypatch):
-    """combine_norm rejects SM103, enables SM120/SM121, and enforces 64/1024 token thresholds."""
+    """SM120 combine_norm rejects SM103/SM121 and enforces the 64/1024 token thresholds."""
     from hyperflare_recipes.components.hyperconnection_combine import supports_triton_combine_norm
 
     device = torch.device("cuda:0")
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (10, 3))
-    assert supports_triton_combine_norm(4096, device, fuse_mlp=False) is False
-    assert supports_triton_combine_norm(4096, device, fuse_mlp=True) is False
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
-    assert supports_triton_combine_norm(4096, device, fuse_mlp=False) is True
-    assert supports_triton_combine_norm(4096, device, fuse_mlp=True) is True
+    for cap in ((10, 3), (12, 1)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
+        assert supports_triton_combine_norm(4096, device, fuse_mlp=False) is False
+        assert supports_triton_combine_norm(4096, device, fuse_mlp=True) is False
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
     assert supports_triton_combine_norm(63, device, fuse_mlp=True) is False
     assert supports_triton_combine_norm(64, device, fuse_mlp=True) is True
@@ -359,7 +357,7 @@ def test_triton_combine_norm_compiled_parity(rows: int, fuse_mlp: bool):
         session.tune(show_progress=False)
 
         expect_triton = (
-            torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
+            torch.cuda.get_device_capability(device) == (12, 0)
             and rows >= (64 if fuse_mlp else 1024)
         )
         if expect_triton:
@@ -400,7 +398,7 @@ def test_combine_norm_exact_bf16_rounding_compiled(rows: int):
     )
 
     device = torch.device("cuda:0")
-    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+    if torch.cuda.get_device_capability(device) != (12, 0):
         pytest.skip("requires SM120 Triton combine_norm kernel")
 
     gen = torch.Generator(device=device).manual_seed(9000 + rows)
@@ -442,7 +440,7 @@ def test_triton_combine_norm_inactive_zeros_and_live_nan():
     )
 
     device = torch.device("cuda:0")
-    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+    if torch.cuda.get_device_capability(device) != (12, 0):
         pytest.skip("requires SM120 Triton combine_norm kernel")
 
     rows = 128
