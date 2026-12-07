@@ -267,7 +267,7 @@ def test_prepared_hyperconnection_mix_runtime_compiled_parity(rows: int, has_inj
 
 
 def test_sm120_combine_norm_guard_and_thresholds(monkeypatch):
-    """SM120 combine_norm rejects SM103/SM121 and enforces the 64/1024 token thresholds."""
+    """combine_norm rejects SM103, enables SM120/SM121, and enforces 64/1024 token thresholds."""
     from hyperflare_recipes.components.hyperconnection_combine import supports_triton_combine_norm
 
     device = torch.device("cuda:0")
@@ -603,7 +603,7 @@ def test_prepared_moe_parts_runtime_with_concurrent_shared_cuda():
 
 
 def test_sm120_tiled_combine_down_guard_and_thresholds(monkeypatch):
-    """Tiled combine_down rejects SM103/SM121, tokens <= 4096, and mismatched following shapes."""
+    """Tiled combine_down rejects SM103, enforces SM121 rank-256, tokens <= 4096, and matching shapes."""
     from hyperflare_recipes.components.hyperconnection_combine import supports_tiled_combine_down
 
     device = torch.device("cuda:0")

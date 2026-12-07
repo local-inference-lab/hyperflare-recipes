@@ -216,8 +216,8 @@ class PreparedSharedExpert(PreparedMLP):
         self.scratch = self.gate_logits = self.projected = None
         return self
 
-    def project_mlp_runtime(self, source, *, encoded_bases=None):
-        return super().__call__(source, encoded_bases=encoded_bases)
+    def project_mlp_runtime(self, source):
+        return super().__call__(source)
 
     def project_runtime(self, source, *, encoded_bases=None):
         return super().__call__(source, encoded_bases=encoded_bases), self.gate_projection(source)

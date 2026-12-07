@@ -289,3 +289,88 @@ def test_decoder_can_stage_excludes_mxfp8_hc_and_sm120_skips_from_combined(monke
         source, weight, norm, out, ws, session=None, name="g121", allow_triton_gate=True
     )
     assert gate_sm121.supports_from_combined is True
+
+    # hidden % 128 != 0 must not enable mxfp8_output_mode (avoids unwritten K-padding in scale_mma).
+    out_192 = _FakeCudaTensor((128, 192))
+    w_192 = _FakeCudaTensor((4 * 192, 256))
+    norm_192 = _FakeCudaTensor((128, 4 * 192))
+    ws_192 = _FakeCudaTensor((128, 4 * 192))
+    gate_unaligned_h = PreparedHyperconnectionGate(
+        source, w_192, norm_192, out_192, ws_192,
+        session=None, name="g121_192", allow_triton_gate=True, mxfp8_output_mode="mxfp8_only",
+    )
+    assert gate_unaligned_h.supports_from_combined is True
+    assert gate_unaligned_h.outputs_mxfp8 is False
+
+
+def test_prepared_hc_and_moe_mxfp8_runtime_wiring(monkeypatch):
+    from hyperflare_recipes.recipes.qwen38 import hyperconnection as hc_mod
+    from hyperflare_recipes.recipes.qwen38 import moe as moe_mod
+
+    # 1. PreparedHyperconnection.combine_mix_mxfp8_runtime & combine_mix_mlp_mxfp8_runtime wiring.
+    seen_calls = []
+
+    def fake_launch_no_norm(state, block, inj, gain, down_w, *, spec, shared_projected=None, shared_gate=None):
+        seen_calls.append(("no_norm", shared_projected is not None, shared_gate is not None))
+        return state, torch.ones((4, 4)), torch.zeros((4, 256)), inj
+
+    monkeypatch.setattr(hc_mod, "launch_tiled_combine_down_no_norm", fake_launch_no_norm)
+
+    gate_calls = []
+
+    class _FakeGate:
+        outputs_mxfp8 = True
+
+        def call_from_combined_mxfp8(self, bot, comb, inv_rms, gain):
+            gate_calls.append((bot.shape, comb.shape, inv_rms.shape))
+            return torch.zeros((4, 128), dtype=torch.bfloat16), ("v", "sr", "sm")
+
+    following = SimpleNamespace(
+        norm_gain=torch.ones(512),
+        down=SimpleNamespace(weight=torch.zeros((260, 512), dtype=torch.bfloat16)),
+        gate=_FakeGate(),
+    )
+    hc = object.__new__(hc_mod.PreparedHyperconnection)
+    hc.following = following
+    hc._triton_tiled_combine_down_no_norm = ("spec",)
+    hc._triton_tiled_combine_down_no_norm_mlp = ("spec_mlp",)
+
+    assert hc.produces_mxfp8_mix is True
+    res, mixed, enc, next_inj = hc.combine_mix_mxfp8_runtime(
+        torch.zeros((4, 512), dtype=torch.bfloat16),
+        torch.zeros((4, 128), dtype=torch.bfloat16),
+        torch.zeros((4, 4), dtype=torch.bfloat16),
+    )
+    assert enc == ("v", "sr", "sm")
+    assert seen_calls[-1] == ("no_norm", False, False)
+
+    res2, mixed2, enc2, next_inj2 = hc.combine_mix_mlp_mxfp8_runtime(
+        torch.zeros((4, 512), dtype=torch.bfloat16),
+        torch.zeros((4, 128), dtype=torch.bfloat16),
+        torch.zeros((4, 128), dtype=torch.bfloat16),
+        torch.zeros((4, 1), dtype=torch.bfloat16),
+        torch.zeros((4, 4), dtype=torch.bfloat16),
+    )
+    assert enc2 == ("v", "sr", "sm")
+    assert seen_calls[-1] == ("no_norm", True, True)
+    assert len(gate_calls) == 2
+
+    # 2. PreparedQwenMoe forwards shared_encoded_bases to shared.project_runtime when accepts_encoded.
+    seen_shared_enc = []
+    moe = object.__new__(moe_mod.PreparedQwenMoe)
+    moe.concurrent_shared = None
+    moe.router_projection = lambda x: torch.zeros((4, 8), dtype=torch.bfloat16)
+    moe.routing = lambda logits, **_kw: SimpleNamespace(ids=torch.zeros((4, 2), dtype=torch.int32), weights=torch.ones((4, 2)))
+    moe.experts = lambda x, _ids, _w, **_kw: torch.ones_like(x)
+    moe.shared = SimpleNamespace(
+        accepts_encoded=True,
+        project_runtime=lambda src, *, encoded_bases=None: (
+            seen_shared_enc.append(encoded_bases) or torch.zeros_like(src),
+            torch.zeros((4, 1), dtype=torch.bfloat16),
+        ),
+        finish_runtime=lambda proj, gate, routed=None: routed if routed is not None else proj,
+    )
+    src = torch.zeros((4, 128), dtype=torch.bfloat16)
+    moe.parts_runtime(src, shared_encoded_bases=("v", "sr", "sm"))
+    moe(src, shared_encoded_bases=("v2", "sr2", "sm2"))
+    assert seen_shared_enc == [("v", "sr", "sm"), ("v2", "sr2", "sm2")]

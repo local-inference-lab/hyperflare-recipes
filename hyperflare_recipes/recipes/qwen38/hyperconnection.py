@@ -294,12 +294,12 @@ class PreparedHyperconnection:
                 hidden=self.hidden_size,
             )
         ):
+            from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+
             if (
                 isinstance(following.gate, PreparedHyperconnectionGate)
                 and following.gate.supports_from_combined
-                and combine_tokens >= 128
-                and device.type == "cuda"
-                and torch.cuda.get_device_capability(device) == (12, 1)
+                and _is_sm121(device)
             ):
                 spec = warmup_tiled_combine_down_no_norm(
                     priming_state[:combine_tokens],

@@ -288,6 +288,10 @@ def _is_sm120(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
 
 
+def _is_sm121(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1)
+
+
 def _is_sm12x(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
 
@@ -542,6 +546,11 @@ class PreparedHyperconnectionGate:
         self.implementation = None
         self._grid = None
         self._options = None
+        self._fc_grid = None
+        self._fc_options = None
+        self._mxfp8_mode = None
+        self._mxfp8_options = None
+        self._mxfp8_layout = ()
 
         triton_base = (
             _supports_triton_gate_geometry(rank, hidden, streams, source.device)
@@ -597,18 +606,12 @@ class PreparedHyperconnectionGate:
                 num_stages=_BPTR_4ACC_CONFIG.num_stages,
                 **self._options,
             )
-            self._fc_grid = None
-            self._fc_options = None
-            self._mxfp8_mode = None
-            self._mxfp8_options = None
-            self._mxfp8_layout = ()
             # Scoped to SM121 until physical SM120 parity and timing are qualified.
             if (
                 rows >= 128
                 and hidden % 64 == 0
                 and rank % 64 == 0
-                and source.device.type == "cuda"
-                and torch.cuda.get_device_capability(source.device) == (12, 1)
+                and _is_sm121(source.device)
             ):
                 fc_bm, fc_bh = 64, 64
                 self._fc_grid = (triton.cdiv(rows, fc_bm) * triton.cdiv(hidden, fc_bh), 1, 1)
@@ -631,7 +634,11 @@ class PreparedHyperconnectionGate:
                     num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
                     **self._fc_options,
                 )
-                if mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only") and rows % 128 == 0:
+                if (
+                    mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only")
+                    and rows % 128 == 0
+                    and hidden % 128 == 0
+                ):
                     from b12x.quantization import mxfp8
 
                     shapes = mxfp8.dense_rows_storage_shapes(rows, hidden)
@@ -817,14 +824,14 @@ class PreparedHyperconnectionGate:
 
     @property
     def supports_from_combined(self) -> bool:
-        return getattr(self, "implementation", None) == "triton_bptr_4acc" and getattr(self, "_fc_grid", None) is not None
+        return self.implementation == "triton_bptr_4acc" and self._fc_grid is not None
 
     @property
     def outputs_mxfp8(self) -> bool:
-        return getattr(self, "_mxfp8_mode", None) is not None
+        return self._mxfp8_mode is not None
 
     def enable_bf16_output(self) -> None:
-        if getattr(self, "_mxfp8_mode", None) != "mxfp8_only":
+        if self._mxfp8_mode != "mxfp8_only":
             return
         self._mxfp8_mode = "bf16_and_mxfp8"
         self._mxfp8_options = {**self._mxfp8_options, "WRITE_BF16": True}
