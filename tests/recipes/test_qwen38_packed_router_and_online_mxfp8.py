@@ -497,7 +497,7 @@ def test_qwen38_online_mxfp8_scope_and_planner_weights_bytes():
             ParameterContext(recipe=recipe, root=all_scope)
         )
 
-    # Default draft_body_scopes=("all",) preserves narrow behavior for non-Qwen38 recipes (e.g. Kimi31).
+    # Default inherit_draft_body_scopes=("all",) preserves narrow behavior for non-Qwen38 recipes (e.g. Kimi31).
     narrow = OnlineMXFP8Parameters(enabled=True, scope="kda-input", default_scope="kda-input", supported_scopes=("all", "kda-input"))
     narrow_root = SimpleNamespace(speculation=SimpleNamespace(method="dflash2"), draft_quantization=None)
     assert (
