@@ -47,8 +47,8 @@ def test_small_directory_retains_its_recipe(tmp_path):
     assert resolve(str(tmp_path)).recipe is RECIPE
 
 
-def test_inkling_defaults_cover_tp4_seven_drafts_and_vision():
-    assert RECIPE.tensor_parallel == (4,)
+def test_inkling_defaults_cover_tp2_tp4_seven_drafts_and_vision():
+    assert RECIPE.tensor_parallel == (2, 4)
     assert (RECIPE.context, RECIPE.concurrency, RECIPE.prefill_chunk) == (1048576, 8, 4096)
     assert RECIPE.max_concurrency == 32
     assert (RECIPE.max_images, RECIPE.image_bytes) == (4, 32 << 20)
@@ -406,3 +406,77 @@ def test_mini_dflash2_codec_layout_covers_fp8_draft_rings():
             entry = by_offset[region.offset]
             assert entry.length == region.nbytes == 2048 * 8 * 128
             assert entry.encoding == c.CodecEncoding.BYTES
+
+
+def test_inkling_exl3_mcg_checkpoint_resolves_and_scopes_tp2(tmp_path):
+    from pathlib import Path
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.inkling2.config import ModelConfig
+
+    fixture = Path(__file__).resolve().parents[1] / "recipes" / "fixtures" / "inkling2_small_nvfp4_config.json"
+    raw = json.loads(fixture.read_text())
+    raw["quantization_config"] = {
+        "quant_method": "exl3",
+        "codebook": "mcg",
+        "bits": 2.55,
+    }
+    shard_file = tmp_path / "model-00001-of-00001.safetensors"
+    shard_file.write_bytes(b"\x00" * 4096)
+    mtp_file = tmp_path / "mtp.safetensors"
+    mtp_file.write_bytes(b"\x00" * 1024)
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": 4096},
+        "weight_map": {"model.embed_tokens.weight": shard_file.name},
+    }))
+    resolved = resolve(str(tmp_path))
+    assert resolved.recipe is RECIPE
+    assert resolved.checkpoint.stored_bytes == 4096 + 1024
+    assert resolved.checkpoint.device_bytes == 4096 + (4 << 30) + 1024
+    assert resolved.checkpoint.draft_bytes == 1024
+    assert resolved.checkpoint.expansion_bytes == 0
+    assert RECIPE.checkpoint_tensor_parallel(resolved.checkpoint) == (2,)
+    assert RECIPE.checkpoint_tensor_parallel(RECIPE.checkpoints[0]) == (4,)
+    assert MINI_RECIPE.inspect_replacement is None
+
+    # Indexed directory listing mtp.safetensors must not double-count draft_bytes.
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {"total_size": 4096},
+        "weight_map": {
+            "model.embed_tokens.weight": shard_file.name,
+            "mtp.head.weight": mtp_file.name,
+        },
+    }))
+    resolved_with_mtp = resolve(str(tmp_path))
+    assert resolved_with_mtp.checkpoint.stored_bytes == 4096 + 1024
+    assert resolved_with_mtp.checkpoint.draft_bytes == 1024
+
+    # Metadata-only index directory falls back to metadata.total_size when shards are absent.
+    shard_file.unlink()
+    resolved_meta_only = resolve(str(tmp_path))
+    assert resolved_meta_only.checkpoint.stored_bytes == 4096 + 1024
+    shard_file.write_bytes(b"\x00" * 4096)
+
+    # Unindexed EXL3 directory falls back to summing non-MTP *.safetensors files.
+    (tmp_path / "model.safetensors.index.json").unlink()
+    resolved_unindexed = resolve(str(tmp_path))
+    assert resolved_unindexed.checkpoint.stored_bytes == 4096 + 1024
+    assert resolved_unindexed.checkpoint.device_bytes == 4096 + (4 << 30) + 1024
+
+    # Real ModelConfig.from_dict accepts EXL3 MCG and rejects non-MCG EXL3.
+    cfg = ModelConfig.from_dict(raw)
+    cfg.validate_shard(TensorParallelShard(0, 2))
+    cfg.validate_shard(TensorParallelShard(1, 2))
+    with pytest.raises(ValueError, match="tensor parallelism"):
+        cfg.validate_shard(TensorParallelShard(0, 4))
+    with pytest.raises(ValueError, match="tensor parallelism"):
+        cfg.validate_shard(TensorParallelShard(0, 1))
+
+    from ignition.errors import UsageError
+
+    bad_raw = {**raw, "quantization_config": {"quant_method": "exl3", "codebook": "lut"}}
+    with pytest.raises(ValueError, match="mcg"):
+        ModelConfig.from_dict(bad_raw)
+    (tmp_path / "config.json").write_text(json.dumps(bad_raw))
+    with pytest.raises(UsageError, match="mcg"):
+        resolve(str(tmp_path))

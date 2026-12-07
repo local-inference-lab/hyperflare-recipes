@@ -4,6 +4,7 @@
 """Inkling 2 checkpoint declarations and preparation entry points."""
 
 from dataclasses import dataclass, replace
+import json
 from pathlib import Path
 from types import MappingProxyType
 
@@ -63,7 +64,7 @@ class Inkling2Parameters(RecipeParameters):
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
             core_storage=None, ranks=None):
-    """Prepare Mini on one GPU or Small on four GPUs.
+    """Prepare Mini on one GPU or Small on two (EXL3) or four (NVFP4) GPUs.
 
     With `ranks`, rank zero's multi-host rendezvous, each rank uses its own host's GPU 0.
     """
@@ -100,11 +101,61 @@ def usage(prepared):
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
+# TP2 reserves 7 GiB for CUDA graph/workspace overhead (vs 5 GiB at TP4) because each
+# rank holds twice the intermediate width and larger per-rank MoE/attention scratch.
+_TP2_GRAPH_BYTES = 7 << 30
+_TP4_GRAPH_BYTES = 5 << 30
+_TP2_RANKS = {2: RankCosts(59_899_904, 1_310_720, _TP2_GRAPH_BYTES)}
+_TP2_PLAIN_RANKS = {2: RankCosts(51_249_152, 1_048_576, _TP2_GRAPH_BYTES)}
+_TP4_RANKS = {4: RankCosts(31_293_440, 655_360, _TP4_GRAPH_BYTES)}
+_TP4_PLAIN_RANKS = {4: RankCosts(26_935_296, 524_288, _TP4_GRAPH_BYTES)}
+# Replicated dense weights (vision tower ~0.9 GiB, routers, norms, sconv) plus persistent
+# 256-byte allocation alignment overhead across 48 x 384 expert projections (~4 GiB total).
+_EXL3_REPLICATED_OVERHEAD_BYTES = 4 << 30
+
+
+def _inspect_exl3_replacement(metadata: Path, replacement: Checkpoint) -> Checkpoint | None:
+    """Size an Inkling-2 EXL3 MCG checkpoint accurately for TP2 planning."""
+    config_path = metadata / "config.json"
+    if not config_path.is_file():
+        return None
+    raw = json.loads(config_path.read_text())
+    quant = raw.get("quantization_config")
+    if not isinstance(quant, dict) or quant.get("quant_method") != "exl3":
+        return None
+    if str(quant.get("codebook", "")).lower() != "mcg":
+        raise ValueError("Inkling 2 EXL3 preparation requires the 'mcg' codebook")
+    index_path = metadata / "model.safetensors.index.json"
+    if index_path.is_file():
+        index = json.loads(index_path.read_text())
+        files = {name for name in index.get("weight_map", {}).values() if name != "mtp.safetensors"}
+        shard_sizes = [(metadata / name).stat().st_size for name in files if (metadata / name).is_file()]
+        stored = sum(shard_sizes) if shard_sizes else int(index.get("metadata", {}).get("total_size", 0))
+    else:
+        shards = [p for p in metadata.glob("*.safetensors") if p.name != "mtp.safetensors"]
+        stored = sum(p.stat().st_size for p in shards) if shards else replacement.stored_bytes
+    mtp_path = metadata / "mtp.safetensors"
+    draft_bytes = mtp_path.stat().st_size if mtp_path.is_file() else 0
+    return replace(
+        replacement,
+        stored_bytes=stored + draft_bytes,
+        device_bytes=stored + _EXL3_REPLICATED_OVERHEAD_BYTES + draft_bytes,
+        expansion_bytes=0,
+        draft_bytes=draft_bytes,
+        # Plain dicts: multi-host preparation pickles the checkpoint for peer ranks.
+        ranks=dict(_TP2_RANKS),
+        plain_ranks=dict(_TP2_PLAIN_RANKS),
+    )
+
+
 RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prepare=prepare, usage=usage,
+    inspect_replacement=_inspect_exl3_replacement,
     sampling_defaults=SAMPLING_DEFAULTS,
     checkpoints=(Checkpoint(alias="inkling-2-small-nvfp4", repository="/data/models/Inkling-2-Small-NVFP4",
         revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=344_366_116_864,
-        device_bytes=344_366_116_864, expansion_bytes=5_673_717_760, draft_bytes=2_684_203_392),),
+        device_bytes=344_366_116_864, expansion_bytes=5_673_717_760, draft_bytes=2_684_203_392,
+        # Plain dicts: multi-host preparation pickles the checkpoint for peer ranks.
+        ranks=dict(_TP4_RANKS), plain_ranks=dict(_TP4_PLAIN_RANKS)),),
     context=1048576, page_tokens=128, max_images=4, image_bytes=32 << 20, verification_rows=0,
     parameters=Inkling2Parameters(
         max_concurrency=8, max_concurrency_limit=32, prefill_chunk=4096,
@@ -112,8 +163,8 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
                                           packed_verification=True, graph_budget=64),
         vision=VisionParameters(separable_encoder=True),
     ),
-    ranks=MappingProxyType({4: RankCosts(31_293_440, 655_360, 5 << 30)}),
-    plain_ranks=MappingProxyType({4: RankCosts(26_935_296, 524_288, 5 << 30)}))
+    ranks=MappingProxyType({**_TP2_RANKS, **_TP4_RANKS}),
+    plain_ranks=MappingProxyType({**_TP2_PLAIN_RANKS, **_TP4_PLAIN_RANKS}))
 
 
 # Mini benchmark defaults: temperature 1, top_p 1, no top-k
@@ -121,6 +172,7 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
 MINI_SAMPLING_DEFAULTS = SamplingDefaults(temperature=1., top_p=1., top_k=-1)
 
 MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2-mini",
+    inspect_replacement=None,
     sampling_defaults=MINI_SAMPLING_DEFAULTS,
     parameters=replace(RECIPE.parameters, max_concurrency_limit=8, prefill_chunk=8192,
         speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=64,

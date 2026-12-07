@@ -106,11 +106,11 @@ class PreparationConfig(BasePreparationConfig):
         if not isinstance(self.parameters, Inkling2Parameters):
             raise TypeError("Inkling 2 PreparationConfig requires Inkling2Parameters")
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
-        if (not isinstance(self.devices, tuple) or len(self.devices) not in (1, 4)
+        if (not isinstance(self.devices, tuple) or len(self.devices) not in (1, 2, 4)
                 or len(set(placements)) != len(self.devices)
                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
                 or any(type(d) is not int or d < 0 for d in self.devices)):
-            raise ValueError("Inkling 2 preparation requires 1 or 4 distinct GPUs")
+            raise ValueError("Inkling 2 preparation requires 1, 2, or 4 distinct GPUs")
         validate_host_topology(self.roce_ring, self.roce_chain, self.hosts)
         request_capacity(self.max_active)
         if not 1 <= self.max_active <= 32:
@@ -273,13 +273,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     draft_body_quantization=config.draft_body_quantization)
         model = weights.config
         weights_bytes = torch.cuda.memory_allocated(device)
-    if torch.cuda.get_device_properties(device).is_integrated:
+    is_integrated = torch.cuda.get_device_properties(device).is_integrated
+    if is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
         # Unified memory counts cached checkpoint pages against the GPU; drop them after loading.
         release_page_cache(manifest.shard_paths)
     del manifest
     release_unused()
+    if is_integrated:
+        torch.cuda.empty_cache()
     transient = contextlib.ExitStack()
     transient.enter_context(core_storage.transient())
     geometry = RankGeometry.of(text, world)

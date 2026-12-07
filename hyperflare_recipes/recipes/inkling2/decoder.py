@@ -92,9 +92,12 @@ class PreparedLayer(torch.nn.Module):
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
         del tokens
+        from b12x.moe import fused_moe as moe
+
+        is_trellis = isinstance(getattr(getattr(weights.experts, "plan", None), "source", None), moe.TrellisSource)
         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
             example("partial", source.shape), session=session, name=name + ".experts", workspace=workspace,
-            activation_mode="a4" if mode == "prefill" else "a16").functional(session=session)
+            activation_mode=None if is_trellis else ("a4" if mode == "prefill" else "a16")).functional(session=session)
 
     def forward(self, state, metadata):
         w, t, m = self.weights, self.text, metadata
@@ -107,7 +110,7 @@ class PreparedLayer(torch.nn.Module):
             mlp_input = self.mlp_mix((*state.blocks, state.partial, attention))[0]
         else:
             mlp_input = self.mlp_mix((*state.blocks, state.partial), addend=attention)[0]
-        routes = self.router(self.router_projection(mlp_input.float()), num_valid_tokens=m.live_counts[:1])
+        routes = self.router(self.router_projection(mlp_input.to(self.router_dtype)), num_valid_tokens=m.live_counts[:1])
         expert_partial = self.experts(mlp_input, routes.ids, routes.weights)
         mlp_raw = self.reduction(expert_partial.to(self.reduction_dtype)).to(torch.bfloat16)
         mlp, mlp_previous = self.mlp_convolution(mlp_raw, m)

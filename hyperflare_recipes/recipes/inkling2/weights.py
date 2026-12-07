@@ -20,7 +20,7 @@ def scaled_query(query, hidden):
     return persistent_copy(query.float().reshape(-1, hidden) * hidden ** -0.5)
 
 
-@weight_container(('attention', 'experts', 'router', 'correction', 'attention_convolution', 'mlp_convolution', 'input_norms', 'mlp_norm', 'attention_query', 'mlp_query', 'controllers', 'message_queries'))
+@weight_container(('attention', 'experts', 'expert_trellis', 'router', 'correction', 'attention_convolution', 'mlp_convolution', 'input_norms', 'mlp_norm', 'attention_query', 'mlp_query', 'controllers', 'message_queries'))
 @dataclass(frozen=True)
 class LayerWeights:
     attention: AttentionWeights
@@ -35,6 +35,7 @@ class LayerWeights:
     mlp_query: torch.Tensor
     controllers: object | None = None
     message_queries: torch.Tensor | None = None
+    expert_trellis: object | None = None
 
 
 @dataclass(frozen=True)
@@ -195,10 +196,14 @@ class InklingWeightLoader(DirectWeightLoader):
                                       separate_inputs=c.loop is not None and c.loop.core_start <= index < c.loop.core_end)
         attention_query = None if index == 0 else scaled_query(
             self.load_tensor(prefix + ".attention_input.query"), c.hidden)
-        return LayerWeights(attention, load_experts(self, index, shard=s),
+        experts = load_experts(self, index, shard=s)
+        representation = getattr(experts, "representation", None)
+        expert_trellis = None if representation is None else getattr(representation.value, "trellis", None)
+        return LayerWeights(attention, experts,
             self.load_tensor(prefix + ".mlp.gate.weight"),
             self.load_tensor(prefix + ".mlp.gate.e_score_correction_bias"),
             self.load_tensor(prefix + ".post_attention_convolution.conv1d.weight"),
             self.load_tensor(prefix + ".post_mlp_convolution.conv1d.weight"), norms,
             self.load_tensor(prefix + ".post_attention_layernorm.weight"), attention_query,
-            scaled_query(self.load_tensor(prefix + ".mlp_input.query"), c.hidden))
+            scaled_query(self.load_tensor(prefix + ".mlp_input.query"), c.hidden),
+            expert_trellis=expert_trellis)
