@@ -5,7 +5,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 
 import torch
 
@@ -53,7 +53,7 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, mtp=True,
              expert_scale_compression=None, core_storage=None):
         before = torch.cuda.memory_allocated(device)
-        loading = nullcontext if core_storage is None else core_storage.transient
+        loading = nullcontext if core_storage is None else partial(core_storage.transient, allow_pinned=True)
         # Reuse conversion buffers across layers before retiring the loading pool.
         with loading(), Step5WeightLoader(manifest, device, shard=shard, progress=progress, mtp=mtp,
                                          expert_scale_compression=expert_scale_compression) as loader:

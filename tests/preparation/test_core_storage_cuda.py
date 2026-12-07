@@ -157,7 +157,7 @@ def test_retired_loading_pools_release_staging_and_preserve_graph_reachability(m
     pools = storage._preparation_pools.copy()
     weights, retired = [], []
     for value in range(3):
-        with storage.transient():
+        with storage.transient(allow_pinned=True):
             # Each weight occupies a complete segment, so staging can retire independently.
             weights.append(torch.full((4 << 20,), value + 1., dtype=torch.float32, device="cuda"))
             staging = torch.empty(16 << 20, dtype=torch.uint8, device="cuda")

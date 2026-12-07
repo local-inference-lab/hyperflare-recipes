@@ -679,10 +679,10 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
                 device.index, config.sm103.dynamic_mover.worker_sm_count
             )
             deep_gemm.set_num_sms(compute_sm_count)
-        with core_storage.transient():
+        with core_storage.transient(allow_pinned=True):
             parameters = ReferenceParameters(checkpoint)
             parameters.load_ordinary(device)
-            with core_storage.transient():
+            with core_storage.transient(allow_pinned=True):
                 sequence = torch.zeros(1, dtype=torch.int64, device=device)
                 frame = torch.zeros(1, dtype=torch.int32, device=device)
                 delivery = ReferenceEngramDelivery.from_checkpoint(checkpoint, parameters.config.gpt,
@@ -701,7 +701,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
             del parameters
             gc.collect()
             release_unused()
-            with core_storage.transient():
+            with core_storage.transient(allow_pinned=True):
                 _bind_reference_draft_heads(model, config)
                 if config.sm103.host_embed_tokens:
                     from .reference_model import relocate_embed_tokens_to_host
@@ -710,7 +710,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
         gc.collect()
         release_unused()
         torch.cuda.empty_cache()
-        with core_storage.transient():
+        with core_storage.transient(allow_pinned=True):
             experts = ReferenceExpertPreparation.load(checkpoint, dict(config.sm103.placements),
                 target_rows=target_rows, draft_rows=draft_rows, storage=core_storage,
                 kernel_cache=config.kernel_cache, session=session,
@@ -762,7 +762,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     modes = serving_modes(config.dspark, config.mtp_only)
 
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     _bind_reference_draft_heads(model, config)
     from hyperflare_recipes.components.sm103_projection import LOW_LATENCY_FP8_MAX_ROWS
 
@@ -1048,7 +1048,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
         arena.release_preparation()
@@ -1066,7 +1066,7 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         _hc = int(getattr(model.cfg, "hc_mult", 4))
         _e = 64
         _k = 1
-        with core_storage.transient():
+        with core_storage.transient(allow_pinned=True):
             _x = torch.zeros((1, _h), dtype=torch.bfloat16, device=device)
             _res = torch.zeros((1, _hc, _h), dtype=torch.bfloat16, device=device)
             _pm = torch.zeros((1, _hc, 1), dtype=torch.float32, device=device)
@@ -1327,7 +1327,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         world_size=shard.world_size,
     )
     dfly_identity = None
-    with core_storage.transient():
+    with core_storage.transient(allow_pinned=True):
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
                                     dspark=config.dspark and not config.is_dfly2,
                                     confidence=config.draft_tokens > 0 and not config.is_dfly2,
@@ -1369,7 +1369,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if progress is not None:
         progress("Target head: BF16 checkpoint weights with FP32 accumulation and logits")
     transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    transient.enter_context(core_storage.transient(allow_pinned=True))
     if progress is not None:
         progress(f"Resident model tensors: {weights.allocated_bytes / (1 << 30):.3f} GiB per rank")
     sequence = torch.zeros(1, dtype=torch.int64, device=device)
@@ -1647,7 +1647,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     if feature_pool is not None:
         feature_pool.release_backing()
     try:
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
             tuning = session.tune(show_progress=progress is not None and rank == 0,
                                   console=stage.console)
         stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id

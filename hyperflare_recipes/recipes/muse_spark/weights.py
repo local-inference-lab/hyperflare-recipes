@@ -5,7 +5,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from functools import cached_property
+from functools import cached_property, partial
 
 import torch
 
@@ -55,7 +55,7 @@ class ModelWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
         before = torch.cuda.memory_allocated(device)
-        loading = nullcontext if core_storage is None else core_storage.transient
+        loading = nullcontext if core_storage is None else partial(core_storage.transient, allow_pinned=True)
         with loading(), MuseSparkWeightLoader(manifest, device, shard=shard, progress=progress) as loader:
             config = loader.config
             if draft_snapshot is not None:
