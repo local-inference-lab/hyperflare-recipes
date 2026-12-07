@@ -38,6 +38,30 @@ class NativeDenseActivationsParameters(ParameterGroup):
 
 
 @dataclass(frozen=True)
+class PackedPrefillParameters(ParameterGroup):
+    """Multi-request text-only packed ``terminal_prefill`` graph catalog control."""
+
+    default_group: ClassVar[str | None] = "advanced options"
+
+    enabled: bool = param(
+        False,
+        flag="--packed-prefill",
+        boolean_optional=True,
+        manifest_key="packed_prefill",
+        dict_key="packed_prefill",
+        scope=ParameterScope.COMBINE,
+        default_label="off",
+        help="prepare packed multi-request text-only terminal prefill graphs for concurrent"
+             " short and prefix-warmed prompt bursts",
+        status_label=lambda v: "packed prefill" if v else None,
+    )
+
+    def __post_init__(self):
+        if type(self.enabled) is not bool:
+            raise TypeError("packed_prefill must be a boolean")
+
+
+@dataclass(frozen=True)
 class StreamOverlapParameters(ParameterGroup):
     """Auxiliary-stream concurrency for recipes that overlap independent branches."""
 
@@ -291,6 +315,8 @@ class OnlineMXFP8Parameters(ParameterGroup):
     default_scope: str = "all"
     supported_scopes: tuple[str, ...] = ("all",)
     inherit_dflash2_draft_body: bool = True
+    inherit_draft_body_methods: tuple[str, ...] | None = None
+    inherit_draft_body_scopes: tuple[str, ...] = ("all",)
     requires_speculation: bool = False
 
     def __post_init__(self):
@@ -356,14 +382,23 @@ class OnlineMXFP8Parameters(ParameterGroup):
         ]
         root = context.root
         draft_quant = None if root is None else getattr(root, "draft_quantization", None)
-        body_methods = ("dflash2", "dfly2") if draft_quant is None else draft_quant.draft_body_methods
+        body_methods = (
+            self.inherit_draft_body_methods
+            if self.inherit_draft_body_methods is not None
+            else (("dflash2", "dfly2") if draft_quant is None else draft_quant.draft_body_methods)
+        )
+        spec = None if root is None else root.speculation
+        spec_method = (
+            None if spec is None else (
+                draft_quant.effective_method(spec) if draft_quant is not None else spec.method
+            )
+        )
         if (
             self.inherit_dflash2_draft_body
-            and root is not None
-            and root.speculation is not None
-            and root.speculation.method in body_methods
+            and spec is not None
+            and spec_method in body_methods
             and self.enabled
-            and eff_scope == "all"
+            and eff_scope in self.inherit_draft_body_scopes
         ):
             explicit_body = None if draft_quant is None else draft_quant.draft_body_quantization
             if explicit_body is None:
@@ -406,6 +441,7 @@ class DraftQuantizationParameters(ParameterGroup):
         default_label="checkpoint precision",
         help="prepare a separate quantized vocabulary head for learned draft proposals;"
              " target verification retains its precision",
+        help_extra=lambda g, _: g.draft_head_help_extra,
     )
     draft_body_quantization: str | None = param(
         None,
@@ -429,9 +465,16 @@ class DraftQuantizationParameters(ParameterGroup):
         help="prepare the draft Markov transition projection in a quantized format",
     )
     draft_head_choices: tuple[str, ...] = ()
+    draft_head_help_extra: str | None = None
     draft_body_choices: tuple[str, ...] = ()
     draft_body_methods: tuple[str, ...] = ("dflash2", "dfly2")
+    default_method: str | None = None
     markov_head_choices: tuple[str, ...] = ()
+
+    def effective_method(self, speculation) -> str | None:
+        if speculation is None:
+            return None
+        return speculation.method if speculation.method is not None else self.default_method
 
     def validate(self, context: ParameterContext) -> None:
         alias = context.alias
@@ -450,7 +493,11 @@ class DraftQuantizationParameters(ParameterGroup):
                 if label == "--draft-body-quantization":
                     raise UsageError("draft body quantization requires positive learned draft depth")
                 raise UsageError("draft head quantization requires positive learned draft depth")
-        if self.draft_body_quantization is not None and spec is not None and spec.method not in self.draft_body_methods:
+        method = self.effective_method(spec)
+        if (self.draft_body_quantization is not None and spec is not None
+                and method not in self.draft_body_methods):
+            if not self.draft_body_methods:
+                raise UsageError(f"--draft-body-quantization is not supported for {alias}")
             methods = " or ".join(self.draft_body_methods)
             raise UsageError(f"--draft-body-quantization requires --speculative-method {methods}")
 
@@ -555,7 +602,7 @@ class TieredMoeOffloadParameters(ParameterGroup):
     offloaded_expert_bytes: int = 0
     default_predictor_model: str | None = None
     default_max_concurrency: int = 4
-    default_draft_tokens: int = 3
+    default_draft_tokens: int = 5
     default_speculative_token_capacity: int = 8
 
     @property
@@ -649,7 +696,9 @@ class TieredMoeOffloadParameters(ParameterGroup):
         from dataclasses import replace
         import hashlib
         from pathlib import Path
+        from ignition.parameters import UnifiedExportVariant
 
+        lcm_shards = getattr(context, "lcm_shards", None)
         if self.extents_dir is not None:
             extents_dir = self.extents_dir
         elif staging_dir is not None:
@@ -663,9 +712,12 @@ class TieredMoeOffloadParameters(ParameterGroup):
                     f"{checkpoint.alias}\0{checkpoint.repository}\0{checkpoint.revision}".encode()
                 ).hexdigest()[:16]
                 parts.append(key)
-            if context.world_size is not None:
+            if lcm_shards is not None:
+                parts.append(f"lcm{lcm_shards}")
+            elif context.world_size is not None:
                 parts.append(f"tp{context.world_size}")
             extents_dir = str(Path(kernel_cache) / "tiered-moe-extents" / "-".join(parts))
+        optional_resident = lcm_shards is not None
         resident = replace(
             self,
             enabled=False,
@@ -681,27 +733,29 @@ class TieredMoeOffloadParameters(ParameterGroup):
             extents_dir=extents_dir,
         )
         return (
-            (
-                "resident",
-                resident,
-                (
+            UnifiedExportVariant(
+                label="resident",
+                group=resident,
+                strip_flags=(
                     "--enable-offload",
                     "--offload-only",
                     "--offload-predictor",
                     "--offload-predictor-weights",
                     "--offload-extents-dir",
                 ),
-                ("--offload-extents-dir", extents_dir),
+                extra_args=("--offload-extents-dir", extents_dir),
+                optional_on_capacity_error=optional_resident,
             ),
-            (
-                "offload",
-                offload,
-                (
+            UnifiedExportVariant(
+                label="offload",
+                group=offload,
+                strip_flags=(
                     "--enable-offload",
                     "--offload-only",
                     "--offload-extents-dir",
                 ),
-                ("--enable-offload", "--offload-only", "--offload-extents-dir", extents_dir),
+                extra_args=("--enable-offload", "--offload-only", "--offload-extents-dir", extents_dir),
+                optional_on_capacity_error=False,
             ),
         )
 

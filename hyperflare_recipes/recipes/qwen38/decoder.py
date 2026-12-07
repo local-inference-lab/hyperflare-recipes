@@ -529,7 +529,7 @@ class PreparedDecoder:
                  gdn_records=None, gdn_in_place: bool = False, runtime=None, barrier_runtime=None, vocabulary_runtime=None,
                  result_runtime=None, qsa_gather_runtime=None, qsa_shard_mode: str | None = None,
                  coordinator=None, sampling_workspace=None, scoring=None, sample: bool = True,
-                 lookahead_inputs=None):
+                 lookahead_inputs=None, vocabulary_parallel: bool = False):
         from hyperflare_recipes.components.embedding import PreparedEmbedding
         from hyperflare_recipes.components.linear import UnquantizedProjection
         from hyperflare_recipes.components.recurrent import DeltaMetadata
@@ -661,6 +661,13 @@ class PreparedDecoder:
         att_mxfp8_buffers = att_mxfp8_ba_buffers = None
         mxfp8_pack_cols = mxfp8_ba_pack_cols = 0
         allow_triton_gate = state.mode == "prefill" and not verification
+        from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+
+        allow_hc_triton_gate = allow_triton_gate or (
+            _is_sm121(scratch.hidden.device)
+            and g.hc_lowrank == 256
+            and state.tokens >= 128
+        )
         if (
             self.pipelined_prefill
             and shard is not None
@@ -887,7 +894,7 @@ class PreparedDecoder:
                 att_pack_cols = 0
             attn_hc = PreparedHyperconnection(module.attn_hyper_connection, hc_scratch.hyperconnection,
                 priming_state=hc_scratch.residual, session=session, name=f"{prefix}.attn_hc",
-                runtime=runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate,
+                runtime=runtime, coordinator=coordinator, allow_triton_gate=allow_hc_triton_gate,
                 emit_mxfp8=(att_pack_mode != "bf16"), mxfp8_pack_bf16_cols=att_pack_cols,
                 emit_bf16_with_mxfp8=(att_pack_mode == "mxfp8_ba"))
             if att_pack_mode != "bf16" and att_pack_mode not in warmed_mxfp8_pack_modes:
@@ -948,7 +955,7 @@ class PreparedDecoder:
             mlp_hc_runtime = tail_runtime if is_single_row_tail else runtime
             mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, mlp_hc_scratch.hyperconnection,
                 priming_state=mlp_hc_scratch.residual, session=session, name=f"{prefix}.mlp_hc",
-                runtime=mlp_hc_runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate)
+                runtime=mlp_hc_runtime, coordinator=coordinator, allow_triton_gate=allow_hc_triton_gate)
             if is_single_row_tail:
                 moe = PreparedQwenMoe(tail_scratch.hyperconnection.block_input, layer_weights.moe,
                     session=session, name=f"{prefix}.moe", scratch=tail_scratch.moe,
@@ -1167,7 +1174,7 @@ class PreparedDecoder:
                 replace(final_hc_scratch.hyperconnection, block_input=final_hc_scratch.hidden),
                 priming_state=final_hc_scratch.residual,
                 session=session, name=f"{name}.final_mixer", runtime=final_mixer_runtime, coordinator=coordinator,
-                allow_triton_gate=allow_triton_gate)
+                allow_triton_gate=allow_hc_triton_gate)
             if self.sample else None
         )
         if self.row_shard_dma:
@@ -1290,17 +1297,26 @@ class PreparedDecoder:
             state.prepare_residual(scratch.residual[:1], single_row=True)
         else:
             state.prepare_residual(scratch.residual)
+        if vocabulary_parallel and not verification:
+            raise ValueError("vocabulary-parallel Qwen decoder requires verification mode")
+        self.vocabulary_parallel = bool(vocabulary_parallel)
+        self.local_logits = None
         if not self.sample:
             self.lm_head = None
         elif vocabulary_runtime is None:
+            local_out = scratch.local_logits if (self.vocabulary_parallel and scratch.local_logits is not None) else scratch.logits
             self.lm_head = UnquantizedProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
-                scratch.logits, session=session, name=f"{name}.lm_head")
+                local_out, session=session, name=f"{name}.lm_head")
+            self.local_logits = local_out
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
             self.lm_head = PreparedVocabularyProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
-                scratch.local_logits, scratch.logits, runtime=vocabulary_runtime, session=session,
-                coordinator=coordinator, name=f"{name}.lm_head")
+                scratch.local_logits, scratch.local_logits if self.vocabulary_parallel else scratch.logits,
+                runtime=vocabulary_runtime, session=session,
+                coordinator=coordinator, name=f"{name}.lm_head",
+                gather=not self.vocabulary_parallel)
+            self.local_logits = scratch.local_logits
         self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, weights.tree.lm_head.weight,
             vocabulary=g.vocab_size, session=session, coordinator=coordinator, name=name + ".prompt")
         self.sampler = None
@@ -1539,6 +1555,7 @@ class PreparedDecoder:
         self.state.functional()
         self.scratch = self.residual_output = None
         self.auxiliary = None
+        self.local_logits = None
         self._runtime = self._barrier_runtime = self._coordinator = None
 
     @staticmethod
