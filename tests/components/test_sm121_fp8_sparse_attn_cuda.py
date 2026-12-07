@@ -1032,6 +1032,8 @@ def test_prepared_gdn_l2_ring_getstate_strips_non_picklable_handles():
     ring.caps = _Unpicklable()
     ring.resources = _Unpicklable()
     ring.programs = _Unpicklable()
+    ring._prep_hist_compiled = _Unpicklable()
+    ring._upd_state_compiled = _Unpicklable()
     ring._conv_compiled = _Unpicklable()
     ring._norm_compiled = _Unpicklable()
     ring._tail_zero_compiled = _Unpicklable()
@@ -1046,7 +1048,17 @@ def test_prepared_gdn_l2_ring_getstate_strips_non_picklable_handles():
     ring.handle = 99
 
     restored = pickle.loads(pickle.dumps(ring))
-    for attr in ("layout", "caps", "resources", "programs", "_conv_compiled", "_norm_compiled", "_tail_zero_compiled"):
+    for attr in (
+        "layout",
+        "caps",
+        "resources",
+        "programs",
+        "_prep_hist_compiled",
+        "_upd_state_compiled",
+        "_conv_compiled",
+        "_norm_compiled",
+        "_tail_zero_compiled",
+    ):
         assert getattr(restored, attr) is None
     assert restored.workspace_nbytes == 1048576
     assert restored.channels == 8192

@@ -20,7 +20,7 @@ import triton.language as tl
 from b12x.gemm.blockscaled import mxfp8_scale_offset as _scale_offset
 from b12x.sequence import _short_conv as sc_kernels
 from b12x.sequence._shared.delta_prefill import _cute_kernels as dp_kernels
-from b12x.preparation import require_prepared
+from b12x.preparation import load_programs, require_prepared
 from ignition.preparation.triton import launch_triton, warmup_triton
 
 
@@ -439,6 +439,8 @@ class PreparedGdnL2Ring:
         )
         self.resources = dp_kernels._side_resources(device, self.max_windows)
         self.programs = None
+        self._prep_hist_compiled = None
+        self._upd_state_compiled = None
         self._conv_compiled = None
         self._norm_compiled = None
         self._tail_zero_compiled = None
@@ -559,14 +561,14 @@ class PreparedGdnL2Ring:
 
         in_rs = int(projected.stride(0))
         ch_grid = triton.cdiv(self.channels, 128)
-        # Warmup Triton kernels and initialize CUDA module handles before session freeze.
+        # Warmup Triton kernels and materialize CUDA module handles before session freeze.
         self._prep_hist_compiled = sc_kernels._prepare_history_kernel.warmup(
             conv_state, convolution_slots, fresh, accepted_tokens, fresh, num_seqs, gathered_conv,
-            *self.state_opts, num_warps=4, grid=(self.max_seqs, ch_grid),
+            *self.state_opts, num_warps=4, grid=(self.max_seqs, ch_grid, 1),
         )
         self._upd_state_compiled = sc_kernels._update_state_kernel.warmup(
             projected, gathered_conv, query_start_loc, convolution_slots, fresh, num_seqs, conv_state,
-            *self.state_opts, in_rs, num_warps=4, grid=(self.max_seqs, ch_grid),
+            *self.state_opts, in_rs, num_warps=4, grid=(self.max_seqs, ch_grid, 1),
         )
         self._conv_compiled = warmup_triton(
             _short_conv_gdn_window_kernel.fn,
@@ -601,9 +603,7 @@ class PreparedGdnL2Ring:
             self._norm_compiled,
             self._tail_zero_compiled,
         ):
-            init_handles = getattr(compiled, "_init_handles", None)
-            if init_handles is not None:
-                init_handles()
+            load_programs(compiled)
         self._warmed = True
 
     def run(
@@ -618,13 +618,13 @@ class PreparedGdnL2Ring:
         # 1. Gather initial conv history and commit updated conv_state ONCE (tiny: <= max_seqs x 3 rows)
         ch_grid = triton.cdiv(self.channels, 128)
         in_rs = int(projected.stride(0))
-        sc_kernels._prepare_history_kernel[(self.max_seqs, ch_grid)](
+        self._prep_hist_compiled[(self.max_seqs, ch_grid, 1)](
             conv_state, convolution_slots, fresh, accepted_tokens, fresh, num_seqs, gathered_conv,
-            *self.state_opts, num_warps=4,
+            *self.state_opts,
         )
-        sc_kernels._update_state_kernel[(self.max_seqs, ch_grid)](
+        self._upd_state_compiled[(self.max_seqs, ch_grid, 1)](
             projected, gathered_conv, query_start_loc, convolution_slots, fresh, num_seqs, conv_state,
-            *self.state_opts, in_rs, num_warps=4,
+            *self.state_opts, in_rs,
         )
 
         # 2. Construct ring-indexed binding (replacing q/k/v/output pointers with conv_ring/o_ring)
