@@ -45,17 +45,18 @@
     with concurrency 8, a 64-token speculative budget, DCP8, and 129 graphs
     per rank. Capture exhausted host memory on a 251 GiB host without swap.
 
-[ ] Evaluate combined MXFP8 GDN QKV/Z/B/A projections for Qwen3.8 Flash Next
-    through the shared loading and execution path that Qwen3.8 dense uses
-    (in_proj_qkvzba in hyperflare_recipes/components/gated_delta.py). Preserve TP
-    partitioning and compare complete graph latency against the separate QKV/Z
-    and B/A projections with stream overlap.
+[ ] Complete multi-GPU exported-core latency qualification for combined MXFP8
+    GDN QKV/Z/B/A projections in Qwen3.8 Flash Next (in_proj_qkvzba in
+    hyperflare_recipes/components/gated_delta.py). Shared loading and execution
+    with 32-row alignment padding across TP1/TP2/TP4 are wired; compare full
+    multi-GPU TP2/TP4 graph latency against separate QKV/Z and B/A projections
+    with stream overlap.
 
-[ ] Integrate the shared fused head normalization/RoPE and output gating that
-    Qwen3.8 dense uses (hyperflare_recipes/components/head_norm_rope.py and head_gate.py)
-    into Qwen3.8 Flash Next's QSA wrapper where arithmetic and layouts match.
-    Preserve sparse selection, cache-only execution, and TP behavior; validate
-    replay and graph latency.
+[ ] Complete multi-GPU exported-core replay and graph-latency qualification for
+    Qwen3.8 Flash Next QSA fused MRoPE + paged KV cache write
+    (hyperflare_recipes/components/head_norm_rope.py, alongside existing qsa_gate_mask). Single-GPU
+    SM120 parity and CUDA-graph microbenchmarks are verified; complete multi-GPU
+    TP/RoCE and SM103/SM121 exported-core validation remains.
 
 [ ] Validate full-width INT64 expert IDs in b12x W4A16 route packing,
     reductions, and MoE calibration. These paths narrow IDs before range
@@ -276,6 +277,10 @@
     atomic-reduction paths: component bounds on matched operands and measured
     repeatability. See NVIDIA/hyperflare-inference/docs/performance-work.md.
 
+[ ] Qualify the locked GLM-5.3 Flash FP4-Local recipe with a cold SM103 TP1
+    export at 8192-token prefill and 64 active requests. Verify the signed packed
+    core with text and vision, ordinary decoding and five MTP draft tokens.
+
 [ ] Qualify glm-5.3-flash-nvfp4 at TP1 and TP2 and on SM103 and SM121; only TP4 on
     SM120 has been qualified. Run the CUDA-gated tests (FLARE_RUN_CUDA_TESTS=1) in
     tests/recipes/test_glm53_weights.py, test_glm53_mla_cuda.py,
@@ -338,6 +343,27 @@
     GLM-5.3 export and prefill replay pass, with the result stated in
     NVIDIA/hyperflare-inference/docs/multi-host.md.
 
+[ ] Re-confirm `tests/recipes/test_glm53_mla_cuda.py` (all 19 cases) on the
+    calibrated GLM-5.3 Flash snapshot. Prior commits (b28cb5b9, 25dca8d3) fixed
+    the unwritten `scratch.attended` comparison and plain-tensor `q_b_proj`
+    initialization, and anchoring `PreparedGlmMLA.forward` plus functionalizing
+    the CP slice test resolved the TP4 one-row `runs_concurrently` and CP
+    prefill slice failures (19/19 pass on `GLM-5.3-Flash-FP4-Local`). Remove
+    this entry once the full 19-case suite is also confirmed on the calibrated
+    snapshot.
+
+[ ] Audit and anchor remaining `ExternalStream` dual-stream overlap helpers and
+    `ConcurrentGatherShards` call sites if TorchInductor sinks their forks
+    (unverified paths, not yet confirmed sinks): `ConcurrentAllReduce.start`,
+    `ConcurrentChunkedAllReduce.start`, `ConcurrentReduceScatter.start`,
+    `_ConcurrentAllToAll.start`, and `ConcurrentAllGather.start` in
+    `hyperflare_recipes/components/collectives.py`; remaining
+    `ConcurrentGatherShards.start` call sites without `anchors=` in
+    `deepseek41/decoder.py`, `qwen38/decoder.py`, `kimi3/decoder.py`, and
+    `components/column_pair_gather.py`; `PreparedMLP.start` in
+    `recipes/kimi3/decoder.py`; `SplitLaggedMHC.start_sinkhorn` in
+    `components/mhc_overlap.py`; and `components/dspark.py`.
+
 [ ] Qualify Qwen3.8 27B QAD (`qwen3.8-27b-qad`) image input. The checkpoint
     shares the `qwen38_dense` recipe and defaults to four image slots, but only
     `qwen3.8-27b` (`nvidia/Qwen3.8-27B-NVFP4`) has been exported and served with
@@ -380,22 +406,17 @@
     Close when TP3 and TP6 compiled-layer replay and signed serving pass
     validation with padded rows.
 
-[ ] Narrow packed speculative proposal and target widths to
-    `min(draft_tokens, packed_tokens - 1)` in `minimax_m3`
-    (`hyperflare_recipes/recipes/minimax_m3/bootstrap.py` and `draft.py`).
-    Its `PreparedDraft` attaches `selector = round_combined_logits`, which is
-    rejected by pre-sliced draft logit indexing until selector-aware slicing
-    is implemented and qualified on MiniMax M3 checkpoints.
+[ ] Qualify narrowed packed speculative proposal and target widths
+    (`min(draft_tokens, packed_tokens - 1)`) and selector-aware
+    `round_combined_logits` pre-sliced draft logits on full TP4 MiniMax M3
+    exported-core serving. Selector-aware slicing, shared draft backbones,
+    and narrowed packed catalog preparation are implemented and verified in
+    CPU and single-GPU SM120 CUDA tests; close after matched TP4 checkpoint
+    export and native serving validation complete.
 
 [ ] Qualify multi-host RoCE sharded QSA on `Qwen4-35B-A3B` RoCE, TP4 RoCE,
     SM120, and SM103. Close when `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py`
     and exported-core serving pass numerical parity on each target.
-
-[ ] Qualify the Triton block-pointer hyperconnection gate (`_hc_gate_bptr_4acc`)
-    on SM121 for non-256 bottleneck ranks (such as Qwen3.8 `rank=320`, `hidden=2560`).
-    SM121 eligibility is currently restricted to `rank == 256`. Close when SM121
-    launch tuning, numerical parity, and `tests/recipes/test_qwen38_hyperconnection_gate_cuda.py`
-    pass for those ranks.
 
 [ ] Measure native serving throughput and speculative acceptance for tiered MoE
     offload with default speculative draft depth 5 versus depth 3
@@ -404,3 +425,16 @@
     is covered only by parameter-resolution tests. Close when a regenerated
     offload core at draft depth 5 is compared against depth 3 under matched
     prompts and cache budgets.
+
+[ ] Run a full single-GPU (TP1) SM121 `ignition export` for `qwen4-35b-a3b`
+    to measure exported `graph_bytes` / `operator_scratch_bytes` and KV-page
+    capacity impact of the unsharded SM121 QSA score workspace cap (~1.008 GiB
+    at 4,096 prefill rows). Close when TP1 SM121 export and serving parity are
+    recorded.
+
+[ ] Complete Layer 3 exported-core qualification (`ignition export`,
+    `--reuse-weights` reload, live `flare run CORE` prefill/decode A/B, and
+    controlled `--online-mxfp8-scope draft` vs `all` KLD) on SM121 for default-on
+    SM121 fused PLE + packed `[E+16, H]` `router_and_gate`, and qualify SM120
+    TP2 row-sharded A4 prefill (`test_qwen38_pipelined_prefill_cuda.py`) with
+    packed `router_and_gate` gate reuse.

@@ -186,6 +186,17 @@ def test_load_gdn_projections_online_mxfp8_uses_persistent_cat_and_checks_finite
     assert result["in_proj_qkvzba"].values.shape == (160, 128)
     assert result["in_proj_qkvzba"].scales.shape == (160, 4)
 
+    # Non-32-aligned BA rows (e.g. TP4 with 16 BA rows) pad values with 0 and scales with 127 to 32-row alignment.
+    cat_calls.clear()
+    padded = make_loader(torch.ones((16, 128), dtype=torch.bfloat16))
+    padded.shard = TensorParallelShard(0, 4)
+    padded_res = padded.load_gdn_projections("p", pack_ba=True)
+    assert len(cat_calls) == 2
+    assert padded_res["in_proj_qkvzba"].values.shape == (160, 128)
+    assert padded_res["in_proj_qkvzba"].scales.shape == (160, 4)
+    assert torch.equal(padded_res["in_proj_qkvzba"].values[144:], torch.zeros((16, 128), dtype=torch.uint8))
+    assert torch.equal(padded_res["in_proj_qkvzba"].scales[144:], torch.full((16, 4), 127, dtype=torch.uint8))
+
     bad_ba = torch.ones((32, 128), dtype=torch.bfloat16)
     bad_ba[0, 0] = float("nan")
     bad = make_loader(bad_ba)
@@ -547,6 +558,51 @@ def test_prepared_moe_functional_uses_shared_router_gate_helper():
     local_out = moe.local_shared_runtime(source, gate=gate)
     assert seen_local == [("mlp", (2, 8)), ("finish", (2, 1))]
     torch.testing.assert_close(local_out, (source + 1.0) * gate)
+
+
+def test_prepared_moe_validates_combined_router_logits_and_staged_tag():
+    from dataclasses import replace
+
+    from hyperflare_recipes.recipes.qwen38 import staged as qwen_staged
+
+    num_experts, hidden, tokens = 256, 2048, 4
+    source = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+    router_and_gate = torch.zeros((num_experts + 16, hidden), dtype=torch.bfloat16)
+    weights = qwen_moe.QwenMoeWeights(
+        router=router_and_gate[:num_experts],
+        experts=SimpleNamespace(num_experts=num_experts, hidden_size=hidden, intermediate_size=512),
+        shared=qwen_moe.SharedExpertWeights(
+            gate_up=torch.zeros((1024, hidden), dtype=torch.bfloat16),
+            down=torch.zeros((hidden, 512), dtype=torch.bfloat16),
+            gate=router_and_gate[num_experts:num_experts + 1],
+        ),
+        router_and_gate=router_and_gate,
+    )
+    base_scratch = qwen_moe.QwenMoeScratch.allocate(
+        tokens, "cpu", intermediate=512, hidden_size=hidden, num_experts=num_experts, top_k=8,
+    )
+    for bad_combined in (
+        torch.zeros((tokens, num_experts + 8), dtype=torch.bfloat16),
+        torch.zeros((tokens, num_experts + 16), dtype=torch.float32),
+        torch.zeros((tokens, num_experts + 17), dtype=torch.bfloat16)[:, :num_experts + 16],
+    ):
+        bad_scratch = replace(base_scratch, combined_router_logits=bad_combined)
+        with pytest.raises(ValueError, match="combined_router_logits"):
+            qwen_moe.PreparedQwenMoe(source, weights, session=None, name="m", scratch=bad_scratch)
+
+    fake_moe_unpacked = SimpleNamespace(
+        experts=SimpleNamespace(_is_tiered_routed_experts=False, reduces_into_shared=False, binding=None),
+        concurrent_shared=None,
+        _packed_router_gate=False,
+    )
+    fake_moe_packed = SimpleNamespace(
+        experts=SimpleNamespace(_is_tiered_routed_experts=False, reduces_into_shared=False, binding=None),
+        concurrent_shared=None,
+        _packed_router_gate=True,
+    )
+    assert qwen_staged._moe_structural_tag(fake_moe_unpacked, None) != qwen_staged._moe_structural_tag(
+        fake_moe_packed, None
+    )
 
 
 @pytest.mark.skipif(

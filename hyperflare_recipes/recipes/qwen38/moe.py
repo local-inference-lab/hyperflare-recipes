@@ -365,15 +365,25 @@ class PreparedQwenMoe:
             and tuple(router_and_gate.shape) == (num_experts + 16, hidden_size)
         )
         if self._packed_router_gate:
-            combined_logits = (
-                scratch.combined_router_logits[:route_tokens]
+            if scratch.combined_router_logits is not None:
+                combined = scratch.combined_router_logits
                 if (
-                    scratch.combined_router_logits is not None
-                    and scratch.combined_router_logits.shape[1] == num_experts + 16
-                    and scratch.combined_router_logits.shape[0] >= route_tokens
+                    combined.ndim != 2
+                    or combined.shape[0] < route_tokens
+                    or combined.shape[1] != num_experts + 16
+                    or combined.dtype != torch.bfloat16
+                    or combined.device != source.device
+                    or not combined.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"MoE combined_router_logits scratch must be contiguous BF16 "
+                        f"[>={route_tokens}, {num_experts + 16}] on {source.device}"
+                    )
+                combined_logits = combined[:route_tokens]
+            else:
+                combined_logits = torch.zeros(
+                    (route_tokens, num_experts + 16), dtype=torch.bfloat16, device=source.device
                 )
-                else torch.zeros((route_tokens, num_experts + 16), dtype=torch.bfloat16, device=source.device)
-            )
             self.router_projection = UnquantizedProjection(route_in, weights.router_and_gate, combined_logits,
                 session=session, name=f"{name}.router_and_gate")
             routing_logits = combined_logits[:, :num_experts]
