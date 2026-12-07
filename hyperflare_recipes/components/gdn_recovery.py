@@ -278,7 +278,7 @@ def _commit_wave_ctas(compiled, device: torch.device, num_warps: int) -> int:
         init_handles()
     limit = max(1, (props.max_threads_per_multi_processor // 32) // num_warps)
     regs = getattr(compiled, "n_regs", None)
-    if regs:
+    if regs and regs > 0:
         limit = min(limit, props.regs_per_multiprocessor // (((regs + 7) // 8) * 8 * num_warps * 32))
     smem = getattr(getattr(compiled, "metadata", None), "shared", 0) or 0
     if smem > 0:
@@ -519,6 +519,8 @@ class PreparedGDNCommit:
                  metadata, counts: torch.Tensor, *, key_heads: int, value_heads: int):
         if set(states) != set(records.layers) or not records.layers:
             raise ValueError("GDN commit requires records for every committed layer")
+        if key_heads <= 0 or value_heads < key_heads or value_heads % key_heads:
+            raise ValueError("GDN commit requires positive key_heads dividing value_heads")
         floats = backing.view(torch.float32)
         rows = floats.shape[0]
         for layer in records.layers:

@@ -79,6 +79,8 @@ class PreparedParallelDraftRound:
     it allocates no draft decoder, Markov projection, or proposal samplers.
     """
 
+    sparse_verification = False
+
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
                  reported_verification_width=None):
@@ -255,7 +257,7 @@ class PreparedParallelDraftRound:
             return
         args = (o.requests, o.inputs.row_slot_ids[:b], o.inputs.row_generations[:b], o.inputs.live_rows)
         device = o.requests.histogram.device
-        sparse_verification = getattr(self, "sparse_verification", False)
+        sparse_verification = self.sparse_verification
         if self.proposal_only:
             target = None
         elif sparse_verification:
@@ -449,24 +451,8 @@ class PreparedParallelDraftRound:
                     coordinator=o.collectives["coordinator"],
                     name=self.name + ".logprobs",
                 )
-            commit = commit_type(
-                o.requests,
-                verify.output,
-                self.candidates,
-                o.inputs.row_slot_ids[:b],
-                o.inputs.row_generations[:b],
-                o.inputs.live_rows,
-                None if private else o.completion,
-                o.frame,
-                o.sequence,
-                logits=None,
-                logprobs=logprobs,
-                rng=o.rng,
-                draft_context_lag=0,
-                token_limits=o.inputs.query_lengths[:b],
-                verification_width=None if private else self.reported_verification_width,
-            )
-            commit.prepare()
+            commit_logits = None
+            commit_logprobs = logprobs
         else:
             verify = PreparedStochasticVerification(
                 self.probabilities,
@@ -483,24 +469,28 @@ class PreparedParallelDraftRound:
             verify.prepare()
             prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,
                 name=self.name, result_runtime=getattr(o, "result_runtime", None))
-            commit = commit_type(
-                o.requests,
-                verify.output,
-                self.candidates,
-                o.inputs.row_slot_ids[:b],
-                o.inputs.row_generations[:b],
-                o.inputs.live_rows,
-                None if private else o.completion,
-                o.frame,
-                o.sequence,
-                logits=None if private else self.decoder.scratch.logits.view(b, w, -1), rng=o.rng,
-                draft_context_lag=0,
-                token_limits=o.inputs.query_lengths[:b],
-                verification_width=None if private else self.reported_verification_width,
-            )
-            commit.prepare()
-            if commit.logprobs is not None:
-                commit.logprobs.release_logits()
+            commit_logits = None if private else self.decoder.scratch.logits.view(b, w, -1)
+            commit_logprobs = None
+        commit = commit_type(
+            o.requests,
+            verify.output,
+            self.candidates,
+            o.inputs.row_slot_ids[:b],
+            o.inputs.row_generations[:b],
+            o.inputs.live_rows,
+            None if private else o.completion,
+            o.frame,
+            o.sequence,
+            logits=commit_logits,
+            logprobs=commit_logprobs,
+            rng=o.rng,
+            draft_context_lag=0,
+            token_limits=o.inputs.query_lengths[:b],
+            verification_width=None if private else self.reported_verification_width,
+        )
+        commit.prepare()
+        if not sparse_verification and commit.logprobs is not None:
+            commit.logprobs.release_logits()
         self.decoder.release_outputs()
         self.operations = target, proposals, verify, commit
         self._release_examples()
@@ -617,7 +607,7 @@ class PreparedParallelDraftRound:
     def _round(self):
         probabilities = (
             None
-            if getattr(self, "sparse_verification", False)
+            if self.sparse_verification
             else torch.empty(
                 self.probability_shape,
                 dtype=torch.float32,
@@ -1014,7 +1004,7 @@ class PreparedParallelDraftRound:
             else:
                 acceptance = verify.run(probabilities, proposal.drafts, target_probabilities, proposal.valid, target_valid,
                     token_limits=query_limits, draft_tile_masses=draft_masses, target_tile_masses=target_tile_masses)
-        elif getattr(self, "sparse_verification", False):
+        elif self.sparse_verification:
             target_ids, target_probs, target_valid = target.run(
                 logits.view(b, w, -1), proposal.drafts, **limit_kwargs
             )

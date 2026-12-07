@@ -37,7 +37,17 @@ def _reference_shortlist(local_logits, vocab_offset, *, top_k, vocabulary_size, 
     return unary, (local_pos.to(torch.int32) + vocab_offset).long()
 
 
-def _assert_shortlist_equivalent(actual_u, actual_i, ref_u, ref_i):
+def _transformed_scores(logits, *, vocabulary_size, multiplier, softcap, padded):
+    scores = logits.float() * multiplier
+    if softcap is not None:
+        scores = (scores / softcap).tanh() * softcap
+    if padded:
+        valid_col = torch.arange(logits.shape[-1], device=logits.device, dtype=torch.int32) < vocabulary_size
+        scores = torch.where(valid_col[None, :], scores, -torch.inf)
+    return scores
+
+
+def _assert_shortlist_equivalent(actual_u, actual_i, ref_u, ref_i, *, expected_scores=None):
     assert actual_u.shape == ref_u.shape and actual_i.shape == ref_i.shape
     for r in range(actual_u.shape[0]):
         assert actual_i[r].unique().numel() == actual_u.shape[1]
@@ -48,6 +58,13 @@ def _assert_shortlist_equivalent(actual_u, actual_i, ref_u, ref_i):
             ref_u[r][~ru_nan].sort(descending=True).values,
             atol=1e-6, rtol=1e-6,
         )
+        if expected_scores is not None:
+            ids = actual_i[r]
+            assert (ids >= 0).all() and (ids < expected_scores.shape[1]).all()
+            gathered = expected_scores[r, ids]
+            g_nan = torch.isnan(gathered)
+            assert torch.equal(au_nan, g_nan)
+            torch.testing.assert_close(actual_u[r][~au_nan], gathered[~g_nan], atol=1e-6, rtol=1e-6)
 
 
 def _make_draft(rank, gather, *, local_vocab, vocab_size, world_size, top_k, positions, multiplier=1.0, softcap=None, shortlist_cols=0):
@@ -99,7 +116,8 @@ def test_shortlist_topk_matches_pytorch_across_shapes(rows, local_vocab, vocab_s
     padded = local_vocab != vocab_size
     actual_u, actual_i = shortlist_topk(logits, voff, top_k=top_k, vocabulary_size=vocab_size, multiplier=1.0, softcap=None, padded=padded)
     ref_u, ref_i = _reference_shortlist(logits, voff, top_k=top_k, vocabulary_size=vocab_size, world_size=1, multiplier=1.0, softcap=None)
-    _assert_shortlist_equivalent(actual_u, actual_i, ref_u, ref_i)
+    expected_scores = _transformed_scores(logits, vocabulary_size=vocab_size, multiplier=1.0, softcap=None, padded=padded)
+    _assert_shortlist_equivalent(actual_u, actual_i, ref_u, ref_i, expected_scores=expected_scores)
     if padded:
         assert (actual_i[actual_u > -torch.inf] < vocab_size).all()
 
@@ -129,7 +147,8 @@ def test_shortlist_topk_edge_values_ties_signed_zero_inf_nan_and_adversarial(row
 
     actual_u, actual_i = shortlist_topk(logits, voff, top_k=top_k, vocabulary_size=vocab_size, multiplier=1.0, softcap=None, padded=True)
     ref_u, ref_i = _reference_shortlist(logits, voff, top_k=top_k, vocabulary_size=vocab_size, world_size=1, multiplier=1.0, softcap=None)
-    _assert_shortlist_equivalent(actual_u, actual_i, ref_u, ref_i)
+    expected_scores = _transformed_scores(logits, vocabulary_size=vocab_size, multiplier=1.0, softcap=None, padded=True)
+    _assert_shortlist_equivalent(actual_u, actual_i, ref_u, ref_i, expected_scores=expected_scores)
 
     expected_ties = torch.arange(top_k, dtype=torch.int64, device="cuda")
     assert torch.equal(actual_i[0], expected_ties) and torch.equal(actual_i[1], expected_ties)
@@ -157,6 +176,11 @@ def test_prepared_draft_shortlist_distributed_softcap_and_fallbacks(world_size, 
     rows = batch * positions
     full_logits = torch.randn((rows, world_size * local_vocab), dtype=torch.bfloat16, device="cuda") * 5.0
     full_logits[0].fill_(0.5)  # Cross-rank exact tie.
+    remote_peak_id = None
+    if world_size > 1 and multiplier > 0 and vocab_size > local_vocab + 3:
+        remote_peak_id = local_vocab + 3
+        full_logits[1].clamp_(-5.0, 5.0)
+        full_logits[1, remote_peak_id] = 40.0  # Unique peak on rank 1 verifies +vocab_offset.
     shards = full_logits.chunk(world_size, dim=-1)
     draft_kw = dict(
         local_vocab=local_vocab, vocab_size=vocab_size, world_size=world_size, top_k=top_k, positions=positions,
@@ -171,7 +195,16 @@ def test_prepared_draft_shortlist_distributed_softcap_and_fallbacks(world_size, 
         full_logits, torch.tensor(0, dtype=torch.int32, device="cuda"),
         top_k=top_k, vocabulary_size=vocab_size, world_size=1, multiplier=multiplier, softcap=softcap,
     )
-    _assert_shortlist_equivalent(actual_u.reshape(rows, top_k), actual_i.reshape(rows, top_k), ref_u, ref_i)
+    actual_u_2d, actual_i_2d = actual_u.reshape(rows, top_k), actual_i.reshape(rows, top_k)
+    expected_scores = _transformed_scores(
+        full_logits, vocabulary_size=vocab_size, multiplier=multiplier, softcap=softcap,
+        padded=(world_size * local_vocab != vocab_size),
+    )
+    _assert_shortlist_equivalent(actual_u_2d, actual_i_2d, ref_u, ref_i, expected_scores=expected_scores)
+    if multiplier > 0 and (softcap is None or softcap > 0):
+        assert torch.equal(actual_i_2d[0], torch.arange(top_k, dtype=torch.int64, device="cuda"))
+    if remote_peak_id is not None:
+        assert actual_i_2d[1, 0].item() == remote_peak_id
 
 
 @torch.no_grad()

@@ -495,9 +495,6 @@ class PreparedDraft:
             self.selector_pre_sliced = True
             output_positions = stop - start
         else:
-            self.logit_slice = None
-            self.logit_pre_sliced = False
-            self.selector_pre_sliced = False
             output_positions = scratch.block_size
         head_rows = rows * output_positions
         valid_vocab = scratch.vocabulary_size if valid_vocabulary is None else valid_vocabulary

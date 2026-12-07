@@ -27,10 +27,13 @@ from ignition.preparation.triton import PreparedTriton, launch_triton, warmup_tr
 
 from hyperflare_recipes.components.collectives import PreparedAllGather
 from .shortlist_topk import (
+    _MAX_STAGE2_CANDS,
+    _U32_PAD_MAX,
     _bf16_u16_to_ord,
     _f32_u32_to_ord,
     _ord_u16_to_bf16_u16,
     _ord_u32_to_f32_u32,
+    _stage2_launch_config,
 )
 from .speculation import (
     SpeculativeAcceptance,
@@ -42,10 +45,8 @@ from .speculation import (
 
 MAX_TOP_K = 64
 DEFAULT_TOP_K = 32
-_MAX_STAGE2_CANDS = 2048
 _MAX_VOCAB = 1 << 24
 _ID_MASK = tl.constexpr(0xFFFFFF)
-_U32_PAD_MAX = tl.constexpr(0xFFFFFFFF)
 _KEY_PAD_MAX = tl.constexpr(0x7FFFFFFFFFFFFFFF)
 _TARGET_DOMAIN = tl.constexpr(TARGET_RNG_DOMAIN)
 # Largest float32 strictly below 1.0 (1.0 - 2^-24).
@@ -90,15 +91,6 @@ def _plan_stage1(rows: int, local_vocab: int, top_k: int) -> tuple[int, int, int
             break
         tpc *= 2
     return tile, tpc, triton.cdiv(local_vocab, tile * tpc), 1
-
-
-def _merge_launch_config(total_cands: int, k_pad: int = 32) -> tuple[int, int]:
-    block = max(32, k_pad, triton.next_power_of_2(total_cands))
-    if block <= 256:
-        return block, 2
-    if block <= 1024:
-        return block, 4
-    return block, 8
 
 
 @triton.jit
@@ -838,7 +830,7 @@ class PreparedVocabularyTopKDistributions:
         )
         gathered = self.world > 1
         finish_cands = self.world * self.max_top_k if gathered else self._total_cands
-        block_f, warps_f = _merge_launch_config(finish_cands, self._k_pad)
+        block_f, warps_f = _stage2_launch_config(finish_cands, self._k_pad)
         finish_opts = dict(
             GATHERED=gathered, TOTAL_CANDS=finish_cands, WORDS_PER_RANK=self.words_per_rank,
             BLOCK_S2=block_f, CAPACITY=state.capacity, BATCH=b,
@@ -850,7 +842,7 @@ class PreparedVocabularyTopKDistributions:
         )
         pack_opts = None
         if gathered:
-            block_p, warps_p = _merge_launch_config(max(self._total_cands, self.words_per_rank), self._k_pad)
+            block_p, warps_p = _stage2_launch_config(max(self._total_cands, self.words_per_rank), self._k_pad)
             pack_opts = dict(
                 TOTAL_CANDS=self._total_cands, BLOCK_S2=block_p, K_MAX=self.max_top_k,
                 K_PAD=self._k_pad, WORDS_PER_RANK=self.words_per_rank, num_warps=warps_p,

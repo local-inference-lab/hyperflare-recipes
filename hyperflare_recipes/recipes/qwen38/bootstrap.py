@@ -98,6 +98,7 @@ from ignition.preparation.bootstrap import BasePreparationConfig
 
 # Prefill chunks of at least this many tokens all-reduce through the copy-engine ring.
 _DMA_PREFILL_TOKENS = 1024
+_LOGPROB_GATHER_COLUMNS = 512
 
 
 def _default_parameters() -> Qwen38Parameters:
@@ -520,7 +521,7 @@ def _collective_runtimes(
         # one-shot, prefill chunks through the pipelined two-shot path.
         result_bytes = max((packed_broadcast_layout(layout.values())[1] for layout in result_layouts), default=0)
         dflash_sparse_gather_bytes = (
-            sample_rows * max(topk_packet_bf16_cols(dflash_vocabulary_top_k), 512) * 2
+            sample_rows * max(topk_packet_bf16_cols(dflash_vocabulary_top_k), _LOGPROB_GATHER_COLUMNS) * 2
             if (has_dflash and dflash_vocabulary_top_k is not None)
             else 0
         )
@@ -584,7 +585,7 @@ def _collective_runtimes(
                 group, device, max_rows=sample_rows, columns=topk_cols * world_size, ipc=ipc
             )
             logprob_gather = create_all_gather_runtime(
-                group, device, max_rows=sample_rows, columns=512 * world_size, ipc=ipc
+                group, device, max_rows=sample_rows, columns=_LOGPROB_GATHER_COLUMNS * world_size, ipc=ipc
             )
     qsa_decode_gather = (
         create_all_gather_runtime(
