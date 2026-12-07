@@ -1151,6 +1151,12 @@ def _decoder_can_stage(decoder) -> bool:
         and getattr(decoder.state, "ple_partitions", None) is None
         and getattr(decoder.state, "inputs", None) is not None
         and decoder.weights.steering is None
+        and not any(
+            getattr(hc.gate, "outputs_mxfp8", False)
+            for attn_hc, _attn, mlp_hc, _moe in decoder.layers
+            for hc in (attn_hc, mlp_hc)
+            if hc is not None
+        )
         and len(decoder.layers) >= 4
     )
 

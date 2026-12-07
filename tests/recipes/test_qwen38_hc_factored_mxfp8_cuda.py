@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUDA parity and CPU validation tests for factored HC combine-norm-down and from-combined MXFP8 gate."""
+"""CUDA parity and CPU validation tests for no-norm HC combine-down and SM121 from-combined MXFP8 gate."""
 
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -14,7 +15,6 @@ from b12x.preparation import PreparationSession
 from b12x.quantization import mxfp8
 
 from hyperflare_recipes.components.hyperconnection_combine import (
-    _combine_norm_down_factored_split4,
     _combine_norm_down_tiled_split4_no_norm,
     launch_tiled_combine_down,
     launch_tiled_combine_down_no_norm,
@@ -26,33 +26,32 @@ from hyperflare_recipes.components.hyperconnection_gate import (
 )
 
 
-def _require_sm12x(rank: int):
+def _require_sm121(rank: int):
     if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
         pytest.skip("requires FLARE_RUN_CUDA_TESTS=1 and an explicitly assigned CUDA_VISIBLE_DEVICES")
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     device = torch.device("cuda:0")
     cap = torch.cuda.get_device_capability(device)
-    if cap not in ((12, 0), (12, 1)):
-        pytest.skip("SM120/SM121 required")
-    if cap == (12, 1) and rank != 256:
+    if cap != (12, 1):
+        pytest.skip("from-combined no-norm HC path is scoped to SM121")
+    if rank != 256:
         pytest.skip("SM121 Triton hyperconnection gate is scoped to rank=256")
     return device
 
 
 @pytest.mark.parametrize(
-    "hidden,rank,rows,expect_factored",
+    "hidden,rank,rows",
     [
-        (2048, 256, 256, False),
-        (2048, 256, 1024, True),
-        (2560, 320, 256, False),
+        (2048, 256, 256),
+        (2048, 256, 1024),
     ],
 )
 @pytest.mark.parametrize("fuse_mlp", [False, True])
-def test_factored_combine_down_and_from_combined_gate_match_reference(
-    hidden: int, rank: int, rows: int, expect_factored: bool, fuse_mlp: bool
+def test_no_norm_combine_down_and_from_combined_gate_match_reference(
+    hidden: int, rank: int, rows: int, fuse_mlp: bool
 ):
-    device = _require_sm12x(rank)
+    device = _require_sm121(rank)
     torch.manual_seed(42 + hidden + rows + int(fuse_mlp))
     streams = 4
     eps = 1e-6
@@ -87,10 +86,7 @@ def test_factored_combine_down_and_from_combined_gate_match_reference(
         state, block, inj, gain, down_w, comb_d, bot_d,
         eps=eps, has_next_injection=True, fuse_mlp=fuse_mlp,
     )
-    expected_kernel = (
-        _combine_norm_down_factored_split4 if expect_factored else _combine_norm_down_tiled_split4_no_norm
-    )
-    assert nn_spec[0] is expected_kernel
+    assert nn_spec[0] is _combine_norm_down_tiled_split4_no_norm
 
     ref_comb, ref_norm, ref_bot, ref_inj = launch_tiled_combine_down(
         state, block, inj, gain, down_w, spec=ref_spec,
@@ -107,9 +103,9 @@ def test_factored_combine_down_and_from_combined_gate_match_reference(
         * nn_inv_rms[:, :, None]
         * gain.view(1, streams, hidden)
     ).to(torch.bfloat16).view_as(ref_norm)
-    torch.testing.assert_close(reconstructed_norm, ref_norm, atol=1e-2, rtol=1e-2)
-    torch.testing.assert_close(nn_bot, ref_bot, atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(nn_inj, ref_inj, atol=8e-2, rtol=2e-2)
+    torch.testing.assert_close(reconstructed_norm, ref_norm, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(nn_bot, ref_bot, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(nn_inj, ref_inj, atol=0.0, rtol=0.0)
 
     with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
         gate = PreparedHyperconnectionGate(
@@ -121,14 +117,15 @@ def test_factored_combine_down_and_from_combined_gate_match_reference(
         assert gate.outputs_mxfp8
         gate.functional(session=session)
 
+        # Pass the actual computed nn_bot (not ref_bot) through the composed gate path.
         ref_mixed = gate(ref_bot, ref_norm)
-        fc_mixed = gate.call_from_combined(ref_bot, nn_comb, nn_inv_rms, gain)
+        fc_mixed = gate.call_from_combined(nn_bot, nn_comb, nn_inv_rms, gain)
         torch.testing.assert_close(fc_mixed, ref_mixed, atol=2e-2, rtol=2e-2)
 
         # mxfp8_only mode -> enable_bf16_output -> bf16_and_mxfp8 mode
-        _, enc_only = gate.call_from_combined_mxfp8(ref_bot, nn_comb, nn_inv_rms, gain)
+        _, enc_only = gate.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
         gate.enable_bf16_output()
-        mx_bf16, enc_both = gate.call_from_combined_mxfp8(ref_bot, nn_comb, nn_inv_rms, gain)
+        mx_bf16, enc_both = gate.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
         torch.cuda.synchronize(device)
 
         torch.testing.assert_close(mx_bf16, fc_mixed, atol=0.0, rtol=0.0)
@@ -149,6 +146,52 @@ def test_factored_combine_down_and_from_combined_gate_match_reference(
         )
 
 
+def test_no_norm_combine_down_preserves_cancellation_boundaries():
+    device = _require_sm121(256)
+    rows, hidden, streams, rank, eps = 1024, 2048, 4, 256, 1e-6
+
+    comb_d = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device)
+    norm_d = torch.empty_like(comb_d)
+    bot_d = torch.empty((rows, rank), dtype=torch.bfloat16, device=device)
+    block = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+    inj = torch.zeros((rows, streams), dtype=torch.bfloat16, device=device)
+
+    # Case 1: BF16 normalization boundary cancellation (residual=1.5, alternating gain 1+7/2048 & 1,
+    # alternating +1/-1 injection weights in stream 0 -> reference logit is 0).
+    state1 = torch.full((rows, streams * hidden), 1.5, dtype=torch.bfloat16, device=device)
+    gain1 = torch.ones((streams * hidden,), dtype=torch.float32, device=device)
+    gain1[0:hidden:2] = 1.0 + 7.0 / 2048.0
+    down_w1 = torch.zeros((rank + 4, streams * hidden), dtype=torch.bfloat16, device=device)
+    down_w1[rank, 0:hidden:2] = 1.0
+    down_w1[rank, 1:hidden:2] = -1.0
+
+    ref_spec = warmup_tiled_combine_down(
+        state1, block, inj, gain1, down_w1, comb_d, norm_d, bot_d, eps=eps, has_next_injection=True
+    )
+    nn_spec = warmup_tiled_combine_down_no_norm(
+        state1, block, inj, gain1, down_w1, comb_d, bot_d, eps=eps, has_next_injection=True
+    )
+    _, _, ref_bot1, ref_inj1 = launch_tiled_combine_down(state1, block, inj, gain1, down_w1, spec=ref_spec)
+    _, _, nn_bot1, nn_inj1 = launch_tiled_combine_down_no_norm(state1, block, inj, gain1, down_w1, spec=nn_spec)
+    torch.testing.assert_close(nn_bot1, ref_bot1, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(nn_inj1, ref_inj1, atol=0.0, rtol=0.0)
+    assert torch.all(nn_inj1[:, 0] == 0.0)
+
+    # Case 2: Cross-stream FP32 partial cancellation (257 unit weights in stream 0 and 256 -1 weights
+    # in stream 1 -> reference logit is 1, whereas BF16 partials would round 257 -> 256 and cancel to 0).
+    state2 = torch.ones((rows, streams * hidden), dtype=torch.bfloat16, device=device)
+    gain2 = torch.ones((streams * hidden,), dtype=torch.float32, device=device)
+    down_w2 = torch.zeros((rank + 4, streams * hidden), dtype=torch.bfloat16, device=device)
+    down_w2[rank, :257] = 1.0
+    down_w2[rank, hidden : hidden + 256] = -1.0
+
+    _, _, ref_bot2, ref_inj2 = launch_tiled_combine_down(state2, block, inj, gain2, down_w2, spec=ref_spec)
+    _, _, nn_bot2, nn_inj2 = launch_tiled_combine_down_no_norm(state2, block, inj, gain2, down_w2, spec=nn_spec)
+    torch.testing.assert_close(nn_bot2, ref_bot2, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(nn_inj2, ref_inj2, atol=0.0, rtol=0.0)
+    assert torch.all(nn_inj2[:, 0] == 1.0)
+
+
 def test_no_norm_launch_and_gate_from_combined_validate_operands():
     tokens, hidden, rank = 128, 512, 256
     state = torch.zeros((tokens, 4 * hidden), dtype=torch.bfloat16)
@@ -161,7 +204,7 @@ def test_no_norm_launch_and_gate_from_combined_validate_operands():
         launch_tiled_combine_down_no_norm(state, block, inj, gain, down_w, spec=bad_spec)
 
     valid_spec = (
-        _combine_norm_down_factored_split4,
+        _combine_norm_down_tiled_split4_no_norm,
         (1, 1, 1),
         {"H": hidden, "S": 4, "DOWN_ROWS": rank + 4, "FUSE_MLP": False},
         (1, 1, 1),
@@ -186,3 +229,63 @@ def test_no_norm_launch_and_gate_from_combined_validate_operands():
         gate.call_from_combined(src[: tokens - 1], state, inv_rms, gain)
     with pytest.raises(ValueError, match="inv_rms"):
         gate.call_from_combined_mxfp8(src, state, inv_rms.to(torch.bfloat16), gain)
+
+
+def test_decoder_can_stage_excludes_mxfp8_hc_and_sm120_skips_from_combined(monkeypatch):
+    from hyperflare_recipes.recipes.qwen38.staged import _decoder_can_stage
+
+    def _make_decoder(outputs_mxfp8: bool):
+        layer = (
+            SimpleNamespace(gate=SimpleNamespace(outputs_mxfp8=False)),
+            object(),
+            SimpleNamespace(gate=SimpleNamespace(outputs_mxfp8=outputs_mxfp8)),
+            object(),
+        )
+        return SimpleNamespace(
+            _functional_requested=True,
+            row_shard_dma=False,
+            pipelined_prefill=False,
+            layer_outputs=None,
+            context_capture=None,
+            state=SimpleNamespace(gdn_partitions=None, ple_partitions=None, inputs=object()),
+            weights=SimpleNamespace(steering=None),
+            layers=[layer] * 4,
+        )
+
+    assert _decoder_can_stage(_make_decoder(False)) is True
+    assert _decoder_can_stage(_make_decoder(True)) is False
+
+    # Verify SM120 stays on its qualified non-from-combined gate dispatch while SM121 enables it.
+    from hyperflare_recipes.components import hyperconnection_gate as hc_gate
+
+    warmed: list[object] = []
+    monkeypatch.setattr(hc_gate, "warmup_triton", lambda fn, *a, **kw: warmed.append(fn))
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype=torch.bfloat16):
+            self.shape = shape
+            self.ndim = len(shape)
+            self.dtype = dtype
+            self.device = torch.device("cuda", 0)
+
+        def is_contiguous(self):
+            return True
+
+    source = _FakeCudaTensor((128, 256))
+    weight = _FakeCudaTensor((4 * 512, 256))
+    norm = _FakeCudaTensor((128, 4 * 512))
+    out = _FakeCudaTensor((128, 512))
+    ws = _FakeCudaTensor((128, 4 * 512))
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 0))
+    gate_sm120 = PreparedHyperconnectionGate(
+        source, weight, norm, out, ws, session=None, name="g120", allow_triton_gate=True
+    )
+    assert gate_sm120.supports_from_combined is False
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
+    monkeypatch.setattr(torch, "ones", lambda *a, **kw: _FakeCudaTensor(a[0], dtype=kw.get("dtype", torch.float32)))
+    gate_sm121 = PreparedHyperconnectionGate(
+        source, weight, norm, out, ws, session=None, name="g121", allow_triton_gate=True
+    )
+    assert gate_sm121.supports_from_combined is True

@@ -602,7 +602,14 @@ class PreparedHyperconnectionGate:
             self._mxfp8_mode = None
             self._mxfp8_options = None
             self._mxfp8_layout = ()
-            if rows >= 128 and hidden % 64 == 0 and rank % 64 == 0:
+            # Scoped to SM121 until physical SM120 parity and timing are qualified.
+            if (
+                rows >= 128
+                and hidden % 64 == 0
+                and rank % 64 == 0
+                and source.device.type == "cuda"
+                and torch.cuda.get_device_capability(source.device) == (12, 1)
+            ):
                 fc_bm, fc_bh = 64, 64
                 self._fc_grid = (triton.cdiv(rows, fc_bm) * triton.cdiv(hidden, fc_bh), 1, 1)
                 self._fc_options = {

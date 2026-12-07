@@ -885,7 +885,11 @@ class PreparedDecoder:
                         if key != "out_proj"
                     )
                 if attn_all_mx:
-                    attn_mxfp8_mode = "bf16_and_mxfp8" if self._tiered_moe is not None else "mxfp8_only"
+                    # Only the cache-only terminal layer joins pending tiered predictor work on the
+                    # pre-attention mix; ordinary layers join on the post-attention (MLP) mix.
+                    attn_mxfp8_mode = (
+                        "bf16_and_mxfp8" if (is_cache_only and self._tiered_moe is not None) else "mxfp8_only"
+                    )
             layer_input_encoded = (
                 att_input_encoded
                 if layer_sharded
