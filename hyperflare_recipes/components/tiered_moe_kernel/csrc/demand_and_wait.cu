@@ -1754,9 +1754,8 @@ __global__ void tiered_moe_unpack_trellismx_phase1_kernel(
     int atoms_per_expert,
     int hidden_size
 ) {
+    (void)control_raw;
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
-    const auto* hdr = reinterpret_cast<const ControlHeader*>(control_raw);
-    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) return;
     const int U = *active_count_ptr;
     if (U <= 0) return;
 
@@ -1815,9 +1814,8 @@ __global__ void tiered_moe_unpack_trellismx_phase2_kernel(
     int scratch_slots,
     int64_t scratch_stride_bytes
 ) {
+    (void)control_raw;
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
-    const auto* hdr = reinterpret_cast<const ControlHeader*>(control_raw);
-    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) return;
     const int U = *active_count_ptr;
     if (U <= 0) return;
 
@@ -1877,9 +1875,8 @@ __global__ void tiered_moe_unpack_trellismx_overflow_kernel(
     int atoms_per_expert,
     int hidden_size
 ) {
+    (void)control_raw;
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
-    const auto* hdr = reinterpret_cast<const ControlHeader*>(control_raw);
-    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) return;
     const int U = *active_count_ptr;
     if (U <= scratch_slots) return;
 
@@ -1959,8 +1956,6 @@ __global__ void tiered_moe_finish_trellismx_unpack_kernel(
 ) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
-    auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
-    if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) return;
     const int U = *active_count_ptr;
     if (U <= 0) return;
 
@@ -1973,13 +1968,15 @@ __global__ void tiered_moe_finish_trellismx_unpack_kernel(
     }
     if (!any_unpacked) return;
 
+    auto* hdr = reinterpret_cast<ControlHeader*>(control_raw);
     const int64_t rcap_l = m_ram_cap(dir_meta, layer);
     const bool do_wb = (enable_ram_writeback != 0)
         && (ram_slot_format != nullptr)
         && (ram_slot_byte_off != nullptr)
         && (vram_slot_cookie != nullptr)
         && (ram_slot_cookie != nullptr)
-        && (rcap_l >= E);
+        && (rcap_l >= E)
+        && (ld_acquire_sys_u32(&hdr->worker_state) == STATE_RUNNING);
 
     const bool is_dev = do_wb ? is_dev_completions(hdr, dev_comp) : false;
     uint64_t* comp = do_wb ? completions_ptr(hdr, dev_comp) : nullptr;
