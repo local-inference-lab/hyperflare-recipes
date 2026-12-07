@@ -582,17 +582,28 @@ def ds41_inline_csf_options():
 
 
 def _persist_tiny_prepared_fields(prepared):
-    """Move any remaining tiny non-P8 tensors (gate_suh, up_suh, down_svh, alphas) into persistent arena."""
+    """Move any remaining tiny non-P8 tensors (rotations, boundary vectors, scales, alphas) into persistent arena."""
     from b12x.moe.fused_moe.trellismx_p8 import _record, _with_record
 
     rec = _record(prepared)
     rec_updates = {}
-    for attr in ("gate_suh", "up_suh", "down_svh"):
+    for attr in ("gate_suh", "up_suh", "down_svh", "w13_global_scale", "w2_global_scale"):
         t = getattr(rec, attr, None)
         if isinstance(t, torch.Tensor) and t.is_cuda:
             pt = persistent_copy(t)
             record_numeric_tensor(pt)
             rec_updates[attr] = pt
+    boundary = getattr(rec, "boundary", None)
+    if boundary is not None and dataclasses.is_dataclass(boundary):
+        b_updates = {}
+        for f in dataclasses.fields(boundary):
+            val = getattr(boundary, f.name)
+            if isinstance(val, torch.Tensor) and val.is_cuda:
+                pt = persistent_copy(val)
+                record_numeric_tensor(pt)
+                b_updates[f.name] = pt
+        if b_updates:
+            rec_updates["boundary"] = dataclasses.replace(boundary, **b_updates)
     if rec_updates:
         prepared = _with_record(prepared, dataclasses.replace(rec, **rec_updates))
 
