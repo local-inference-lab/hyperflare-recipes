@@ -732,7 +732,8 @@ def test_prepared_attention_sm121_wiring_and_no_encoding_leak(monkeypatch):
     monkeypatch.setitem(sys.modules, "transformers.models.qwen4_exp.modeling_qwen4_exp", qwen_mod)
 
     qsa_contract = types.ModuleType("b12x.attention.qsa._contract")
-    layout_box = {"offset": 256, "total_nbytes": 16 << 20, "topk_indices_nbytes": 8 << 20}
+    exact_topk_bytes = 2048 * 512 * 4
+    layout_box = {"offset": 256, "total_nbytes": 16 << 20, "topk_indices_nbytes": exact_topk_bytes}
     qsa_contract._scratch_layout = lambda _caps: (
         SimpleNamespace(
             topk_indices_offset_bytes=layout_box["offset"],
@@ -823,8 +824,13 @@ def test_prepared_attention_sm121_wiring_and_no_encoding_leak(monkeypatch):
     assert layer0._qsa_groups_only is True
     assert layer0._qsa_topk_offset_bytes == 256
 
+    # Undersized finalized workspace must fail fast in _finalize_functional().
     layer0.workspace = torch.empty(16, dtype=torch.uint8)
     layer0.functional(session=None)
+    with pytest.raises(ValueError, match="finalized workspace size"):
+        layer0._finalize_functional()
+
+    layer0.workspace = torch.empty(256 + exact_topk_bytes, dtype=torch.uint8)
     layer0._finalize_functional()
     assert layer0.scratch is None
     assert layer0.projections["o_proj"].encoded is None
@@ -858,13 +864,19 @@ def test_prepared_attention_sm121_wiring_and_no_encoding_leak(monkeypatch):
             session=None, name="l_bad_size", projection_workspace=object(),
         )
 
-    # Undersized topk_indices_nbytes must be rejected even when total_nbytes is large.
+    # Undersized or padded (oversized) topk_indices_nbytes must be rejected.
     layout_box["total_nbytes"] = 16 << 20
     layout_box["topk_indices_nbytes"] = 512
     with pytest.raises(ValueError, match="topk_indices"):
         attn_mod.PreparedAttention(
             module, weights, source_cuda, scratch, state, metadata, rotary,
             session=None, name="l_bad_topk", projection_workspace=object(),
+        )
+    layout_box["topk_indices_nbytes"] = exact_topk_bytes + 64
+    with pytest.raises(ValueError, match="topk_indices"):
+        attn_mod.PreparedAttention(
+            module, weights, source_cuda, scratch, state, metadata, rotary,
+            session=None, name="l_padded_topk", projection_workspace=object(),
         )
 
     # Missing topk_indices_nbytes must fail loudly instead of silently bypassing the size check.
@@ -1016,8 +1028,8 @@ def _make_mxfp8_weight(out_f: int, in_f: int, device: torch.device, seed: int, s
 
 
 @torch.no_grad()
-def test_prepared_attention_sm121_cuda_integration():
-    """End-to-end SM121 CUDA test of PreparedAttention with groups_only QSA + MXFP8 o_proj handoff."""
+def test_prepared_attention_sm121_cuda_integration(monkeypatch):
+    """End-to-end SM121 CUDA test of PreparedAttention across dense (Mode 1), boundary (Mode 2), and sparse (Mode 0)."""
     device = _require_sm121()
     from b12x.preparation import PreparationSession
     from ignition.preparation.scratch import ScratchArena
@@ -1031,9 +1043,11 @@ def test_prepared_attention_sm121_cuda_integration():
     )
 
     torch.manual_seed(421)
-    tokens, q_heads, kv_heads, hidden = 2048, 16, 2, 2048
-    page_size, context, batch, pages = 64, 2560, 1, 40
-    live_tokens = 2040
+    # live_tokens = 3072 spans Mode 1 (0..2047), mixed Mode 2 boundary (2048..2051),
+    # Mode 0 sparse top-512 selection (2052..3071), and inactive tail (3072..4095).
+    tokens, q_heads, kv_heads, hidden = 4096, 16, 2, 2048
+    page_size, context, batch, pages = 64, 4096, 1, 64
+    live_tokens = 3072
 
     config = SimpleNamespace(
         head_dim=256,
@@ -1065,11 +1079,11 @@ def test_prepared_attention_sm121_cuda_integration():
     source = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device) * 0.25
     rotary = RotaryTables.allocate(config, context, device)
     scratch_mx = QSAScratch.allocate(tokens, device, q_heads=q_heads, kv_heads=kv_heads, hidden_size=hidden)
-    scratch_bf16 = QSAScratch.allocate(tokens, device, q_heads=q_heads, kv_heads=kv_heads, hidden_size=hidden)
+    scratch_ref = QSAScratch.allocate(tokens, device, q_heads=q_heads, kv_heads=kv_heads, hidden_size=hidden)
     state_mx = QSAState.allocate(pages=pages, slots=batch, device=device, page_size=page_size, kv_heads=kv_heads)
-    state_bf16 = QSAState.allocate(pages=pages, slots=batch, device=device, page_size=page_size, kv_heads=kv_heads)
+    state_ref = QSAState.allocate(pages=pages, slots=batch, device=device, page_size=page_size, kv_heads=kv_heads)
     meta_mx = QSAMetadata.allocate(tokens=tokens, batch=batch, context=context, device=device, page_size=page_size)
-    meta_bf16 = QSAMetadata.allocate(tokens=tokens, batch=batch, context=context, device=device, page_size=page_size)
+    meta_ref = QSAMetadata.allocate(tokens=tokens, batch=batch, context=context, device=device, page_size=page_size)
 
     arena = ScratchArena(device)
     with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
@@ -1077,20 +1091,26 @@ def test_prepared_attention_sm121_cuda_integration():
             module, weights, source, scratch_mx, state_mx, meta_mx, rotary,
             session=session, name="sm121_qsa_mx", workspace=arena, projection_workspace=arena,
         )
-        attn_bf16 = PreparedAttention(
-            module, weights, source, scratch_bf16, state_bf16, meta_bf16, rotary,
-            session=session, name="sm121_qsa_bf16", workspace=arena, projection_workspace=None,
-        )
+        # Prepare a baseline PreparedAttention with standard b12x QSA attention (non-groups_only, sparse=None)
+        # without altering torch.cuda.get_device_capability so b12x prepares real SM121 kernels.
+        from hyperflare_recipes.recipes.qwen38 import attention as attn_mod
+
+        with monkeypatch.context() as mp:
+            mp.setattr(attn_mod, "_SPARSE_ATTENTION_MIN_ROWS", tokens)
+            attn_ref = PreparedAttention(
+                module, weights, source, scratch_ref, state_ref, meta_ref, rotary,
+                session=session, name="sm121_qsa_ref", workspace=arena, projection_workspace=arena,
+            )
         assert attn_mx._qsa_groups_only is True
         assert attn_mx.sparse is not None and attn_mx.sparse.outputs_mxfp8 is True
-        assert attn_bf16.sparse is not None and attn_bf16.sparse.outputs_mxfp8 is False
-        attn_mx.functional(session=session)
-        attn_bf16.functional(session=session)
-        arena.freeze()
+        assert attn_ref._qsa_groups_only is False and attn_ref.sparse is None
         arena.finalize()
+        attn_mx.functional(session=session)
+        attn_ref.functional(session=session)
+        arena.freeze()
         session.freeze()
 
-        for meta in (meta_mx, meta_bf16):
+        for meta in (meta_mx, meta_ref):
             meta.main_block_table[0, :pages] = torch.arange(pages, dtype=torch.int32, device=device)
             meta.compressed_block_table[0, :pages] = torch.arange(pages, dtype=torch.int32, device=device)
             meta.raw_state_slot_ids[0] = 0
@@ -1109,16 +1129,18 @@ def test_prepared_attention_sm121_cuda_integration():
             meta.slot_mapping[:live_tokens] = pos
             meta.slot_mapping[live_tokens:] = -1
 
-        out_mx = attn_mx(source)
-        out_bf16 = attn_bf16(source)
+        out_mx = attn_mx(source, meta_mx)
+        out_ref = attn_ref(source, meta_ref)
         torch.cuda.synchronize(device)
 
-    assert torch.isfinite(out_mx).all() and torch.isfinite(out_bf16).all()
+    assert torch.isfinite(out_mx).all() and torch.isfinite(out_ref).all()
     torch.testing.assert_close(out_mx[live_tokens:], torch.zeros_like(out_mx[live_tokens:]), atol=0.0, rtol=0.0)
-    cos = torch.nn.functional.cosine_similarity(
-        out_mx[:live_tokens].float().flatten(), out_bf16[:live_tokens].float().flatten(), dim=0
-    ).item()
-    assert cos > 0.995, f"PreparedAttention MXFP8 vs BF16 cosine={cos}"
+    # Check dense (Mode 1), mixed boundary (Mode 2: 2048..2051), and sparse (Mode 0: 2052..3071) slices.
+    for label, sl in (("dense", slice(0, 2048)), ("boundary", slice(2048, 2052)), ("sparse", slice(2052, live_tokens))):
+        cos = torch.nn.functional.cosine_similarity(
+            out_mx[sl].float().flatten(), out_ref[sl].float().flatten(), dim=0
+        ).item()
+        assert cos > 0.99, f"PreparedAttention {label} MXFP8 groups_only vs standard QSA cosine={cos}"
 
 
 @torch.no_grad()
@@ -1149,6 +1171,9 @@ def test_prepared_gdn_l2_ring_sm121_cuda_integration(monkeypatch):
         hidden_size=hidden,
         num_k_heads=key_heads,
         num_v_heads=value_heads,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel_size=4,
         conv_dim=conv_dim,
         A_log=torch.randn((value_heads,), dtype=torch.float32, device=device) * 0.2 - 1.0,
         dt_bias=torch.randn((value_heads,), dtype=torch.bfloat16, device=device) * 0.1,
@@ -1179,16 +1204,8 @@ def test_prepared_gdn_l2_ring_sm121_cuda_integration(monkeypatch):
     )
     scratch_ring = GDNScratch.allocate(tokens, device, hidden_size=hidden, key_heads=key_heads, value_heads=value_heads)
     scratch_ref = GDNScratch.allocate(tokens, device, hidden_size=hidden, key_heads=key_heads, value_heads=value_heads)
+    # Keep metadata counts at zero during PreparedGDN.__init__ (required by preparation validation).
     meta = DeltaMetadata.allocate(2, device)
-    meta.query_start_loc.copy_(torch.tensor([0, 512, live_tokens], dtype=torch.int32, device=device))
-    meta.convolution_slots.copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
-    meta.fresh.copy_(torch.tensor([True, False], dtype=torch.bool, device=device))
-    meta.accepted_tokens.zero_()
-    meta.state_indices.copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
-    meta.initial_state_indices.copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
-    meta.final_state_indices.copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
-    meta.num_seqs.fill_(2)
-    meta.num_tokens.fill_(live_tokens)
 
     arena = ScratchArena(device)
     with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
@@ -1211,14 +1228,24 @@ def test_prepared_gdn_l2_ring_sm121_cuda_integration(monkeypatch):
                 orig_finalize_ref()
 
         gdn_ref._finalize_functional = _finalize_ref_without_ring
+        arena.finalize()
         gdn_ring.functional(session=session)
         gdn_ref.functional(session=session)
         arena.freeze()
-        arena.finalize()
         session.freeze()
 
         assert gdn_ring.l2_ring is not None
         assert gdn_ref.l2_ring is None
+        meta.query_start_loc.copy_(torch.tensor([0, 512, live_tokens], dtype=torch.int32, device=device))
+        meta.convolution_slots.copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
+        meta.fresh.copy_(torch.tensor([True, False], dtype=torch.bool, device=device))
+        meta.accepted_tokens.zero_()
+        meta.state_indices[:, 0].copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
+        meta.initial_state_indices.copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
+        meta.final_state_indices.copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
+        meta.num_seqs.fill_(2)
+        meta.num_tokens.fill_(live_tokens)
+
         state_ring.convolution.copy_(conv_init)
         state_ring.recurrent.copy_(rec_init)
         state_ref.convolution.copy_(conv_init)

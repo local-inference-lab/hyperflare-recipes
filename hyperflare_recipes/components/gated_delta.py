@@ -42,6 +42,8 @@ from .gdn_recovery import GDNRecords, PreparedRecoveredRecurrence
 
 _FUSED_OWNERS = weakref.WeakValueDictionary()
 _FUSED_HANDLES = itertools.count()
+_GDN_SCALE = 128 ** -0.5
+_GDN_EPS = 1e-6
 
 
 @torch.library.custom_op(
@@ -853,7 +855,7 @@ class PreparedGDN:
         self.fused_verify.run_dynamic(
             binding,
             convolution,
-            scale=128 ** -.5,
+            scale=_GDN_SCALE,
             eps=self.module.norm.variance_epsilon,
         )
 
@@ -898,8 +900,8 @@ class PreparedGDN:
                         silu_gate=self.module.norm.activation == "silu",
                         norm_before_gate=True,
                         weight_per_head=self.module.norm.weight.ndim == 2,
-                        scale=128 ** -0.5,
-                        eps=1e-6,
+                        scale=_GDN_SCALE,
+                        eps=_GDN_EPS,
                         device=self.device,
                     )
                     ws_warm = torch.empty((ring.workspace_nbytes,), dtype=torch.uint8, device=self.device)
@@ -1040,7 +1042,7 @@ class PreparedGDN:
             gdn_decode_out(convolved, a, b, z.view_as(gated), module.A_log, module.dt_bias,
                 module.norm.weight, state.recurrent, metadata.query_start_loc, metadata.accepted_tokens,
                 metadata.state_indices, metadata.num_seqs, metadata.num_tokens, gated,
-                module.norm.variance_epsilon, 128 ** -.5, 0., self.recurrent_plan.handle)
+                module.norm.variance_epsilon, _GDN_SCALE, 0., self.recurrent_plan.handle)
             return gated.view(self.tokens, -1), None
         else:
             # gdn_prefill_out writes every live row [0, num_tokens) and output_norm
@@ -1055,7 +1057,7 @@ class PreparedGDN:
                 a, b, module.A_log, module.dt_bias, state.recurrent, metadata.query_start_loc,
                 metadata.initial_state_indices, metadata.final_state_indices,
                 metadata.checkpoint_state_indices, metadata.checkpoint_offsets, metadata.num_seqs,
-                metadata.num_tokens, recurrence, self.recurrent_plan.handle, 128 ** -.5, 1e-6, None, None)
+                metadata.num_tokens, recurrence, self.recurrent_plan.handle, _GDN_SCALE, _GDN_EPS, None, None)
         recurrence = recurrence.view(self.tokens, self.value_heads, 128)
         encoded = None
         if self.encoding_layout:

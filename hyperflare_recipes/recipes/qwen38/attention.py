@@ -602,11 +602,11 @@ class PreparedAttention:
                 required = self.tokens * _BQ4_GROUP_BUDGET * torch.int32.itemsize
                 total_bytes = int(qsa_layout.total_nbytes)
                 topk_nbytes = int(qsa_layout.topk_indices_nbytes)
-                if offset < 0 or offset % 16 != 0 or topk_nbytes < required or offset + required > total_bytes:
+                if offset < 0 or offset % 16 != 0 or topk_nbytes != required or offset + required > total_bytes:
                     raise ValueError(
                         f"QSA topk_indices scratch slice [{offset}, {offset + required}) "
-                        f"must be 16-byte aligned and fit within topk_indices ({topk_nbytes}) "
-                        f"and layout size ({total_bytes})"
+                        f"must be 16-byte aligned, match exact topk_indices size ({topk_nbytes} == {required}), "
+                        f"and fit within layout size ({total_bytes})"
                     )
                 self._qsa_topk_offset_bytes = offset
                 selected_example = (
@@ -700,6 +700,16 @@ class PreparedAttention:
 
     def _finalize_functional(self):
         self.workspace_bytes = self.workspace.numel()
+        if self._qsa_groups_only:
+            from hyperflare_recipes.components.sm121_fp8_sparse_attention import _BQ4_GROUP_BUDGET
+
+            required = self.tokens * _BQ4_GROUP_BUDGET * torch.int32.itemsize
+            if self._qsa_topk_offset_bytes + required > self.workspace_bytes:
+                raise ValueError(
+                    f"QSA topk_indices scratch slice "
+                    f"[{self._qsa_topk_offset_bytes}, {self._qsa_topk_offset_bytes + required}) "
+                    f"exceeds finalized workspace size {self.workspace_bytes}"
+                )
         self.constants = {name: value for name, value in self.binding_kwargs.items()
             if name not in ("main_block_table", "compressed_block_table", "raw_state_slot_ids",
                             "output", "selected_positions")}
