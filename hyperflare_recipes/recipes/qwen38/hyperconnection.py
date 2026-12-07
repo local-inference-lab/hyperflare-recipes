@@ -164,6 +164,7 @@ class PreparedHyperconnection:
         mxfp8_pack_bf16_cols: int = 0,
         emit_bf16_with_mxfp8: bool = False,
         mxfp8_output_mode: str | None = None,
+        emit_mxfp8_scale_rows: bool = True,
     ) -> None:
         if module.hc_count != 4 or module.hidden_size not in (2048, 2560):
             raise ValueError("Qwen hyperconnection requires four streams of width 2048 or 2560")
@@ -234,7 +235,8 @@ class PreparedHyperconnection:
                 session=session, name=f"{name}.gate", allow_triton_gate=allow_triton_gate,
                 emit_mxfp8=self.emit_mxfp8, mxfp8_pack_bf16_cols=mxfp8_pack_bf16_cols,
                 emit_bf16_with_mxfp8=emit_bf16_with_mxfp8,
-                mxfp8_output_mode=mxfp8_output_mode)
+                mxfp8_output_mode=mxfp8_output_mode,
+                emit_mxfp8_scale_rows=emit_mxfp8_scale_rows)
 
     def prepare_combine_norm(self, following: PreparedHyperconnection, *,
                              priming_state: torch.Tensor, session: PreparationSession,
@@ -297,9 +299,9 @@ class PreparedHyperconnection:
             from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
 
             if (
-                isinstance(following.gate, PreparedHyperconnectionGate)
+                _is_sm121(device)
+                and isinstance(following.gate, PreparedHyperconnectionGate)
                 and following.gate.supports_from_combined
-                and _is_sm121(device)
             ):
                 spec = warmup_tiled_combine_down_no_norm(
                     priming_state[:combine_tokens],

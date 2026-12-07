@@ -15,7 +15,6 @@ from b12x.preparation import PreparationSession
 from b12x.quantization import mxfp8
 
 from hyperflare_recipes.components.hyperconnection_combine import (
-    _combine_norm_down_tiled_split4_no_norm,
     launch_tiled_combine_down,
     launch_tiled_combine_down_no_norm,
     warmup_tiled_combine_down,
@@ -45,6 +44,7 @@ def _require_sm121(rank: int):
     [
         (2048, 256, 256),
         (2048, 256, 1024),
+        (2048, 256, 8192),
     ],
 )
 @pytest.mark.parametrize("fuse_mlp", [False, True])
@@ -86,7 +86,7 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
         state, block, inj, gain, down_w, comb_d, bot_d,
         eps=eps, has_next_injection=True, fuse_mlp=fuse_mlp,
     )
-    assert nn_spec[0] is _combine_norm_down_tiled_split4_no_norm
+    assert len(nn_spec) == 6 and not callable(nn_spec[0])
 
     ref_comb, ref_norm, ref_bot, ref_inj = launch_tiled_combine_down(
         state, block, inj, gain, down_w, spec=ref_spec,
@@ -96,6 +96,25 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
         state, block, inj, gain, down_w, spec=nn_spec,
         shared_projected=shared_proj, shared_gate=shared_gate,
     )
+
+    # Independent PyTorch reference (avoiding circular comparison against only the sibling Triton wrapper).
+    if fuse_mlp:
+        sg = torch.sigmoid(shared_gate.float()).to(torch.bfloat16).float()
+        blk_eff = (block.float() + (shared_proj.float() * sg).to(torch.bfloat16).float()).to(torch.bfloat16).float()
+    else:
+        blk_eff = block.float()
+    inj_s = torch.sigmoid(inj.float()).to(torch.bfloat16).float()
+    pt_comb = (
+        state.float().view(rows, streams, hidden) + (blk_eff[:, None, :] * inj_s[:, :, None]).to(torch.bfloat16).float()
+    ).to(torch.bfloat16)
+    pt_inv_rms = torch.rsqrt(pt_comb.float().pow(2).mean(dim=-1, keepdim=True) + eps)
+    pt_norm = (pt_comb.float() * pt_inv_rms * gain.view(1, streams, hidden)).to(torch.bfloat16).view(rows, streams * hidden)
+    pt_down = pt_norm.float() @ down_w.float().t()
+    pt_bot = torch.nn.functional.silu(pt_down[:, :rank]).to(torch.bfloat16)
+    pt_inj = pt_down[:, rank:].to(torch.bfloat16)
+    torch.testing.assert_close(nn_comb, pt_comb.view_as(nn_comb), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(nn_bot, pt_bot, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(nn_inj, pt_inj, atol=2e-2, rtol=2e-2)
 
     torch.testing.assert_close(nn_comb, ref_comb, atol=0.0, rtol=0.0)
     reconstructed_norm = (
@@ -113,9 +132,16 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
             session=session, name="hc_gate",
             allow_triton_gate=True, mxfp8_output_mode="mxfp8_only",
         )
-        assert gate.supports_from_combined
-        assert gate.outputs_mxfp8
+        gate_no_sr = PreparedHyperconnectionGate(
+            bot_d, gate_w, norm_d, out_d, ws_d,
+            session=session, name="hc_gate_no_sr",
+            allow_triton_gate=True, mxfp8_output_mode="mxfp8_only",
+            emit_mxfp8_scale_rows=False,
+        )
+        assert gate.supports_from_combined and gate.outputs_mxfp8
+        assert gate_no_sr.supports_from_combined and gate_no_sr.outputs_mxfp8
         gate.functional(session=session)
+        gate_no_sr.functional(session=session)
 
         # Pass the actual computed nn_bot (not ref_bot) through the composed gate path.
         ref_mixed = gate(ref_bot, ref_norm)
@@ -124,14 +150,18 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
 
         # mxfp8_only mode -> enable_bf16_output -> bf16_and_mxfp8 mode
         _, enc_only = gate.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
+        _, enc_no_sr = gate_no_sr.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
         gate.enable_bf16_output()
         mx_bf16, enc_both = gate.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
         torch.cuda.synchronize(device)
 
+        assert enc_no_sr[1] is None
         torch.testing.assert_close(mx_bf16, fc_mixed, atol=0.0, rtol=0.0)
         torch.testing.assert_close(enc_both[0].view(torch.uint8), enc_only[0].view(torch.uint8), atol=0.0, rtol=0.0)
         torch.testing.assert_close(enc_both[1], enc_only[1], atol=0.0, rtol=0.0)
         torch.testing.assert_close(enc_both[2], enc_only[2], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_no_sr[0].view(torch.uint8), enc_both[0].view(torch.uint8), atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_no_sr[2], enc_both[2], atol=0.0, rtol=0.0)
 
         # Compare fused MXFP8 quantization (values, scale_rows, scale_mma) against b12x reference.
         ref_mx = mxfp8.quantize_mxfp8_rows_torch(mx_bf16)
@@ -199,12 +229,7 @@ def test_no_norm_launch_and_gate_from_combined_validate_operands():
     inj = torch.zeros((tokens, 4), dtype=torch.bfloat16)
     gain = torch.ones((4 * hidden,), dtype=torch.float32)
     down_w = torch.zeros((rank + 4, 4 * hidden), dtype=torch.bfloat16)
-    bad_spec = (object(), (1, 1, 1), {"H": hidden, "S": 4, "FUSE_MLP": False}, (1, 1, 1), {"R": rank}, rank + 4, tokens)
-    with pytest.raises(ValueError, match="unsupported tiled combine_down_no_norm kernel"):
-        launch_tiled_combine_down_no_norm(state, block, inj, gain, down_w, spec=bad_spec)
-
     valid_spec = (
-        _combine_norm_down_tiled_split4_no_norm,
         (1, 1, 1),
         {"H": hidden, "S": 4, "DOWN_ROWS": rank + 4, "FUSE_MLP": False},
         (1, 1, 1),
@@ -216,11 +241,14 @@ def test_no_norm_launch_and_gate_from_combined_validate_operands():
         launch_tiled_combine_down_no_norm(state[: tokens - 1], block, inj, gain, down_w, spec=valid_spec)
 
     gate = PreparedHyperconnectionGate.__new__(PreparedHyperconnectionGate)
+    # Uninitialized gate fixture (matching test_qwen4_fused_triton_prefill's __new__ stub) must not raise.
+    assert gate.supports_from_combined is False
+    assert gate.outputs_mxfp8 is False
     gate.implementation = "triton_bptr_4acc"
     gate._fc_grid = (1, 1, 1)
     gate._fc_options = {}
     gate._mxfp8_mode = "mxfp8_only"
-    gate._mxfp8_options = {"WRITE_BF16": False}
+    gate._mxfp8_options = {"WRITE_BF16": False, "WRITE_SCALE_ROWS": False}
     gate._mxfp8_layout = ()
     gate.rows, gate.rank, gate.hidden, gate.streams = tokens, rank, hidden, 4
     src = torch.zeros((tokens, rank), dtype=torch.bfloat16)
@@ -301,6 +329,23 @@ def test_decoder_can_stage_excludes_mxfp8_hc_and_sm120_skips_from_combined(monke
     )
     assert gate_unaligned_h.supports_from_combined is True
     assert gate_unaligned_h.outputs_mxfp8 is False
+
+    # emit_mxfp8_scale_rows=False disables WRITE_SCALE_ROWS and avoids full scale_rows allocation.
+    import b12x.quantization.mxfp8 as b12x_mxfp8
+
+    monkeypatch.setattr(
+        b12x_mxfp8,
+        "dense_rows_storage_shapes",
+        lambda r, h: ((r, h), (r, h // 32), (r // 128, h // 128, 32, 4, 4)),
+    )
+    monkeypatch.setattr(torch, "empty", lambda *a, **kw: _FakeCudaTensor(a[0], dtype=kw.get("dtype", torch.float32)))
+    gate_no_sr = PreparedHyperconnectionGate(
+        source, weight, norm, out, ws,
+        session=None, name="g121_nosr", allow_triton_gate=True,
+        mxfp8_output_mode="mxfp8_only", emit_mxfp8_scale_rows=False,
+    )
+    assert gate_no_sr.outputs_mxfp8 is True
+    assert gate_no_sr._mxfp8_options["WRITE_SCALE_ROWS"] is False
 
 
 def test_prepared_hc_and_moe_mxfp8_runtime_wiring(monkeypatch):

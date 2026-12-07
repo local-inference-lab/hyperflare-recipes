@@ -943,7 +943,8 @@ class PreparedDecoder:
                 runtime=runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate,
                 emit_mxfp8=(att_pack_mode != "bf16"), mxfp8_pack_bf16_cols=att_pack_cols,
                 emit_bf16_with_mxfp8=(att_pack_mode == "mxfp8_ba"),
-                mxfp8_output_mode=attn_mxfp8_mode)
+                mxfp8_output_mode=attn_mxfp8_mode,
+                emit_mxfp8_scale_rows=False)
             if att_pack_mode != "bf16" and att_pack_mode not in warmed_mxfp8_pack_modes:
                 from hyperflare_recipes.components.row_shard_pack import warmup_mxfp8_pack
 
@@ -1013,7 +1014,8 @@ class PreparedDecoder:
             mlp_hc = PreparedHyperconnection(module.mlp_hyper_connection, mlp_hc_scratch.hyperconnection,
                 priming_state=mlp_hc_scratch.residual, session=session, name=f"{prefix}.mlp_hc",
                 runtime=mlp_hc_runtime, coordinator=coordinator, allow_triton_gate=allow_triton_gate,
-                mxfp8_output_mode=mlp_mxfp8_mode)
+                mxfp8_output_mode=mlp_mxfp8_mode,
+                emit_mxfp8_scale_rows=False)
             if is_single_row_tail:
                 moe = PreparedQwenMoe(tail_scratch.hyperconnection.block_input, layer_weights.moe,
                     session=session, name=f"{prefix}.moe", scratch=tail_scratch.moe,

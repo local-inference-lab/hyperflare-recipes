@@ -911,7 +911,7 @@ def warmup_tiled_combine_down_no_norm(
         num_stages=_TILED_REDUCE_CONFIG.num_stages,
         **red_options,
     )
-    return cn_kernel, cn_grid, cn_options, red_grid, red_options, out_rows, tokens
+    return cn_grid, cn_options, red_grid, red_options, out_rows, tokens
 
 
 def launch_tiled_combine_down_no_norm(
@@ -921,13 +921,11 @@ def launch_tiled_combine_down_no_norm(
     norm_gain: torch.Tensor,
     down_weight: torch.Tensor,
     *,
-    spec: tuple[object, tuple[int, int, int], dict, tuple[int, int, int], dict, int, int],
+    spec: tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int, int],
     shared_projected: torch.Tensor | None = None,
     shared_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    cn_kernel, cn_grid, cn_options, red_grid, red_options, out_rows, expected_tokens = spec
-    if cn_kernel is not _combine_norm_down_tiled_split4_no_norm:
-        raise ValueError(f"unsupported tiled combine_down_no_norm kernel: {cn_kernel!r}")
+    cn_grid, cn_options, red_grid, red_options, out_rows, expected_tokens = spec
     tokens, _hidden, streams, lowrank = _validate_tiled_combine_down_launch(
         state,
         block_output,
@@ -949,7 +947,7 @@ def launch_tiled_combine_down_no_norm(
     next_injection = torch.empty((tokens, streams), dtype=torch.bfloat16, device=device) if out_rows > lowrank else None
     proj = block_output if shared_projected is None else shared_projected
     gate = injection_logits if shared_gate is None else shared_gate
-    torch.library.wrap_triton(cn_kernel)[cn_grid](
+    torch.library.wrap_triton(_combine_norm_down_tiled_split4_no_norm)[cn_grid](
         state,
         block_output,
         proj,

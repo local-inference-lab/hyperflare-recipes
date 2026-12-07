@@ -401,6 +401,7 @@ def _hc_gate_bptr_4acc_from_combined_mxfp8(
     BK: tl.constexpr,
     CHECK_M: tl.constexpr,
     WRITE_BF16: tl.constexpr,
+    WRITE_SCALE_ROWS: tl.constexpr = True,
 ):
     """Pipelined 4-accumulator gate with fused MXFP8 quantization epilogue."""
     pid = tl.program_id(0)
@@ -490,7 +491,8 @@ def _hc_gate_bptr_4acc_from_combined_mxfp8(
     grp = (h0 // 32) + tl.arange(0, local_g)
     b = (exp + 127.0).to(tl.uint8)
     gmask = mm[:, None] & (grp[None, :] < groups)
-    tl.store(SCALE_ROWS + m[:, None] * groups + grp[None, :], b, mask=gmask)
+    if WRITE_SCALE_ROWS:
+        tl.store(SCALE_ROWS + m[:, None] * groups + grp[None, :], b, mask=gmask)
     tl.store(SCALE_MMA + _mxfp8_scale_offset(m[:, None], grp[None, :], groups), b, mask=gmask)
 
 
@@ -528,7 +530,8 @@ class PreparedHyperconnectionGate:
     def __init__(self, source, weight, normalized, output, workspace, *, session, name,
                  allow_triton_gate: bool = False, emit_mxfp8: bool = False,
                  mxfp8_pack_bf16_cols: int = 0, emit_bf16_with_mxfp8: bool = False,
-                 mxfp8_output_mode: str | None = None):
+                 mxfp8_output_mode: str | None = None,
+                 emit_mxfp8_scale_rows: bool = True):
         rows, rank = source.shape
         hidden = output.shape[1]
         streams, remainder = divmod(normalized.shape[1], hidden)
@@ -648,9 +651,14 @@ class PreparedHyperconnectionGate:
                     self._mxfp8_options = {
                         **self._fc_options,
                         "WRITE_BF16": mxfp8_output_mode == "bf16_and_mxfp8",
+                        "WRITE_SCALE_ROWS": bool(emit_mxfp8_scale_rows),
                     }
                     vals_d = torch.empty(shapes[0], dtype=dtypes[0], device=source.device)
-                    sr_d = torch.empty(shapes[1], dtype=dtypes[1], device=source.device)
+                    sr_d = (
+                        torch.empty(shapes[1], dtype=dtypes[1], device=source.device)
+                        if self._mxfp8_options["WRITE_SCALE_ROWS"]
+                        else torch.empty((1,), dtype=dtypes[1], device=source.device)
+                    )
                     sm_d = torch.empty(shapes[2], dtype=dtypes[2], device=source.device)
                     out_d = output if self._mxfp8_options["WRITE_BF16"] else torch.empty((1,), dtype=torch.bfloat16, device=source.device)
                     warmup_triton(
@@ -824,11 +832,14 @@ class PreparedHyperconnectionGate:
 
     @property
     def supports_from_combined(self) -> bool:
-        return self.implementation == "triton_bptr_4acc" and self._fc_grid is not None
+        return (
+            getattr(self, "implementation", None) == "triton_bptr_4acc"
+            and getattr(self, "_fc_grid", None) is not None
+        )
 
     @property
     def outputs_mxfp8(self) -> bool:
-        return self._mxfp8_mode is not None
+        return getattr(self, "_mxfp8_mode", None) is not None
 
     def enable_bf16_output(self) -> None:
         if self._mxfp8_mode != "mxfp8_only":
@@ -841,10 +852,17 @@ class PreparedHyperconnectionGate:
         ir_d = torch.ones((self.rows, self.streams), dtype=torch.float32, device=dev)
         g_d = torch.ones((self.streams * self.hidden,), dtype=torch.float32, device=dev)
         out_d = torch.empty((self.rows, self.hidden), dtype=torch.bfloat16, device=dev)
-        enc_d = tuple(torch.empty(shape, dtype=dtype, device=dev) for shape, dtype in self._mxfp8_layout)
+        (vals_shape, vals_dt), (sr_shape, sr_dt), (sm_shape, sm_dt) = self._mxfp8_layout
+        vals_d = torch.empty(vals_shape, dtype=vals_dt, device=dev)
+        sr_d = (
+            torch.empty(sr_shape, dtype=sr_dt, device=dev)
+            if self._mxfp8_options["WRITE_SCALE_ROWS"]
+            else torch.empty((1,), dtype=sr_dt, device=dev)
+        )
+        sm_d = torch.empty(sm_shape, dtype=sm_dt, device=dev)
         warmup_triton(
             _hc_gate_bptr_4acc_from_combined_mxfp8.fn,
-            (src_d, self.weight, comb_d, ir_d, g_d, out_d, enc_d[0], enc_d[1], enc_d[2], self.rows),
+            (src_d, self.weight, comb_d, ir_d, g_d, out_d, vals_d, sr_d, sm_d, self.rows),
             self._fc_grid,
             num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
             num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
@@ -869,14 +887,20 @@ class PreparedHyperconnectionGate:
             output = torch.empty((self.rows, self.hidden), dtype=combined.dtype, device=combined.device)
         else:
             output = torch.empty((1,), dtype=combined.dtype, device=combined.device)
-        encoded = tuple(
-            torch.empty(shape, dtype=dtype, device=combined.device)
-            for shape, dtype in self._mxfp8_layout
+        (vals_shape, vals_dt), (sr_shape, sr_dt), (sm_shape, sm_dt) = self._mxfp8_layout
+        values = torch.empty(vals_shape, dtype=vals_dt, device=combined.device)
+        write_scale_rows = self._mxfp8_options["WRITE_SCALE_ROWS"]
+        scale_rows = (
+            torch.empty(sr_shape, dtype=sr_dt, device=combined.device)
+            if write_scale_rows
+            else torch.empty((1,), dtype=sr_dt, device=combined.device)
         )
+        scale_mma = torch.empty(sm_shape, dtype=sm_dt, device=combined.device)
         torch.library.wrap_triton(_hc_gate_bptr_4acc_from_combined_mxfp8)[self._fc_grid](
             source, self.weight, combined, inv_rms, gain, output,
-            encoded[0], encoded[1], encoded[2], self.rows, **self._mxfp8_options,
+            values, scale_rows, scale_mma, self.rows, **self._mxfp8_options,
         )
+        encoded = (values, scale_rows if write_scale_rows else None, scale_mma)
         return output, encoded
 
 
