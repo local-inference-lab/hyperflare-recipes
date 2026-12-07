@@ -92,7 +92,7 @@ class Qwen38Parameters(RecipeParameters):
         requires_speculation=True,
         default_scope="draft",
         supported_scopes=("all", "draft"),
-        draft_body_scopes=("all", "draft"),
+        inherit_draft_body_scopes=("all", "draft"),
     )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),

@@ -443,7 +443,7 @@ def test_qwen38_online_mxfp8_scope_and_planner_weights_bytes():
 
     assert RECIPE.parameters.online_mxfp8.supported_scopes == ("all", "draft")
     assert RECIPE.parameters.online_mxfp8.default_scope == "draft"
-    assert RECIPE.parameters.online_mxfp8.draft_body_scopes == ("all", "draft")
+    assert RECIPE.parameters.online_mxfp8.inherit_draft_body_scopes == ("all", "draft")
     assert QWEN4_35B_RECIPE.parameters.online_mxfp8.supported_scopes == ("all", "draft")
     assert QWEN4_35B_RECIPE.parameters.online_mxfp8.default_scope == "draft"
 
