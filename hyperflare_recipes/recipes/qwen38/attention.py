@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import partial
+from functools import cached_property, partial
 
 import torch
 from b12x.attention import paged_kv_write, qsa
@@ -16,6 +16,7 @@ from b12x.gemm.blockscaled import MXFP8LinearWeight
 from b12x.preparation import PreparationSession, PreparedCall
 
 from hyperflare_recipes.components import sm103
+from hyperflare_recipes.components.dense_epilogues import allocate_zeroed_mxfp8_dense_rows
 from hyperflare_recipes.components.head_norm_rope import k_head_norm_mrope, qk_head_norm_mrope
 from hyperflare_recipes.components.qsa_output_gate import qsa_gate_mask
 from hyperflare_recipes.components.sm103_sparse_attention import PARTIAL_ROWS, SPLIT_ROWS, PreparedSparseAttention
@@ -284,6 +285,11 @@ class QSAScratch:
                    zeros(partial_rows, local_q, 256, dtype=torch.float32),
                    zeros(partial_rows, local_q, dtype=torch.float32))
 
+    @cached_property
+    def mxfp8_output(self):
+        rows, columns = self.gated.shape
+        return allocate_zeroed_mxfp8_dense_rows(rows, columns, self.gated.device)
+
     def rows(self, tokens: int) -> QSAScratch:
         whole = ("partial", "partial_lse")
         return QSAScratch(*(getattr(self, field)[:None if field in whole else tokens]
@@ -461,8 +467,6 @@ class PreparedAttention:
                 self.index_query = flat_index[self.tokens * 128 :].view(self.tokens, 4, 128)
                 self._index_k_only_proj = True
 
-        from b12x.gemm.blockscaled import MXFP8LinearWeight
-
         self._input_encoded_keys: frozenset[str] = frozenset()
         if (
             input_encoded is not None
@@ -497,24 +501,19 @@ class PreparedAttention:
             and torch.cuda.get_device_capability(source.device) == (12, 1)
             and self.tokens > _SPARSE_ATTENTION_MIN_ROWS
         )
-        self.o_proj_encoding = None
-        if use_sm121_fp8_sparse:
-            from b12x.gemm.blockscaled import MXFP8LinearWeight
-            from b12x.quantization import mxfp8
-
-            if isinstance(weights["o_proj"], MXFP8LinearWeight):
-                shapes = mxfp8.dense_rows_storage_shapes(self.tokens, self.q_heads * 256)
-                bases = tuple(
-                    torch.zeros(shape, dtype=dtype, device=source.device)
-                    for shape, dtype in zip(shapes, (torch.float8_e4m3fn, torch.uint8, torch.uint8), strict=True)
-                )
-                bases[1].fill_(127)
-                bases[2].fill_(127)
-                self.o_proj_encoding = mxfp8.dense_rows_from_bases(*bases)
+        o_proj_encoding = (
+            scratch.mxfp8_output
+            if (
+                use_sm121_fp8_sparse
+                and projection_workspace is not None
+                and isinstance(weights["o_proj"], MXFP8LinearWeight)
+            )
+            else None
+        )
         if not cache_only:
             self.projections["o_proj"] = projection(
                 scratch.gated, weights["o_proj"], scratch.output, "o_proj",
-                encoded=self.o_proj_encoding,
+                encoded=o_proj_encoding,
             )
         self.binding_kwargs = {
             **{field: getattr(state, field) for field in state.__dataclass_fields__},
@@ -601,15 +600,23 @@ class PreparedAttention:
                 qsa_layout = _scratch_layout(caps)[0]
                 offset = int(qsa_layout.topk_indices_offset_bytes)
                 required = self.tokens * _BQ4_GROUP_BUDGET * torch.int32.itemsize
-                total_bytes = int(qsa_layout.total_bytes)
-                if offset < 0 or offset % torch.int32.itemsize != 0 or offset + required > total_bytes:
+                total_bytes = int(qsa_layout.total_nbytes)
+                topk_nbytes = int(getattr(qsa_layout, "topk_indices_nbytes", required))
+                if offset < 0 or offset % 16 != 0 or topk_nbytes < required or offset + required > total_bytes:
                     raise ValueError(
                         f"QSA topk_indices scratch slice [{offset}, {offset + required}) "
-                        f"exceeds layout size {total_bytes}"
+                        f"must be 16-byte aligned and fit within topk_indices ({topk_nbytes}) "
+                        f"and layout size ({total_bytes})"
                     )
                 self._qsa_topk_offset_bytes = offset
-                selected_example = torch.zeros(
-                    (self.tokens, _BQ4_GROUP_BUDGET), dtype=torch.int32, device=source.device
+                selected_example = (
+                    scratch.selected_positions.view(-1)[: self.tokens * _BQ4_GROUP_BUDGET].view(
+                        self.tokens, _BQ4_GROUP_BUDGET
+                    )
+                    if scratch.selected_positions.is_contiguous()
+                    else torch.zeros(
+                        (self.tokens, _BQ4_GROUP_BUDGET), dtype=torch.int32, device=source.device
+                    )
                 )
             else:
                 selected_example = scratch.selected_positions
@@ -618,7 +625,7 @@ class PreparedAttention:
                 selected_example, metadata.main_block_table, metadata.request_ids,
                 metadata.query_positions, scratch.attended, gate=gate_example,
                 k_descale=self.binding_kwargs["k_descale"], v_descale=self.binding_kwargs["v_descale"],
-                encoded=self.o_proj_encoding,
+                encoded=o_proj_encoding,
             )
         self.sharded = (
             PreparedShardedQSA(
@@ -828,7 +835,7 @@ class PreparedAttention:
             else:
                 index_query = projected_index[:, :512].view(self.tokens, 4, 128)
                 raw_index_key = projected_index[:, 512:]
-            attended = torch.empty((self.tokens, self.q_heads, 256), dtype=torch.bfloat16, device=source.device)
+            attended = torch.empty((self.tokens, self.q_heads, 256), dtype=source.dtype, device=source.device)
             selected = torch.empty((self.tokens, 2051), dtype=torch.int32, device=source.device)
             bindings = {**self.constants, "main_block_table": metadata.main_block_table,
                 "compressed_block_table": metadata.compressed_block_table,
@@ -874,7 +881,9 @@ class PreparedAttention:
                 pending_sharded, query, metadata, self.workspace_bytes,
             )
         else:
-            attended = torch.empty((self.tokens, self.q_heads, 256), dtype=torch.bfloat16, device=source.device)
+            # Transient output and selected_positions placeholders satisfy qsa.bind's non-aliasing
+            # ABI slots in functional_qsa even when self.sparse or _qsa_groups_only bypasses them.
+            attended = torch.empty((self.tokens, self.q_heads, 256), dtype=source.dtype, device=source.device)
             selected = torch.empty((self.tokens, 2051), dtype=torch.int32, device=source.device)
             bindings = {**self.constants, "main_block_table": metadata.main_block_table,
                 "compressed_block_table": metadata.compressed_block_table,

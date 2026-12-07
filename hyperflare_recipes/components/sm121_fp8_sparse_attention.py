@@ -14,6 +14,7 @@ import triton.language as tl
 from b12x.gemm.blockscaled import mxfp8_scale_offset as _scale_offset
 from b12x.quantization import mxfp8
 
+from hyperflare_recipes.components.dense_epilogues import allocate_mxfp8_activation_bases
 from ignition.preparation.triton import launch_triton, warmup_triton
 
 _FP8_SPARSE_CONFIG = triton.Config({}, num_warps=2, num_stages=2)
@@ -23,7 +24,8 @@ _BQ4_GQA_CONFIG = triton.Config({}, num_warps=4, num_stages=1)
 BLOCK_N = 64
 _BQ4_BLOCK_N = 128
 _BQ4_GROUP_BUDGET = 512
-_BQ4_BLOCK_K = 2048
+# Each 4-query union block collects up to 4 * GROUP_BUDGET group keys; dedup looks ahead 3 slots.
+_BQ4_BLOCK_K = 4 * _BQ4_GROUP_BUDGET
 
 
 @triton.autotune(configs=[_FP8_SPARSE_CONFIG], key=[])
@@ -35,11 +37,15 @@ def _fp8_sparse_paged_gqa(
     KDescale,
     VDescale,
     Selected,
+    BlockMode,
     BlockTable,
     Requests,
     Positions,
     Gate,
     Output,
+    Values,
+    ScaleRows,
+    ScaleMma,
     query_row_stride,
     query_head_stride,
     key_page_stride,
@@ -56,129 +62,6 @@ def _fp8_sparse_paged_gqa(
     output_head_stride,
     SM_SCALE_LOG2: tl.constexpr,
     GROUPS: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    PAGE_SHIFT: tl.constexpr,
-    PAGE_MASK: tl.constexpr,
-    TABLE_WIDTH: tl.constexpr,
-    WIDTH: tl.constexpr,
-    HAS_GATE: tl.constexpr,
-):
-    row = tl.program_id(0).to(tl.int64)
-    kv_h = tl.program_id(1).to(tl.int64)
-
-    ms = tl.arange(0, BM)
-    ds = tl.max_contiguous(tl.multiple_of(tl.arange(0, HEAD_DIM), HEAD_DIM), HEAD_DIM)
-    hm = ms < GROUPS
-
-    req_id = tl.load(Requests + row).to(tl.int64)
-    if req_id < 0:
-        tl.store(
-            Output + row * output_row_stride + (kv_h * GROUPS + ms)[:, None] * output_head_stride + ds[None, :],
-            tl.zeros((BM, HEAD_DIM), dtype=tl.bfloat16),
-            mask=hm[:, None],
-        )
-        return
-
-    q_pos = tl.load(Positions + row)
-    k_desc = tl.load(KDescale).to(tl.float32)
-    v_desc = tl.load(VDescale).to(tl.float32)
-
-    q_ptrs = Query + row * query_row_stride + (kv_h * GROUPS + ms)[:, None] * query_head_stride + ds[None, :]
-    q_f32 = tl.load(q_ptrs, mask=hm[:, None], other=0.0).to(tl.float32)
-    q_amax = tl.maximum(tl.max(tl.abs(q_f32), axis=1), 1e-12)
-    q_scale = q_amax * (1.0 / 448.0)
-    q_fp8 = (q_f32 / q_scale[:, None]).to(tl.float8e4nv)
-    eff_scale_log2 = q_scale * (k_desc * SM_SCALE_LOG2)
-
-    m_i = tl.full((BM,), -float("inf"), dtype=tl.float32)
-    l_i = tl.zeros((BM,), dtype=tl.float32)
-    acc = tl.zeros((BM, HEAD_DIM), dtype=tl.float32)
-
-    bt_base = BlockTable + req_id * table_row_stride
-    sel_base = Selected + row * selected_row_stride
-    ns = tl.arange(0, BN)
-    k_base = KeyCache + kv_h * key_head_stride
-    v_base = ValueCache + kv_h * value_head_stride
-
-    for start_n in range(0, WIDTH, BN):
-        col = start_n + ns
-        pos = tl.load(sel_base + col, mask=col < WIDTH, other=-1)
-        valid = (pos >= 0) & (pos <= q_pos)
-        if tl.max(valid.to(tl.int32), axis=0) > 0:
-            safe_pos = tl.where(valid, pos, 0)
-            page_idx = safe_pos >> PAGE_SHIFT
-            valid = valid & (page_idx < TABLE_WIDTH)
-            phys_page = tl.load(bt_base + tl.minimum(page_idx, TABLE_WIDTH - 1), mask=valid, other=-1).to(tl.int64)
-            valid = valid & (phys_page >= 0)
-            safe_page = tl.maximum(phys_page, 0)
-            in_page = (safe_pos & PAGE_MASK).to(tl.int64)
-
-            row_off_k = tl.multiple_of(safe_page * key_page_stride + in_page * key_token_stride, HEAD_DIM)
-            k_fp8 = tl.load(k_base + row_off_k[:, None] + ds[None, :], mask=valid[:, None], other=0.0)
-
-            qk = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32) * eff_scale_log2[:, None]
-            qk = tl.where(valid[None, :], qk, -float("inf"))
-
-            row_off_v = tl.multiple_of(safe_page * value_page_stride + in_page * value_token_stride, HEAD_DIM)
-            v_fp8 = tl.load(v_base + row_off_v[:, None] + ds[None, :], mask=valid[:, None], other=0.0)
-
-            m_ij = tl.max(qk, axis=1)
-            m_new = tl.maximum(m_i, m_ij)
-            alpha = tl.where(m_new > -float("inf"), tl.exp2(m_i - m_new), 0.0)
-            p = tl.where(valid[None, :], tl.exp2(qk - m_new[:, None]), 0.0)
-
-            acc = acc * alpha[:, None]
-            l_i = l_i * alpha + tl.sum(p, axis=1)
-            m_i = m_new
-
-            p_fp8 = (p * 448.0).to(tl.float8e4nv)
-            acc = tl.dot(p_fp8, v_fp8, acc, out_dtype=tl.float32)
-
-    inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
-    out_bf16 = (acc * (inv_l * (v_desc * (1.0 / 448.0)))[:, None]).to(tl.bfloat16)
-    if HAS_GATE:
-        g_ptrs = Gate + row * gate_row_stride + (kv_h * GROUPS + ms)[:, None] * gate_head_stride + ds[None, :]
-        g_val = tl.load(g_ptrs, mask=hm[:, None], other=0.0).to(tl.float32)
-        out_bf16 = (out_bf16.to(tl.float32) * tl.sigmoid(g_val)).to(tl.bfloat16)
-    tl.store(
-        Output + row * output_row_stride + (kv_h * GROUPS + ms)[:, None] * output_head_stride + ds[None, :],
-        out_bf16,
-        mask=hm[:, None],
-    )
-
-
-@triton.autotune(configs=[_FP8_SPARSE_CONFIG], key=[])
-@triton.jit
-def _fp8_sparse_paged_gqa_mxfp8(
-    Query,
-    KeyCache,
-    ValueCache,
-    KDescale,
-    VDescale,
-    Selected,
-    BlockTable,
-    Requests,
-    Positions,
-    Gate,
-    Values,
-    ScaleRows,
-    ScaleMma,
-    query_row_stride,
-    query_head_stride,
-    key_page_stride,
-    key_token_stride,
-    key_head_stride,
-    value_page_stride,
-    value_token_stride,
-    value_head_stride,
-    selected_row_stride,
-    table_row_stride,
-    gate_row_stride,
-    gate_head_stride,
-    SM_SCALE_LOG2: tl.constexpr,
-    GROUPS: tl.constexpr,
     Q_HEADS: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
@@ -187,8 +70,16 @@ def _fp8_sparse_paged_gqa_mxfp8(
     PAGE_MASK: tl.constexpr,
     TABLE_WIDTH: tl.constexpr,
     WIDTH: tl.constexpr,
+    GROUP_BUDGET: tl.constexpr,
+    WRITE_MXFP8: tl.constexpr,
+    DIRECT_GROUPS: tl.constexpr,
+    BOUNDARY_ONLY: tl.constexpr,
 ):
+    """Per-row FP8 sparse paged GQA with fused gate, optional MXFP8 epilogue, and BQ=4 boundary mode."""
     row = tl.program_id(0).to(tl.int64)
+    if BOUNDARY_ONLY:
+        if tl.load(BlockMode + (row // 4)) != 2:
+            return
     kv_h = tl.program_id(1).to(tl.int64)
 
     ms = tl.arange(0, BM)
@@ -220,10 +111,33 @@ def _fp8_sparse_paged_gqa_mxfp8(
         k_base = KeyCache + kv_h * key_head_stride
         v_base = ValueCache + kv_h * value_head_stride
 
+        n_groups = (q_pos + 1) // 4
+        tail_base = n_groups * 4
+        use_selected = n_groups > GROUP_BUDGET
+        group_tokens: tl.constexpr = GROUP_BUDGET * 4
+
         for start_n in range(0, WIDTH, BN):
             col = start_n + ns
-            pos = tl.load(sel_base + col, mask=col < WIDTH, other=-1)
-            valid = (pos >= 0) & (pos <= q_pos)
+            if DIRECT_GROUPS:
+                is_tail = col >= group_tokens
+                col_group = col // 4
+                # Dense rows (n_groups <= GROUP_BUDGET) generate groups 0..n_groups-1 without reading Selected.
+                sel_g = tl.load(sel_base + col_group, mask=use_selected & (col < group_tokens), other=-1)
+                dense_g = tl.where(col_group < n_groups, col_group, -1)
+                g = tl.where(use_selected, sel_g, dense_g)
+                pos = tl.where(
+                    is_tail,
+                    tail_base + (col - group_tokens),
+                    tl.where(g >= 0, g * 4 + (col & 3), -1),
+                )
+                valid = (col < WIDTH) & tl.where(
+                    is_tail,
+                    (pos >= 0) & (pos <= q_pos),
+                    (pos >= 0) & (pos < tail_base),
+                )
+            else:
+                pos = tl.load(sel_base + col, mask=col < WIDTH, other=-1)
+                valid = (pos >= 0) & (pos <= q_pos)
             if tl.max(valid.to(tl.int32), axis=0) > 0:
                 safe_pos = tl.where(valid, pos, 0)
                 page_idx = safe_pos >> PAGE_SHIFT
@@ -235,7 +149,6 @@ def _fp8_sparse_paged_gqa_mxfp8(
 
                 row_off_k = tl.multiple_of(safe_page * key_page_stride + in_page * key_token_stride, HEAD_DIM)
                 k_fp8 = tl.load(k_base + row_off_k[:, None] + ds[None, :], mask=valid[:, None], other=0.0)
-
                 qk = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32) * eff_scale_log2[:, None]
                 qk = tl.where(valid[None, :], qk, -float("inf"))
 
@@ -246,13 +159,10 @@ def _fp8_sparse_paged_gqa_mxfp8(
                 m_new = tl.maximum(m_i, m_ij)
                 alpha = tl.where(m_new > -float("inf"), tl.exp2(m_i - m_new), 0.0)
                 p = tl.where(valid[None, :], tl.exp2(qk - m_new[:, None]), 0.0)
-
                 acc = acc * alpha[:, None]
                 l_i = l_i * alpha + tl.sum(p, axis=1)
                 m_i = m_new
-
-                p_fp8 = (p * 448.0).to(tl.float8e4nv)
-                acc = tl.dot(p_fp8, v_fp8, acc, out_dtype=tl.float32)
+                acc = tl.dot((p * 448.0).to(tl.float8e4nv), v_fp8, acc, out_dtype=tl.float32)
 
         inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
         out_bf16 = (acc * (inv_l * (v_desc * (1.0 / 448.0)))[:, None]).to(tl.bfloat16)
@@ -260,21 +170,28 @@ def _fp8_sparse_paged_gqa_mxfp8(
         g_val = tl.load(g_ptrs, mask=hm[:, None], other=0.0).to(tl.float32)
         out_bf16 = (out_bf16.to(tl.float32) * tl.sigmoid(g_val)).to(tl.bfloat16)
 
-    total_groups: tl.constexpr = Q_HEADS * HEAD_DIM // 32
-    head_groups: tl.constexpr = HEAD_DIM // 32
-    xf = tl.reshape(out_bf16.to(tl.float32), (BM, head_groups, 32))
-    amax = tl.max(tl.abs(xf), axis=2)
-    ratio = tl.where(amax > 0.0, amax * (1.0 / 448.0), 1.0)
-    exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(ratio)), -127.0), 127.0)
-    sc = tl.exp2(exp)
-    q_val = (xf / sc[:, :, None]).to(tl.float8e4nv)
-    val_off = row * (Q_HEADS * HEAD_DIM) + (kv_h * GROUPS + ms)[:, None] * HEAD_DIM + ds[None, :]
-    tl.store(Values + val_off, tl.reshape(q_val, (BM, HEAD_DIM)), mask=hm[:, None])
-    grp = (kv_h * GROUPS + ms)[:, None] * head_groups + tl.arange(0, head_groups)[None, :]
-    b = (exp + 127.0).to(tl.uint8)
-    gmask = hm[:, None] & (grp < total_groups)
-    tl.store(ScaleRows + row * total_groups + grp, b, mask=gmask)
-    tl.store(ScaleMma + _scale_offset(row.to(tl.int32), grp, total_groups), b, mask=gmask)
+    if WRITE_MXFP8:
+        total_groups: tl.constexpr = Q_HEADS * HEAD_DIM // 32
+        head_groups: tl.constexpr = HEAD_DIM // 32
+        xf = tl.reshape(out_bf16.to(tl.float32), (BM, head_groups, 32))
+        amax = tl.max(tl.abs(xf), axis=2)
+        ratio = tl.where(amax > 0.0, amax * (1.0 / 448.0), 1.0)
+        exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(ratio)), -127.0), 127.0)
+        sc = tl.exp2(exp)
+        q_val = (xf / sc[:, :, None]).to(tl.float8e4nv)
+        val_off = row * (Q_HEADS * HEAD_DIM) + (kv_h * GROUPS + ms)[:, None] * HEAD_DIM + ds[None, :]
+        tl.store(Values + val_off, tl.reshape(q_val, (BM, HEAD_DIM)), mask=hm[:, None])
+        grp = (kv_h * GROUPS + ms)[:, None] * head_groups + tl.arange(0, head_groups)[None, :]
+        b = (exp + 127.0).to(tl.uint8)
+        gmask = hm[:, None] & (grp < total_groups)
+        tl.store(ScaleRows + row * total_groups + grp, b, mask=gmask)
+        tl.store(ScaleMma + _scale_offset(row.to(tl.int32), grp, total_groups), b, mask=gmask)
+    else:
+        tl.store(
+            Output + row * output_row_stride + (kv_h * GROUPS + ms)[:, None] * output_head_stride + ds[None, :],
+            out_bf16,
+            mask=hm[:, None],
+        )
 
 
 @triton.autotune(configs=[_BQ4_SORT_CONFIG], key=[])
@@ -585,154 +502,10 @@ def _fp8_sparse_paged_gqa_bq4(
         )
 
 
-@triton.autotune(configs=[_FP8_SPARSE_CONFIG], key=[])
-@triton.jit
-def _fp8_sparse_paged_gqa_boundary(
-    Query,
-    KeyCache,
-    ValueCache,
-    KDescale,
-    VDescale,
-    Selected,
-    BlockMode,
-    BlockTable,
-    Requests,
-    Positions,
-    Gate,
-    Output,
-    Values,
-    ScaleRows,
-    ScaleMma,
-    query_row_stride,
-    query_head_stride,
-    key_page_stride,
-    key_token_stride,
-    key_head_stride,
-    value_page_stride,
-    value_token_stride,
-    value_head_stride,
-    selected_row_stride,
-    table_row_stride,
-    gate_row_stride,
-    gate_head_stride,
-    output_row_stride,
-    output_head_stride,
-    SM_SCALE_LOG2: tl.constexpr,
-    GROUPS: tl.constexpr,
-    Q_HEADS: tl.constexpr,
-    BM: tl.constexpr,
-    BN: tl.constexpr,
-    HEAD_DIM: tl.constexpr,
-    PAGE_SHIFT: tl.constexpr,
-    PAGE_MASK: tl.constexpr,
-    TABLE_WIDTH: tl.constexpr,
-    WIDTH: tl.constexpr,
-    WRITE_MXFP8: tl.constexpr,
-    DIRECT_GROUPS: tl.constexpr,
-):
-    """Exact per-row fallback for the rare multi-sequence/padding boundary blocks (BlockMode == 2)."""
-    row = tl.program_id(0).to(tl.int64)
-    if tl.load(BlockMode + (row // 4)) != 2:
-        return
-    kv_h = tl.program_id(1).to(tl.int64)
-
-    ms = tl.arange(0, BM)
-    ds = tl.max_contiguous(tl.multiple_of(tl.arange(0, HEAD_DIM), HEAD_DIM), HEAD_DIM)
-    hm = ms < GROUPS
-
-    req_id = tl.load(Requests + row).to(tl.int64)
-    if req_id < 0:
-        out_bf16 = tl.zeros((BM, HEAD_DIM), dtype=tl.bfloat16)
-    else:
-        q_pos = tl.load(Positions + row)
-        k_desc = tl.load(KDescale).to(tl.float32)
-        v_desc = tl.load(VDescale).to(tl.float32)
-
-        q_ptrs = Query + row * query_row_stride + (kv_h * GROUPS + ms)[:, None] * query_head_stride + ds[None, :]
-        q_f32 = tl.load(q_ptrs, mask=hm[:, None], other=0.0).to(tl.float32)
-        q_amax = tl.maximum(tl.max(tl.abs(q_f32), axis=1), 1e-12)
-        q_scale = q_amax * (1.0 / 448.0)
-        q_fp8 = (q_f32 / q_scale[:, None]).to(tl.float8e4nv)
-        eff_scale_log2 = q_scale * (k_desc * SM_SCALE_LOG2)
-
-        m_i = tl.full((BM,), -float("inf"), dtype=tl.float32)
-        l_i = tl.zeros((BM,), dtype=tl.float32)
-        acc = tl.zeros((BM, HEAD_DIM), dtype=tl.float32)
-
-        bt_base = BlockTable + req_id * table_row_stride
-        sel_base = Selected + row * selected_row_stride
-        ns = tl.arange(0, BN)
-        k_base = KeyCache + kv_h * key_head_stride
-        v_base = ValueCache + kv_h * value_head_stride
-
-        tail_base = ((q_pos + 1) // 4) * 4
-        for start_n in range(0, WIDTH, BN):
-            col = start_n + ns
-            if DIRECT_GROUPS:
-                is_tail = col >= 2048
-                g = tl.load(sel_base + (col // 4), mask=col < 2048, other=-1)
-                pos = tl.where(
-                    is_tail,
-                    tail_base + (col - 2048),
-                    tl.where(g >= 0, g * 4 + (col & 3), -1),
-                )
-            else:
-                pos = tl.load(sel_base + col, mask=col < WIDTH, other=-1)
-            valid = (pos >= 0) & (pos <= q_pos)
-            if tl.max(valid.to(tl.int32), axis=0) > 0:
-                safe_pos = tl.where(valid, pos, 0)
-                page_idx = safe_pos >> PAGE_SHIFT
-                valid = valid & (page_idx < TABLE_WIDTH)
-                phys_page = tl.load(bt_base + tl.minimum(page_idx, TABLE_WIDTH - 1), mask=valid, other=-1).to(tl.int64)
-                valid = valid & (phys_page >= 0)
-                safe_page = tl.maximum(phys_page, 0)
-                in_page = (safe_pos & PAGE_MASK).to(tl.int64)
-
-                row_off_k = tl.multiple_of(safe_page * key_page_stride + in_page * key_token_stride, HEAD_DIM)
-                k_fp8 = tl.load(k_base + row_off_k[:, None] + ds[None, :], mask=valid[:, None], other=0.0)
-                qk = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32) * eff_scale_log2[:, None]
-                qk = tl.where(valid[None, :], qk, -float("inf"))
-
-                row_off_v = tl.multiple_of(safe_page * value_page_stride + in_page * value_token_stride, HEAD_DIM)
-                v_fp8 = tl.load(v_base + row_off_v[:, None] + ds[None, :], mask=valid[:, None], other=0.0)
-
-                m_ij = tl.max(qk, axis=1)
-                m_new = tl.maximum(m_i, m_ij)
-                alpha = tl.where(m_new > -float("inf"), tl.exp2(m_i - m_new), 0.0)
-                p = tl.where(valid[None, :], tl.exp2(qk - m_new[:, None]), 0.0)
-                acc = acc * alpha[:, None]
-                l_i = l_i * alpha + tl.sum(p, axis=1)
-                m_i = m_new
-                acc = tl.dot((p * 448.0).to(tl.float8e4nv), v_fp8, acc, out_dtype=tl.float32)
-
-        inv_l = tl.where(l_i > 0.0, 1.0 / l_i, 0.0)
-        out_bf16 = (acc * (inv_l * (v_desc * (1.0 / 448.0)))[:, None]).to(tl.bfloat16)
-        g_ptrs = Gate + row * gate_row_stride + (kv_h * GROUPS + ms)[:, None] * gate_head_stride + ds[None, :]
-        g_val = tl.load(g_ptrs, mask=hm[:, None], other=0.0).to(tl.float32)
-        out_bf16 = (out_bf16.to(tl.float32) * tl.sigmoid(g_val)).to(tl.bfloat16)
-
-    if WRITE_MXFP8:
-        total_groups: tl.constexpr = Q_HEADS * HEAD_DIM // 32
-        head_groups: tl.constexpr = HEAD_DIM // 32
-        xf = tl.reshape(out_bf16.to(tl.float32), (BM, head_groups, 32))
-        amax = tl.max(tl.abs(xf), axis=2)
-        ratio = tl.where(amax > 0.0, amax * (1.0 / 448.0), 1.0)
-        exp = tl.minimum(tl.maximum(tl.ceil(tl.log2(ratio)), -127.0), 127.0)
-        sc = tl.exp2(exp)
-        q_val = (xf / sc[:, :, None]).to(tl.float8e4nv)
-        val_off = row * (Q_HEADS * HEAD_DIM) + (kv_h * GROUPS + ms)[:, None] * HEAD_DIM + ds[None, :]
-        tl.store(Values + val_off, tl.reshape(q_val, (BM, HEAD_DIM)), mask=hm[:, None])
-        grp = (kv_h * GROUPS + ms)[:, None] * head_groups + tl.arange(0, head_groups)[None, :]
-        b = (exp + 127.0).to(tl.uint8)
-        gmask = hm[:, None] & (grp < total_groups)
-        tl.store(ScaleRows + row * total_groups + grp, b, mask=gmask)
-        tl.store(ScaleMma + _scale_offset(row.to(tl.int32), grp, total_groups), b, mask=gmask)
-    else:
-        tl.store(
-            Output + row * output_row_stride + (kv_h * GROUPS + ms)[:, None] * output_head_stride + ds[None, :],
-            out_bf16,
-            mask=hm[:, None],
-        )
+def _output_epilogue_operands(output: torch.Tensor | None, encoded_bases):
+    if encoded_bases is not None:
+        return None, encoded_bases[0], encoded_bases[1], encoded_bases[2], 1, 1
+    return output, None, None, None, output.stride(0), output.stride(1)
 
 
 class PreparedFp8SparseAttention:
@@ -815,6 +588,27 @@ class PreparedFp8SparseAttention:
         else:
             self.encoded_bases = None
 
+        common_gqa_options = {
+            "SM_SCALE_LOG2": (1.0 / math.sqrt(dim)) * 1.4426950408889634,
+            "GROUPS": self.group,
+            "Q_HEADS": q_heads,
+            "HEAD_DIM": dim,
+            "PAGE_SHIFT": page_shift,
+            "PAGE_MASK": page_size - 1,
+            "TABLE_WIDTH": block_table.shape[1],
+            "WRITE_MXFP8": self.outputs_mxfp8,
+        }
+        per_row_options = {
+            **common_gqa_options,
+            "BM": max(16, triton.next_power_of_2(self.group)),
+            "BN": BLOCK_N,
+            "WIDTH": 2051 if self.direct_groups else selected.shape[1],
+            "GROUP_BUDGET": _BQ4_GROUP_BUDGET,
+            "DIRECT_GROUPS": self.direct_groups,
+            "BOUNDARY_ONLY": self.use_bq4,
+        }
+        warm_output = None if self.outputs_mxfp8 else output
+
         if self.use_bq4:
             self._bq4_blocks = rows // 4
             self._bq4_grid = (self._bq4_blocks, 1, 1)
@@ -829,37 +623,16 @@ class PreparedFp8SparseAttention:
                 "BLOCK_K": _BQ4_BLOCK_K,
             }
             self._bq4_gqa_options = {
-                "SM_SCALE_LOG2": (1.0 / math.sqrt(dim)) * 1.4426950408889634,
-                "GROUPS": self.group,
-                "Q_HEADS": q_heads,
+                **common_gqa_options,
                 "BN": _BQ4_BLOCK_N,
-                "HEAD_DIM": dim,
-                "PAGE_SHIFT": page_shift,
-                "PAGE_MASK": page_size - 1,
-                "TABLE_WIDTH": block_table.shape[1],
-                "WRITE_MXFP8": self.outputs_mxfp8,
             }
-            self._bq4_boundary_options = {
-                **self._bq4_gqa_options,
-                "BN": BLOCK_N,
-                "BM": max(16, triton.next_power_of_2(self.group)),
-                "WIDTH": 2051 if self.direct_groups else selected.shape[1],
-                "DIRECT_GROUPS": self.direct_groups,
-            }
+            self._bq4_boundary_options = per_row_options
             dev = query.device
             tmp_s = torch.empty((self._bq4_blocks, _BQ4_BLOCK_K), dtype=torch.int32, device=dev)
             bmode = torch.empty((self._bq4_blocks,), dtype=torch.int32, device=dev)
             ugrp = torch.empty((self._bq4_blocks, _BQ4_BLOCK_K), dtype=torch.int32, device=dev)
             umsk = torch.empty((self._bq4_blocks, _BQ4_BLOCK_K), dtype=torch.uint8, device=dev)
             ulen = torch.empty((self._bq4_blocks,), dtype=torch.int32, device=dev)
-            if self.outputs_mxfp8:
-                dummy_out = torch.empty((1,), dtype=torch.bfloat16, device=dev)
-                vals_b, sr_b, sm_b = self.encoded_bases
-            else:
-                dummy_out = output
-                vals_b = torch.empty((1,), dtype=torch.float8_e4m3fn, device=dev)
-                sr_b = torch.empty((1,), dtype=torch.uint8, device=dev)
-                sm_b = torch.empty((1,), dtype=torch.uint8, device=dev)
             self._bq4_sort_compiled = warmup_triton(
                 _fp8_sparse_sort_bq4.fn,
                 (selected, positions, requests, tmp_s, bmode, selected.stride(0), tmp_s.stride(0)),
@@ -876,19 +649,12 @@ class PreparedFp8SparseAttention:
                 num_stages=_BQ4_DEDUP_CONFIG.num_stages,
                 **self._bq4_dedup_options,
             )
-            warm_out_rs, warm_out_hs = (1, 1) if self.outputs_mxfp8 else (output.stride(0), output.stride(1))
             self._bq4_gqa_compiled = warmup_triton(
                 _fp8_sparse_paged_gqa_bq4.fn,
-                (
+                self._bq4_gqa_args(
                     query, key_cache, value_cache, k_descale, v_descale,
                     ugrp, umsk, ulen, bmode, block_table, requests, positions, gate,
-                    dummy_out, vals_b, sr_b, sm_b,
-                    query.stride(0), query.stride(1),
-                    key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
-                    value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
-                    ugrp.stride(0), block_table.stride(0),
-                    gate.stride(0), gate.stride(1),
-                    warm_out_rs, warm_out_hs,
+                    warm_output, self.encoded_bases,
                 ),
                 self._bq4_gqa_grid,
                 num_warps=_BQ4_GQA_CONFIG.num_warps,
@@ -896,17 +662,11 @@ class PreparedFp8SparseAttention:
                 **self._bq4_gqa_options,
             )
             self._bq4_boundary_compiled = warmup_triton(
-                _fp8_sparse_paged_gqa_boundary.fn,
-                (
+                _fp8_sparse_paged_gqa.fn,
+                self._per_row_args(
                     query, key_cache, value_cache, k_descale, v_descale,
                     selected, bmode, block_table, requests, positions, gate,
-                    dummy_out, vals_b, sr_b, sm_b,
-                    query.stride(0), query.stride(1),
-                    key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
-                    value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
-                    selected.stride(0), block_table.stride(0),
-                    gate.stride(0), gate.stride(1),
-                    warm_out_rs, warm_out_hs,
+                    warm_output, self.encoded_bases,
                 ),
                 self.grid,
                 num_warps=_FP8_SPARSE_CONFIG.num_warps,
@@ -917,105 +677,120 @@ class PreparedFp8SparseAttention:
             self.compiled = None
             return
 
-        if self.outputs_mxfp8:
-            self.options = {
-                "SM_SCALE_LOG2": (1.0 / math.sqrt(dim)) * 1.4426950408889634,
-                "GROUPS": self.group,
-                "Q_HEADS": q_heads,
-                "BM": max(16, triton.next_power_of_2(self.group)),
-                "BN": BLOCK_N,
-                "HEAD_DIM": dim,
-                "PAGE_SHIFT": page_shift,
-                "PAGE_MASK": page_size - 1,
-                "TABLE_WIDTH": block_table.shape[1],
-                "WIDTH": selected.shape[1],
-            }
-            self.compiled = warmup_triton(
-                _fp8_sparse_paged_gqa_mxfp8.fn,
-                self._args_mxfp8(key_cache, value_cache, self.encoded_bases),
-                self.grid,
-                num_warps=_FP8_SPARSE_CONFIG.num_warps,
-                num_stages=_FP8_SPARSE_CONFIG.num_stages,
-                **self.options,
-            )
-        else:
-            self.options = {
-                "SM_SCALE_LOG2": (1.0 / math.sqrt(dim)) * 1.4426950408889634,
-                "GROUPS": self.group,
-                "BM": max(16, triton.next_power_of_2(self.group)),
-                "BN": BLOCK_N,
-                "HEAD_DIM": dim,
-                "PAGE_SHIFT": page_shift,
-                "PAGE_MASK": page_size - 1,
-                "TABLE_WIDTH": block_table.shape[1],
-                "WIDTH": selected.shape[1],
-                "HAS_GATE": True,
-            }
-            self.compiled = warmup_triton(
-                _fp8_sparse_paged_gqa.fn,
-                self._args(key_cache, value_cache),
-                self.grid,
-                num_warps=_FP8_SPARSE_CONFIG.num_warps,
-                num_stages=_FP8_SPARSE_CONFIG.num_stages,
-                **self.options,
-            )
-
-    def _args(self, key_cache: torch.Tensor, value_cache: torch.Tensor):
-        return (
-            self.query,
-            key_cache,
-            value_cache,
-            self.k_descale,
-            self.v_descale,
-            self.selected,
-            self.block_table,
-            self.requests,
-            self.positions,
-            self.gate,
-            self.output,
-            self.query.stride(0),
-            self.query.stride(1),
-            key_cache.stride(0),
-            key_cache.stride(1),
-            key_cache.stride(2),
-            value_cache.stride(0),
-            value_cache.stride(1),
-            value_cache.stride(2),
-            self.selected.stride(0),
-            self.block_table.stride(0),
-            self.gate.stride(0),
-            self.gate.stride(1),
-            self.output.stride(0),
-            self.output.stride(1),
+        self.options = per_row_options
+        self.compiled = warmup_triton(
+            _fp8_sparse_paged_gqa.fn,
+            self._per_row_args(
+                query, key_cache, value_cache, k_descale, v_descale,
+                selected, None, block_table, requests, positions, gate,
+                warm_output, self.encoded_bases,
+            ),
+            self.grid,
+            num_warps=_FP8_SPARSE_CONFIG.num_warps,
+            num_stages=_FP8_SPARSE_CONFIG.num_stages,
+            **self.options,
         )
 
-    def _args_mxfp8(self, key_cache: torch.Tensor, value_cache: torch.Tensor, encoded_bases):
+    @staticmethod
+    def _per_row_args(
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        k_descale: torch.Tensor,
+        v_descale: torch.Tensor,
+        selected: torch.Tensor,
+        block_mode: torch.Tensor | None,
+        block_table: torch.Tensor,
+        requests: torch.Tensor,
+        positions: torch.Tensor,
+        gate: torch.Tensor,
+        output: torch.Tensor | None,
+        encoded_bases,
+    ):
+        out_ptr, vals_b, sr_b, sm_b, out_rs, out_hs = _output_epilogue_operands(output, encoded_bases)
         return (
-            self.query,
+            query,
             key_cache,
             value_cache,
-            self.k_descale,
-            self.v_descale,
-            self.selected,
-            self.block_table,
-            self.requests,
-            self.positions,
-            self.gate,
-            encoded_bases[0],
-            encoded_bases[1],
-            encoded_bases[2],
-            self.query.stride(0),
-            self.query.stride(1),
+            k_descale,
+            v_descale,
+            selected,
+            block_mode,
+            block_table,
+            requests,
+            positions,
+            gate,
+            out_ptr,
+            vals_b,
+            sr_b,
+            sm_b,
+            query.stride(0),
+            query.stride(1),
             key_cache.stride(0),
             key_cache.stride(1),
             key_cache.stride(2),
             value_cache.stride(0),
             value_cache.stride(1),
             value_cache.stride(2),
-            self.selected.stride(0),
-            self.block_table.stride(0),
-            self.gate.stride(0),
-            self.gate.stride(1),
+            selected.stride(0),
+            block_table.stride(0),
+            gate.stride(0),
+            gate.stride(1),
+            out_rs,
+            out_hs,
+        )
+
+    @staticmethod
+    def _bq4_gqa_args(
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        k_descale: torch.Tensor,
+        v_descale: torch.Tensor,
+        union_groups: torch.Tensor,
+        union_masks: torch.Tensor,
+        union_lens: torch.Tensor,
+        block_mode: torch.Tensor,
+        block_table: torch.Tensor,
+        requests: torch.Tensor,
+        positions: torch.Tensor,
+        gate: torch.Tensor,
+        output: torch.Tensor | None,
+        encoded_bases,
+    ):
+        out_ptr, vals_b, sr_b, sm_b, out_rs, out_hs = _output_epilogue_operands(output, encoded_bases)
+        return (
+            query,
+            key_cache,
+            value_cache,
+            k_descale,
+            v_descale,
+            union_groups,
+            union_masks,
+            union_lens,
+            block_mode,
+            block_table,
+            requests,
+            positions,
+            gate,
+            out_ptr,
+            vals_b,
+            sr_b,
+            sm_b,
+            query.stride(0),
+            query.stride(1),
+            key_cache.stride(0),
+            key_cache.stride(1),
+            key_cache.stride(2),
+            value_cache.stride(0),
+            value_cache.stride(1),
+            value_cache.stride(2),
+            union_groups.stride(0),
+            block_table.stride(0),
+            gate.stride(0),
+            gate.stride(1),
+            out_rs,
+            out_hs,
         )
 
     def functional(self, *, session):
@@ -1044,7 +819,7 @@ class PreparedFp8SparseAttention:
         gate: torch.Tensor,
         k_descale: torch.Tensor,
         v_descale: torch.Tensor,
-        output: torch.Tensor,
+        output: torch.Tensor | None,
         encoded_bases,
     ):
         dev = query.device
@@ -1054,16 +829,6 @@ class PreparedFp8SparseAttention:
         ugrp = torch.empty((nb, _BQ4_BLOCK_K), dtype=torch.int32, device=dev)
         umsk = torch.empty((nb, _BQ4_BLOCK_K), dtype=torch.uint8, device=dev)
         ulen = torch.empty((nb,), dtype=torch.int32, device=dev)
-        if self.outputs_mxfp8:
-            dummy_out = torch.empty((1,), dtype=torch.bfloat16, device=dev)
-            vals_b, sr_b, sm_b = encoded_bases
-            out_rs, out_hs = 1, 1
-        else:
-            dummy_out = output
-            vals_b = torch.empty((1,), dtype=torch.float8_e4m3fn, device=dev)
-            sr_b = torch.empty((1,), dtype=torch.uint8, device=dev)
-            sm_b = torch.empty((1,), dtype=torch.uint8, device=dev)
-            out_rs, out_hs = output.stride(0), output.stride(1)
 
         launch_triton(
             _fp8_sparse_sort_bq4,
@@ -1082,33 +847,21 @@ class PreparedFp8SparseAttention:
         launch_triton(
             _fp8_sparse_paged_gqa_bq4,
             self._bq4_gqa_compiled,
-            (
+            self._bq4_gqa_args(
                 query, key_cache, value_cache, k_descale, v_descale,
                 ugrp, umsk, ulen, bmode, block_table, requests, positions, gate,
-                dummy_out, vals_b, sr_b, sm_b,
-                query.stride(0), query.stride(1),
-                key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
-                value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
-                ugrp.stride(0), block_table.stride(0),
-                gate.stride(0), gate.stride(1),
-                out_rs, out_hs,
+                output, encoded_bases,
             ),
             self._bq4_gqa_grid,
             **self._bq4_gqa_options,
         )
         launch_triton(
-            _fp8_sparse_paged_gqa_boundary,
+            _fp8_sparse_paged_gqa,
             self._bq4_boundary_compiled,
-            (
+            self._per_row_args(
                 query, key_cache, value_cache, k_descale, v_descale,
                 selected, bmode, block_table, requests, positions, gate,
-                dummy_out, vals_b, sr_b, sm_b,
-                query.stride(0), query.stride(1),
-                key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
-                value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
-                selected.stride(0), block_table.stride(0),
-                gate.stride(0), gate.stride(1),
-                out_rs, out_hs,
+                output, encoded_bases,
             ),
             self.grid,
             **self._bq4_boundary_options,
@@ -1129,118 +882,39 @@ class PreparedFp8SparseAttention:
         k_descale: torch.Tensor | None = None,
         v_descale: torch.Tensor | None = None,
     ):
-        if self.use_bq4:
+        if self.output is None:
             if self.outputs_mxfp8:
-                if self.output is None:
-                    mma_unpadded = self.rows % 128 == 0
-                    encoded_bases = tuple(
-                        torch.empty(shape, dtype=dtype, device=query.device)
-                        if index < 2 or mma_unpadded
-                        else torch.full(shape, 127, dtype=dtype, device=query.device)
-                        for index, (shape, dtype) in enumerate(self.encoding_layout)
-                    )
-                    return self._run_bq4(
-                        query, key_cache, value_cache, selected, block_table,
-                        requests, positions, gate, k_descale, v_descale, None, encoded_bases,
-                    )
-                return self._run_bq4(
-                    self.query, key_cache, value_cache, self.selected, self.block_table,
-                    self.requests, self.positions, self.gate, self.k_descale, self.v_descale,
-                    None, self.encoded_bases,
-                )
-            if self.output is None:
+                output = None
+                encoded_bases = allocate_mxfp8_activation_bases(self.encoding_layout, self.rows, query.device)
+            else:
                 shape, stride, dtype = self.output_layout
                 output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
-                return self._run_bq4(
-                    query, key_cache, value_cache, selected, block_table,
-                    requests, positions, gate, k_descale, v_descale, output, None,
-                )
+                encoded_bases = None
+        else:
+            query, selected, block_table = self.query, self.selected, self.block_table
+            requests, positions, gate = self.requests, self.positions, self.gate
+            k_descale, v_descale = self.k_descale, self.v_descale
+            output = None if self.outputs_mxfp8 else self.output
+            encoded_bases = self.encoded_bases
+
+        if self.use_bq4:
             return self._run_bq4(
-                self.query, key_cache, value_cache, self.selected, self.block_table,
-                self.requests, self.positions, self.gate, self.k_descale, self.v_descale,
-                self.output, None,
+                query, key_cache, value_cache, selected, block_table,
+                requests, positions, gate, k_descale, v_descale, output, encoded_bases,
             )
 
-        if self.outputs_mxfp8:
-            if self.output is None:
-                mma_unpadded = self.rows % 128 == 0
-                encoded_bases = tuple(
-                    torch.empty(shape, dtype=dtype, device=query.device)
-                    if index < 2 or mma_unpadded
-                    else torch.full(shape, 127, dtype=dtype, device=query.device)
-                    for index, (shape, dtype) in enumerate(self.encoding_layout)
-                )
-                args = (
-                    query,
-                    key_cache,
-                    value_cache,
-                    k_descale,
-                    v_descale,
-                    selected,
-                    block_table,
-                    requests,
-                    positions,
-                    gate,
-                    encoded_bases[0],
-                    encoded_bases[1],
-                    encoded_bases[2],
-                    query.stride(0),
-                    query.stride(1),
-                    key_cache.stride(0),
-                    key_cache.stride(1),
-                    key_cache.stride(2),
-                    value_cache.stride(0),
-                    value_cache.stride(1),
-                    value_cache.stride(2),
-                    selected.stride(0),
-                    block_table.stride(0),
-                    gate.stride(0),
-                    gate.stride(1),
-                )
-                launch_triton(_fp8_sparse_paged_gqa_mxfp8, self.compiled, args, self.grid, **self.options)
-                return encoded_bases
-            launch_triton(
-                _fp8_sparse_paged_gqa_mxfp8,
-                self.compiled,
-                self._args_mxfp8(key_cache, value_cache, self.encoded_bases),
-                self.grid,
-                **self.options,
-            )
-            return self.encoded_bases
-        if self.output is None:
-            shape, stride, dtype = self.output_layout
-            output = torch.empty_strided(shape, stride, dtype=dtype, device=query.device)
-            args = (
-                query,
-                key_cache,
-                value_cache,
-                k_descale,
-                v_descale,
-                selected,
-                block_table,
-                requests,
-                positions,
-                gate,
-                output,
-                query.stride(0),
-                query.stride(1),
-                key_cache.stride(0),
-                key_cache.stride(1),
-                key_cache.stride(2),
-                value_cache.stride(0),
-                value_cache.stride(1),
-                value_cache.stride(2),
-                selected.stride(0),
-                block_table.stride(0),
-                gate.stride(0),
-                gate.stride(1),
-                output.stride(0),
-                output.stride(1),
-            )
-            launch_triton(_fp8_sparse_paged_gqa, self.compiled, args, self.grid, **self.options)
-            return output
-        launch_triton(_fp8_sparse_paged_gqa, self.compiled, self._args(key_cache, value_cache), self.grid, **self.options)
-        return self.output
+        launch_triton(
+            _fp8_sparse_paged_gqa,
+            self.compiled,
+            self._per_row_args(
+                query, key_cache, value_cache, k_descale, v_descale,
+                selected, None, block_table, requests, positions, gate,
+                output, encoded_bases,
+            ),
+            self.grid,
+            **self.options,
+        )
+        return encoded_bases if self.outputs_mxfp8 else output
 
 
 __all__ = ["PreparedFp8SparseAttention"]

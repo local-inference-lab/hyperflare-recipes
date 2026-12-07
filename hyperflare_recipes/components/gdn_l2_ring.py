@@ -344,24 +344,28 @@ class PreparedGdnL2Ring:
         device: torch.device,
         window_tiles: int | None = None,
     ) -> None:
-        from b12x.sequence._shared.delta_prefill.contract import materialize_layout
         state = require_prepared(recurrent_plan, "sequence.gdn_prefill")
         if getattr(state, "algorithm", getattr(getattr(state, "config", None), "algorithm", "sequential")) != "sequential":
             raise ValueError("L2-ring GDN prefill requires sequential windowed gdn_prefill plan")
         base = state.layout
-        requested_w = int(base.window_tiles) if window_tiles is None else int(window_tiles)
-        target_w = max(1, min(requested_w, int(base.caps.tiles_capacity)))
-        max_w = -(-int(base.caps.tiles_capacity) // target_w)
-        self.layout = materialize_layout(
-            base.caps,
-            layout_type=type(base),
-            v_split=base.v_split,
-            k_split=base.k_split,
-            stages=base.stages,
-            window_tiles=target_w,
-            workspace_windows=2 if max_w > 1 else 1,
-            max_sequence_tiles=base.max_sequence_tiles,
-        )
+        if window_tiles is None and int(base.workspace_windows) <= 2:
+            self.layout = base
+        else:
+            from b12x.sequence._shared.delta_prefill.contract import materialize_layout
+
+            requested_w = int(base.window_tiles) if window_tiles is None else int(window_tiles)
+            target_w = max(1, min(requested_w, int(base.caps.tiles_capacity)))
+            max_w = -(-int(base.caps.tiles_capacity) // target_w)
+            self.layout = materialize_layout(
+                base.caps,
+                layout_type=type(base),
+                v_split=base.v_split,
+                k_split=base.k_split,
+                stages=base.stages,
+                window_tiles=target_w,
+                workspace_windows=2 if max_w > 1 else 1,
+                max_sequence_tiles=base.max_sequence_tiles,
+            )
         if int(self.layout.workspace_windows) > 2:
             raise ValueError(
                 f"L2-ring GDN prefill requires workspace_windows <= 2 for 2-slot ring indexing, "

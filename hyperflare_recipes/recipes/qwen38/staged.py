@@ -238,11 +238,15 @@ def _hc_structural_tag(attn_hc, mlp_hc) -> tuple:
 def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
     if is_qsa:
         sharded_mode = None if attention.sharded is None else (attention.sharded.mode, attention.sharded.overlap)
+        sparse = attention.sparse
         return (
             "qsa",
             attention.cache_only,
             attention.concurrent is not None,
-            attention.sparse is not None,
+            sparse is not None,
+            getattr(attention, "_qsa_groups_only", False),
+            getattr(sparse, "outputs_mxfp8", False),
+            getattr(sparse, "use_bq4", False),
             sharded_mode,
             attention.parallel_projections is not None,
         )
@@ -250,6 +254,7 @@ def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
         "gdn",
         attention.mode,
         getattr(attention, "fused_verify", None) is not None,
+        getattr(attention, "l2_ring", None) is not None,
         attention.recovered is not None,
         attention.chunked is not None,
         attention.conv_plan is not None,

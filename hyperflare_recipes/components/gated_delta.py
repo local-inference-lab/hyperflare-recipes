@@ -20,6 +20,10 @@ from b12x.sequence.gdn_decode import gdn_decode_out
 from b12x.sequence.gdn_prefill import gdn_prefill_out
 from b12x.sequence.short_conv import short_conv_out
 
+from hyperflare_recipes.components.dense_epilogues import (
+    allocate_mxfp8_activation_bases,
+    allocate_zeroed_mxfp8_dense_rows,
+)
 from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
 from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.tensor_fp8 import TensorFP8Projection, TensorFP8Weight
@@ -170,16 +174,8 @@ class GDNScratch:
         return self.allocate_mxfp8_output()
 
     def allocate_mxfp8_output(self, *, buffers=None):
-        from b12x.quantization import mxfp8
-
         rows, columns = self.gated.shape
-        shapes = mxfp8.dense_rows_storage_shapes(rows, columns)
-        bases = tuple(torch.zeros(shape, dtype=dtype, device=self.gated.device) if buffers is None
-                      else buffers.zeros(shape, dtype)
-                      for shape, dtype in zip(shapes, (torch.float8_e4m3fn, torch.uint8, torch.uint8), strict=True))
-        bases[1].fill_(127)
-        bases[2].fill_(127)
-        return mxfp8.dense_rows_from_bases(*bases)
+        return allocate_zeroed_mxfp8_dense_rows(rows, columns, self.gated.device, buffers=buffers)
 
     def rows(self, tokens: int) -> GDNScratch:
         if type(tokens) is not int or not 0 < tokens <= self.projected_qkv.shape[0]:
@@ -986,13 +982,7 @@ class PreparedGDN:
         if l2_ring is not None:
             from hyperflare_recipes.components.gdn_l2_ring import _gdn_prefill_l2_ring_op
 
-            mma_unpadded = self.tokens % 128 == 0
-            encoded = tuple(
-                torch.empty(shape, dtype=dtype, device=projected.device)
-                if index < 2 or mma_unpadded
-                else torch.full(shape, 127, dtype=dtype, device=projected.device)
-                for index, (shape, dtype) in enumerate(self.encoding_layout)
-            )
+            encoded = allocate_mxfp8_activation_bases(self.encoding_layout, self.tokens, projected.device)
             workspace = torch.empty((l2_ring.workspace_nbytes,), dtype=torch.uint8, device=projected.device)
             gathered = torch.empty(
                 (self.sequences, l2_ring.channels, l2_ring.conv_state_length),
@@ -1071,11 +1061,7 @@ class PreparedGDN:
         if self.encoding_layout:
             # Values and ScaleRows are written completely by _gated_rms_norm_mxfp8; ScaleMma
             # has no padding bytes when rows are 128-aligned (groups = value_heads * 4 is 4-aligned).
-            mma_unpadded = self.tokens % 128 == 0
-            encoded = tuple(torch.empty(shape, dtype=dtype, device=projected.device)
-                            if index < 2 or mma_unpadded
-                            else torch.full(shape, 127, dtype=dtype, device=projected.device)
-                            for index, (shape, dtype) in enumerate(self.encoding_layout))
+            encoded = allocate_mxfp8_activation_bases(self.encoding_layout, self.tokens, projected.device)
         gated = self.output_norm(recurrence, z.view_as(recurrence), encoded_bases=encoded,
                                  live=metadata.num_tokens)
         return (recurrence if gated is None else gated).view(self.tokens, -1), encoded

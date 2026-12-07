@@ -12,20 +12,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from b12x.preparation import PreparationSession, PreparedCall
-from b12x.quantization import mxfp8
-from b12x.sequence import gdn_prefill, short_conv
-from b12x.testing.delta_prefill_cases import PrefillCase, make_inputs
-
-from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
-from hyperflare_recipes.components.gdn_l2_ring import (
-    PreparedGdnL2Ring,
-    _gdn_prefill_l2_ring_op,
-)
-from hyperflare_recipes.components.sm103_sparse_attention import PreparedSparseAttention
-from hyperflare_recipes.components.sm121_fp8_sparse_attention import (
-    PreparedFp8SparseAttention,
-)
 
 
 def _require_sm121():
@@ -66,13 +52,18 @@ def _ref_sparse_gqa(
             continue
         pos = int(positions[r].item())
         if direct_groups:
-            g_ids = selected[r]
-            g_ids = g_ids[g_ids >= 0]
+            n_groups = (pos + 1) // 4
+            tail_start = n_groups * 4
             tok_list = []
-            if g_ids.numel() > 0:
-                base = (g_ids[:, None] * 4 + torch.arange(4, device=query.device)[None, :]).reshape(-1)
-                tok_list.append(base[base <= pos])
-            tail_start = ((pos + 1) // 4) * 4
+            if n_groups <= 512:
+                if tail_start > 0:
+                    tok_list.append(torch.arange(tail_start, device=query.device, dtype=torch.int32))
+            else:
+                g_ids = selected[r]
+                g_ids = g_ids[(g_ids >= 0) & (g_ids < n_groups)]
+                if g_ids.numel() > 0:
+                    base = (g_ids[:, None] * 4 + torch.arange(4, device=query.device)[None, :]).reshape(-1)
+                    tok_list.append(base[base < tail_start])
             if tail_start <= pos:
                 tok_list.append(torch.arange(tail_start, pos + 1, device=query.device, dtype=torch.int32))
             if not tok_list:
@@ -111,6 +102,10 @@ def _ref_sparse_gqa(
 @pytest.mark.parametrize("rows", [512, 2048])
 def test_sm121_fp8_sparse_attention_matches_fp32_reference(rows: int):
     device = _require_sm121()
+    from b12x.quantization import mxfp8
+
+    from hyperflare_recipes.components.sm121_fp8_sparse_attention import PreparedFp8SparseAttention
+
     torch.manual_seed(123 + rows)
     q_heads, kv_heads, dim = 16, 2, 256
     page_size = 64
@@ -127,38 +122,39 @@ def test_sm121_fp8_sparse_attention_matches_fp32_reference(rows: int):
     k_descale = torch.tensor([1.25], dtype=torch.float32, device=device)
     v_descale = torch.tensor([0.75], dtype=torch.float32, device=device)
 
-    # Request 0: dense causal (pos 0..split-1, BlockMode=1)
-    # Boundary at split (non-4-aligned -> BlockMode=2)
-    # Request 1: sparse top-512 (pos 2200..2200+len1-1, BlockMode=0)
+    # Request 0: dense causal (pos 0..split-1, BlockMode=1, plus boundary at split-1 -> BlockMode=2)
+    # Request 1: sparse top-512 (pos 2200..2200+len1-1, boundary at split -> BlockMode=2, rest BlockMode=0)
     # Request 2: all-unmapped page (-1 in block_table) verifying zero NaNs
     # Trailing rows: inactive (req_id=-1, BlockMode=2 -> exact zeroing)
+    # Production QSAMetadata uses int64 for request_ids and query_positions.
     live_rows = rows - 16
     unmapped_end = rows - 12
     split = rows // 2 + 3
-    requests = torch.full((rows,), -1, dtype=torch.int32, device=device)
-    positions = torch.zeros((rows,), dtype=torch.int32, device=device)
+    requests = torch.full((rows,), -1, dtype=torch.int64, device=device)
+    positions = torch.zeros((rows,), dtype=torch.int64, device=device)
     requests[:split] = 0
-    positions[:split] = torch.arange(split, dtype=torch.int32, device=device)
+    positions[:split] = torch.arange(split, dtype=torch.int64, device=device)
     requests[split:live_rows] = 1
-    positions[split:live_rows] = 2200 + torch.arange(live_rows - split, dtype=torch.int32, device=device)
+    positions[split:live_rows] = 2200 + torch.arange(live_rows - split, dtype=torch.int64, device=device)
     requests[live_rows:unmapped_end] = 2
-    positions[live_rows:unmapped_end] = torch.arange(unmapped_end - live_rows, dtype=torch.int32, device=device)
+    positions[live_rows:unmapped_end] = torch.arange(unmapped_end - live_rows, dtype=torch.int64, device=device)
 
     block_table = torch.arange(num_pages, dtype=torch.int32, device=device).view(3, pages_per_req)
     block_table[2, :] = -1
 
     use_direct = rows >= 2048
     if use_direct:
-        selected = torch.full((rows, 512), -1, dtype=torch.int32, device=device)
+        # Poison dense rows with sentinel garbage (999999) to prove Mode 1 and Mode 2
+        # never read Selected when ((q_pos + 1) // 4) <= 512.
+        selected = torch.full((rows, 512), 999999, dtype=torch.int32, device=device)
         for r in range(unmapped_end):
             pos = int(positions[r].item())
             max_g = (pos + 1) // 4
-            if max_g <= 512:
-                if max_g > 0:
-                    selected[r, :max_g] = torch.arange(max_g, dtype=torch.int32, device=device)
-            else:
+            if max_g > 512:
                 base_g = torch.linspace(0, max_g - 1, 512, device=device).long().to(torch.int32)
                 selected[r] = base_g
+        # Inject an out-of-range tail group ID on a sparse boundary row to prove pos < tail_base filtering.
+        selected[split, 511] = (int(positions[split].item()) + 1) // 4
     else:
         selected = torch.full((rows, 2051), -1, dtype=torch.int32, device=device)
         for r in range(unmapped_end):
@@ -167,12 +163,14 @@ def test_sm121_fp8_sparse_attention_matches_fp32_reference(rows: int):
             selected[r, :cnt] = torch.arange(pos + 1 - cnt, pos + 1, dtype=torch.int32, device=device)
 
     shapes = mxfp8.dense_rows_storage_shapes(rows, q_heads * dim)
-    enc_example = mxfp8.dense_rows_from_bases(
-        torch.zeros(shapes[0], dtype=torch.float8_e4m3fn, device=device),
-        torch.full(shapes[1], 127, dtype=torch.uint8, device=device),
-        torch.full(shapes[2], 127, dtype=torch.uint8, device=device),
-    )
-    out_buf = torch.empty_like(query)
+    # Poison bound MXFP8 output buffers with non-zero bytes and non-127 scales to verify
+    # inactive/unmapped rows are actively zeroed by the kernel rather than preserved.
+    enc_vals = torch.empty(shapes[0], dtype=torch.float8_e4m3fn, device=device)
+    enc_vals.view(torch.uint8).fill_(0x3C)
+    enc_sr = torch.full(shapes[1], 131, dtype=torch.uint8, device=device)
+    enc_sm = torch.full(shapes[2], 131, dtype=torch.uint8, device=device)
+    enc_example = mxfp8.dense_rows_from_bases(enc_vals, enc_sr, enc_sm)
+    out_buf = torch.full_like(query, 3.0)
     sparse = PreparedFp8SparseAttention(
         query, k_cache, v_cache, selected, block_table, requests, positions, out_buf,
         gate=gate, k_descale=k_descale, v_descale=v_descale, encoded=enc_example,
@@ -180,35 +178,47 @@ def test_sm121_fp8_sparse_attention_matches_fp32_reference(rows: int):
     assert sparse.outputs_mxfp8
     assert sparse.use_bq4 == use_direct
 
-    o_vals, o_sr, o_sm = sparse(
-        k_cache, v_cache, query=query, selected=selected, block_table=block_table,
-        requests=requests, positions=positions, gate=gate, k_descale=k_descale, v_descale=v_descale,
-    )
+    o_vals, o_sr, o_sm = sparse(k_cache, v_cache)
     torch.cuda.synchronize(device)
 
     vals_f = o_vals.float().view(rows, q_heads * dim // 32, 32)
     scales_f = torch.exp2(o_sr.float() - 127.0).unsqueeze(-1)
     got_f = (vals_f * scales_f).view(rows, q_heads, dim)
     assert torch.isfinite(got_f).all()
-
-    # Unmapped-page rows and inactive rows must be exact zeros (no NaN poisoning).
     torch.testing.assert_close(
         got_f[live_rows:], torch.zeros_like(got_f[live_rows:]), atol=0.0, rtol=0.0
     )
+
+    # Exercise the functional() path used by PreparedAttention in production.
+    sparse.functional(session=None)
+    fo_vals, fo_sr, fo_sm = sparse(
+        k_cache, v_cache, query=query, selected=selected, block_table=block_table,
+        requests=requests, positions=positions, gate=gate, k_descale=k_descale, v_descale=v_descale,
+    )
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(fo_vals.view(torch.uint8), o_vals.view(torch.uint8), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(fo_sr, o_sr, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(fo_sm, o_sm, atol=0.0, rtol=0.0)
 
     sparse_bf16 = PreparedFp8SparseAttention(
         query, k_cache, v_cache, selected, block_table, requests, positions, out_buf,
         gate=gate, k_descale=k_descale, v_descale=v_descale, encoded=None,
     )
-    got_bf16 = sparse_bf16(
-        k_cache, v_cache, query=query, selected=selected, block_table=block_table,
-        requests=requests, positions=positions, gate=gate, k_descale=k_descale, v_descale=v_descale,
-    )
+    got_bf16 = sparse_bf16(k_cache, v_cache)
     torch.cuda.synchronize(device)
     assert torch.isfinite(got_bf16).all()
     torch.testing.assert_close(
         got_bf16[live_rows:], torch.zeros_like(got_bf16[live_rows:]), atol=0.0, rtol=0.0
     )
+
+    sparse_bf16.functional(session=None)
+    fgot_bf16 = sparse_bf16(
+        k_cache, v_cache, query=query, selected=selected, block_table=block_table,
+        requests=requests, positions=positions, gate=gate, k_descale=k_descale, v_descale=v_descale,
+    )
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(fgot_bf16, got_bf16, atol=0.0, rtol=0.0)
+
     ref_mx = mxfp8.quantize_mxfp8_rows_torch(got_bf16.flatten(1))
     torch.testing.assert_close(o_vals.view(torch.uint8), ref_mx.values.view(torch.uint8), atol=0.0, rtol=0.0)
     torch.testing.assert_close(o_sr, ref_mx.scale_rows.view(torch.uint8), atol=0.0, rtol=0.0)
@@ -232,6 +242,17 @@ def test_sm121_fp8_sparse_attention_matches_fp32_reference(rows: int):
 
 def test_gdn_l2_ring_matches_linear_prefill_bit_exact():
     device = _require_sm121()
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.quantization import mxfp8
+    from b12x.sequence import gdn_prefill, short_conv
+    from b12x.testing.delta_prefill_cases import PrefillCase, make_inputs
+
+    from hyperflare_recipes.components.gated_norm import PreparedGatedRMSNorm
+    from hyperflare_recipes.components.gdn_l2_ring import (
+        PreparedGdnL2Ring,
+        _gdn_prefill_l2_ring_op,
+    )
+
     torch.manual_seed(9)
     key_heads, value_heads, head_dim = 16, 32, 128
     conv_dim = (2 * key_heads + value_heads) * head_dim
@@ -255,11 +276,13 @@ def test_gdn_l2_ring_matches_linear_prefill_bit_exact():
     conv_weight = torch.randn((conv_dim, conv_len), dtype=torch.bfloat16, device=device) * 0.1
     norm_weight = torch.randn((head_dim,), dtype=torch.float32, device=device) * 0.2 + 1.0
 
+    # Mix fresh=True (seq 0) and fresh=False with non-zero conv_state (seq 1) to exercise history taps.
     conv_slots = torch.arange(max_seqs, dtype=torch.int64, device=device)
-    fresh = torch.ones((max_seqs,), dtype=torch.bool, device=device)
+    fresh = torch.tensor([True, False], dtype=torch.bool, device=device)
     accepted = torch.zeros((max_seqs,), dtype=torch.int32, device=device)
-    conv_state_lin = torch.zeros((state_slots, conv_dim, conv_len - 1), dtype=torch.bfloat16, device=device)
-    conv_state_ring = conv_state_lin.clone()
+    conv_state_init = torch.randn((state_slots, conv_dim, conv_len - 1), dtype=torch.bfloat16, device=device) * 0.2
+    conv_state_lin = conv_state_init.clone()
+    conv_state_ring = conv_state_init.clone()
 
     convolved = torch.empty_like(projected)
     conv_caps = short_conv.Caps(
@@ -344,6 +367,7 @@ def test_gdn_l2_ring_matches_linear_prefill_bit_exact():
         )
         out_norm()
 
+        # Exercise the default window_tiles=None path (preserving tuned base.window_tiles).
         ring = PreparedGdnL2Ring(
             recurrent_plan=rec_plan,
             conv_plan=conv_plan,
@@ -363,7 +387,6 @@ def test_gdn_l2_ring_matches_linear_prefill_bit_exact():
             scale=head_dim ** -0.5,
             eps=1e-6,
             device=device,
-            window_tiles=20,
         )
         ws_warm = torch.empty((ring.workspace_nbytes,), dtype=torch.uint8, device=device)
         ws_run = torch.empty((ring.workspace_nbytes,), dtype=torch.uint8, device=device)
@@ -392,19 +415,47 @@ def test_gdn_l2_ring_matches_linear_prefill_bit_exact():
             out_values=enc_ring[0], out_scale_rows=enc_ring[1], out_scale_mma=enc_ring[2],
         )
         del ws_warm
-        conv_state_ring.zero_()
+        session.freeze()
+
+        conv_state_ring.copy_(conv_state_init)
         rec_state_ring.copy_(args["recurrent_state"])
         conv_ring = torch.empty(ring.conv_ring_shape, dtype=torch.bfloat16, device=device)
         o_ring = torch.empty(ring.o_ring_shape, dtype=torch.bfloat16, device=device)
-        _gdn_prefill_l2_ring_op(
-            projected, z, args["a"], args["b"], conv_weight, args["A_log"], args["dt_bias"],
-            norm_weight, args["cu_seqlens"], conv_slots, fresh, accepted,
-            args["initial_state_indices"], args["final_state_indices"],
-            args["checkpoint_state_indices"], args["checkpoint_offsets"],
-            args["num_seqs"], args["num_tokens"], conv_state_ring, rec_state_ring,
-            ws_run, gathered, conv_ring, o_ring, enc_ring[0], enc_ring[1], enc_ring[2],
-            ring.handle,
-        )
+
+        def run_op():
+            _gdn_prefill_l2_ring_op(
+                projected, z, args["a"], args["b"], conv_weight, args["A_log"], args["dt_bias"],
+                norm_weight, args["cu_seqlens"], conv_slots, fresh, accepted,
+                args["initial_state_indices"], args["final_state_indices"],
+                args["checkpoint_state_indices"], args["checkpoint_offsets"],
+                args["num_seqs"], args["num_tokens"], conv_state_ring, rec_state_ring,
+                ws_run, gathered, conv_ring, o_ring, enc_ring[0], enc_ring[1], enc_ring[2],
+                ring.handle,
+            )
+
+        run_op()
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(rec_state_ring, rec_state_lin, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(conv_state_ring, conv_state_lin, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_ring[0].view(torch.uint8), enc_lin[0].view(torch.uint8), atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_ring[1], enc_lin[1], atol=0.0, rtol=0.0)
+        torch.testing.assert_close(enc_ring[2], enc_lin[2], atol=0.0, rtol=0.0)
+
+        # Verify CUDA-graph capture and replay under session.freeze() is bit-exact.
+        conv_state_ring.copy_(conv_state_init)
+        rec_state_ring.copy_(args["recurrent_state"])
+        enc_ring[0].view(torch.uint8).fill_(0x3C)
+        enc_ring[1].fill_(131)
+        enc_ring[2].fill_(131)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run_op()
+        conv_state_ring.copy_(conv_state_init)
+        rec_state_ring.copy_(args["recurrent_state"])
+        enc_ring[0].view(torch.uint8).fill_(0x3C)
+        enc_ring[1].fill_(131)
+        enc_ring[2].fill_(131)
+        graph.replay()
         torch.cuda.synchronize(device)
 
     torch.testing.assert_close(rec_state_ring, rec_state_lin, atol=0.0, rtol=0.0)
@@ -415,6 +466,7 @@ def test_gdn_l2_ring_matches_linear_prefill_bit_exact():
 
 
 def test_functional_qsa_only_forwards_groups_only_when_enabled(monkeypatch):
+    from hyperflare_recipes.components.sm103_sparse_attention import PreparedSparseAttention
     from hyperflare_recipes.recipes.qwen38 import attention_overlap
 
     seen_kwargs = []
@@ -476,10 +528,11 @@ def test_prepared_gdn_l2_ring_uses_tuned_window_tiles_and_checks_ring_slots(monk
             workspace_windows=kwargs["workspace_windows"],
         )
 
+    base_layout = FakeLayout(window_tiles=24, workspace_windows=2)
     monkeypatch.setattr(
         gdn_l2_ring,
         "require_prepared",
-        lambda _plan, _id: SimpleNamespace(algorithm="sequential", layout=FakeLayout(window_tiles=24, workspace_windows=2)),
+        lambda _plan, _id: SimpleNamespace(algorithm="sequential", layout=base_layout),
     )
     monkeypatch.setattr(contract, "materialize_layout", fake_materialize)
     monkeypatch.setattr(gdn_l2_ring.dp_kernels, "_side_resources", lambda _dev, _w: "res")
@@ -490,7 +543,7 @@ def test_prepared_gdn_l2_ring_uses_tuned_window_tiles_and_checks_ring_slots(monk
     conv_state = torch.zeros((8, 8192, 3), dtype=torch.bfloat16)
     rec_state = torch.zeros((8, 32, 128, 128), dtype=torch.float32)
 
-    ring = PreparedGdnL2Ring(
+    common = dict(
         recurrent_plan=object(),
         conv_plan=conv_plan,
         key_heads=16,
@@ -510,32 +563,316 @@ def test_prepared_gdn_l2_ring_uses_tuned_window_tiles_and_checks_ring_slots(monk
         eps=1e-6,
         device=torch.device("cpu"),
     )
-    assert seen_window_tiles == [24]
+
+    # window_tiles=None with workspace_windows <= 2 reuses base directly without materialize_layout.
+    ring = gdn_l2_ring.PreparedGdnL2Ring(**common)
+    assert seen_window_tiles == []
+    assert ring.layout is base_layout
     assert ring.window_tiles == 24
 
+    # Explicit window_tiles materializes the requested tile count.
+    ring_override = gdn_l2_ring.PreparedGdnL2Ring(**common, window_tiles=16)
+    assert seen_window_tiles == [16]
+    assert ring_override.window_tiles == 16
+
+    # Reject layouts that exceed the 2-slot ring capacity.
     monkeypatch.setattr(
         contract,
         "materialize_layout",
         lambda _caps, **kwargs: FakeLayout(window_tiles=kwargs["window_tiles"], workspace_windows=3),
     )
     with pytest.raises(ValueError, match="workspace_windows <= 2"):
-        PreparedGdnL2Ring(
-            recurrent_plan=object(),
-            conv_plan=conv_plan,
-            key_heads=16,
-            value_heads=32,
-            tokens=2048,
-            max_seqs=2,
-            conv_state=conv_state,
-            recurrent_state=rec_state,
-            gate_row_stride=4096,
-            norm_eps=1e-6,
-            round_normalized=True,
-            bf16_weight=False,
-            silu_gate=True,
-            norm_before_gate=True,
-            weight_per_head=False,
-            scale=128**-0.5,
-            eps=1e-6,
-            device=torch.device("cpu"),
+        gdn_l2_ring.PreparedGdnL2Ring(**common, window_tiles=16)
+
+
+def test_prepared_attention_sm121_wiring_and_no_encoding_leak(monkeypatch):
+    import sys
+    import types
+
+    from hyperflare_recipes.components import dense_epilogues
+    from hyperflare_recipes.recipes.qwen38 import attention as attn_mod
+    from hyperflare_recipes.recipes.qwen38.staged import _attn_structural_tag
+
+    class FakeMXFP8Weight:
+        pass
+
+    class FakeNorm(torch.nn.RMSNorm):
+        pass
+
+    class FakeProj:
+        def __init__(self, source, weight, output, *, encoded=None, **kwargs):
+            self.encoded = encoded
+            self.kwargs = kwargs
+
+        def functional(self, *, session):
+            self.encoded = None
+            return self
+
+    class FakeSparse:
+        fuses_gate = True
+
+        def __init__(self, *args, encoded=None, **kwargs):
+            self.encoded = encoded
+            self.outputs_mxfp8 = encoded is not None
+            self.use_bq4 = True
+
+        def functional(self, *, session):
+            self.encoded = None
+            return self
+
+    class FakePlan:
+        def request(self, **kwargs):
+            return kwargs
+
+        def scratch_specs(self):
+            return ()
+
+    # Stub b12x / transformers / tuning hooks so PreparedAttention runs on CPU.
+    qwen_mod = types.ModuleType("transformers.models.qwen4_exp.modeling_qwen4_exp")
+    qwen_mod.Qwen4ExpTextRMSNorm = FakeNorm
+    monkeypatch.setitem(sys.modules, "transformers.models.qwen4_exp.modeling_qwen4_exp", qwen_mod)
+
+    qsa_contract = types.ModuleType("b12x.attention.qsa._contract")
+    layout_box = {"offset": 256, "total_nbytes": 16 << 20, "topk_indices_nbytes": 8 << 20}
+    qsa_contract._scratch_layout = lambda _caps: (
+        SimpleNamespace(
+            topk_indices_offset_bytes=layout_box["offset"],
+            topk_indices_nbytes=layout_box["topk_indices_nbytes"],
+            total_nbytes=layout_box["total_nbytes"],
+        ),
+    )
+    monkeypatch.setitem(sys.modules, "b12x.attention.qsa._contract", qsa_contract)
+
+    alloc_calls = []
+
+    def fake_zeroed_mxfp8(rows, columns, device, *, buffers=None):
+        token = SimpleNamespace(rows=rows, columns=columns, device=device)
+        alloc_calls.append(token)
+        return token
+
+    monkeypatch.setattr(attn_mod, "allocate_zeroed_mxfp8_dense_rows", fake_zeroed_mxfp8)
+    monkeypatch.setattr(dense_epilogues, "allocate_zeroed_mxfp8_dense_rows", fake_zeroed_mxfp8)
+    monkeypatch.setattr(attn_mod, "MXFP8LinearWeight", FakeMXFP8Weight)
+    monkeypatch.setattr(attn_mod, "QuantizedProjection", FakeProj)
+    monkeypatch.setattr(attn_mod, "PreparedFp8SparseAttention", FakeSparse)
+    monkeypatch.setattr(attn_mod, "declare", lambda _session, _reqs: None)
+    monkeypatch.setattr(attn_mod, "register_finalizer", lambda _session, _fn, **_kw: None)
+    monkeypatch.setattr(attn_mod, "persistent_copy", lambda t: t)
+    monkeypatch.setattr(attn_mod.sm103, "is_sm103", lambda _d: False)
+    monkeypatch.setattr(attn_mod.qsa, "Caps", lambda **kw: SimpleNamespace(group_budget=512, **kw))
+    monkeypatch.setattr(attn_mod.qsa, "invocation_from_tensors", lambda *a, **kw: None)
+    monkeypatch.setattr(attn_mod.qsa, "plan", lambda *a, **kw: FakePlan())
+    monkeypatch.setattr(attn_mod.paged_kv_write, "Caps", lambda **kw: SimpleNamespace(**kw))
+    monkeypatch.setattr(attn_mod.paged_kv_write, "plan", lambda *a, **kw: FakePlan())
+    monkeypatch.setattr(attn_mod.qsa_fixtures, "input_factory", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
+
+    tokens, q_heads, kv_heads, hidden = 2048, 16, 2, 128
+    cpu = torch.device("cpu")
+    scratch = attn_mod.QSAScratch.allocate(tokens, cpu, q_heads=q_heads, kv_heads=kv_heads, hidden_size=hidden)
+    source = torch.zeros((tokens, hidden), dtype=torch.bfloat16)
+
+    # Mark source.device.type as "cuda" via a lightweight wrapper on device comparison.
+    class FakeCudaTensor(torch.Tensor):
+        @property
+        def device(self):
+            return SimpleNamespace(type="cuda")
+
+    source_cuda = source.as_subclass(FakeCudaTensor)
+    state = attn_mod.QSAState(
+        main_k_cache=torch.zeros((2, 64, kv_heads, 256), dtype=torch.float8_e4m3fn),
+        main_v_cache=torch.zeros((2, 64, kv_heads, 256), dtype=torch.float8_e4m3fn),
+        compressed_k_cache=torch.zeros((2, 16, 1, 128), dtype=torch.bfloat16),
+        raw_k_ring=torch.zeros((2, 4, 128), dtype=torch.bfloat16),
+        raw_logical_positions=torch.zeros((2, 4), dtype=torch.int32),
+        raw_rope_positions=torch.zeros((2, 4, 3), dtype=torch.int32),
+        raw_interval_start_positions=torch.zeros((2,), dtype=torch.int32),
+    )
+    metadata = attn_mod.QSAMetadata.allocate(tokens=tokens, batch=2, context=128, page_size=64, device=cpu)
+    rotary = SimpleNamespace(cos=torch.zeros((128, 128)), sin=torch.zeros((128, 128)))
+    module = SimpleNamespace(
+        q_norm=FakeNorm(256, eps=1e-6),
+        k_norm=FakeNorm(256, eps=1e-6),
+        indexer=SimpleNamespace(
+            q_layernorm=SimpleNamespace(weight=torch.ones(128)),
+            k_layernorm=SimpleNamespace(weight=torch.ones(128)),
+        ),
+        config=SimpleNamespace(rms_norm_eps=1e-6),
+    )
+    weights = {
+        "qkv_proj": FakeMXFP8Weight(),
+        "indexer.index_qk_proj": FakeMXFP8Weight(),
+        "o_proj": FakeMXFP8Weight(),
+        "k_scale": torch.ones(1, dtype=torch.float32),
+        "v_scale": torch.ones(1, dtype=torch.float32),
+    }
+
+    # Two layers sharing one QSAScratch allocate only one shared mxfp8_output example.
+    layer0 = attn_mod.PreparedAttention(
+        module, weights, source_cuda, scratch, state, metadata, rotary,
+        session=None, name="l0", projection_workspace=object(),
+    )
+    layer1 = attn_mod.PreparedAttention(
+        module, weights, source_cuda, scratch, state, metadata, rotary,
+        session=None, name="l1", projection_workspace=object(),
+    )
+    assert len(alloc_calls) == 1
+    assert layer0.projections["o_proj"].encoded is alloc_calls[0]
+    assert layer1.projections["o_proj"].encoded is alloc_calls[0]
+    assert layer0.sparse.encoded is alloc_calls[0]
+    assert not hasattr(layer0, "o_proj_encoding")
+    assert layer0._qsa_groups_only is True
+    assert layer0._qsa_topk_offset_bytes == 256
+
+    layer0.workspace = torch.empty(16, dtype=torch.uint8)
+    layer0.functional(session=None)
+    layer0._finalize_functional()
+    assert layer0.scratch is None
+    assert layer0.projections["o_proj"].encoded is None
+    assert layer0.sparse.encoded is None
+
+    # projection_workspace=None must skip MXFP8 pre-encoding instead of failing in QuantizedProjection.
+    layer_no_ws = attn_mod.PreparedAttention(
+        module, weights, source_cuda, scratch, state, metadata, rotary,
+        session=None, name="l_nows", projection_workspace=None,
+    )
+    assert layer_no_ws.projections["o_proj"].encoded is None
+    assert layer_no_ws.sparse.outputs_mxfp8 is False
+
+    # _attn_structural_tag distinguishes SM121 sparse flags.
+    assert _attn_structural_tag(layer0, is_qsa=True) != _attn_structural_tag(layer_no_ws, is_qsa=True)
+
+    # Unaligned offset (% 16 != 0) must be rejected.
+    layout_box["offset"] = 4
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        attn_mod.PreparedAttention(
+            module, weights, source_cuda, scratch, state, metadata, rotary,
+            session=None, name="l_bad_align", projection_workspace=object(),
         )
+
+    # Undersized total_nbytes must be rejected.
+    layout_box["offset"] = 256
+    layout_box["total_nbytes"] = 512
+    with pytest.raises(ValueError, match="layout size"):
+        attn_mod.PreparedAttention(
+            module, weights, source_cuda, scratch, state, metadata, rotary,
+            session=None, name="l_bad_size", projection_workspace=object(),
+        )
+
+
+def test_prepared_gdn_l2_ring_wiring_and_structural_tag(monkeypatch):
+    from hyperflare_recipes.components import gated_delta, gdn_l2_ring
+    from hyperflare_recipes.recipes.qwen38.staged import _attn_structural_tag
+
+    seen_prewarm = []
+    seen_op = []
+
+    class FakeRing:
+        workspace_nbytes = 64
+        channels = 8192
+        conv_state_length = 3
+        conv_ring_shape = (64, 8192)
+        o_ring_shape = (64, 4096)
+        handle = 77
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+        def prewarm(self, **kwargs):
+            seen_prewarm.append(kwargs)
+
+    monkeypatch.setattr(gdn_l2_ring, "PreparedGdnL2Ring", FakeRing)
+    monkeypatch.setattr(gdn_l2_ring, "_gdn_prefill_l2_ring_op", lambda *args: seen_op.append(args))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d: (12, 1))
+    import b12x.preparation as b12x_prep
+    import b12x.quantization.mxfp8 as b12x_mxfp8
+
+    monkeypatch.setattr(b12x_prep, "require_prepared", lambda _p, _id: SimpleNamespace(algorithm="sequential"))
+    monkeypatch.setattr(b12x_mxfp8, "dense_scale_storage", lambda t: t)
+
+    gdn = object.__new__(gated_delta.PreparedGDN)
+    gdn.partitions = None
+    gdn.recovered = None
+    gdn.chunked = None
+    gdn.mode = "prefill"
+    gdn.tokens = 2048
+    gdn.sequences = 2
+    gdn.key_heads = 16
+    gdn.value_heads = 32
+    gdn.device = SimpleNamespace(type="cuda")
+    gdn.conv_plan = object()
+    gdn.recurrent_plan = object()
+    gdn.conv_binding = None
+    gdn.recurrent_binding = SimpleNamespace(scratch=torch.empty((16,), dtype=torch.uint8))
+    gdn.encoding_layout = (((2048, 4096), torch.float8_e4m3fn), ((2048, 128), torch.uint8), ((2048, 128), torch.uint8))
+    gdn.output_encoding = SimpleNamespace(
+        values=torch.empty((2048, 4096), dtype=torch.float8_e4m3fn),
+        scale_rows=torch.empty((2048, 128), dtype=torch.uint8),
+        scale_mma=torch.empty((2048, 128), dtype=torch.uint8),
+    )
+    gdn.scratch = SimpleNamespace(
+        projected_qkv=torch.empty((2048, 8192), dtype=torch.bfloat16),
+        z=torch.empty((2048, 4096), dtype=torch.bfloat16),
+        a=torch.empty((2048, 32), dtype=torch.bfloat16),
+        b=torch.empty((2048, 32), dtype=torch.bfloat16),
+    )
+    gdn.state = SimpleNamespace(
+        convolution=torch.empty((4, 8192, 3), dtype=torch.bfloat16),
+        recurrent=torch.empty((4, 32, 128, 128), dtype=torch.float32),
+    )
+    gdn.conv_weight = torch.empty((8192, 4), dtype=torch.bfloat16)
+    gdn.module = SimpleNamespace(
+        A_log=torch.zeros(32),
+        dt_bias=torch.zeros(32),
+        norm=SimpleNamespace(variance_epsilon=1e-6, weight=torch.ones(128), activation="silu"),
+    )
+    meta = SimpleNamespace(
+        query_start_loc=torch.zeros(3, dtype=torch.int32),
+        convolution_slots=torch.zeros(2, dtype=torch.int64),
+        fresh=torch.ones(2, dtype=torch.bool),
+        accepted_tokens=torch.zeros(2, dtype=torch.int32),
+        initial_state_indices=torch.zeros(2, dtype=torch.int64),
+        final_state_indices=torch.zeros(2, dtype=torch.int64),
+        checkpoint_state_indices=torch.zeros(2, dtype=torch.int64),
+        checkpoint_offsets=torch.zeros(2, dtype=torch.int32),
+        num_seqs=torch.tensor([2], dtype=torch.int32),
+        num_tokens=torch.tensor([2048], dtype=torch.int32),
+    )
+    gdn.metadata = meta
+    gdn.fused_qkvzba = True
+    gdn.fused_qkvz = False
+    gdn.parallel_projections = None
+
+    # Use CPU tensors when _finalize_functional allocates ws_warm/gathered_warm.
+    orig_empty = torch.empty
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda *a, **kw: orig_empty(*a, **{**kw, "device": torch.device("cpu")}),
+    )
+
+    gdn._finalize_functional()
+    assert isinstance(gdn.l2_ring, FakeRing)
+    assert len(seen_prewarm) == 1
+    assert gdn.output_encoding is None
+    assert gdn.scratch is None
+
+    # Structural tag must distinguish l2_ring vs standard prefill.
+    tag_with_ring = _attn_structural_tag(gdn, is_qsa=False)
+    gdn_no_ring = SimpleNamespace(**{k: getattr(gdn, k) for k in (
+        "mode", "recovered", "chunked", "conv_plan", "encoding_layout",
+        "fused_qkvzba", "fused_qkvz", "parallel_projections",
+    )}, l2_ring=None)
+    assert tag_with_ring != _attn_structural_tag(gdn_no_ring, is_qsa=False)
+
+    # _functional_sequence dispatches to _gdn_prefill_l2_ring_op with handle 77.
+    out, encoded = gdn._functional_sequence(
+        orig_empty((2048, 8192), dtype=torch.bfloat16),
+        orig_empty((2048, 4096), dtype=torch.bfloat16),
+        orig_empty((2048, 32), dtype=torch.bfloat16),
+        orig_empty((2048, 32), dtype=torch.bfloat16),
+        metadata=meta,
+    )
+    assert len(seen_op) == 1
+    assert seen_op[0][-1] == 77
+    assert out is encoded[0]
