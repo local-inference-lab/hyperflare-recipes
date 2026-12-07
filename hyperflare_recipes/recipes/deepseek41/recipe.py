@@ -161,21 +161,35 @@ class DeepSeek41Parameters(RecipeParameters):
         status_label=lambda v: "packed prefill" if v else None,
     )
     # Recipe capability constraints (never CLI flags or manifest entries).
-    # Single-host PCIe collectives (DcpAllToAll / DmaAllReduce) lack a TP3 gather and
-    # 24-element-aligned DMA fallback chunks; cross-host SM121 (GB10, 1 GPU/host over RoCE)
-    # uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
+    # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
+    # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
     vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6)
-    row_shard_prefill_world_sizes: tuple[int, ...] = (4,)
+    row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
+
+    @staticmethod
+    def _pcie_dcp_supports_tp3() -> bool:
+        try:
+            from b12x.comm.pcie.pcie_dcp_a2a import SUPPORTED_WORLD_SIZES
+            return 3 in SUPPORTED_WORLD_SIZES
+        except Exception:
+            return False
 
     def _allowed_vocabulary_parallel_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
-        if context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus):
+        if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
             return (3, *self.vocabulary_parallel_world_sizes)
         return self.vocabulary_parallel_world_sizes
 
     def _allowed_row_shard_prefill_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
-        if context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus):
-            return (3, *self.row_shard_prefill_world_sizes)
+        if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
+            return tuple(sorted({3, *self.row_shard_prefill_world_sizes}))
         return self.row_shard_prefill_world_sizes
+
+    def _is_unified_offload_export(self, context: ParameterContext) -> bool:
+        return (
+            self.tiered_moe_offload.enabled
+            and not self.tiered_moe_offload.offload_only
+            and getattr(context, "command", None) == "export"
+        )
 
     def __post_init__(self):
         if type(self.row_shard_prefill) is not bool:
@@ -203,7 +217,7 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.vocabulary_parallel_sampling:
             allowed_vocab = self._allowed_vocabulary_parallel_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_vocab)
-        if self.row_shard_prefill:
+        if self.row_shard_prefill and not self._is_unified_offload_export(context):
             allowed_row_shard = self._allowed_row_shard_prefill_world_sizes(context)
             sizes = tuple(size for size in sizes if size in allowed_row_shard)
         return sizes
@@ -250,9 +264,9 @@ class DeepSeek41Parameters(RecipeParameters):
                 raise UsageError("reference SM103 preparation does not support --steering-sidecar")
         if self.row_shard_attention and not self.row_shard_prefill:
             raise UsageError("--row-shard-attention requires --row-shard-prefill")
-        if self.tiered_moe_offload.enabled and self.row_shard_prefill:
+        if self.tiered_moe_offload.enabled and self.row_shard_prefill and not self._is_unified_offload_export(context):
             raise UsageError("--enable-offload cannot accompany --row-shard-prefill")
-        if self.row_shard_prefill:
+        if self.row_shard_prefill and not self._is_unified_offload_export(context):
             if context.world_size is not None:
                 if context.world_size < 2:
                     raise UsageError("--row-shard-prefill requires tensor parallelism")
@@ -265,6 +279,32 @@ class DeepSeek41Parameters(RecipeParameters):
                     )
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
+
+    def unified_export_entries(
+        self, context: ParameterContext, *, kernel_cache, staging_dir=None,
+    ):
+        entries = super().unified_export_entries(
+            context, kernel_cache=kernel_cache, staging_dir=staging_dir,
+        )
+        if entries is None or not self.row_shard_prefill:
+            return entries
+        adjusted = []
+        for entry in entries:
+            if entry.parameters.tiered_moe_offload.enabled:
+                child_params = replace(
+                    entry.parameters,
+                    row_shard_prefill=False,
+                    row_shard_attention=False,
+                )
+                strip_flags = tuple(dict.fromkeys((
+                    *entry.strip_flags,
+                    "--row-shard-prefill",
+                    "--row-shard-attention",
+                )))
+                adjusted.append(replace(entry, parameters=child_params, strip_flags=strip_flags))
+            else:
+                adjusted.append(entry)
+        return tuple(adjusted)
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)

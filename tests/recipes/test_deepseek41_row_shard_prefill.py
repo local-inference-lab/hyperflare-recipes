@@ -50,7 +50,7 @@ def _make_plan(*, gpus: tuple[Gpu, ...], row_shard_prefill: bool) -> Plan:
 def test_recipe_and_plan_gate_row_shard_prefill_to_tp4(monkeypatch):
     from dataclasses import replace
 
-    assert ds_recipe.RECIPE.parameters.row_shard_prefill_world_sizes == (4,)
+    assert ds_recipe.RECIPE.parameters.row_shard_prefill_world_sizes == (2, 4)
 
     default_cfg = PreparationConfig()
     assert default_cfg.row_shard_prefill is False
@@ -61,8 +61,11 @@ def test_recipe_and_plan_gate_row_shard_prefill_to_tp4(monkeypatch):
         with pytest.raises(TypeError, match="row_shard_prefill must be a boolean"):
             replace(ds_recipe.RECIPE.parameters, row_shard_prefill=invalid)
 
+    for world in (2, 4):
+        valid_plan = _make_plan(gpus=_sm120_gpus(world), row_shard_prefill=True)
+        assert valid_plan.parameters.row_shard_prefill is True
+
     valid_plan = _make_plan(gpus=_sm120_gpus(4), row_shard_prefill=True)
-    assert valid_plan.parameters.row_shard_prefill is True
 
     captured = {}
 
@@ -83,9 +86,16 @@ def test_recipe_and_plan_gate_row_shard_prefill_to_tp4(monkeypatch):
     assert result == "prepared"
     assert captured["config"].row_shard_prefill is True
 
+    monkeypatch.setattr(ds_recipe.DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(lambda: False))
     for world in (3, 6):
         with pytest.raises(UsageError, match="--row-shard-prefill is not supported at TP"):
             _make_plan(gpus=_sm120_gpus(world), row_shard_prefill=True)
+
+    monkeypatch.setattr(ds_recipe.DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(lambda: True))
+    tp3_plan = _make_plan(gpus=_sm120_gpus(3), row_shard_prefill=True)
+    assert tp3_plan.parameters.row_shard_prefill is True
+    with pytest.raises(UsageError, match="--row-shard-prefill is not supported at TP"):
+        _make_plan(gpus=_sm120_gpus(6), row_shard_prefill=True)
 
     with pytest.raises(UsageError, match="not qualified on SM103"):
         _make_plan(gpus=_sm120_gpus(4, capability=(10, 3)), row_shard_prefill=True)
@@ -2301,7 +2311,10 @@ def test_roce_parameters_and_plan_accept_sm121_tp3_row_shard_and_vocab_parallel_
     assert captured["config"].vocabulary_parallel_sampling is True
     assert captured["config"].hosts == ("spark1", "spark2", "spark3")
 
-    # Single-host PCIe TP3 has no native TP3 gather and must be rejected explicitly.
+    # Single-host PCIe TP3 requires TP3 support in b12x DcpAllToAll; without it, reject explicitly.
+    from b12x.comm.pcie import pcie_dcp_a2a
+
+    monkeypatch.setattr(pcie_dcp_a2a, "SUPPORTED_WORLD_SIZES", (2, 4, 6))
     for kw in (
         {"vocabulary_parallel_sampling": True},
         {"row_shard_prefill": True},
@@ -2319,6 +2332,19 @@ def test_roce_parameters_and_plan_accept_sm121_tp3_row_shard_and_vocab_parallel_
                 hosts=("same-host", "same-host", "same-host"),
                 parameters=replace(ds_recipe.RECIPE.parameters, **kw),
             )
+
+    monkeypatch.setattr(pcie_dcp_a2a, "SUPPORTED_WORLD_SIZES", (2, 3, 4, 6))
+    for kw in (
+        {"vocabulary_parallel_sampling": True},
+        {"row_shard_prefill": True},
+        {"row_shard_prefill": True, "row_shard_attention": True},
+    ):
+        cfg = PreparationConfig(
+            devices=(0, 1, 2),
+            hosts=None,
+            parameters=replace(ds_recipe.RECIPE.parameters, **kw),
+        )
+        assert len(cfg.devices) == 3
 
 
 @pytest.mark.parametrize("tokens", [1536, 3072, 6144])

@@ -354,10 +354,16 @@ class PreparationConfig(BasePreparationConfig):
         if len(self.devices) == 3 and not spans_hosts and (
             self.vocabulary_parallel_sampling or self.row_shard_prefill
         ):
-            raise ValueError(
-                "TP3 vocabulary-parallel sampling and row-sharded prefill require cross-host RoCE ranks;"
-                " single-host PCIe TP3 has no native TP3 gather"
-            )
+            try:
+                from b12x.comm.pcie.pcie_dcp_a2a import SUPPORTED_WORLD_SIZES as _dcp_worlds
+                has_pcie_tp3 = 3 in _dcp_worlds
+            except Exception:
+                has_pcie_tp3 = False
+            if not has_pcie_tp3:
+                raise ValueError(
+                    "TP3 vocabulary-parallel sampling and row-sharded prefill require cross-host RoCE ranks"
+                    " or TP3 support in b12x DcpAllToAll"
+                )
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
