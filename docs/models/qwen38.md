@@ -50,8 +50,10 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
     `dflash2`).
   - `--force-moe-decode-a16`: packs NVFP4 target routed experts as W4A16 for
-    decode/verification while keeping calibrated A4 prefill; requires SM120/SM121
-    and rank-local intermediate width divisible by 64 (TP1/2).
+    decode/verification while keeping calibrated A4 prefill; requires SM120/SM121,
+    rank-local intermediate width divisible by 64 (TP1/2), and at least one
+    NVFP4 routed-expert layer (all-MXFP8 checkpoints fail closed; hybrid
+    checkpoints keep MXFP8 routed layers on A8).
   - `--expert-scale-compression csf`: losslessly compresses NVFP4 routed-expert
     scales on SM120/SM121 with shared per-rank scratch; incompatible with
     `--enable-offload`.

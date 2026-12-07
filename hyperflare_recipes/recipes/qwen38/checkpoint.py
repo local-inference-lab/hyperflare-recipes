@@ -198,7 +198,7 @@ def _validate_config(config: dict) -> QwenGeometry:
                 continue
             if name.endswith(".experts"):
                 fmt, mode = expert_format(actual, name)
-                if name.startswith("mtp.") and fmt == "nvfp4_csf":
+                if name.startswith("mtp.") and fmt not in ("nvfp4", "mxfp4"):
                     raise CheckpointError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
             elif name == ple_key:
                 ple_entry = actual.get(name)
