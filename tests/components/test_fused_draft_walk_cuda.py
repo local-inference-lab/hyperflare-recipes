@@ -120,7 +120,8 @@ def _apply_mode(mode, *, state, slots, gens, live, base_offset, features, unary,
         _set_params(state, 1.0, 1.0, 0.35)
     elif mode == "penalties_and_inblock_repeat":
         _set_params(state, 0.8, 0.95, 0.01, 1.35, 0.25, 0.15)
-        ids[:, :, 1], unary[:, :, 1] = 1, 8.0
+        col = min(1, support - 1)
+        ids[:, :, col], unary[:, :, col] = 1, 8.0
     elif mode == "penalty_overflow":
         state.histogram.fill_(2)
         state.parameters[:, 5] = -torch.finfo(torch.float32).max
@@ -140,15 +141,36 @@ def _apply_mode(mode, *, state, slots, gens, live, base_offset, features, unary,
             state.grammar_mask[1].fill_(-1)
     elif mode == "nan_invalidation_and_invalid_prop":
         _set_params(state, 1.0, 0.95, 0.0, 1.25, 0.2, 0.1)
-        unary[:, 0, 2], unary[:, 1, 0] = float("nan"), 5.0
+        unary[:, 0, min(2, support - 1)] = float("nan")
+        if depth > 1:
+            unary[:, 1, 0] = 5.0
+    elif mode == "neg_nan_and_posinf_topk1":
+        state.top_k.fill_(1)
+        neg_nan = torch.tensor([0xFFC00000], dtype=torch.uint32).view(torch.float32).item()
+        unary[0, 0, min(1, support - 1)] = neg_nan
+        if batch > 1:
+            unary[1, 0, 0] = float("inf")
+            if support > 1:
+                unary[1, 0, 1] = neg_nan
     elif mode == "pos_inf_score_invalidation":
-        unary[:, 0, 1] = float("inf")
+        unary[:, 0, min(1, support - 1)] = float("inf")
         if depth > 1:
             unary[:, 1, 0] = 4.0
     elif mode == "duplicate_shortlist_ids":
-        ids[:, :, 2], ids[:, :, 3] = ids[:, :, 0], ids[:, :, 1]
+        if support >= 4:
+            ids[:, :, 2], ids[:, :, 3] = ids[:, :, 0], ids[:, :, 1]
+        elif support >= 2:
+            ids[:, :, 1] = ids[:, :, 0]
+    elif mode == "duplicate_shortlist_ids_tight_topk":
+        state.top_k.fill_(min(2, support))
+        if support >= 4:
+            ids[:, :, 2], ids[:, :, 3] = ids[:, :, 0], ids[:, :, 1]
+        elif support >= 2:
+            ids[:, :, 1] = ids[:, :, 0]
     elif mode == "out_of_range_ids_and_pred":
-        ids[:, :, 0], ids[:, :, 1] = -1, vocab + 5
+        ids[:, :, 0] = -1
+        if support > 1:
+            ids[:, :, 1] = vocab + 5
         initial_pred[-1] = vocab + 2
         if batch > 1:
             initial_pred[0] = -3
@@ -156,8 +178,10 @@ def _apply_mode(mode, *, state, slots, gens, live, base_offset, features, unary,
         features.zero_()
         ids[:, :, 0] = 0
         unary.fill_(-10.0)
-        unary[:, :, 0], unary[:, :, 1] = 3.0, 2.0
-        state.top_k.fill_(2)
+        unary[:, :, 0] = 3.0
+        if support > 1:
+            unary[:, :, 1] = 2.0
+        state.top_k.fill_(min(2, support))
     elif mode == "inactive_duplicate_stale_slots":
         live.fill_(max(1, batch - 1))
         if batch >= 2:
@@ -176,6 +200,8 @@ def _apply_mode(mode, *, state, slots, gens, live, base_offset, features, unary,
     (2, 5, 512, 16, 192),   # Multi-tile R=192 exercising second tile + r_valid tail masking.
     (4, 3, 17, 12, 12),     # Small vocab < top_k=20 and non-power-of-two support & rank_dim.
     (2, 5, 512, 20, 64),    # Non-power-of-two support > 16 (K_PAD=32).
+    (2, 1, 8, 16, 16),      # vocab < support and minimum depth=1 (D_PAD=2).
+    (2, 2, 32, 1, 16),      # Minimum support=1 (K_PAD=2, K_OUT=1 in compact mode).
 ])
 @torch.no_grad()
 def test_fused_walk_matches_reference_across_all_sampling_modes(batch, depth, vocab, support, rank_dim):
@@ -226,7 +252,8 @@ def test_fused_walk_matches_reference_across_all_sampling_modes(batch, depth, vo
         "temperature_scale", "tiny_temperature", "top_p_ties", "min_p_renorm",
         "penalties_and_inblock_repeat", "penalty_overflow", "signed_zero_penalties",
         "grammar_partial", "grammar_exhaustion_and_invalid_prop", "nan_invalidation_and_invalid_prop",
-        "pos_inf_score_invalidation", "duplicate_shortlist_ids", "out_of_range_ids_and_pred",
+        "neg_nan_and_posinf_topk1", "pos_inf_score_invalidation",
+        "duplicate_shortlist_ids", "duplicate_shortlist_ids_tight_topk", "out_of_range_ids_and_pred",
         "token_zero_kept_and_padded", "inactive_duplicate_stale_slots", "rng_offset_wrap",
     )
 
@@ -298,6 +325,25 @@ def test_fused_walk_matches_reference_across_all_sampling_modes(batch, depth, vo
         ref_dense = torch.zeros((batch, depth, vocab), dtype=torch.float32, device=device).scatter_add_(2, ref_sids, ref_sprobs)
         c_dense = torch.zeros((batch, depth, vocab), dtype=torch.float32, device=device).scatter_add_(2, c_sids, c_sprobs)
         torch.testing.assert_close(c_dense, ref_dense, atol=1e-6, rtol=1e-6)
+
+        # 3. Scatter mode with HAS_ACTIVE_LIMITS=True masks OutValid while keeping support payloads intact.
+        if mode == "default_topk20":
+            masked_state = block.begin(device)
+            assert can_fused_selector_draft_walk(
+                selector.weights, features, unary, ids, initial_pred, state, slots, gens, live, seed, base_offset,
+                masked_state, active=active, limits=limits, compact=False,
+            )
+            fused_selector_draft_walk(
+                selector.weights, features, unary, ids, initial_pred, state, slots, gens, live, seed, base_offset,
+                masked_state, active=active, limits=limits, compact=False,
+            )
+            torch.cuda.synchronize()
+            step_range = torch.arange(depth, device=device)[:, None]
+            expected_valid = ref_state["valid"] & active[None, :] & (step_range < (limits[None, :] - 1))
+            assert torch.equal(masked_state["valid"], expected_valid)
+            assert torch.equal(masked_state["sampled"], ref_state["sampled"])
+            assert torch.equal(masked_state["support_ids"], ref_state["support_ids"])
+            torch.testing.assert_close(masked_state["support_probabilities"], ref_state["support_probabilities"], atol=1e-6, rtol=1e-6)
 
 
 @pytest.mark.parametrize("batch,depth,pre_sliced", [(1, 7, True), (8, 5, True), (32, 7, True), (4, 5, False)])

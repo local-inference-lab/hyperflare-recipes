@@ -93,7 +93,7 @@ def _shortlist_candidates(Scores, Ids, Candidates, id_stride, V: tl.constexpr,
                           SUPPORT: tl.constexpr, POOL: tl.constexpr, K: tl.constexpr):
     row = tl.program_id(0)
     index = tl.arange(0, POOL)
-    # Padding keeps top-k cutoffs above the support size valid without duplicate token IDs.
+    # Fill non-shortlist candidate slots with distinct low token IDs when top-k exceeds support.
     padding = index - SUPPORT
     token = tl.load(Ids + row * id_stride + index, index < SUPPORT, other=0)
     token = tl.where(index < SUPPORT, token, padding)
@@ -1074,20 +1074,8 @@ def _fused_selector_draft_walk(
         s_present = sorted_keys != -9223372036854775808
         s_finite = s_present & (s_scores == s_scores) & (s_scores != float("inf")) & (s_scores != -float("inf"))
 
-        at_k = (k_offs == top_k - 1) & s_present
-        has_at_k = tl.max(at_k.to(tl.int32), axis=0) != 0
-        at_k_has_nan = tl.max((at_k & (s_scores != s_scores)).to(tl.int32), axis=0) != 0
-        at_k_score = tl.max(tl.where(at_k, s_scores, -float("inf")), axis=0)
-        pivot = tl.where(has_at_k, tl.where(at_k_has_nan, float("nan"), at_k_score), -float("inf"))
-        if V < 64:
-            earlier_match = (
-                (token_i32[:, None] == token_i32[None, :])
-                & present[None, :]
-                & (k_offs[None, :] < k_offs[:, None])
-            )
-            is_dup = present & (tl.sum(earlier_match.to(tl.int32), axis=1) > 0)
-            dup_count = tl.sum(is_dup.to(tl.int32), axis=0)
-            pivot = tl.where(top_k > (V + dup_count), float("nan"), pivot)
+        # Top-k keeps every candidate tied with the k-th score; an absent rank top_k - 1 leaves pivot at -inf.
+        pivot = tl.max(tl.where((k_offs == top_k - 1) & s_present, s_scores, -float("inf")), axis=0)
         kept = s_finite & (s_scores >= pivot)
         max_kept = tl.max(tl.where(kept, s_scores, -float("inf")), axis=0)
         weights = tl.where(kept, tl.exp(s_scores - max_kept), 0.0)

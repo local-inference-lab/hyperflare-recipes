@@ -191,8 +191,9 @@ def _assert_cuda_matches_cpu(*, functional=False, draft_context_lag=1, **kwargs)
     dict(batch=4, capacity=8, width=8, with_history=True, with_rng=True, with_records=True, with_limits=True, functional=True),
     dict(batch=8, capacity=8, width=8, with_history=True, with_rng=True, with_records=True, draft_context_lag=None),
     dict(batch=6, capacity=8, width=6, token_capacity=8, verification_width=8, with_history=True, with_rng=True, with_records=True),
-    dict(batch=12, capacity=12, width=4, token_capacity=8, verification_width=6, with_history=False, with_rng=False, with_records=True),
-    dict(batch=24, capacity=32, width=8, with_history=True, with_rng=True, with_records=True, with_limits=True, functional=True),
+    dict(batch=6, capacity=4, width=6, token_capacity=8, verification_width=8, with_history=True, with_rng=True, with_records=True, with_limits=True, functional=True),
+    dict(batch=16, capacity=12, width=4, token_capacity=8, verification_width=6, with_history=False, with_rng=False, with_records=True),
+    dict(batch=32, capacity=32, width=8, with_history=True, with_rng=True, with_records=True, with_limits=True, functional=True),
     dict(batch=64, capacity=64, width=16, with_history=True, with_rng=True, with_records=True, with_limits=True, functional=True),
     dict(batch=8, capacity=4, width=4, with_history=True, with_rng=True, with_records=True, draft_context_lag=0),
     dict(batch=1, capacity=8, width=32, token_capacity=32, with_history=True, with_rng=True, with_records=True),
@@ -262,9 +263,44 @@ def test_fused_speculative_commit_edge_cases(functional):
             seed=41 + bad_live,
         )
 
+    # Non-power-of-two batch/capacity error and boundary edge cases without history or RNG.
+    def setup_non_pow2_errors(st, sl, gn, lv, inp, acc, lim, rng):
+        sl[:] = torch.tensor([0, 1, 0, 2, 3, -1], dtype=torch.int32)
+        gn[:] = torch.tensor([st.generation[int(s)] if 0 <= int(s) < st.capacity else 0 for s in sl])
+        lv[0] = 6
+        acc.valid[1] = False
+        acc.proposed_count[1] = 0
+        acc.accepted_drafts[1] = 0
+        acc.token_ids[1] = -1
+        st.generated_tokens[2] = st.max_new_tokens[2]
+        st.status[2] = RUNNING
+        st.max_new_tokens[3] = 100
+        st.eos_count[3] = 1
+        st.eos_token_ids[3, 0] = 23
+        inp[4] = torch.tensor([st.pending_token[3], 11, 12, 13])
+        acc.token_ids[4] = torch.tensor([11, 12, 13, 23])
+        acc.proposed_count[4] = 4
+        acc.accepted_drafts[4] = 3
+        acc.offered_drafts[4] = 3
+
+    _assert_cuda_matches_cpu(
+        batch=6, capacity=4, width=4, token_capacity=8, verification_width=6,
+        with_history=False, with_rng=False, with_records=True, with_limits=True,
+        functional=functional, setup_fn=setup_non_pow2_errors, seed=53,
+    )
+    _assert_cuda_matches_cpu(
+        batch=16, capacity=12, width=4, token_capacity=8, verification_width=6,
+        with_history=False, with_rng=False, with_records=True,
+        functional=functional,
+        setup_fn=lambda st, sl, gn, lv, inp, acc, lim, rng: lv.fill_(17),
+        seed=59,
+    )
+
 
 @pytest.mark.parametrize("with_optionals", [False, True])
-def test_fused_speculative_commit_mutation_visibility(with_optionals):
+def test_fused_speculative_commit_mutation_visibility(monkeypatch, with_optionals):
+    # Force Triton kernel dispatch so this test inspects Triton mutation visibility even on SM103 hosts.
+    monkeypatch.setattr("hyperflare_recipes.components.sm103_inkling2_seams_kernel.loaded_if_ready", lambda device: None)
     st = DeviceRequestState.allocate("cuda", vocab_size=248320, capacity=8)
     if with_optionals:
         st.ple_history = torch.zeros((8, 2), dtype=torch.int64, device="cuda")
