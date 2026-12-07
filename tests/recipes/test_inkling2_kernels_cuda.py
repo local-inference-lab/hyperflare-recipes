@@ -804,3 +804,46 @@ def test_decoder_verify_batch_commit_wiring_cuda(compact_logits):
             r_f = pool_fallback.ring_rows(cl, kind).view(KV_DTYPE)
             assert torch.equal(r_b[1].view(torch.uint8), r_f[1].view(torch.uint8))
             assert torch.allclose(r_b.float(), r_f.float(), rtol=0.15, atol=1e-2)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("tokens", [257, 512, 2048, 8192])
+def test_prefill_message_gate_is_bit_deterministic(tokens):
+    """Tiled prefill message gate matches reference, compiled forwards, and repeats bit-identically."""
+    from ignition.preparation.compilation import compile_forward
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(71)
+    hidden, rank, eps = 2304, 64, 1e-6
+    s0 = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16)
+    s1 = torch.randn(tokens, hidden, device=device, dtype=torch.bfloat16)
+    queries = torch.randn(4, hidden, device=device, dtype=torch.float32) * (hidden ** -0.5)
+    dest = torch.randn(tokens, hidden, device=device, dtype=torch.float32)
+    norm = torch.randn(hidden, device=device, dtype=torch.bfloat16)
+    down = (torch.randn(rank, 2 * hidden, device=device) * 0.02).to(torch.bfloat16)
+    gain = (torch.randn(hidden, rank, device=device) * 0.02).to(torch.bfloat16)
+    forget = (torch.randn(hidden, rank, device=device) * 0.02).to(torch.bfloat16)
+    gw = GateWeights(
+        down=down,
+        forget_gain=torch.cat((forget, gain), dim=0).contiguous(),
+        forget_t=forget.t().contiguous(),
+        gain_t=gain.t().contiguous(),
+    )
+    gate = PreparedMessageGate(gw, norm, stream_idx=0, num_streams=4, tokens=tokens, hidden=hidden, eps=eps)
+    assert gate.use_tiled_fg
+    router = PreparedCrossPassRouter(queries, tokens=tokens, hidden=hidden, eps=eps)
+    n0, n1, probs = router(s0, s1)
+    first = gate(dest, n0, n1, probs)
+    ref = _reference_controller(dest, s0, s1, queries[0], down, gain, forget, norm, eps)
+    cos = torch.nn.functional.cosine_similarity(first.float().flatten(), ref.float().flatten(), dim=0)
+    rel_l2 = (first.float() - ref.float()).norm() / ref.float().norm()
+    assert cos.item() >= 0.9999, f"prefill T={tokens} cos={cos.item()}"
+    assert rel_l2.item() <= 1.5e-2, f"prefill T={tokens} rel_l2={rel_l2.item()}"
+    for _ in range(5):
+        again = gate(dest, n0, n1, probs)
+        assert torch.equal(first, again)
+    if tokens in (257, 512):
+        compiled_gate = torch.compile(gate, fullgraph=True)
+        assert torch.equal(compiled_gate(dest, n0, n1, probs), first)
+        aot_gate = compile_forward(lambda: gate(dest, n0, n1, probs))
+        assert torch.equal(aot_gate(), first)
