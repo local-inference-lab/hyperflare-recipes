@@ -212,7 +212,7 @@ def test_sm121_fp8_sparse_attention_matches_fp32_reference(rows: int):
     ref_mx = mxfp8.quantize_mxfp8_rows_torch(got_bf16.flatten(1))
     torch.testing.assert_close(o_vals.view(torch.uint8), ref_mx.values.view(torch.uint8), atol=0.0, rtol=0.0)
     torch.testing.assert_close(o_sr, ref_mx.scale_rows.view(torch.uint8), atol=0.0, rtol=0.0)
-    torch.testing.assert_close(o_sm, ref_mx.scale_mma.view(torch.uint8), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(o_sm.permute(3, 4, 1, 5, 2, 0), ref_mx.scale_mma.view(torch.uint8), atol=0.0, rtol=0.0)
 
     sample_rows = [0, 1, 3, 4, 15, split - 2, split - 1, split, split + 1, split + 8, live_rows - 1, live_rows]
     ref = _ref_sparse_gqa(
@@ -244,7 +244,11 @@ def test_gdn_l2_ring_matches_linear_prefill_bit_exact():
     case = PrefillCase(recipe="gdn", key_heads=key_heads, value_heads=value_heads, lengths=(512, 1400))
     vals = make_inputs(case, device=device)
     args = dict(vals)
-    args["a"], args["b"] = args.pop("raw_g"), args.pop("raw_beta")
+    a_live, b_live = args.pop("raw_g"), args.pop("raw_beta")
+    args["a"] = torch.zeros((tokens, value_heads), dtype=a_live.dtype, device=device)
+    args["b"] = torch.zeros((tokens, value_heads), dtype=b_live.dtype, device=device)
+    args["a"][: a_live.shape[0]] = a_live
+    args["b"][: b_live.shape[0]] = b_live
 
     projected = torch.randn((tokens, conv_dim), dtype=torch.bfloat16, device=device) * 0.25
     z = torch.randn((tokens, value_heads, head_dim), dtype=torch.bfloat16, device=device) * 0.25
