@@ -11,6 +11,7 @@ and recurrence output DRAM traffic while preserving bit-exact semantics.
 from __future__ import annotations
 
 import itertools
+from typing import Any
 import weakref
 
 import torch
@@ -444,6 +445,21 @@ class PreparedGdnL2Ring:
         self._warmed = False
         self.handle = next(_RING_HANDLES)
         _RING_CONTEXTS[self.handle] = self
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Omit non-picklable retained program and stream handles when serializing forwards for AOT workers."""
+        state = self.__dict__.copy()
+        for key in (
+            "layout",
+            "caps",
+            "resources",
+            "programs",
+            "_conv_compiled",
+            "_norm_compiled",
+            "_tail_zero_compiled",
+        ):
+            state[key] = None
+        return state
 
     def _build_binding(
         self,

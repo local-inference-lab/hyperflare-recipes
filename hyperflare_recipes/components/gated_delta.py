@@ -1023,7 +1023,7 @@ class PreparedGDN:
                 encoded[2],
                 l2_ring.handle,
             )
-            return encoded[0], encoded
+            return projected, encoded
         convolved = torch.empty((self.tokens, module.conv_dim), dtype=torch.bfloat16, device=projected.device)
         if self.conv_plan is not None:
             gathered, request_ids = (torch.empty_strided(shape, stride, dtype=dtype, device=projected.device)

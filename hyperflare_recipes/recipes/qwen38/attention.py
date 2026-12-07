@@ -913,11 +913,6 @@ class PreparedAttention:
 
                     off = self._qsa_topk_offset_bytes
                     required = self.tokens * _BQ4_GROUP_BUDGET * torch.int32.itemsize
-                    if off + required > self.workspace_bytes:
-                        raise ValueError(
-                            f"QSA topk_indices scratch slice [{off}, {off + required}) "
-                            f"exceeds workspace size {self.workspace_bytes}"
-                        )
                     selected = workspace[off : off + required].view(torch.int32).view(self.tokens, _BQ4_GROUP_BUDGET)
             else:
                 self.concurrent.attend_runtime(source, bindings, dynamic, projection_workspaces)

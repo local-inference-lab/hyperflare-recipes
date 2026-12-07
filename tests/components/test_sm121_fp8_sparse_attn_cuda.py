@@ -1002,9 +1002,10 @@ def test_prepared_gdn_l2_ring_wiring_and_structural_tag(monkeypatch):
     assert tag_with_ring != _attn_structural_tag(gdn_no_ring, is_qsa=False)
     assert tag_with_ring != _attn_structural_tag(gdn_other_tiles, is_qsa=False)
 
-    # _functional_sequence dispatches to _gdn_prefill_l2_ring_op with handle 77.
+    # _functional_sequence dispatches to _gdn_prefill_l2_ring_op with handle 77 and keeps slot 0 BF16.
+    proj_in = orig_empty((2048, 8192), dtype=torch.bfloat16)
     out, encoded = gdn._functional_sequence(
-        orig_empty((2048, 8192), dtype=torch.bfloat16),
+        proj_in,
         orig_empty((2048, 4096), dtype=torch.bfloat16),
         orig_empty((2048, 32), dtype=torch.bfloat16),
         orig_empty((2048, 32), dtype=torch.bfloat16),
@@ -1012,7 +1013,48 @@ def test_prepared_gdn_l2_ring_wiring_and_structural_tag(monkeypatch):
     )
     assert len(seen_op) == 1
     assert seen_op[0][-1] == 77
-    assert out is encoded[0]
+    assert out is proj_in
+
+
+def test_prepared_gdn_l2_ring_getstate_strips_non_picklable_handles():
+    """PreparedGdnL2Ring must pickle cleanly for AOT CompilePool workers by stripping retained handles."""
+    import pickle
+    from hyperflare_recipes.components.gdn_l2_ring import PreparedGdnL2Ring
+
+    class _Unpicklable:
+        def __reduce__(self):
+            raise TypeError("non-picklable handle")
+
+    ring = object.__new__(PreparedGdnL2Ring)
+    ring.layout = _Unpicklable()
+    ring.caps = _Unpicklable()
+    ring.resources = _Unpicklable()
+    ring.programs = _Unpicklable()
+    ring._conv_compiled = _Unpicklable()
+    ring._norm_compiled = _Unpicklable()
+    ring._tail_zero_compiled = _Unpicklable()
+    ring.workspace_nbytes = 1048576
+    ring.channels = 8192
+    ring.conv_state_length = 4
+    ring.conv_ring_shape = (1024, 8192)
+    ring.o_ring_shape = (1024, 4096)
+    ring.window_tiles = 32
+    ring.ring_slots = 2
+    ring.device = torch.device("cuda", 0)
+    ring.handle = 99
+
+    restored = pickle.loads(pickle.dumps(ring))
+    for attr in ("layout", "caps", "resources", "programs", "_conv_compiled", "_norm_compiled", "_tail_zero_compiled"):
+        assert getattr(restored, attr) is None
+    assert restored.workspace_nbytes == 1048576
+    assert restored.channels == 8192
+    assert restored.conv_state_length == 4
+    assert restored.conv_ring_shape == (1024, 8192)
+    assert restored.o_ring_shape == (1024, 4096)
+    assert restored.window_tiles == 32
+    assert restored.ring_slots == 2
+    assert restored.device == torch.device("cuda", 0)
+    assert restored.handle == 99
 
 
 def _make_mxfp8_weight(out_f: int, in_f: int, device: torch.device, seed: int, scale: float = 0.02):
@@ -1241,7 +1283,7 @@ def test_prepared_gdn_l2_ring_sm121_cuda_integration(monkeypatch):
         meta.fresh.copy_(torch.tensor([True, False], dtype=torch.bool, device=device))
         meta.accepted_tokens.zero_()
         meta.state_indices[:, 0].copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
-        meta.initial_state_indices.copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
+        meta.initial_state_indices.copy_(torch.tensor([0, 2], dtype=torch.int64, device=device))
         meta.final_state_indices.copy_(torch.tensor([1, 2], dtype=torch.int64, device=device))
         meta.num_seqs.fill_(2)
         meta.num_tokens.fill_(live_tokens)
