@@ -156,9 +156,10 @@ class _HostTransferWorker:
                     copy_stream.synchronize()
                 elif opcode == OPCODE_DEV_TO_HOST:
                     with torch.cuda.stream(copy_stream):
-                        tmp = flat_dev[dev_off : dev_off + nbytes].clone()
+                        self.host_pool[host_off : host_off + nbytes].copy_(
+                            flat_dev[dev_off : dev_off + nbytes], non_blocking=True,
+                        )
                     copy_stream.synchronize()
-                    self.host_pool[host_off : host_off + nbytes].copy_(tmp.cpu())
 
                 if self.use_device_completions:
                     self._signal_buf[0] = signal_value
@@ -3052,9 +3053,10 @@ class _VarRateHostTransferWorker:
                     copy_stream.synchronize()
                 elif opcode == OPCODE_DEV_TO_HOST:
                     with torch.cuda.stream(copy_stream):
-                        tmp = flat_dev[dev_off : dev_off + nbytes].clone()
+                        self.host_pool[host_off : host_off + nbytes].copy_(
+                            flat_dev[dev_off : dev_off + nbytes], non_blocking=True,
+                        )
                     copy_stream.synchronize()
-                    self.host_pool[host_off : host_off + nbytes].copy_(tmp.cpu())
 
                 if self.use_device_completions:
                     self._signal_buf[0] = signal_value
@@ -3352,7 +3354,7 @@ def test_tiered_moe_cuda_varrate_init_demand_and_wait_bind_p8(kernel_mod):
         active[3][0] = -1
         active[3][1] = 0
         active[4][0] = 0
-        active[4][1] = 999999
+        active[4][1] = int(state[2][9].item()) + 999999
         active[5][0] = 1
         active[5][1] = 1
 

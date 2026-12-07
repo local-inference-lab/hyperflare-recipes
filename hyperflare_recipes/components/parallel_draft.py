@@ -793,11 +793,12 @@ class PreparedParallelDraftRound:
         prefetcher = self._early_embed_prefetcher
         if features is None or prefetcher is None:
             return False
+        ctx_offset = 0 if getattr(getattr(self, "draft", None), "logit_pre_sliced", False) else self.owner.logit_offset
         ctx_aligned = align_proposal_draft_ctx(
             features,
             batch=self.batch,
             width=self.width,
-            logit_offset=self.owner.logit_offset,
+            logit_offset=ctx_offset,
             active=active,
         )
         if ctx_aligned is None:
@@ -1219,8 +1220,9 @@ class PreparedParallelDraftRound:
             proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
             sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets,
             steering_scales=getattr(o.inputs, "steering_scales", None))
+        ctx_offset = 0 if getattr(getattr(self, "draft", None), "logit_pre_sliced", False) else o.logit_offset
         draft_ctx = (
-            gather_packed_draft_ctx(proposal.features, metadata, batch=b, logit_offset=o.logit_offset)
+            gather_packed_draft_ctx(proposal.features, metadata, batch=b, logit_offset=ctx_offset)
             if getattr(self.decoder, "accepts_draft_ctx", False)
             else None
         )
