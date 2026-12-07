@@ -229,10 +229,18 @@ def supports_triton_combine_norm(
     # below 64 tokens tuned b12x _PackedCombineNorm (10 warps/CTA) + Inductor add wins,
     # and without MLP fusion b12x remains competitive when L2-hot below 1024 tokens.
     min_tokens = 64 if fuse_mlp else 1024
+    if device.type != "cuda":
+        return False
+    cap = torch.cuda.get_device_capability(device)
+    if cap == (12, 1):
+        # Cap SM121 standalone combine-norm to the qualified tokens <= 4096 range so
+        # ineligible larger prefills (e.g. rank-320 at 8192 tokens) stay on b12x.
+        if tokens > 4096:
+            return False
+    elif cap != (12, 0):
+        return False
     return (
-        device.type == "cuda"
-        and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
-        and hidden > 0
+        hidden > 0
         and hidden % 512 == 0
         and streams == 4
         and tokens >= min_tokens

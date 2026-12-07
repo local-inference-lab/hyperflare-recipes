@@ -236,10 +236,13 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
     assert supports_triton_gate(64, 320, 2560, 4, cuda_dev) is False
     assert _supports_fused_ple_triton("prefill", cuda_dev, 1, allow_fused_triton=True, hidden_size=2048) is False
 
-    # SM121 enables combine_norm and rank=256 combine_down / gate (excluding unmeasured rank=320 and PLE).
+    # SM121 enables standalone combine_norm up to 4096 tokens and rank=256 combine_down / gate
+    # (excluding >4096 standalone fallback for rank=320, unmeasured rank=320, and PLE).
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
     assert supports_triton_combine_norm(4096, cuda_dev, hidden=2048, fuse_mlp=False) is True
     assert supports_triton_combine_norm(4096, cuda_dev, hidden=2048, fuse_mlp=True) is True
+    assert supports_triton_combine_norm(8192, cuda_dev, hidden=2560, fuse_mlp=False) is False
+    assert supports_triton_combine_norm(8192, cuda_dev, hidden=2560, fuse_mlp=True) is False
     assert supports_tiled_combine_down(
         8192, 8192, 256, torch.empty((272, 8192), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
     ) is True

@@ -876,10 +876,18 @@ class PreparedHyperconnectionGate:
         self._mxfp8_options = {**self._mxfp8_options, "WRITE_BF16": True}
         dev = self.weight.device
         src_d = torch.empty((self.rows, self.rank), dtype=torch.bfloat16, device=dev)
-        comb_d = torch.empty((self.rows, self.streams * self.hidden), dtype=torch.bfloat16, device=dev)
+        comb_d = (
+            self.workspace
+            if self.workspace is not None and tuple(self.workspace.shape) == (self.rows, self.streams * self.hidden)
+            else torch.empty((self.rows, self.streams * self.hidden), dtype=torch.bfloat16, device=dev)
+        )
         ir_d = torch.ones((self.rows, self.streams), dtype=torch.float32, device=dev)
         g_d = torch.ones((self.streams * self.hidden,), dtype=torch.float32, device=dev)
-        out_d = torch.empty((self.rows, self.hidden), dtype=torch.bfloat16, device=dev)
+        out_d = (
+            self.output
+            if self.output is not None
+            else torch.empty((self.rows, self.hidden), dtype=torch.bfloat16, device=dev)
+        )
         (vals_shape, vals_dt), (sr_shape, sr_dt), (sm_shape, sm_dt) = self._mxfp8_layout
         vals_d = torch.empty(vals_shape, dtype=vals_dt, device=dev)
         sr_d = (
