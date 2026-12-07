@@ -4,7 +4,7 @@
 """Shared scratch and persistent state ownership for complete GLM text stacks."""
 
 import os
-from dataclasses import fields
+from dataclasses import fields, is_dataclass
 from pathlib import Path
 
 import pytest
@@ -24,7 +24,7 @@ def scratch_tensors(scratch, prefix=""):
         name = f"{prefix}{field.name}"
         if isinstance(value, torch.Tensor):
             yield name, value
-        elif value is not None:
+        elif is_dataclass(value):
             yield from scratch_tensors(value, f"{name}.")
 
 
@@ -71,6 +71,7 @@ def test_serial_graph_variants_share_storage_with_exact_shapes(world, rank):
             assert tensor.dtype == expected[name].dtype, name
             backing = base.kda.projected_input[:, -128:] if name == "kda.forget_input" and tokens == 1 else storage[name]
             assert tensor.data_ptr() == backing.data_ptr(), name
+        assert view.kda.encoded_o_proj_buffers is base.kda.encoded_o_proj_buffers
         assert view.mla.index.page_table.shape == (tokens if mode == "decode" else 1, 8)
         view.residual.fill_(tokens)
         assert torch.all(base.residual[:tokens] == tokens)
@@ -233,7 +234,7 @@ def test_prepared_mtp_selects_fused_all_reduce_rmsnorm_when_runtime_fits(monkeyp
     monkeypatch.setattr(glm_mod, "Glm5NextTextAttention", lambda cfg, idx: SimpleNamespace(eval=lambda: None))
     monkeypatch.setattr(glm_mod, "Glm5NextTextMoE", lambda cfg: SimpleNamespace(eval=lambda: None))
     monkeypatch.setattr(mtp_module, "PreparedEmbedding", FakeEmbedding)
-    monkeypatch.setattr(mtp_module, "UnquantizedProjection", FakeProjection)
+    monkeypatch.setattr(mtp_module, "prepare_projection", FakeProjection)
     monkeypatch.setattr(mtp_module, "PreparedGlmMLA", FakeAttention)
     monkeypatch.setattr(mtp_module, "PreparedGlmMoe", FakeMoe)
     monkeypatch.setattr(mtp_module, "PreparedVocabularyProjection", FakeHead)
