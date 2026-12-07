@@ -17,7 +17,11 @@ from hyperflare_recipes.components.moe import RouteRecord, RouterScratch
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.recipes.deepseek41 import attention as ds_attention, decoder, engram as ds_engram, recipe as ds_recipe
-from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig, _prefill_dma_tokens
+from hyperflare_recipes.recipes.deepseek41.bootstrap import (
+    PreparationConfig,
+    _prefill_dma_tokens,
+    _prefill_uses_dma,
+)
 from ignition.planning import Gpu, Plan, UsageError
 from ignition.preparation.scratch import ScratchArena
 
@@ -1875,6 +1879,38 @@ def test_prefill_dma_tokens_tight_row_shard_and_fallbacks():
     assert _prefill_dma_tokens(make_cfg(chunk=16384, overlap=False)) == 19712
     assert _prefill_dma_tokens(make_cfg(chunk=16384, prompt_logprobs=True)) == 19712
     assert _prefill_dma_tokens(make_cfg(chunk=8192, row_shard=False)) == 9856
+
+
+def test_tp3_non_dma_aligned_prefill_capacities_route_to_pcie_collective():
+    from ignition.components.capacity import prefill_capacities
+
+    # At TP=3 (5120 % 3 != 0), DmaAllReduce requires rows % 3 == 0 (and half-chunk
+    # rows % 3 == 0 when stream_overlap pipelines >= 1024), so 512/1024 fall back to
+    # the PCIe all-reduce channel while 1536/3072/4608/6144 stay on DmaAllReduce.
+    for cap in (256, 512, 1024):
+        assert _prefill_uses_dma(cap, 3, stream_overlap=True) is False
+    for cap in (1536, 3072, 4608, 6144):
+        assert _prefill_uses_dma(cap, 3, stream_overlap=True) is True
+    # TP=2 and TP=4 satisfy 5120 % (world * 8) == 0 for every >= 512 capacity.
+    for world in (2, 4):
+        for cap in (512, 1024, 1536, 2048, 3072, 4096, 6144):
+            assert _prefill_uses_dma(cap, world, stream_overlap=True) is True
+
+    base = PreparationConfig()
+    cfg_6144 = PreparationConfig(
+        devices=(0, 1, 2),
+        parameters=replace(base.parameters, prefill_chunk=6144, row_shard_prefill=True),
+    )
+    assert cfg_6144.pcie_all_reduce_tokens >= 1024
+    assert _prefill_dma_tokens(cfg_6144) == 3072
+
+    cfg_5120 = PreparationConfig(
+        devices=(0, 1, 2),
+        parameters=replace(base.parameters, prefill_chunk=5120, row_shard_prefill=True),
+    )
+    assert cfg_5120.pcie_all_reduce_tokens >= 5120
+    assert _prefill_dma_tokens(cfg_5120) == 1536
+    assert prefill_capacities(6144) == (256, 512, 1024, 1536, 3072, 4608, 6144)
 
 
 def test_engram_all_to_all_chunk_math_at_tight_dma_tokens():

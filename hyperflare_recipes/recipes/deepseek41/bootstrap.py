@@ -454,8 +454,21 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def pcie_all_reduce_tokens(self):
-        # Cover [5 * decode_tokens, 5120] BF16 Engram reductions in one PCIe all-reduce.
-        return max(self.all_reduce_tokens, 5 * self.decode_tokens)
+        # Cover [5 * decode_tokens, 5120] BF16 Engram reductions and any prefill
+        # capacities that cannot satisfy DmaAllReduce native shard alignment (e.g.
+        # 512 / 1024 on TP=3/6 where 5120 % world != 0) in one PCIe all-reduce.
+        world = len(self.devices)
+        fallback_prefill = [
+            capacity
+            for capacity in self.prefill_capacities
+            if not _prefill_uses_dma(capacity, world, stream_overlap=self.stream_overlap)
+        ]
+        fallback_prefill.extend(
+            packed
+            for _, _, packed in self.packed_prefill_shapes
+            if not _prefill_uses_dma(packed, world, stream_overlap=self.stream_overlap)
+        )
+        return max(self.all_reduce_tokens, 5 * self.decode_tokens, *fallback_prefill)
 
     @property
     def completion_token_capacity(self):
@@ -549,6 +562,19 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
     return confidence
 
 
+def _prefill_uses_dma(capacity: int, world: int, *, stream_overlap: bool) -> bool:
+    """Return whether a prefill capacity satisfies DmaAllReduce shard alignment."""
+    if capacity < 512 or world <= 1:
+        return False
+    align = world * 8
+    if (capacity * 5120) % align != 0:
+        return False
+    if stream_overlap and capacity >= 1024 and capacity % 2 == 0:
+        if ((capacity // 2) * 5120) % align != 0:
+            return False
+    return True
+
+
 def _prefill_dma_tokens(config) -> int:
     """Compute the DmaAllReduce token capacity needed across all prepared prefill graphs.
 
@@ -562,27 +588,32 @@ def _prefill_dma_tokens(config) -> int:
         return ((cap * 6 + 4) // 5 + 63) // 64 * 64
 
     world = len(config.devices)
+    dma_caps = tuple(
+        cap
+        for cap in config.prefill_capacities
+        if _prefill_uses_dma(cap, world, stream_overlap=config.stream_overlap)
+    )
+    if not dma_caps:
+        return _full_tokens(config.prefill_chunk_size)
     if (
         not config.row_shard_prefill
         or not config.stream_overlap
         or config.prompt_logprobs
         or world <= 1
     ):
-        return _full_tokens(config.prefill_chunk_size)
+        return _full_tokens(max(dma_caps))
 
     align = 2 * world * 128
     needed = 0
-    for cap in config.prefill_capacities:
-        if cap < 512:
-            continue
+    for cap in dma_caps:
         if cap >= 1024 and cap % align == 0:
             needed = max(needed, cap // 2)
         else:
             needed = max(needed, _full_tokens(cap))
     for _, _, packed in getattr(config, "packed_prefill_shapes", ()):
-        if packed >= 512:
+        if _prefill_uses_dma(packed, world, stream_overlap=config.stream_overlap):
             needed = max(needed, _full_tokens(packed))
-    return needed or _full_tokens(config.prefill_chunk_size)
+    return needed or _full_tokens(max(dma_caps))
 
 
 def _collective_runtimes(config, group, device, *, coordinator, core_storage, verification_samples):
@@ -630,9 +661,16 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
         prefill = None
     else:
         collective = create_all_reduce_runtime(group, device, max_tokens=config.pcie_all_reduce_tokens, hidden_size=5120, ipc=ipc)
-        dma_tokens = _prefill_dma_tokens(config)
-        prefill = create_dma_all_reduce_runtime(group, device,
-            max_tokens=dma_tokens, hidden_size=5120, ipc=ipc)
+        has_dma_prefill = any(
+            _prefill_uses_dma(cap, len(config.devices), stream_overlap=config.stream_overlap)
+            for cap in config.prefill_capacities
+        )
+        if has_dma_prefill:
+            dma_tokens = _prefill_dma_tokens(config)
+            prefill = create_dma_all_reduce_runtime(group, device,
+                max_tokens=dma_tokens, hidden_size=5120, ipc=ipc)
+        else:
+            prefill = None
     _, local_vocab = TensorParallelShard(0, len(config.devices)).padded_partition(129280, alignment=64)
     vocabulary = create_all_gather_runtime(group, device, max_rows=sample_rows,
         columns=local_vocab * len(config.devices) * 2, ipc=ipc)
@@ -1846,8 +1884,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         if graph_kind == "scored_prefill":
                             storage = scored_storage
                         scratch[name] = storage.rows(capacity, rows)
+                        from b12x.comm import pcie
                         use_prefill_collective = (
-                            prefill_collective is not None and mode == "prefill" and capacity >= 512
+                            prefill_collective is not None
+                            and mode == "prefill"
+                            and capacity >= 512
+                            and (
+                                not isinstance(prefill_collective, pcie.DmaAllReduce)
+                                or _prefill_uses_dma(capacity, shard.world_size, stream_overlap=config.stream_overlap)
+                            )
                         )
                         decoder = decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
                             mode=mode,
@@ -1882,11 +1927,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     steering=has_steering,
                 )
                 scratch[name] = prefill_storage.rows(packed_tokens, batch_rows)
+                from b12x.comm import pcie
+                use_packed_prefill_collective = (
+                    prefill_collective is not None
+                    and packed_tokens >= 512
+                    and (
+                        not isinstance(prefill_collective, pcie.DmaAllReduce)
+                        or _prefill_uses_dma(packed_tokens, shard.world_size, stream_overlap=config.stream_overlap)
+                    )
+                )
                 decoder = decoder_factory(
                     mode_weights, tables, scratch[name], metadata[name], pool,
                     mode="prefill",
                     scoring=None,
-                    runtime=prefill_collective if packed_tokens >= 512 else collective,
+                    runtime=prefill_collective if use_packed_prefill_collective else collective,
                     suffix_runtime=None,
                     vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name, workspace=arena,
