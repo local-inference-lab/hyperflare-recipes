@@ -601,7 +601,7 @@ class PreparedAttention:
                 offset = int(qsa_layout.topk_indices_offset_bytes)
                 required = self.tokens * _BQ4_GROUP_BUDGET * torch.int32.itemsize
                 total_bytes = int(qsa_layout.total_nbytes)
-                topk_nbytes = int(getattr(qsa_layout, "topk_indices_nbytes", required))
+                topk_nbytes = int(qsa_layout.topk_indices_nbytes)
                 if offset < 0 or offset % 16 != 0 or topk_nbytes < required or offset + required > total_bytes:
                     raise ValueError(
                         f"QSA topk_indices scratch slice [{offset}, {offset + required}) "
@@ -872,7 +872,7 @@ class PreparedAttention:
             projection_workspaces = None
         else:
             (projected_qkv, projected_index), projection_workspaces = self.concurrent.project_runtime(source)
-        query, _, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
+        query, gate, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
         paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
             v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
             k_scale=self.constants["k_descale"], v_scale=self.constants["v_descale"])
@@ -912,7 +912,6 @@ class PreparedAttention:
             else:
                 self.concurrent.attend_runtime(source, bindings, dynamic, projection_workspaces)
         if self.sparse is not None and self.sparse.outputs_mxfp8:
-            gate = projected_qkv[:, : self.q_heads * 512].view(self.tokens, self.q_heads, 512)[..., 256:]
             o_encoded = self.sparse(
                 self.state.main_k_cache, self.state.main_v_cache, query=query,
                 selected=selected, block_table=metadata.main_block_table,
@@ -922,7 +921,6 @@ class PreparedAttention:
             )
             return self.projections["o_proj"](query, encoded_bases=o_encoded)
         if self.sparse is not None and self.sparse.fuses_gate:
-            gate = projected_qkv[:, : self.q_heads * 512].view(self.tokens, self.q_heads, 512)[..., 256:]
             gated = self.sparse(
                 self.state.main_k_cache, self.state.main_v_cache, query=query,
                 selected=selected, block_table=metadata.main_block_table,

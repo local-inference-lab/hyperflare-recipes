@@ -127,17 +127,17 @@ def _fp8_sparse_paged_gqa(
                 g = tl.where(use_selected, sel_g, dense_g)
                 pos = tl.where(
                     is_tail,
-                    tail_base + (col - group_tokens),
-                    tl.where(g >= 0, g * 4 + (col & 3), -1),
+                    tail_base.to(tl.int64) + (col - group_tokens),
+                    tl.where((g >= 0) & (g < n_groups), g.to(tl.int64) * 4 + (col & 3), -1),
                 )
                 valid = (col < WIDTH) & tl.where(
                     is_tail,
-                    (pos >= 0) & (pos <= q_pos),
-                    (pos >= 0) & (pos < tail_base),
+                    (pos >= 0) & (pos <= q_pos.to(tl.int64)),
+                    (pos >= 0) & (pos < tail_base.to(tl.int64)),
                 )
             else:
-                pos = tl.load(sel_base + col, mask=col < WIDTH, other=-1)
-                valid = (pos >= 0) & (pos <= q_pos)
+                pos = tl.load(sel_base + col, mask=col < WIDTH, other=-1).to(tl.int64)
+                valid = (pos >= 0) & (pos <= q_pos.to(tl.int64))
             if tl.max(valid.to(tl.int32), axis=0) > 0:
                 safe_pos = tl.where(valid, pos, 0)
                 page_idx = safe_pos >> PAGE_SHIFT
@@ -221,6 +221,7 @@ def _fp8_sparse_sort_bq4(
     p3 = tl.load(Positions + row0 + 3)
     same_contiguous = (
         (r0 >= 0)
+        & (p0 >= 0)
         & (r0 == r1)
         & (r0 == r2)
         & (r0 == r3)
@@ -234,21 +235,27 @@ def _fp8_sparse_sort_bq4(
     if ((p3 + 1) // 4) <= GROUP_BUDGET:
         tl.store(BlockMode + blk, 1)
         return
+    # Mixed dense/sparse boundary block (e.g. p0=2048..p3=2051): route to Mode 2 so dense rows
+    # attend to groups 0..GROUP_BUDGET-1 without reading uninitialized Selected workspace slots.
+    if ((p0 + 1) // 4) <= GROUP_BUDGET:
+        tl.store(BlockMode + blk, 2)
+        return
     tl.store(BlockMode + blk, 0)
 
     idx = tl.arange(0, BLOCK_K)
     q_idx = idx // GROUP_BUDGET
     g_col = idx % GROUP_BUDGET
+    pos_q = p0 + q_idx
+    n_groups_q = (pos_q + 1) // 4
     if DIRECT_GROUPS:
         gid_i = tl.load(
             Selected + (row0 + q_idx) * sel_rs + g_col,
             eviction_policy="evict_first",
         )
-        valid = gid_i >= 0
+        valid = (gid_i >= 0) & (gid_i < n_groups_q)
         gid = gid_i.to(tl.uint32)
     else:
-        pos_q = tl.load(Positions + row0 + q_idx)
-        tail_start_q = ((pos_q + 1) // 4) * 4
+        tail_start_q = n_groups_q * 4
         tok_pos = tl.load(
             Selected + (row0 + q_idx) * sel_rs + g_col * 4,
             eviction_policy="evict_first",
@@ -419,20 +426,25 @@ def _fp8_sparse_paged_gqa_bq4(
         g_in = g_col < ulen
         gid = tl.load(ug_base + g_col, mask=g_in, other=-1, eviction_policy="evict_first")
         gmask = tl.load(um_base + g_col, mask=g_in, other=0, eviction_policy="evict_first").to(tl.int32)
-        pos = gid * 4 + t_local
-        valid_k = g_in & (gid >= 0)
+        pos = gid.to(tl.int64) * 4 + t_local
+        valid_k = g_in & (gid >= 0) & (pos >= 0)
         safe_pos = tl.where(valid_k, pos, 0)
         page_idx = safe_pos >> PAGE_SHIFT
         valid_k = valid_k & (page_idx < TABLE_WIDTH)
         phys_page = tl.load(bt_base + tl.minimum(page_idx, TABLE_WIDTH - 1), mask=valid_k, other=-1).to(tl.int64)
         valid_k = valid_k & (phys_page >= 0)
         safe_page = tl.maximum(phys_page, 0)
-        in_page = (safe_pos & PAGE_MASK).to(tl.int64)
+        in_page = safe_pos & PAGE_MASK
 
         row_off_k = tl.multiple_of(safe_page * key_page_stride + in_page * key_token_stride, HEAD_DIM)
         k_fp8 = tl.load(k_base + row_off_k[:, None] + ds[None, :], mask=valid_k[:, None], other=0.0)
         qk = tl.dot(q_fp8, tl.trans(k_fp8), out_dtype=tl.float32) * eff_scale_log2[:, None]
-        q_valid = valid_k[None, :] & ((gmask[None, :] & q_bit[:, None]) != 0) & (pos[None, :] < tail_start_vec[:, None])
+        q_valid = (
+            valid_k[None, :]
+            & ((gmask[None, :] & q_bit[:, None]) != 0)
+            & (pos[None, :] >= 0)
+            & (pos[None, :] < tail_start_vec[:, None].to(tl.int64))
+        )
         qk = tl.where(q_valid, qk, -float("inf"))
 
         row_off_v = tl.multiple_of(safe_page * value_page_stride + in_page * value_token_stride, HEAD_DIM)

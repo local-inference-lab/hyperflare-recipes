@@ -342,20 +342,20 @@ class PreparedGdnL2Ring:
         scale: float,
         eps: float,
         device: torch.device,
-        window_tiles: int | None = None,
     ) -> None:
         state = require_prepared(recurrent_plan, "sequence.gdn_prefill")
         if getattr(state, "algorithm", getattr(getattr(state, "config", None), "algorithm", "sequential")) != "sequential":
             raise ValueError("L2-ring GDN prefill requires sequential windowed gdn_prefill plan")
         base = state.layout
-        if window_tiles is None and int(base.workspace_windows) <= 2:
+        expected_ws_windows = 2 if int(base.max_windows) > 1 else 1
+        if int(base.workspace_windows) == expected_ws_windows:
             self.layout = base
         else:
             from b12x.sequence._shared.delta_prefill.contract import materialize_layout
 
-            requested_w = int(base.window_tiles) if window_tiles is None else int(window_tiles)
-            target_w = max(1, min(requested_w, int(base.caps.tiles_capacity)))
+            target_w = max(1, min(int(base.window_tiles), int(base.caps.tiles_capacity)))
             max_w = -(-int(base.caps.tiles_capacity) // target_w)
+            expected_ws_windows = 2 if max_w > 1 else 1
             self.layout = materialize_layout(
                 base.caps,
                 layout_type=type(base),
@@ -363,17 +363,19 @@ class PreparedGdnL2Ring:
                 k_split=base.k_split,
                 stages=base.stages,
                 window_tiles=target_w,
-                workspace_windows=2 if max_w > 1 else 1,
+                workspace_windows=expected_ws_windows,
                 max_sequence_tiles=base.max_sequence_tiles,
             )
-        if int(self.layout.workspace_windows) > 2:
+        expected_ws_windows = 2 if int(self.layout.max_windows) > 1 else 1
+        if int(self.layout.workspace_windows) != expected_ws_windows:
             raise ValueError(
-                f"L2-ring GDN prefill requires workspace_windows <= 2 for 2-slot ring indexing, "
-                f"got {self.layout.workspace_windows}"
+                f"L2-ring GDN prefill requires workspace_windows == {expected_ws_windows} "
+                f"for max_windows == {self.layout.max_windows}, got {self.layout.workspace_windows}"
             )
         self.caps = self.layout.caps
         self.window_tiles = int(self.layout.window_tiles)
         self.max_windows = int(self.layout.max_windows)
+        self.ring_slots = expected_ws_windows
         self.workspace_nbytes = int(self.layout.scratch_specs()[0].nbytes)
         self.tiles_capacity = int(self.caps.tiles_capacity)
         self.key_heads = int(key_heads)
@@ -385,8 +387,8 @@ class PreparedGdnL2Ring:
         self.scale = float(scale)
         self.eps = float(eps)
         self.device = device
-        self.conv_ring_shape = (2 * self.window_tiles * 16, self.channels)
-        self.o_ring_shape = (2 * self.window_tiles * 16, self.value_heads * 128)
+        self.conv_ring_shape = (self.ring_slots * self.window_tiles * 16, self.channels)
+        self.o_ring_shape = (self.ring_slots * self.window_tiles * 16, self.value_heads * 128)
         self.conv_state_length = int(conv_plan.query.state_length)
         self.conv_kernel_size = int(conv_plan.query.kernel_size)
         self.conv_state_capacity = int(conv_plan.query.state_capacity)

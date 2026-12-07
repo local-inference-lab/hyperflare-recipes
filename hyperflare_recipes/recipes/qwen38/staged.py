@@ -250,11 +250,12 @@ def _attn_structural_tag(attention, *, is_qsa: bool) -> tuple:
             sharded_mode,
             attention.parallel_projections is not None,
         )
+    l2_ring = getattr(attention, "l2_ring", None)
     return (
         "gdn",
         attention.mode,
         getattr(attention, "fused_verify", None) is not None,
-        getattr(attention, "l2_ring", None) is not None,
+        None if l2_ring is None else (l2_ring.window_tiles, getattr(l2_ring, "ring_slots", 2)),
         attention.recovered is not None,
         attention.chunked is not None,
         attention.conv_plan is not None,
