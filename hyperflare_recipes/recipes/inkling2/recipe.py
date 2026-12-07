@@ -8,7 +8,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 from ignition.declaration import (
-    Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SpeculativeMethod,
+    Checkpoint, RankCosts, RankUsage, Recipe, SpeculativeMethod,
 )
 from ignition.errors import UsageError
 from ignition.parameters import (
@@ -201,9 +201,9 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
     plain_ranks=MappingProxyType({4: RankCosts(26_935_296, 524_288, 5 << 30)}))
 
 
-# Mini benchmark defaults: temperature 1, top_p 1, no top-k
-# filter, and neutral penalties. The TML encoder supplies reasoning effort 0.9.
-MINI_SAMPLING_DEFAULTS = SamplingDefaults(temperature=1., top_p=1., top_k=-1)
+# Mini serves the same evaluated sampling policy and fixed DSpark filter ranges as
+# Small; the TML encoder supplies reasoning effort 0.9.
+MINI_SAMPLING_DEFAULTS = replace(SAMPLING_DEFAULTS)
 
 MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2-mini",
     sampling_defaults=MINI_SAMPLING_DEFAULTS,
