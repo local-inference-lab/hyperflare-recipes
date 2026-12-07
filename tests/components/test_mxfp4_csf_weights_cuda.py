@@ -35,7 +35,8 @@ def expanded_scale(read, name, rows, columns):
 @pytest.fixture(scope="module", params=[("deepseek-v4-flash", 4096, 2048, 2),
                                        ("deepseek-v4-flash", 4096, 2048, 4),
                                        ("deepseek-v4.1-flash", 5120, 2304, 4),
-                                       pytest.param((None, 5120, 2304, 4), id="native-conversion-tp4")])
+                                       pytest.param((None, 5120, 2304, 4), id="native-conversion-tp4"),
+                                       pytest.param((None, 5120, 2304, 8), id="native-conversion-tp8")])
 def experts(request, tmp_path_factory):
     from b12x.moe import fused_moe as moe
 

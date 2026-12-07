@@ -36,7 +36,9 @@ occupy reusable expansion scratch; they do not extend the stored checkpoint.
 
 The Qwen and GLM recipes use A4 expert execution by default. b12x expands their compressed
 scales directly into the native F8_128x4 layout. Its shared format also supports
-packed W4A16 and MXFP4 N64/N256 scale destinations; Qwen3.8 Flash prepared with
+packed W4A16 and MXFP4 N64/N256 scale destinations; reusable MXFP4 N256 CSF expansion
+scratch is padded to 256 rows by 4 scale columns so native scale tails fit without
+enlarging stored checkpoints. Qwen3.8 Flash prepared with
 `--force-moe-decode-a16` uses packed W4A16 experts for decode and verification.
 Ordinary MoE and GEMM kernels
 consume native scales without inline compressed-scale decoding.

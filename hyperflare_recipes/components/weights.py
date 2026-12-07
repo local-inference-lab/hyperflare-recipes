@@ -1676,8 +1676,10 @@ class DirectWeightLoader:
         local, count = last - first, len(prefixes)
         key = count, hidden_size, local
         if key not in scale_scratch:
-            scale_scratch[key] = tuple(torch.empty(shape, dtype=torch.uint8, device=self.device)
-                for shape in ((count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size)))
+            scale_scratch[key] = tuple(
+                torch.empty(shape, dtype=torch.uint8, device=self.device)
+                for shape in _mxfp4_scale_scratch_shapes(count, hidden_size, local)
+            )
         if not any(encoded):
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
                 projection_names=projection_names, scale_compression=scale_compression,
@@ -1708,8 +1710,7 @@ class DirectWeightLoader:
             raise ValueError("MXFP4-CSF experts require nonempty prefixes and 128-aligned hidden width")
         first, last = _aligned_range(intermediate_range, intermediate_size, 32)
         local, count = last - first, len(prefixes)
-        shapes = ((count, hidden_size // 32, 2 * local),
-                  (count, local // 32, hidden_size))
+        shapes = _mxfp4_scale_scratch_shapes(count, hidden_size, local, activation_mode=activation_mode)
         if len(scale_scratch) != 2:
             raise ValueError("MXFP4-CSF experts require two caller-owned scale buffers")
         for scratch, shape in zip(scale_scratch, shapes, strict=True):
@@ -1917,6 +1918,16 @@ class DirectWeightLoader:
         for tensor in (*result.components, result.starts):
             record_numeric_tensor(tensor)
         return result
+
+
+def _mxfp4_scale_scratch_shapes(count, hidden_size, local, *, activation_mode="a8"):
+    if activation_mode == "a8" and local % 128 == 64:
+        return (count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size)
+    w13_rows = (2 * local + 255) // 256 * 256
+    w13_cols = (hidden_size // 32 + 3) // 4 * 4
+    w2_rows = (hidden_size + 255) // 256 * 256
+    w2_cols = (local // 32 + 3) // 4 * 4
+    return (count, w13_cols, w13_rows), (count, w2_cols, w2_rows)
 
 
 def _mxfp4_source_reuse(rows, columns, *, activation_mode, packing, n64_repack):

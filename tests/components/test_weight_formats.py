@@ -39,7 +39,7 @@ def test_mxfp4_csf_loader_preserves_packed_partitions_and_activation(
     monkeypatch.setattr(loader, "_queue_csf_sources", lambda names, **selection: (names, selection))
     monkeypatch.setattr(moe, "plan_weights", lambda **kwargs: SimpleNamespace(**kwargs))
     monkeypatch.setattr(moe, "prepare_weights", lambda **kwargs: SimpleNamespace(**kwargs))
-    shapes = ((2, 256, 8), (2, 256, 8)) if padded else ((2, 4, 64), (2, 1, 128))
+    shapes = ((2, 256, 8), (2, 256, 8)) if padded else ((2, 4, 256), (2, 4, 256))
     scratch = tuple(torch.empty(shape, dtype=torch.uint8) for shape in shapes)
     options = dict(hidden_size=128, intermediate_size=64, intermediate_range=partition,
                    projection_names=("w1", "w3", "w2"), weight_name=weight_name,
@@ -58,9 +58,14 @@ def test_mxfp4_csf_loader_preserves_packed_partitions_and_activation(
     assert prepared.weights.w2_scales[1]["column_range"] == (first // 32, last // 32)
     assert prepared.weights.w13_scale_scratch is scratch[0]
     assert prepared.weights.w2_scale_scratch is scratch[1]
-    options["scale_scratch"] = (torch.empty(1, dtype=torch.uint8), scratch[1])
-    with pytest.raises(ValueError, match="scale scratch"):
-        loader.load_mxfp4_csf_experts(prefixes, **options)
+    for invalid in (
+        (torch.empty(1, dtype=torch.uint8), scratch[1]),
+        (torch.empty((2, 4, 128), dtype=torch.uint8), scratch[1]),
+        (scratch[0], torch.empty((2, 1, 128), dtype=torch.uint8)),
+    ):
+        options["scale_scratch"] = invalid
+        with pytest.raises(ValueError, match="scale scratch"):
+            loader.load_mxfp4_csf_experts(prefixes, **options)
 
 
 @pytest.mark.parametrize("compression", [None, "csf"])
@@ -79,7 +84,7 @@ def test_mxfp4_storage_selection_preserves_projection_order_and_shared_scale_lif
     second = loader.load_mxfp4_experts(names[2:], **options)
     assert first["projection_names"] == ("w1", "w3", "w2")
     assert first["scale_scratch"] is second["scale_scratch"]
-    assert [tuple(tensor.shape) for tensor in first["scale_scratch"]] == [(2, 4, 64), (2, 1, 128)]
+    assert [tuple(tensor.shape) for tensor in first["scale_scratch"]] == [(2, 4, 256), (2, 4, 256)]
     ordinary = loader.load_mxfp4_experts(["draft.expert0"], **options)
     assert ordinary["projection_names"] == ("w3", "w1", "w2")
     assert ordinary["format"] == "mxfp4" and ordinary["activation_mode"] == "a8"
@@ -92,6 +97,12 @@ def test_mxfp4_storage_selection_preserves_projection_order_and_shared_scale_lif
         assert ordinary["scale_scratch"] is not first["scale_scratch"]
         converted = loader.load_mxfp4_experts(["native.expert0", "native.expert1"], **options)
         assert converted["scale_scratch"] is first["scale_scratch"]
+    for local, expected in ((576, [(2, 160, 1152), (2, 18, 5120)]),
+                            (288, [(2, 160, 768), (2, 12, 5120)])):
+        padded_call = loader.load_mxfp4_experts(
+            names[:2], **(options | {"hidden_size": 5120, "intermediate_size": 2304,
+                                     "intermediate_range": (0, local)}))
+        assert [tuple(tensor.shape) for tensor in padded_call["scale_scratch"]] == expected
     with pytest.raises(ValueError, match="complete MXFP4 scale encoding"):
         loader.load_mxfp4_experts([names[0], "draft.expert0"], **options)
     with pytest.raises(ValueError, match="scale compression"):
