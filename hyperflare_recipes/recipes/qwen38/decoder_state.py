@@ -464,7 +464,7 @@ class PreparedResume:
             (rows, 1, 1))
         self.sample_hidden = sample_hidden
         if vocabulary_runtime is None:
-            if isinstance(lm_head_weight, torch.Tensor):
+            if lm_head_weight is None or isinstance(lm_head_weight, torch.Tensor):
                 self.projection = UnquantizedProjection(sample_hidden, lm_head_weight, logits, session=session, name=name)
             else:
                 self.projection = QuantizedProjection(sample_hidden, lm_head_weight, logits,

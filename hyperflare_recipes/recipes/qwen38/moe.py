@@ -141,8 +141,8 @@ class QwenMoeWeights:
             router = router_and_gate[:num_experts]
             shared_gate = router_and_gate[num_experts:num_experts + 1]
         else:
-            router = persistent_copy(router_tmp)
-            shared_gate = persistent_copy(gate_tmp)
+            router = persistent_copy(router_tmp) if isinstance(router_tmp, torch.Tensor) else router_tmp
+            shared_gate = persistent_copy(gate_tmp) if isinstance(gate_tmp, torch.Tensor) else gate_tmp
             del router_tmp, gate_tmp
         shared = SharedExpertWeights.load(loader, layer, gate=shared_gate)
         experts = (
@@ -206,6 +206,7 @@ class QwenMoeScratch:
     routed_output: torch.Tensor
     output: torch.Tensor
     shared: SharedExpertScratch
+    combined_router_logits: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -215,15 +216,31 @@ class QwenMoeScratch:
             raise ValueError("MoE capacity must be positive")
         def zeros(width):
             return torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
-        return cls(zeros(num_experts), RouterScratch.allocate(tokens, device, experts=num_experts, top_k=top_k),
-            zeros(hidden_size), zeros(hidden_size) if output is None else output,
-            SharedExpertScratch.allocate(tokens, device, intermediate=intermediate, hidden_size=hidden_size))
+        # Share one backing buffer between router_logits [tokens, E] and
+        # combined_router_logits [tokens, E + 16] (mutually exclusive per layer).
+        logits_backing = torch.zeros((tokens * (num_experts + 16),), dtype=torch.bfloat16, device=device)
+        router_logits = logits_backing[:tokens * num_experts].view(tokens, num_experts)
+        combined_router_logits = logits_backing.view(tokens, num_experts + 16)
+        return cls(
+            router_logits,
+            RouterScratch.allocate(tokens, device, experts=num_experts, top_k=top_k),
+            zeros(hidden_size),
+            zeros(hidden_size) if output is None else output,
+            SharedExpertScratch.allocate(tokens, device, intermediate=intermediate, hidden_size=hidden_size),
+            combined_router_logits,
+        )
 
     def rows(self, tokens: int) -> QwenMoeScratch:
         if not 0 < tokens <= self.router_logits.shape[0]:
             raise ValueError("MoE rows exceed scratch capacity")
-        return QwenMoeScratch(self.router_logits[:tokens], self.router.rows(tokens),
-            self.routed_output[:tokens], self.output[:tokens], self.shared.rows(tokens))
+        return QwenMoeScratch(
+            self.router_logits[:tokens],
+            self.router.rows(tokens),
+            self.routed_output[:tokens],
+            self.output[:tokens],
+            self.shared.rows(tokens),
+            None if self.combined_router_logits is None else self.combined_router_logits[:tokens],
+        )
 
 
 class PreparedSharedExpert(PreparedMLP):
@@ -343,23 +360,27 @@ class PreparedQwenMoe:
             and tuple(router_and_gate.shape) == (num_experts + 16, hidden_size)
         )
         if self._packed_router_gate:
-            combined_logits = torch.zeros(
-                (route_tokens, num_experts + 16), dtype=torch.bfloat16, device=source.device
+            combined_logits = (
+                scratch.combined_router_logits[:route_tokens]
+                if (
+                    scratch.combined_router_logits is not None
+                    and scratch.combined_router_logits.shape[1] == num_experts + 16
+                    and scratch.combined_router_logits.shape[0] >= route_tokens
+                )
+                else torch.zeros((route_tokens, num_experts + 16), dtype=torch.bfloat16, device=source.device)
             )
             self.router_projection = UnquantizedProjection(route_in, weights.router_and_gate, combined_logits,
                 session=session, name=f"{name}.router_and_gate")
-            self.routing = PreparedRouter(combined_logits[:, :num_experts], self.router.rows(route_tokens),
-                session=session, name=f"{name}.route_topk", num_valid_tokens=num_valid_tokens)
-            self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
-                scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source,
-                include_gate=False)
+            routing_logits = combined_logits[:, :num_experts]
         else:
             self.router_projection = UnquantizedProjection(route_in, weights.router, self.router_logits[:route_tokens],
                 session=session, name=f"{name}.router")
-            self.routing = PreparedRouter(self.router_logits[:route_tokens], self.router.rows(route_tokens),
-                session=session, name=f"{name}.route_topk", num_valid_tokens=num_valid_tokens)
-            self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
-                scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source)
+            routing_logits = self.router_logits[:route_tokens]
+        self.routing = PreparedRouter(routing_logits, self.router.rows(route_tokens),
+            session=session, name=f"{name}.route_topk", num_valid_tokens=num_valid_tokens)
+        self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
+            scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source,
+            include_gate=not self._packed_router_gate)
         self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
             self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
             router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill,
@@ -430,7 +451,7 @@ class PreparedQwenMoe:
             combined = self.router_projection(shard_source)
             routes = self.routing(combined[:, :self.num_experts])
             gate = (
-                combined[:, self.num_experts:self.num_experts + 1].contiguous()
+                combined[:, self.num_experts:self.num_experts + 1]
                 if include_shared_gate
                 else None
             )

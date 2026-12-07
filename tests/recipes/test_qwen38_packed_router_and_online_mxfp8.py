@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -221,8 +222,6 @@ def test_launch_combine_norm_accepts_row_strided_shared_gate(monkeypatch):
     assert launched["args"][8] == inj.stride(0)
     assert launched["args"][9] == 20
 
-    bad_gate = torch.zeros((2, tokens), dtype=torch.bfloat16).t()[:, :1]
-    assert bad_gate.stride() == (1, 4)
     # 1-column view with stride(1) != 1 must be rejected.
     bad_gate = torch.empty_strided((tokens, 1), (4, 2), dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="row-contiguous BF16"):
@@ -236,3 +235,158 @@ def test_launch_combine_norm_accepts_row_strided_shared_gate(monkeypatch):
             shared_projected=block,
             shared_gate=bad_gate,
         )
+
+
+def test_qwen_moe_scratch_shares_combined_router_logits_and_route_shard_keeps_strided_gate():
+    scratch = qwen_moe.QwenMoeScratch.allocate(8, "cpu", intermediate=64, hidden_size=128, num_experts=32, top_k=4)
+    assert scratch.router_logits.shape == (8, 32) and scratch.router_logits.is_contiguous()
+    assert scratch.combined_router_logits is not None
+    assert scratch.combined_router_logits.shape == (8, 48) and scratch.combined_router_logits.is_contiguous()
+    assert scratch.router_logits.data_ptr() == scratch.combined_router_logits.data_ptr()
+
+    sliced = scratch.rows(3)
+    assert sliced.router_logits.shape == (3, 32)
+    assert sliced.combined_router_logits is not None and sliced.combined_router_logits.shape == (3, 48)
+
+    moe = object.__new__(qwen_moe.PreparedQwenMoe)
+    moe._packed_router_gate = True
+    moe.num_experts = 32
+    packed = torch.arange(4 * 48, dtype=torch.bfloat16).reshape(4, 48)
+    moe.router_projection = lambda _src: packed
+    moe.routing = lambda logits: SimpleNamespace(ids=logits[:, :2], weights=logits[:, :2])
+    _ids, _w, gate = moe.route_shard_runtime(torch.zeros((4, 128), dtype=torch.bfloat16), include_shared_gate=True)
+    assert gate is not None
+    assert gate.shape == (4, 1) and gate.stride() == (48, 1)
+    assert gate.data_ptr() == packed[:, 32:33].data_ptr()
+
+
+def test_online_mxfp8_converts_shared_expert_and_qsa_indexer(monkeypatch):
+    from hyperflare_recipes.components import weights as comp_weights
+
+    quantized_calls: list[tuple[str, tuple[int, ...]]] = []
+
+    def fake_quantize(tensor):
+        quantized_calls.append(("quantized", tuple(tensor.shape)))
+        return SimpleNamespace(tag="mxfp8", shape=tuple(tensor.shape))
+
+    monkeypatch.setattr(comp_weights, "quantize_bf16_linear_as_mxfp8", fake_quantize)
+
+    # 1. _load_shared_projections converts BF16 gate_up and down_proj when online_mxfp8=True.
+    shared_loader = SimpleNamespace(
+        online_mxfp8=True,
+        linear_format=lambda _name: "bfloat16",
+        load_linear_group=lambda _names, *, row_ranges=None, temporary=False: torch.zeros((16, 32), dtype=torch.bfloat16),
+        load_linear=lambda _name, *, columns=None, temporary=False: torch.zeros((32, 8), dtype=torch.bfloat16),
+    )
+    gu, down = qwen_moe._load_shared_projections(shared_loader, "p", (0, 8))
+    assert gu.tag == "mxfp8" and down.tag == "mxfp8"
+    assert quantized_calls == [("quantized", (16, 32)), ("quantized", (32, 8))]
+
+    # 2. load_qsa_projections converts BF16 indexer.index_qk_proj when online_mxfp8=True.
+    quantized_calls.clear()
+    qsa_loader = object.__new__(QwenWeightLoader)
+    qsa_loader.geometry = QWEN38_GEOMETRY
+    qsa_loader.shard = TensorParallelShard(0, 1)
+    qsa_loader.online_mxfp8 = True
+    qsa_loader._sources = {}
+    qsa_loader.linear_format = lambda _name: "bfloat16"
+    qsa_loader.load_linear_group = lambda _names, *, row_ranges=None: "qkv"
+    qsa_loader.load_linear = lambda name, *, columns=None, temporary=False: (
+        torch.zeros((64, 32), dtype=torch.bfloat16) if "index_qk_proj" in name else "o_proj"
+    )
+    qsa_out = qsa_loader.load_qsa_projections("model.language_model.layers.3.self_attn")
+    assert qsa_out["indexer.index_qk_proj"].tag == "mxfp8"
+    assert quantized_calls == [("quantized", (64, 32))]
+
+
+def test_prepared_resume_dispatches_bf16_none_and_quantized_lm_head(monkeypatch):
+    from hyperflare_recipes.components import collectives as coll_mod
+    from hyperflare_recipes.components import linear as linear_mod
+    from hyperflare_recipes.recipes.qwen38 import decoder_state as ds
+    from ignition.components import sampling as sampling_mod
+
+    dispatched: list[str] = []
+
+    monkeypatch.setattr(linear_mod, "UnquantizedProjection", lambda *a, **kw: dispatched.append("unquantized") or object())
+    monkeypatch.setattr(linear_mod, "QuantizedProjection", lambda *a, **kw: dispatched.append("quantized") or object())
+    monkeypatch.setattr(
+        sampling_mod,
+        "PreparedSampling",
+        lambda *a, **kw: SimpleNamespace(prepare=lambda: None),
+    )
+    monkeypatch.setattr(coll_mod, "prepare_sampling_broadcast", lambda *a, **kw: None)
+    monkeypatch.setattr(ds, "compile_kernel", lambda *a, **kw: SimpleNamespace(args=()))
+
+    pool = SimpleNamespace(
+        last_hidden=torch.zeros((4, 16), dtype=torch.bfloat16),
+        layout=SimpleNamespace(geometry=SimpleNamespace(hidden_size=16)),
+    )
+    inputs = SimpleNamespace(
+        row_slot_ids=torch.zeros(4, dtype=torch.int32),
+        row_generations=torch.zeros(4, dtype=torch.int32),
+        live_rows=torch.zeros(1, dtype=torch.int32),
+        request_state_rows=torch.zeros(4, dtype=torch.int32),
+        sample_enabled=torch.ones(4, dtype=torch.bool),
+    )
+    requests = SimpleNamespace(
+        generation=torch.zeros(4, dtype=torch.int32),
+        status=torch.zeros(4, dtype=torch.int32),
+        error_code=torch.zeros(4, dtype=torch.int32),
+        consumed_tokens=torch.zeros((4, 1), dtype=torch.int32),
+        pending_token=torch.zeros(4, dtype=torch.int32),
+        capacity=4,
+        vocab_size=32,
+    )
+    sample_hidden = torch.zeros((4, 16), dtype=torch.bfloat16)
+    logits = torch.zeros((4, 32), dtype=torch.float32)
+
+    for weight in (None, torch.zeros((32, 16), dtype=torch.bfloat16), SimpleNamespace(weight="mxfp8")):
+        ds.PreparedResume(
+            inputs,
+            requests,
+            pool,
+            sample_hidden,
+            logits,
+            weight,
+            completion=object(),
+            frame_index=torch.zeros(1, dtype=torch.int32),
+            submission_sequence=torch.zeros(1, dtype=torch.int64),
+            session=None,
+            name="resume",
+        )
+    assert dispatched == ["unquantized", "unquantized", "quantized"]
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="requires CUDA device and FLARE_RUN_CUDA_TESTS=1",
+)
+def test_launch_combine_norm_strided_shared_gate_matches_contiguous_cuda():
+    from hyperflare_recipes.components import hyperconnection_combine as hc
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(17)
+    tokens, hidden, streams, num_experts = 16, 2048, 4, 256
+    state = torch.randn((tokens, streams * hidden), dtype=torch.bfloat16, device=device)
+    block = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device)
+    shared_proj = torch.randn((tokens, hidden), dtype=torch.bfloat16, device=device)
+    inj = torch.randn((tokens, streams), dtype=torch.bfloat16, device=device)
+    gain = torch.randn((streams * hidden,), dtype=torch.float32, device=device)
+    packed = torch.randn((tokens, num_experts + 16), dtype=torch.bfloat16, device=device)
+    strided_gate = packed[:, num_experts:num_experts + 1]
+    contig_gate = strided_gate.contiguous()
+    assert not strided_gate.is_contiguous() and strided_gate.stride() == (num_experts + 16, 1)
+
+    grid = (tokens * streams, 1, 1)
+    options = {"EPS": 1e-6, "H": hidden, "S": streams, "EVICT_RES": False, "FUSE_MLP": True}
+    comb_c, norm_c = hc.launch_combine_norm(
+        state, block, inj, gain, grid=grid, options=options,
+        shared_projected=shared_proj, shared_gate=contig_gate,
+    )
+    comb_s, norm_s = hc.launch_combine_norm(
+        state, block, inj, gain, grid=grid, options=options,
+        shared_projected=shared_proj, shared_gate=strided_gate,
+    )
+    torch.cuda.synchronize(device)
+    torch.testing.assert_close(comb_s, comb_c, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(norm_s, norm_c, atol=0.0, rtol=0.0)

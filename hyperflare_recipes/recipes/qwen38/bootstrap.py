@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -690,7 +690,6 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
             draft_head = converters[config.draft_head_quantization](head)
     if config.online_mxfp8 and weights.tree.lm_head.weight.dtype == torch.bfloat16:
-        from dataclasses import replace as _replace
         from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
 
         bf16_head = weights.tree.lm_head.weight
@@ -699,15 +698,17 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         target_head = draft_head if reused_draft_head else mxfp8_draft_head(bf16_head)
         if has_dflash and draft_head is None:
             draft_head = target_head
+        scale_mma = getattr(target_head.weight, "scale_mma", None)
         delta_bytes = 0 if reused_draft_head else (
-            target_head.weight.values.nbytes + target_head.weight.scale_rows.nbytes
+            target_head.weight.values.nbytes
+            + target_head.weight.scale_rows.nbytes
+            + (0 if scale_mma is None else scale_mma.nbytes)
         )
-        if not has_mtp:
-            weights.tree.lm_head.weight = torch.nn.Parameter(
-                torch.empty(0, dtype=torch.bfloat16, device="meta"), requires_grad=False,
-            )
-            delta_bytes -= bf16_head_bytes
-        weights = _replace(
+        weights.tree.lm_head.weight = torch.nn.Parameter(
+            torch.empty(0, dtype=torch.bfloat16, device="meta"), requires_grad=False,
+        )
+        delta_bytes -= bf16_head_bytes
+        weights = replace(
             weights,
             lm_head=target_head,
             allocated_bytes=max(0, weights.allocated_bytes + delta_bytes),
@@ -1166,6 +1167,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         from .export import disposable_ranges
 
         export_zero_ranges = disposable_ranges(cache=final_cache)
+        head_aliases = (
+            (('draft_head', 'weights.lm_head'),)
+            if draft_head is not None and draft_head is weights.lm_head
+            else ()
+        )
         return PreparedModel(rebuild_weights=declare_weights({'weights': weights, 'mtp': mtp_weights, 'draft': draft_weights, 'draft_head': draft_head}, components={
         'tree.model.language_model.embed_tokens': 'embedding',
         'tree.model.language_model.hyper_connection_mixer': 'hyper-connection',
@@ -1175,7 +1181,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         'mtp': 'mtp',
         'draft': 'draft',
         'draft_head': 'head',
-    }, layers=('layers', 'tree.model.language_model.layers')), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
+    }, layers=('layers', 'tree.model.language_model.layers'), aliases=head_aliases), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
             **tiered_export,
             export_zero_ranges=(*export_zero_ranges, *(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
                                 *((t.data_ptr(), t.nbytes) for t in table.buffers().values()),

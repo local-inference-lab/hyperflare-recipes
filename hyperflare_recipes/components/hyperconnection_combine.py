@@ -814,8 +814,13 @@ def launch_tiled_combine_down(
             raise ValueError(
                 f"fused MLP tiled combine_down requires contiguous BF16 [{expected_tokens}, {hidden}] shared_projected"
             )
-        if shared_gate.ndim != 2 or shared_gate.shape != (tokens, 1) or shared_gate.dtype != torch.bfloat16:
-            raise ValueError("fused MLP tiled combine_down requires BF16 [tokens, 1] shared_gate")
+        if (
+            shared_gate.ndim != 2
+            or shared_gate.shape != (tokens, 1)
+            or shared_gate.dtype != torch.bfloat16
+            or shared_gate.stride(1) != 1
+        ):
+            raise ValueError("fused MLP tiled combine_down requires row-contiguous BF16 [tokens, 1] shared_gate")
     device = state.device
     combined = torch.empty_like(state)
     normalized = torch.empty_like(state)

@@ -1301,7 +1301,7 @@ class PreparedDecoder:
         if not self.sample:
             self.lm_head = None
         elif vocabulary_runtime is None:
-            if isinstance(lm_head_weight, torch.Tensor):
+            if lm_head_weight is None or isinstance(lm_head_weight, torch.Tensor):
                 self.lm_head = UnquantizedProjection(scratch.sample_hidden, lm_head_weight,
                     scratch.logits, session=session, name=f"{name}.lm_head")
             else:

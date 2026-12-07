@@ -566,9 +566,18 @@ hyperconnection streams. Five independent draft attention layers retain the last
 snapshots and restored with the target's GDN, QSA, PLE, and position state.
 Mixed prefill and YaRN contexts above the pinned draft's 262,144-token
 `max_position_embeddings` are rejected; separate prefill and verification graphs
-retain the same target arithmetic. `--online-mxfp8` converts the draft's eligible BF16
-projections, and `--draft-head-quantization nvfp4` or `mxfp8` prepares a separate
-proposal vocabulary head. Target weights retain checkpoint precision.
+retain the same target arithmetic. `--online-mxfp8` converts eligible BF16
+projections in both the DFlash2 draft and the target model to MXFP8 during
+loading: target GDN `in_proj_b`/`in_proj_a` packed into `in_proj_qkvzba` when
+`2 * local_value_heads` is divisible by 32 (Qwen3.8 TP1 and Qwen4-35B TP1/TP2;
+other TP counts retain BF16 `in_proj_ba`), QSA `indexer.index_qk_proj`,
+`shared_expert` `gate_up`/`down_proj`, and `lm_head` (reusing `draft_head` when
+`--draft-head-quantization mxfp8` is set, or sharing the quantized head with
+DFlash2; `lm_head` executes W8A8 when `--native-dense-activations` is enabled
+and A16 otherwise). `--draft-head-quantization nvfp4` or `mxfp8` prepares a
+quantized proposal vocabulary head. Independently of `--online-mxfp8`, BF16
+MoE `gate.weight` and `shared_expert_gate.weight` are packed together with 15
+zero pad rows into one `[E + 16, H]` `router_and_gate` projection per layer.
 
 `ignition export qwen3.8-flash --force-moe-decode-a16` prepares the NVFP4 target
 routed experts as one packed W4A16 weight owner. Decode and speculative
