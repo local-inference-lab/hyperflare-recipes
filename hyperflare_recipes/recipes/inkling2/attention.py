@@ -201,25 +201,29 @@ class PreparedRingWindow:
         return -(-(window - 1 + max_query_tokens) // PAGE_TOKENS)
 
     def __init__(self, key_rings, value_rings, key, value, metadata, *, ring, window, tokens,
-                 mode="prefill", counts=None, staged_key=None, staged_value=None, staged_lengths=None):
+                 counts, mode="prefill", staged_key=None, staged_value=None, staged_lengths=None):
         if mode not in ("prefill", "verify"):
             raise ValueError(f"unsupported ring window mode: {mode}")
         self.key_rings, self.value_rings = key_rings, value_rings
         self.ring, self.window = ring, window
         self.kv_heads, self.dim = key.shape[1], key.shape[2]
+        self._requests = metadata.lengths.numel()
+        self._tokens = tokens
+        if key.shape != (tokens, self.kv_heads, self.dim) or value.shape != (tokens, self.kv_heads, self.dim):
+            raise ValueError("ring window key and value examples must match (tokens, kv_heads, dim)")
+        if counts.numel() != self._requests:
+            raise ValueError("ring window retain counts must match the prepared request capacity")
         row_elems = self.kv_heads * self.dim
         block_e = triton.next_power_of_2(row_elems)
         row_stride = key_rings.stride(0)
         if value_rings.stride(0) != row_stride or key_rings.stride(1) != 1 or value_rings.stride(1) != 1:
             raise ValueError("ring staging requires matching row strides and contiguous ring elements")
-        requests = metadata.lengths.numel()
-        counts = torch.empty((requests,), dtype=torch.int32, device=key.device) if counts is None else counts
         retain_w = min(metadata.max_query_tokens, ring)
         self._retain_opts = dict(
             RING_LEN=ring, RING_ROW_STRIDE=row_stride, ROW_ELEMS=row_elems, MAX_TOKENS=tokens,
             BLOCK_E=block_e, num_warps=4,
         )
-        self._retain_grid = (requests, retain_w, 1)
+        self._retain_grid = (self._requests, retain_w, 1)
         self._retain_compiled = prepare_triton(
             _retain_kv_kernel,
             (key_rings.view(KV_DTYPE), value_rings.view(KV_DTYPE), key, value,
@@ -229,20 +233,15 @@ class PreparedRingWindow:
         self.staged_pages = 0
         self._stage_compiled = self._stage_opts = self._stage_grid = None
         if mode == "prefill":
+            if staged_key is None or staged_value is None or staged_lengths is None:
+                raise ValueError("prefill ring staging requires example staged_key, staged_value, and staged_lengths")
             self.staged_pages = self.staged_page_count(window, metadata.max_query_tokens)
-            count = requests * self.staged_pages
             cap = self.staged_pages * PAGE_TOKENS
-            if staged_key is None:
-                staged_key = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-            if staged_value is None:
-                staged_value = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-            if staged_lengths is None:
-                staged_lengths = torch.empty((requests,), dtype=torch.int32, device=key.device)
             self._stage_opts = dict(
                 RING_LEN=ring, RING_ROW_STRIDE=row_stride, WINDOW=window, CAPACITY=cap,
                 ROW_ELEMS=row_elems, MAX_TOKENS=tokens, BLOCK_E=block_e, num_warps=4,
             )
-            self._stage_grid = (requests, cap, 1)
+            self._stage_grid = (self._requests, cap, 1)
             self._stage_compiled = prepare_triton(
                 _stage_kv_kernel,
                 (key_rings.view(KV_DTYPE), value_rings.view(KV_DTYPE), key, value,
@@ -251,14 +250,21 @@ class PreparedRingWindow:
                 self._stage_grid, **self._stage_opts,
             ).compiled
 
+    def _validate_inputs(self, key, value, m):
+        if m.lengths.numel() != self._requests:
+            raise ValueError("ring window metadata request count differs from the prepared grid")
+        expected = (self._tokens, self.kv_heads, self.dim)
+        if key.shape != expected or value.shape != expected:
+            raise ValueError("ring window key and value shapes differ from the prepared capacity")
+
     def stage(self, key, value, m):
         if self._stage_compiled is None:
             raise RuntimeError("ring staging is only prepared in prefill mode")
-        requests = m.lengths.numel()
-        count = requests * self.staged_pages
+        self._validate_inputs(key, value, m)
+        count = self._requests * self.staged_pages
         staged_key = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
         staged_value = torch.empty((count, PAGE_TOKENS, self.kv_heads, self.dim), dtype=KV_DTYPE, device=key.device)
-        lengths = torch.empty((requests,), dtype=torch.int32, device=key.device)
+        lengths = torch.empty((self._requests,), dtype=torch.int32, device=key.device)
         launch_triton(
             _stage_kv_kernel, self._stage_compiled,
             (self.key_rings.view(KV_DTYPE), self.value_rings.view(KV_DTYPE), key, value,
@@ -268,6 +274,9 @@ class PreparedRingWindow:
         return staged_key, staged_value, lengths
 
     def retain(self, key, value, counts, m):
+        self._validate_inputs(key, value, m)
+        if counts.numel() != self._requests:
+            raise ValueError("ring window retain counts differ from the prepared request capacity")
         launch_triton(
             _retain_kv_kernel, self._retain_compiled,
             (self.key_rings.view(KV_DTYPE), self.value_rings.view(KV_DTYPE), key, value,

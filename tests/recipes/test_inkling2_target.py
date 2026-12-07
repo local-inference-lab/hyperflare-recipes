@@ -165,53 +165,67 @@ def test_checkpoint_attention_fp8_and_fp32_projection(configuration, layer, mode
 @pytest.mark.skipif(os.environ.get('FLARE_RUN_CUDA_TESTS') != '1', reason='requires an assigned SM120 GPU')
 def test_accepted_window_prefix_commits_replay_without_candidate_mutation():
     from hyperflare_recipes.recipes.inkling2.attention import PreparedRingWindow
-    from hyperflare_recipes.recipes.inkling2.pool import KV_DTYPE
+    from hyperflare_recipes.recipes.inkling2.pool import KV_DTYPE, PAGE_TOKENS
 
     device = torch.device('cuda', 0)
     m = _metadata([8, 8, 8], [0, 1150, 3499], device)
     m.state_rows.copy_(torch.tensor([3, 1, 2], device=device))
-    initial = torch.randn(5, 1152, 2, 128, device=device).to(KV_DTYPE)
-    rings = initial.clone().view(torch.uint8).view(5, -1)
-    val_rings = rings.clone()
+    initial_k = torch.randn(5, 1152, 2, 128, device=device).to(KV_DTYPE)
+    initial_v = torch.randn(5, 1152, 2, 128, device=device).to(KV_DTYPE)
+    rings = initial_k.clone().view(torch.uint8).view(5, -1)
+    val_rings = initial_v.clone().view(torch.uint8).view(5, -1)
+    keys = torch.randn(24, 2, 128, dtype=torch.bfloat16, device=device)
     values = torch.randn(24, 2, 128, dtype=torch.bfloat16, device=device)
     counts = torch.zeros(3, dtype=torch.int32, device=device)
+    staged_pages = PreparedRingWindow.staged_page_count(1024, m.max_query_tokens)
+    staged_key_ex = torch.empty((3 * staged_pages, PAGE_TOKENS, 2, 128), dtype=KV_DTYPE, device=device)
+    staged_val_ex = torch.empty((3 * staged_pages, PAGE_TOKENS, 2, 128), dtype=KV_DTYPE, device=device)
+    staged_len_ex = torch.empty((3,), dtype=torch.int32, device=device)
     ring_window = PreparedRingWindow(
-        rings, val_rings, values, values, m,
+        rings, val_rings, keys, values, m,
         ring=1152, window=1024, tokens=24, mode='prefill', counts=counts,
+        staged_key=staged_key_ex, staged_value=staged_val_ex, staged_lengths=staged_len_ex,
     )
     assert ring_window.staged_pages == 9
-    staged, staged_val, lengths = ring_window.stage(values, values, m)
-    torch.testing.assert_close(rings, initial.view(torch.uint8).view(5, -1), rtol=0, atol=0)
-    torch.testing.assert_close(staged_val.view(torch.uint8), staged.view(torch.uint8), rtol=0, atol=0)
+    with pytest.raises(ValueError, match="shapes differ"):
+        ring_window.stage(keys[:8], values[:8], m)
+    with pytest.raises(ValueError, match="retain counts differ"):
+        ring_window.retain(keys, values, counts[:2], m)
+    staged, staged_val, lengths = ring_window.stage(keys, values, m)
+    torch.testing.assert_close(rings, initial_k.view(torch.uint8).view(5, -1), rtol=0, atol=0)
+    torch.testing.assert_close(val_rings, initial_v.view(torch.uint8).view(5, -1), rtol=0, atol=0)
     assert lengths.tolist() == [8, 1031, 1031]
     for lane, start in enumerate(m.starts.tolist()):
         first = max(start - 1023, 0)
-        expected = torch.cat((initial[m.state_rows[lane], first % 1152:].bfloat16(), initial[m.state_rows[lane], :first % 1152].bfloat16()))
-        previous = expected[:start - first]
-        retained = torch.cat((previous, values[lane * 8:(lane + 1) * 8])).to(KV_DTYPE)
-        actual = staged.view(3, 1152, 2, 128)[lane]
-        torch.testing.assert_close(actual[:retained.shape[0]].view(torch.uint8), retained.view(torch.uint8), rtol=0, atol=0)
-        assert not actual[retained.shape[0]:].view(torch.uint8).any()
-    ring_window.retain(values, values, counts, m)
+        for initial, payload, staged_buf in ((initial_k, keys, staged), (initial_v, values, staged_val)):
+            expected = torch.cat((initial[m.state_rows[lane], first % 1152:].bfloat16(), initial[m.state_rows[lane], :first % 1152].bfloat16()))
+            previous = expected[:start - first]
+            retained = torch.cat((previous, payload[lane * 8:(lane + 1) * 8])).to(KV_DTYPE)
+            actual = staged_buf.view(3, 1152, 2, 128)[lane]
+            torch.testing.assert_close(actual[:retained.shape[0]].view(torch.uint8), retained.view(torch.uint8), rtol=0, atol=0)
+            assert not actual[retained.shape[0]:].view(torch.uint8).any()
+    ring_window.retain(keys, values, counts, m)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        ring_window.retain(values, values, counts, m)
+        ring_window.retain(keys, values, counts, m)
     for accepted in range(9):
-        rings.copy_(initial.view(torch.uint8).view(5, -1))
-        val_rings.copy_(initial.view(torch.uint8).view(5, -1))
+        rings.copy_(initial_k.view(torch.uint8).view(5, -1))
+        val_rings.copy_(initial_v.view(torch.uint8).view(5, -1))
         selected = [accepted, (accepted + 1) % 9, 8 - accepted]
         counts.copy_(torch.tensor(selected, dtype=torch.int32, device=device))
         before = torch.cuda.memory_stats()['allocation.all.allocated']
         graph.replay()
         torch.cuda.synchronize()
         assert torch.cuda.memory_stats()['allocation.all.allocated'] == before
-        expected = initial.clone()
+        expected_k = initial_k.clone()
+        expected_v = initial_v.clone()
         for lane, count in enumerate(selected):
             for index in range(count):
                 position = (int(m.starts[lane]) + index) % 1152
-                expected[m.state_rows[lane], position] = values[lane * 8 + index].to(KV_DTYPE)
-        torch.testing.assert_close(rings, expected.view(torch.uint8).view(5, -1), rtol=0, atol=0)
-        torch.testing.assert_close(val_rings, expected.view(torch.uint8).view(5, -1), rtol=0, atol=0)
+                expected_k[m.state_rows[lane], position] = keys[lane * 8 + index].to(KV_DTYPE)
+                expected_v[m.state_rows[lane], position] = values[lane * 8 + index].to(KV_DTYPE)
+        torch.testing.assert_close(rings, expected_k.view(torch.uint8).view(5, -1), rtol=0, atol=0)
+        torch.testing.assert_close(val_rings, expected_v.view(torch.uint8).view(5, -1), rtol=0, atol=0)
     graph.reset()
 
 
