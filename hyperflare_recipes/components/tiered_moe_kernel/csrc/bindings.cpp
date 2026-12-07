@@ -60,7 +60,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("vram_slot_needs_unpack") = c10::nullopt,
         py::arg("device_pool") = c10::nullopt,
         py::arg("unpack_scratch") = c10::nullopt,
-        py::arg("atoms_per_expert") = 0, py::arg("hidden_size") = 0,
+        py::arg("atoms_per_expert") = 0, py::arg("hidden_size") = 0, py::arg("canonicalize_ram") = 0,
         py::arg("comp_slot_expected") = c10::nullopt);
 
     m.def(

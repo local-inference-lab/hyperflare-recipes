@@ -759,7 +759,7 @@ class TieredMoeRuntime:
                     self.inflight_n_cmds, self.ram_inflight_n_cmds,
                     self.ram_slot_format, self.vram_slot_needs_unpack,
                     self.device_pool, self.trellis_unpack_scratch,
-                    atoms_per_expert, self.config.hidden_size,
+                    atoms_per_expert, self.config.hidden_size, 1,
                     self.comp_slot_expected,
                 )
             else:

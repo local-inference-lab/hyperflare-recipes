@@ -49,23 +49,50 @@ __device__ __forceinline__ void unpack_canonical_trellismx_slot_range(
         const uint4* src_u4 = reinterpret_cast<const uint4*>(raw_slot_ptr);
         uint4* dst_u4 = reinterpret_cast<uint4*>(dst_slot_ptr);
 
-        // Interleave Gate and Up across C atoms for each K-tile row.
-        for (int64_t idx = start; idx < half_local_u4; idx += stride) {
-            const int64_t chunk = idx / row_u4;
-            const int64_t in_row = idx - chunk * row_u4;
-            const int64_t k = chunk / C;
-            const int64_t j = chunk - k * C;
-            const int64_t src_base = j * atom_u4 + k * row_u4 + in_row;
-            dst_u4[idx] = __ldg(src_u4 + src_base);
-            dst_u4[half_local_u4 + idx] = __ldg(src_u4 + src_base + half_atom_u4);
-        }
+        if (half_local_u4 <= 0x7FFFFFFFLL && C <= 0x7FFFFFFFLL) {
+            const uint32_t row_u4_32 = static_cast<uint32_t>(row_u4);
+            const uint32_t half_atom_u4_32 = static_cast<uint32_t>(half_atom_u4);
+            const uint32_t atom_u4_32 = static_cast<uint32_t>(atom_u4);
+            const uint32_t half_local_u4_32 = static_cast<uint32_t>(half_local_u4);
+            const uint32_t c_32 = static_cast<uint32_t>(C);
+            const uint32_t stride_32 = static_cast<uint32_t>(stride);
+            // Interleave Gate and Up across C atoms for each K-tile row using fast 32-bit div/mul.
+            for (uint32_t idx = static_cast<uint32_t>(start); idx < half_local_u4_32; idx += stride_32) {
+                const uint32_t chunk = idx / row_u4_32;
+                const uint32_t in_row = idx - chunk * row_u4_32;
+                const uint32_t k = chunk / c_32;
+                const uint32_t j = chunk - k * c_32;
+                const uint32_t src_base = j * atom_u4_32 + k * row_u4_32 + in_row;
+                dst_u4[idx] = __ldg(src_u4 + src_base);
+                dst_u4[half_local_u4_32 + idx] = __ldg(src_u4 + src_base + half_atom_u4_32);
+            }
+            // Concatenate Down atoms d_0 .. d_{C-1}.
+            const uint32_t d_dst_base = 2u * half_local_u4_32;
+            const uint32_t d_src_off = 2u * half_atom_u4_32;
+            for (uint32_t idx = static_cast<uint32_t>(start); idx < half_local_u4_32; idx += stride_32) {
+                const uint32_t j = idx / half_atom_u4_32;
+                const uint32_t off = idx - j * half_atom_u4_32;
+                dst_u4[d_dst_base + idx] = __ldg(src_u4 + j * atom_u4_32 + d_src_off + off);
+            }
+        } else {
+            // Interleave Gate and Up across C atoms for each K-tile row.
+            for (int64_t idx = start; idx < half_local_u4; idx += stride) {
+                const int64_t chunk = idx / row_u4;
+                const int64_t in_row = idx - chunk * row_u4;
+                const int64_t k = chunk / C;
+                const int64_t j = chunk - k * C;
+                const int64_t src_base = j * atom_u4 + k * row_u4 + in_row;
+                dst_u4[idx] = __ldg(src_u4 + src_base);
+                dst_u4[half_local_u4 + idx] = __ldg(src_u4 + src_base + half_atom_u4);
+            }
 
-        // Concatenate Down atoms d_0 .. d_{C-1}.
-        const int64_t d_dst_base = 2 * half_local_u4;
-        for (int64_t idx = start; idx < half_local_u4; idx += stride) {
-            const int64_t j = idx / half_atom_u4;
-            const int64_t off = idx - j * half_atom_u4;
-            dst_u4[d_dst_base + idx] = __ldg(src_u4 + j * atom_u4 + 2 * half_atom_u4 + off);
+            // Concatenate Down atoms d_0 .. d_{C-1}.
+            const int64_t d_dst_base = 2 * half_local_u4;
+            for (int64_t idx = start; idx < half_local_u4; idx += stride) {
+                const int64_t j = idx / half_atom_u4;
+                const int64_t off = idx - j * half_atom_u4;
+                dst_u4[d_dst_base + idx] = __ldg(src_u4 + j * atom_u4 + 2 * half_atom_u4 + off);
+            }
         }
     } else {
         const int64_t row_u32 = row_bytes_atom >> 2;

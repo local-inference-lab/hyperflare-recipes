@@ -3578,6 +3578,145 @@ def test_tiered_moe_cuda_unpack_trellismx_and_lazy_ram_writeback(kernel_mod):
         control.close()
 
 
+@pytest.mark.parametrize("atoms_per_expert", [2, 3, 6])
+def test_tiered_moe_cuda_startup_canonicalize_ram_trellismx(kernel_mod, atoms_per_expert: int):
+    """Verify startup RAM canonicalization converts 100% of RAM slots to bit-exact canonical layout
+    and eliminates runtime unpacks and runtime DEV_TO_HOST writebacks on cold promotions."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+
+    L, E = 1, 6
+    C = atoms_per_expert
+    H = 32
+    k_tiles = H // 16
+    atom_r0 = 4096 * 3 * k_tiles
+    atom_r1 = 8192 * 3 * k_tiles
+    rate_list = [C * atom_r0, C * atom_r1]
+    num_rates = 2
+    expert_rates = [0, 0, 0, 1, 1, 1]
+
+    gen_cpu = torch.Generator().manual_seed(9900 + C)
+    disk_extents: list[torch.Tensor] = []
+    canonical_expected: list[torch.Tensor] = []
+    for e in range(E):
+        ab = rate_list[expert_rates[e]] // C
+        atoms = [torch.randint(1, 255, (ab,), dtype=torch.uint8, generator=gen_cpu) for _ in range(C)]
+        disk_extents.extend(atoms)
+        canonical_expected.append(
+            _ref_unpack_trellismx_atoms(torch.cat(atoms, dim=0), atoms_per_expert=C, hidden_size=H)
+        )
+
+    total_model_bytes = sum(rate_list[r] for r in expert_rates)
+    max_slab = max(rate_list)
+    s_active = 2
+    dev_pool_bytes = 2 * max_slab + rate_list[0] + rate_list[1]
+    priority_list = [0, 3, 1, 4, 2, 5]
+
+    (
+        control,
+        device_pool,
+        status_out,
+        layer_weights,
+        _prio,
+        vram_slot_byte_off,
+        ram_slot_byte_off,
+        state,
+        canon_meta,
+        active,
+    ) = _alloc_varrate_harness(
+        device=device,
+        L=L,
+        E=E,
+        num_rates=num_rates,
+        device_pool_bytes=dev_pool_bytes,
+        s_active=s_active,
+    )
+    priority_order = torch.tensor([priority_list], dtype=torch.int32, device=device)
+    expert_rate_all = torch.tensor(expert_rates, dtype=torch.int32, device=device)
+    rate_bytes_t = torch.tensor(rate_list, dtype=torch.int64, device=device)
+    unpack_scratch = torch.zeros((s_active, max_slab), dtype=torch.uint8, device=device)
+
+    worker = _VarRateHostTransferWorker(
+        control=control,
+        device_pool=device_pool,
+        device_completions=state[1],
+        disk_extents=disk_extents,
+        host_pool_bytes=total_model_bytes,
+    )
+    worker.start()
+    try:
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init_varrate(
+                state[0], state[1], state[2],
+                layer_weights, priority_order,
+                expert_rate_all, rate_bytes_t,
+                vram_slot_byte_off, ram_slot_byte_off,
+                *state[3:],
+                status_out,
+                L, E, num_rates, L * E, L * E, s_active, s_active,
+                *canon_meta,
+                device_pool, unpack_scratch, C, H, 1,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        assert status_out.item() == 0
+
+        # ALL E RAM slots (both VRAM-backed e=0,3 and RAM-only e=1,2,4,5) MUST be RAM_FMT_CANONICAL (1)
+        # and hold bit-exact canonical unpacked bytes in Host RAM right after startup!
+        for e in range(E):
+            rs = int(state[4][e].item())
+            assert rs >= 0
+            assert int(canon_meta[4][rs].item()) == 1, f"e={e} rs={rs} not canonical!"
+            off = int(ram_slot_byte_off[rs].item())
+            nb = rate_list[expert_rates[e]]
+            assert torch.equal(worker.host_pool[off : off + nb], canonical_expected[e])
+
+        # Cold promotion of RAM-only expert e=1 MUST issue 1 H2D, 0 D2H, and needs_unpack == 0!
+        layer_w13_base = torch.zeros((2 * E,), dtype=torch.int64, device=device)
+        layer_w2_base = torch.zeros((E,), dtype=torch.int64, device=device)
+        state[12][1] = 2
+        c0 = len(worker.commands_seen)
+        r_ids = torch.tensor([[1]], dtype=torch.int32, device=device)
+        r_wts = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+        o_ids = torch.zeros_like(r_ids)
+        o_wts = torch.zeros_like(r_wts)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                *state,
+                r_ids, r_wts, None,
+                o_ids, o_wts,
+                active[0], active[1], active[2], active[3], active[4],
+                0, E, s_active, -1, 0,
+                *canon_meta, active[5],
+                C, 0, 0, None,
+                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t, num_rates, 1,
+            )
+            mod.tiered_moe_wait_and_bind_p8(
+                state[0], state[1], state[2],
+                state[3], state[4], state[5], state[6], state[9], state[10],
+                state[13], state[16], state[18], state[20],
+                active[0], active[1], active[2], active[3], active[4],
+                vram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                layer_w13_base, layer_w2_base,
+                0, E,
+                canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
+                canon_meta[4], canon_meta[5], active[5],
+                device_pool, unpack_scratch, state[17], ram_slot_byte_off, state[21],
+                C, H, 1,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        cmds = worker.commands_seen[c0:]
+        assert len([c for c in cmds if c[0] == OPCODE_HOST_TO_DEV and c[1] == 1]) == 1
+        assert len([c for c in cmds if c[0] == OPCODE_DEV_TO_HOST]) == 0
+        g_off = int(layer_w13_base[2 * 1 + 0].item()) * 4
+        assert torch.equal(device_pool[g_off : g_off + rate_list[0]].cpu(), canonical_expected[1])
+    finally:
+        worker.stop()
+        control.close()
+
+
 @pytest.mark.parametrize("atoms_per_expert", [1, 2])
 @pytest.mark.parametrize("double_buffered", [False, True])
 def test_tiered_moe_cuda_trellis_resident_first_tiled_waves(kernel_mod, atoms_per_expert: int, double_buffered: bool):
