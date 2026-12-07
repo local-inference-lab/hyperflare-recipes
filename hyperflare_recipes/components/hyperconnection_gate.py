@@ -810,7 +810,7 @@ class PreparedHyperconnectionGate:
 
     @property
     def supports_from_combined(self) -> bool:
-        return self.implementation == "triton_bptr_4acc" and getattr(self, "_fc_grid", None) is not None
+        return getattr(self, "implementation", None) == "triton_bptr_4acc" and getattr(self, "_fc_grid", None) is not None
 
     @property
     def outputs_mxfp8(self) -> bool:
