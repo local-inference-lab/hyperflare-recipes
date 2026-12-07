@@ -135,6 +135,8 @@ class QwenMoeWeights:
             and router_tmp.device == gate_tmp.device
         ):
             num_experts = router_tmp.shape[0]
+            # Pad E + 1 rows (router + shared_expert_gate) by 15 zero rows to a multiple of 16
+            # (528 for Qwen3.8, 272 for Qwen4-35B) for tensor-core GEMM alignment.
             pad = torch.zeros((15, router_tmp.shape[1]), dtype=router_tmp.dtype, device=router_tmp.device)
             router_and_gate = persistent_copy(torch.cat((router_tmp, gate_tmp, pad), dim=0))
             del router_tmp, gate_tmp, pad
@@ -492,6 +494,39 @@ class PreparedQwenMoe:
         routed = self.experts(source, route_ids, route_weights)
         return self.shared.finish_runtime(projected, gate, routed)
 
+    def _project_router_and_shared(
+        self,
+        source: torch.Tensor,
+        *,
+        num_valid_tokens: torch.Tensor | None = None,
+    ):
+        """Start shared-expert work (serial or overlapped), project router(+gate), and route."""
+        projected = gate = pending = None
+        if self.concurrent_shared is None:
+            if self._packed_router_gate:
+                projected = self.shared.project_mlp_runtime(source)
+            else:
+                projected, gate = self.shared.project_runtime(source)
+        else:
+            pending = self.concurrent_shared.start(source)
+        if self._packed_router_gate:
+            combined = self.router_projection(source)
+            logits = combined[:, :self.num_experts]
+            gate = combined[:, self.num_experts:self.num_experts + 1]
+        else:
+            logits = self.router_projection(source)
+        routes = (self.routing(logits) if num_valid_tokens is None
+                  else self.routing(logits, num_valid_tokens=num_valid_tokens))
+        return routes, projected, gate, pending
+
+    def _finish_shared(self, projected, gate, pending, join_dependency):
+        if pending is None:
+            return projected, gate
+        projected = self.concurrent_shared.finish(pending, join_dependency)
+        if not self._packed_router_gate:
+            gate = pending.gate
+        return projected, gate
+
     def parts_runtime(
         self,
         source: torch.Tensor,
@@ -502,21 +537,9 @@ class PreparedQwenMoe:
         """Return ``(routed, shared_projected, shared_gate)`` before gated addition."""
         if getattr(self.experts, "reduces_into_shared", False):
             raise ValueError("parts_runtime requires separate routed and shared expert outputs")
-        if self.concurrent_shared is None:
-            if self._packed_router_gate:
-                projected = self.shared.project_mlp_runtime(source)
-            else:
-                projected, gate = self.shared.project_runtime(source)
-        else:
-            pending = self.concurrent_shared.start(source)
-        if self._packed_router_gate:
-            combined = self.router_projection(source)
-            logits = combined[:, :self.num_experts]
-            gate = combined[:, self.num_experts:self.num_experts + 1]
-        else:
-            logits = self.router_projection(source)
-        routes = (self.routing(logits) if num_valid_tokens is None
-                  else self.routing(logits, num_valid_tokens=num_valid_tokens))
+        routes, projected, gate, pending = self._project_router_and_shared(
+            source, num_valid_tokens=num_valid_tokens,
+        )
         if pending_pred_out is not None and getattr(self.experts, "_supports_defer_join", False):
             routed, pred_tok = self.experts(
                 source, routes.ids, routes.weights,
@@ -525,34 +548,16 @@ class PreparedQwenMoe:
             pending_pred_out[0] = pred_tok
         else:
             routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
-        if self.concurrent_shared is not None:
-            projected = self.concurrent_shared.finish(pending, routed)
-            if not self._packed_router_gate:
-                gate = pending.gate
+        projected, gate = self._finish_shared(projected, gate, pending, routed)
         return routed, projected, gate
 
     def _functional(self, source, *, num_valid_tokens=None, combine_output=True, pending_pred_out=None):
-        if self.concurrent_shared is None:
-            if self._packed_router_gate:
-                projected = self.shared.project_mlp_runtime(source)
-            else:
-                projected, gate = self.shared.project_runtime(source)
-        else:
-            pending = self.concurrent_shared.start(source)
-        if self._packed_router_gate:
-            combined = self.router_projection(source)
-            logits = combined[:, :self.num_experts]
-            gate = combined[:, self.num_experts:self.num_experts + 1]
-        else:
-            logits = self.router_projection(source)
-        routes = (self.routing(logits) if num_valid_tokens is None
-                  else self.routing(logits, num_valid_tokens=num_valid_tokens))
+        routes, projected, gate, pending = self._project_router_and_shared(
+            source, num_valid_tokens=num_valid_tokens,
+        )
         if getattr(self.experts, "reduces_into_shared", False):
             staged = self.experts.stage_rows(source, routes.ids, routes.weights)
-            if self.concurrent_shared is not None:
-                projected = self.concurrent_shared.finish(pending, staged.rows)
-                if not self._packed_router_gate:
-                    gate = pending.gate
+            projected, gate = self._finish_shared(projected, gate, pending, staged.rows)
             shared = self.shared.finish_runtime(projected, gate)
             return self.experts.reduce(shared, staged=staged)
         if pending_pred_out is not None and getattr(self.experts, "_supports_defer_join", False):
@@ -563,10 +568,7 @@ class PreparedQwenMoe:
             pending_pred_out[0] = pred_tok
         else:
             routed = self.experts(source, routes.ids, routes.weights, num_valid_tokens=num_valid_tokens)
-        if self.concurrent_shared is not None:
-            projected = self.concurrent_shared.finish(pending, routed)
-            if not self._packed_router_gate:
-                gate = pending.gate
+        projected, gate = self._finish_shared(projected, gate, pending, routed)
         if not combine_output:
             return routed, self.shared.finish_runtime(projected, gate)
         return self.shared.finish_runtime(projected, gate, routed)

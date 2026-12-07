@@ -88,7 +88,11 @@ class Qwen38Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
-    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(requires_speculation=True)
+    online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
+        requires_speculation=True,
+        default_scope="all",
+        supported_scopes=("all", "draft"),
+    )
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("mxfp8", "nvfp4"),
     )
@@ -191,16 +195,35 @@ class Qwen38Parameters(RecipeParameters):
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         checkpoint = context.checkpoint
+        g = _geometry_for_context(context)
         if (
             self.mtp_expert_quantization == "nvfp4"
             and isinstance(checkpoint, Qwen38Checkpoint)
             and checkpoint.bf16_mtp_experts
             and context.world_size
         ):
-            g = _geometry_for_context(context)
             bf16_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 2
             nvfp4_bytes = g.num_experts * 3 * g.hidden_size * g.moe_intermediate_size * 9 // 16
             weights_bytes = max(1, weights_bytes - (bf16_bytes - nvfp4_bytes) // context.world_size)
+        if (
+            self.online_mxfp8.enabled
+            and self.online_mxfp8.effective_scope == "all"
+            and context.world_size
+        ):
+            # Conservative BF16 -> MXFP8 target savings (2 B -> 17/16 B, saving 15/16 B/elem)
+            # across projections guaranteed BF16 in Qwen3.8/Qwen4 checkpoints: sharded lm_head
+            # and GDN in_proj_ba (when 2 * local_value_heads is 32-aligned), plus replicated
+            # QSA indexer.index_qk_proj (640 x hidden). Additional BF16 shared-expert savings
+            # are not subtracted here so already-MXFP8 shared checkpoints are not underestimated.
+            world = context.world_size
+            sharded_elems = g.vocab_size * g.hidden_size
+            if (2 * (g.linear_num_value_heads // world)) % 32 == 0:
+                gdn_layers = 3 * g.num_hidden_layers // 4
+                sharded_elems += gdn_layers * (2 * g.linear_num_value_heads) * g.hidden_size
+            qsa_layers = g.num_hidden_layers // 4
+            replicated_elems = qsa_layers * 640 * g.hidden_size
+            per_rank_saving = ((sharded_elems // world) + replicated_elems) * 15 // 16
+            weights_bytes = max(1, weights_bytes - per_rank_saving)
         return weights_bytes
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:

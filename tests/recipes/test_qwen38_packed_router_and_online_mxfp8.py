@@ -357,6 +357,129 @@ def test_prepared_resume_dispatches_bf16_none_and_quantized_lm_head(monkeypatch)
     assert dispatched == ["unquantized", "unquantized", "quantized"]
 
 
+def test_shared_mxfp8_lm_head_and_draft_head_export_declaration():
+    from dataclasses import dataclass
+
+    from ignition.preparation.rebuild_manifest import (
+        declare_container_fields,
+        declare_weights,
+        weight_payload_declaration,
+    )
+
+    declare_container_fields("tests.FakeMXFP8Weight", ("values", "scale_rows", "scale_mma"))
+    declare_container_fields("tests.FakeMXFP8LinearWeight", ("weight",))
+
+    class FakeMXFP8Weight:
+        def __init__(self):
+            self.values = torch.zeros((64, 32), dtype=torch.uint8)
+            self.scale_rows = torch.zeros((64, 1), dtype=torch.uint8)
+            self.scale_mma = torch.zeros((1, 1, 1, 32, 4, 4), dtype=torch.uint8)
+
+    FakeMXFP8Weight.__module__ = "tests"
+    FakeMXFP8Weight.__qualname__ = "FakeMXFP8Weight"
+
+    class FakeMXFP8LinearWeight:
+        def __init__(self):
+            self.weight = FakeMXFP8Weight()
+
+    FakeMXFP8LinearWeight.__module__ = "tests"
+    FakeMXFP8LinearWeight.__qualname__ = "FakeMXFP8LinearWeight"
+
+    @dataclass
+    class FakeModelWeights:
+        lm_head: object
+
+    shared_head = FakeMXFP8LinearWeight()
+    weights = FakeModelWeights(lm_head=shared_head)
+    draft_head = shared_head
+    components = {"lm_head": "head", "draft_head": "head"}
+
+    # Passing container names to aliases raises ValueError inside weight_payload_declaration.
+    with pytest.raises(ValueError):
+        weight_payload_declaration(
+            declare_weights(
+                {"weights": weights, "draft_head": draft_head},
+                components=components,
+                layers=(),
+                aliases=(("draft_head", "weights.lm_head"),),
+            )
+        )
+
+    # Omitting the duplicated draft_head root declares each MXFP8 leaf tensor once cleanly.
+    declared_draft_head = None if draft_head is weights.lm_head else draft_head
+    payload = weight_payload_declaration(
+        declare_weights(
+            {"weights": weights, "draft_head": declared_draft_head},
+            components=components,
+            layers=(),
+        )
+    )
+    view_names = [v["name"] for v in payload["views"]]
+    assert view_names == [
+        "weights.lm_head.weight.values",
+        "weights.lm_head.weight.scale_rows",
+        "weights.lm_head.weight.scale_mma",
+    ]
+
+
+def test_qwen38_online_mxfp8_scope_and_planner_weights_bytes():
+    from dataclasses import replace
+
+    from hyperflare_recipes.recipes.qwen38.recipe import (
+        QWEN4_35B_RECIPE,
+        RECIPE,
+    )
+    from ignition.parameters import ParameterContext
+
+    assert RECIPE.parameters.online_mxfp8.supported_scopes == ("all", "draft")
+    assert RECIPE.parameters.online_mxfp8.default_scope == "all"
+    assert QWEN4_35B_RECIPE.parameters.online_mxfp8.supported_scopes == ("all", "draft")
+
+    base_bytes = 25_000_000_000
+    for recipe in (RECIPE, QWEN4_35B_RECIPE):
+        ctx = ParameterContext(recipe=recipe, checkpoint=recipe.checkpoints[0], world_size=1)
+        plain = recipe.parameters
+        assert plain.adjust_weights_bytes(base_bytes, ctx) == base_bytes
+
+        draft_only = replace(
+            plain,
+            speculation=replace(plain.speculation, method="dflash2"),
+            online_mxfp8=replace(plain.online_mxfp8, enabled=True, scope="draft"),
+        )
+        assert draft_only.adjust_weights_bytes(base_bytes, ctx) == base_bytes
+
+        all_scope = replace(
+            plain,
+            speculation=replace(plain.speculation, method="dflash2"),
+            online_mxfp8=replace(plain.online_mxfp8, enabled=True, scope="all"),
+        )
+        adjusted = all_scope.adjust_weights_bytes(base_bytes, ctx)
+        assert 0 < adjusted < base_bytes
+
+
+def test_prepared_moe_functional_uses_shared_router_gate_helper():
+    moe = qwen_moe.PreparedQwenMoe.__new__(qwen_moe.PreparedQwenMoe)
+    moe._packed_router_gate = True
+    moe.num_experts = 4
+    moe.concurrent_shared = None
+    source = torch.ones((2, 8), dtype=torch.bfloat16)
+    combined = torch.zeros((2, 20), dtype=torch.bfloat16)
+    combined[:, 4] = 1.0
+    moe.router_projection = lambda _x: combined
+    moe.routing = lambda logits, **_kw: SimpleNamespace(
+        ids=torch.zeros((2, 2), dtype=torch.int32), weights=torch.ones((2, 2)),
+    )
+    moe.shared = SimpleNamespace(
+        project_mlp_runtime=lambda x: torch.ones_like(x),
+        finish_runtime=lambda proj, gate, routed=None: proj * torch.sigmoid(gate) + (0 if routed is None else routed),
+    )
+    moe.experts = lambda x, _ids, _w, **_kw: torch.full_like(x, 2.0)
+
+    out = moe._functional(source)
+    expected = torch.ones_like(source) * torch.sigmoid(combined[:, 4:5]) + 2.0
+    torch.testing.assert_close(out, expected)
+
+
 @pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
     reason="requires CUDA device and FLARE_RUN_CUDA_TESTS=1",

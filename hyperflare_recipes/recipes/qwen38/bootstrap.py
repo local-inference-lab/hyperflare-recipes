@@ -140,6 +140,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.online_mxfp8.enabled
 
     @property
+    def online_mxfp8_scope(self) -> str:
+        return self.parameters.online_mxfp8.effective_scope
+
+    @property
     def draft_head_quantization(self) -> str | None:
         return self.parameters.draft_quantization.draft_head_quantization
 
@@ -192,6 +196,10 @@ class PreparationConfig(BasePreparationConfig):
         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
                 not self.mtp or self.speculative_method != "dflash2"):
             raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2")
+        if self.online_mxfp8_scope not in ("all", "draft"):
+            raise ValueError(f"unsupported online_mxfp8_scope {self.online_mxfp8_scope!r}")
+        if self.online_mxfp8_scope != "all" and not self.online_mxfp8:
+            raise ValueError("online_mxfp8_scope requires online_mxfp8")
         if self.speculative_method not in ("mtp", "dflash2"):
             raise ValueError("speculative method must be mtp or dflash2")
         if self.mtp and self.speculative_method == "dflash2":
@@ -369,6 +377,8 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
             value["draft"] = dict(method=config.speculative_method,
                 online_mxfp8=config.online_mxfp8, draft_head_quantization=config.draft_head_quantization,
                 mtp_expert_quantization=config.mtp_expert_quantization)
+            if config.online_mxfp8_scope != "all":
+                value["draft"]["online_mxfp8_scope"] = config.online_mxfp8_scope
             if draft_config is not None:
                 spec = draft_spec(geometry)
                 value["draft"].update(repository=spec.repository, revision=spec.revision, config=draft_config.text)
@@ -643,6 +653,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         and config.prefill_chunk_size >= _PIPELINED_PREFILL_MIN_TOKENS
         and not spans_hosts
     )
+    target_online_mxfp8 = config.online_mxfp8 and config.online_mxfp8_scope == "all"
     weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
         shard_hyperconnections=config.shard_hyperconnections,
         force_moe_decode_a16=config.force_moe_decode_a16,
@@ -650,7 +661,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         tiered_packer=tiered.packer,
         include_replicated_row_shard=include_replicated_row_shard,
         steering_sidecar=config.steering_sidecar,
-        online_mxfp8=config.online_mxfp8)
+        online_mxfp8=target_online_mxfp8)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     has_steering = getattr(weights, "steering", None) is not None
     steering_hex = weights.steering.sha256.hex() if has_steering else None
@@ -689,7 +700,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
             converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
             draft_head = converters[config.draft_head_quantization](head)
-    if config.online_mxfp8 and weights.tree.lm_head.weight.dtype == torch.bfloat16:
+    if target_online_mxfp8 and weights.tree.lm_head.weight.dtype == torch.bfloat16:
         from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
 
         bf16_head = weights.tree.lm_head.weight
@@ -699,7 +710,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         if has_dflash and draft_head is None:
             draft_head = target_head
         scale_mma = getattr(target_head.weight, "scale_mma", None)
-        delta_bytes = 0 if reused_draft_head else (
+        # draft_head (if pre-allocated above) is outside ModelWeights.load's accounting,
+        # so add target_head's MXFP8 footprint unconditionally when replacing BF16 lm_head.
+        target_head_bytes = (
             target_head.weight.values.nbytes
             + target_head.weight.scale_rows.nbytes
             + (0 if scale_mma is None else scale_mma.nbytes)
@@ -707,7 +720,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         weights.tree.lm_head.weight = torch.nn.Parameter(
             torch.empty(0, dtype=torch.bfloat16, device="meta"), requires_grad=False,
         )
-        delta_bytes -= bf16_head_bytes
+        delta_bytes = target_head_bytes - bf16_head_bytes
         weights = replace(
             weights,
             lm_head=target_head,
@@ -755,6 +768,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                    "force_moe_decode_a16": config.force_moe_decode_a16,
                    "speculative_method": config.speculative_method,
                    "online_mxfp8": config.online_mxfp8, "draft_head_quantization": config.draft_head_quantization,
+                   **({"online_mxfp8_scope": config.online_mxfp8_scope}
+                      if config.online_mxfp8_scope != "all" else {}),
                    **({"expert_scale_compression": config.expert_scale_compression}
                       if config.expert_scale_compression is not None else {}),
                    **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {})},
@@ -1167,12 +1182,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         from .export import disposable_ranges
 
         export_zero_ranges = disposable_ranges(cache=final_cache)
-        head_aliases = (
-            (('draft_head', 'weights.lm_head'),)
-            if draft_head is not None and draft_head is weights.lm_head
-            else ()
-        )
-        return PreparedModel(rebuild_weights=declare_weights({'weights': weights, 'mtp': mtp_weights, 'draft': draft_weights, 'draft_head': draft_head}, components={
+        # Omit the duplicated draft_head root when it shares weights.lm_head so every
+        # MXFP8LinearWeight leaf tensor is declared once in the export manifest.
+        declared_draft_head = None if draft_head is weights.lm_head else draft_head
+        return PreparedModel(rebuild_weights=declare_weights({'weights': weights, 'mtp': mtp_weights, 'draft': draft_weights, 'draft_head': declared_draft_head}, components={
         'tree.model.language_model.embed_tokens': 'embedding',
         'tree.model.language_model.hyper_connection_mixer': 'hyper-connection',
         'tree.lm_head': 'head',
@@ -1181,7 +1194,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         'mtp': 'mtp',
         'draft': 'draft',
         'draft_head': 'head',
-    }, layers=('layers', 'tree.model.language_model.layers'), aliases=head_aliases), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
+    }, layers=('layers', 'tree.model.language_model.layers')), device=device.index, max_active=config.max_active, graphs=graphs, buffers=buffers, signatures=signatures,
             **tiered_export,
             export_zero_ranges=(*export_zero_ranges, *(() if scoring is None else scoring.zero_ranges()), *completion.zero_ranges(),
                                 *((t.data_ptr(), t.nbytes) for t in table.buffers().values()),
