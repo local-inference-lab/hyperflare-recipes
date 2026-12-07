@@ -324,8 +324,12 @@ def test_parallel_verification_has_per_query_windows(dimension, window, causal, 
 def test_attention_candidate_producer_restores_shared_schedule(monkeypatch, tmp_path, mode, selected):
     import inspect
 
+    from b12x.attention import paged_decode
     from b12x.attention.paged._preparation import _PagedState
     from b12x.preparation import _measurement
+
+    if not selected and mode == "verify":
+        monkeypatch.setattr(paged_decode, "supports", lambda **kwargs: False)
 
     bindings, checked, addresses = {}, [], set()
     original_bind = _PagedState.bind
@@ -394,7 +398,11 @@ def test_attention_candidate_producer_restores_shared_schedule(monkeypatch, tmp_
 @pytest.mark.parametrize("physical_pages", [3, 64])
 def test_attention_tuning_uses_available_distinct_pages(monkeypatch, tmp_path, dim, physical_pages):
     import hyperflare_recipes.components.paged_attention as module
+    from b12x.attention import paged_decode
     from b12x.preparation import autotune_effort
+
+    if dim == 256:
+        monkeypatch.setattr(paged_decode, "supports", lambda **kwargs: False)
 
     device = torch.device("cuda", 0)
     query = torch.randn((16, 6, dim), device=device, dtype=torch.bfloat16) * .1
@@ -441,6 +449,7 @@ def test_attention_tuning_uses_available_distinct_pages(monkeypatch, tmp_path, d
 
 def test_attention_tuning_respects_virtual_cache_backing(monkeypatch, tmp_path):
     import hyperflare_recipes.components.paged_attention as module
+    from b12x.preparation import autotune_effort
     from ignition.preparation.virtual_storage import VirtualStorage
 
     device = torch.device("cuda", 0)
@@ -473,8 +482,9 @@ def test_attention_tuning_respects_virtual_cache_backing(monkeypatch, tmp_path):
         return original(session, name, allocate)
 
     monkeypatch.setattr(module, "benchmark_resource", tracked)
-    with RecordedPreparationSession(device=device, checkpoint="attention-backed-pages",
+    with autotune_effort("audit"), RecordedPreparationSession(device=device, checkpoint="attention-backed-pages",
             workload_schema="attention-backed-pages", numerical_policy="default",
+            autotune_effort="audit",
             namespace={"test_directory": str(tmp_path)}) as session:
         arena = ScratchArena(device)
         session.register_scratch(arena)

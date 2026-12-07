@@ -10,7 +10,6 @@ from weakref import ref
 
 import pytest
 import torch
-from b12x.preparation import PreparationSession
 
 from hyperflare_recipes.fixtures import qsa as qsa_fixtures
 from ignition.preparation.scratch import ScratchArena
@@ -122,43 +121,47 @@ def test_qwen_qsa_request_tunes_active_candidates_and_replays(rows, batch):
     rotary = RotaryTables(torch.ones(context, 32, device=device), torch.zeros(context, 32, device=device),
                           torch.zeros(32, device=device, dtype=torch.int64))
     workspace = ScratchArena(device)
-    session = preparation_session(device=device, checkpoint="qsa-benchmark-test", autotune_effort="default")
-    session.configure_compile_workers(2)
+    session = preparation_session(device=device, checkpoint="qsa-benchmark-test", autotune_effort="default",
+                                  compile_workers=2)
+    session.register_scratch(workspace)
     try:
         attention = PreparedAttention(module, weights, source, scratch, state, metadata, rotary,
             session=session, name=f"prefill{rows}.layer3.qsa", draft_tokens=drafts,
             workspace=workspace, max_cache_pages=8192)
-        request = session._recorded_requests[f"prefill{rows}.layer3.qsa.qsa"]
+        request_name = f"prefill{rows}.layer3.qsa.qsa"
+        request = session._recorded_requests[request_name]
         assert request.benchmark_call is not None
-        with PreparationSession.prepare(session, (request,)) as result:
-            assert result.coverage[request.name]["effective_count"] == 3
-            print(f"QSA {rows=} {batch=}: benchmarked={result.benchmarked_candidates}, "
-                  f"restored={result.restored_candidates}, cache_hits={result.cache_hits}")
-            fixture = qsa_fixtures.QSABenchmarkInputs(attention.plan.prepared.state.caps, attention.binding_kwargs,
-                                                     attention.dynamic())
-            storage = workspace.views(*((spec.shape, spec.dtype) for spec in attention.plan.scratch_specs()))[0]
-            binding = qsa.bind(attention.plan, scratch=storage, **fixture.binding)
+        report = session.tune()
+        selection = next(item for item in report["selections"] if item["name"] == request_name)
+        assert selection["coverage"]["effective_count"] == 3
+        print(f"QSA {rows=} {batch=}: benchmarked={report['benchmarked_candidates']}, "
+              f"restored={report['restored_candidates']}, cache_hits={report['cache_hits']}")
+        fixture = qsa_fixtures.QSABenchmarkInputs(attention.plan.prepared.state.caps, attention.binding_kwargs,
+                                                  attention.dynamic())
+        storage = workspace.views(*((spec.shape, spec.dtype) for spec in attention.plan.scratch_specs()))[0]
+        binding = qsa.bind(attention.plan, scratch=storage, **fixture.binding)
+        fixture.produce()
+        qsa.run(binding, **fixture.dynamic)
+        torch.cuda.synchronize()
+        expected = fixture.binding["output"].clone()
+        selected = fixture.binding["selected_positions"].clone()
+        assert torch.isfinite(expected).all()
+        assert (selected >= 0).any()
+        fixture.produce()
+        graph = torch.cuda.CUDAGraph()
+        try:
+            with session.capture(), torch.cuda.graph(graph):
+                qsa.run(binding, **fixture.dynamic)
+            session.freeze()
             fixture.produce()
-            qsa.run(binding, **fixture.dynamic)
+            allocated = torch.cuda.memory_allocated()
+            graph.replay()
             torch.cuda.synchronize()
-            expected = fixture.binding["output"].clone()
-            selected = fixture.binding["selected_positions"].clone()
-            assert torch.isfinite(expected).all()
-            assert (selected >= 0).any()
-            fixture.produce()
-            graph = torch.cuda.CUDAGraph()
-            try:
-                with torch.cuda.graph(graph):
-                    qsa.run(binding, **fixture.dynamic)
-                fixture.produce()
-                allocated = torch.cuda.memory_allocated()
-                graph.replay()
-                torch.cuda.synchronize()
-                assert torch.cuda.memory_allocated() == allocated
-                torch.testing.assert_close(fixture.binding["output"], expected, rtol=0, atol=0)
-                assert torch.equal(fixture.binding["selected_positions"], selected)
-            finally:
-                graph.reset()
+            assert torch.cuda.memory_allocated() == allocated
+            torch.testing.assert_close(fixture.binding["output"], expected, rtol=0, atol=0)
+            assert torch.equal(fixture.binding["selected_positions"], selected)
+        finally:
+            graph.reset()
         assert torch.all(metadata.request_ids == -1)
         assert torch.all(state.raw_logical_positions == -1)
         assert torch.all(state.compressed_k_cache == 0)

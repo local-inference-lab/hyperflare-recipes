@@ -21,8 +21,11 @@ def test_export_keeps_host_mailbox_and_omits_unused_library_storage(tmp_path):
 
     assert os.environ.get("CUDA_VISIBLE_DEVICES")
     root = Path(__file__).resolve().parents[2]
+    fixture = root / "helios/tests/engram_core_fixture.py"
+    if not fixture.is_file():
+        pytest.skip("requires a local NVIDIA/hyperflare-inference checkout with helios/")
     output = tmp_path / "mailbox"
-    result = subprocess.run([sys.executable, str(root / "helios/tests/engram_core_fixture.py"), str(output)],
+    result = subprocess.run([sys.executable, str(fixture), str(output)],
                             cwd=root, timeout=180, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "VRAM inventory at export" in result.stderr
@@ -116,7 +119,7 @@ def test_attention_fixture_releases_before_projection_tuning(mailbox_storage):
     first, second = acquire(), acquire()
     assert first is second
     reference = weakref.ref(first)
-    assert first.nbytes == 6 * source.nbytes + 8
+    assert first.nbytes == 2 * source.nbytes + 8
     first.q.fill_(float("nan"))
     second.produce()
     assert torch.equal(second.q.cpu(), second.seed_q)
@@ -157,7 +160,7 @@ def test_retired_loading_pools_release_staging_and_preserve_graph_reachability(m
     pools = storage._preparation_pools.copy()
     weights, retired = [], []
     for value in range(3):
-        with storage.transient():
+        with storage.transient(allow_pinned=True):
             # Each weight occupies a complete segment, so staging can retire independently.
             weights.append(torch.full((4 << 20,), value + 1., dtype=torch.float32, device="cuda"))
             staging = torch.empty(16 << 20, dtype=torch.uint8, device="cuda")
@@ -310,7 +313,9 @@ with CoreStorage(device=0) as storage:
     graphs, _ = capture_forwards({'sum': forward}, {}, session=Session(), device=source.device,
         stream=torch.cuda.Stream(), pool=storage.graph_pool.id, compile_decoder=False,
         warmup_storage=storage)
-    warmup_pools = storage._preparation_pools - existing
+    persistent_warmup = {storage._warmup_pool.id} if storage._warmup_pool is not None else set()
+    warmup_pools = storage._preparation_pools - existing - persistent_warmup
+    assert storage._warmup_pool is not None
     assert warmup_pools
     assert not [segment for segment in torch.cuda.memory_snapshot()
                 if tuple(segment['segment_pool_id']) in warmup_pools]
@@ -483,31 +488,49 @@ def test_transient_retention_preserves_live_segment_extents(mailbox_storage):
     larger_size = 32 << 20
     block_size = 8 << 20
     smaller_size = block_size - 1
+
+    # Physical retention forbids pinned allocations so transient segments always release on scope exit.
+    with storage.retain_transient_backing():
+        with pytest.raises(ValueError, match="pinned transient allocations are forbidden inside retain_transient_backing"):
+            with storage.transient(allow_pinned=True):
+                pass
+    pinned = None
+    with pytest.raises(RuntimeError, match="pinned allocation"):
+        with storage.retain_transient_backing():
+            with storage.transient():
+                pinned = torch.empty(block_size, dtype=torch.uint8, device="cuda")
+    del pinned
+    gc.collect()
+    torch.cuda.empty_cache()
+    snapshot = storage._snapshot()
+    assert snapshot["retained_handles"] == 0
+    assert snapshot["retained_reference_bytes"] == 0
+    assert storage._retention_pool is None
+    assert storage.error is None
+
+    # Outside physical retention, an explicit retired transient pool preserves live segment extents
+    # and reports block padding as unused until the pinned tensor is released.
     segment_address = None
     segment_extent = None
-    with storage.retain_transient_backing():
-        with storage.transient():
-            temporary = torch.empty(larger_size, dtype=torch.uint8, device="cuda")
-            segment_address = temporary.data_ptr()
-            segment, = (item for item in torch.cuda.memory_snapshot()
-                        if item["address"] == segment_address)
-            segment_extent = segment["total_size"]
-            assert storage.mappings[segment_address].nbytes == segment_extent
-            del temporary
-        with storage.transient():
-            prefix = torch.empty(block_size, dtype=torch.uint8, device="cuda")
-            live = torch.full((smaller_size,), 19, dtype=torch.uint8, device="cuda")
-            live_address = live.data_ptr()
-            live_segment, = (item for item in torch.cuda.memory_snapshot()
-                             if item["address"] <= live_address < item["address"] + item["total_size"]
-                             and tuple(item["segment_pool_id"]) == tuple(storage._retention_pool.id))
-            assert live_segment["address"] == segment_address
-            assert live_address > segment_address
-            assert storage.mappings[segment_address].nbytes == segment_extent
-            del prefix
-        snapshot = storage._snapshot()
-        assert snapshot["retained_handles"] == 0
-        assert snapshot["mappings"][str(segment_address)] == segment_extent
+    with storage.transient(allow_pinned=True):
+        temporary = torch.empty(larger_size, dtype=torch.uint8, device="cuda")
+        segment_address = temporary.data_ptr()
+        segment, = (item for item in torch.cuda.memory_snapshot()
+                    if item["address"] == segment_address)
+        segment_extent = segment["total_size"]
+        pool_id = tuple(segment["segment_pool_id"])
+        assert storage.mappings[segment_address].nbytes == segment_extent
+        del temporary
+        prefix = torch.empty(block_size, dtype=torch.uint8, device="cuda")
+        live = torch.full((smaller_size,), 19, dtype=torch.uint8, device="cuda")
+        live_address = live.data_ptr()
+        live_segment, = (item for item in torch.cuda.memory_snapshot()
+                         if item["address"] <= live_address < item["address"] + item["total_size"]
+                         and tuple(item["segment_pool_id"]) == pool_id)
+        assert live_segment["address"] == segment_address
+        assert live_address > segment_address
+        assert storage.mappings[segment_address].nbytes == segment_extent
+        del prefix
     snapshot = storage._snapshot()
     assert snapshot["retained_handles"] == 0
     assert snapshot["retained_reference_bytes"] == 0

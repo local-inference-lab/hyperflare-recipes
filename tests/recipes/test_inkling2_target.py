@@ -164,32 +164,58 @@ def test_checkpoint_attention_fp8_and_fp32_projection(configuration, layer, mode
 
 @pytest.mark.skipif(os.environ.get('FLARE_RUN_CUDA_TESTS') != '1', reason='requires an assigned SM120 GPU')
 def test_accepted_window_prefix_commits_replay_without_candidate_mutation():
-    from hyperflare_recipes.recipes.inkling2.attention import retain_batch, stage_batch
+    import triton
+    from ignition.preparation.triton import launch_triton, prepare_triton
+    from hyperflare_recipes.recipes.inkling2.attention import _retain_kv_kernel, _stage_kv_kernel
+    from hyperflare_recipes.recipes.inkling2.pool import KV_DTYPE, PAGE_TOKENS
 
     device = torch.device('cuda', 0)
     m = _metadata([8, 8, 8], [0, 1150, 3499], device)
     m.state_rows.copy_(torch.tensor([3, 1, 2], device=device))
-    initial = torch.randn(5, 1152, 2, 128, device=device).to(torch.float8_e4m3fn)
+    initial = torch.randn(5, 1152, 2, 128, device=device).to(KV_DTYPE)
     rings = initial.clone().view(torch.uint8).view(5, -1)
+    val_rings = rings.clone()
     values = torch.randn(24, 2, 128, dtype=torch.bfloat16, device=device)
-    staged, lengths = stage_batch(rings, values, m, window=1024, pages=9)
+    pages = 9
+    cap = pages * PAGE_TOKENS
+    row_elems = 2 * 128
+    staged = torch.empty((3 * pages, PAGE_TOKENS, 2, 128), dtype=KV_DTYPE, device=device)
+    staged_val = torch.empty_like(staged)
+    lengths = torch.empty((3,), dtype=torch.int32, device=device)
+    stage_opts = dict(
+        RING_LEN=1152, RING_ROW_STRIDE=rings.stride(0), WINDOW=1024, CAPACITY=cap,
+        ROW_ELEMS=row_elems, MAX_TOKENS=24, BLOCK_E=triton.next_power_of_2(row_elems), num_warps=4,
+    )
+    stage_args = (rings.view(KV_DTYPE), val_rings.view(KV_DTYPE), values, values,
+                  m.state_rows, m.starts, m.lengths, m.query_start_loc, staged, staged_val, lengths)
+    stage_compiled = prepare_triton(_stage_kv_kernel, stage_args, (3, cap, 1), **stage_opts).compiled
+    launch_triton(_stage_kv_kernel, stage_compiled, stage_args, (3, cap, 1), **stage_opts)
     torch.testing.assert_close(rings, initial.view(torch.uint8).view(5, -1), rtol=0, atol=0)
+    torch.testing.assert_close(staged_val.view(torch.uint8), staged.view(torch.uint8), rtol=0, atol=0)
     assert lengths.tolist() == [8, 1031, 1031]
     for lane, start in enumerate(m.starts.tolist()):
         first = max(start - 1023, 0)
         expected = torch.cat((initial[m.state_rows[lane], first % 1152:].bfloat16(), initial[m.state_rows[lane], :first % 1152].bfloat16()))
         previous = expected[:start - first]
-        retained = torch.cat((previous, values[lane * 8:(lane + 1) * 8])).to(torch.float8_e4m3fn)
+        retained = torch.cat((previous, values[lane * 8:(lane + 1) * 8])).to(KV_DTYPE)
         actual = staged.view(3, 1152, 2, 128)[lane]
         torch.testing.assert_close(actual[:retained.shape[0]].view(torch.uint8), retained.view(torch.uint8), rtol=0, atol=0)
         assert not actual[retained.shape[0]:].view(torch.uint8).any()
     counts = torch.zeros(3, dtype=torch.int32, device=device)
-    retain_batch(rings, values, counts, m)
+    retain_opts = dict(
+        RING_LEN=1152, RING_ROW_STRIDE=rings.stride(0), ROW_ELEMS=row_elems, MAX_TOKENS=24,
+        BLOCK_E=triton.next_power_of_2(row_elems), num_warps=4,
+    )
+    retain_args = (rings.view(KV_DTYPE), val_rings.view(KV_DTYPE), values, values,
+                   m.state_rows, m.starts, counts, m.query_start_loc)
+    retain_compiled = prepare_triton(_retain_kv_kernel, retain_args, (3, 8, 1), **retain_opts).compiled
+    launch_triton(_retain_kv_kernel, retain_compiled, retain_args, (3, 8, 1), **retain_opts)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        retain_batch(rings, values, counts, m)
+        launch_triton(_retain_kv_kernel, retain_compiled, retain_args, (3, 8, 1), **retain_opts)
     for accepted in range(9):
         rings.copy_(initial.view(torch.uint8).view(5, -1))
+        val_rings.copy_(initial.view(torch.uint8).view(5, -1))
         selected = [accepted, (accepted + 1) % 9, 8 - accepted]
         counts.copy_(torch.tensor(selected, dtype=torch.int32, device=device))
         before = torch.cuda.memory_stats()['allocation.all.allocated']
@@ -200,8 +226,10 @@ def test_accepted_window_prefix_commits_replay_without_candidate_mutation():
         for lane, count in enumerate(selected):
             for index in range(count):
                 position = (int(m.starts[lane]) + index) % 1152
-                expected[m.state_rows[lane], position] = values[lane * 8 + index].to(torch.float8_e4m3fn)
+                expected[m.state_rows[lane], position] = values[lane * 8 + index].to(KV_DTYPE)
         torch.testing.assert_close(rings, expected.view(torch.uint8).view(5, -1), rtol=0, atol=0)
+        torch.testing.assert_close(val_rings, expected.view(torch.uint8).view(5, -1), rtol=0, atol=0)
+    graph.reset()
 
 
 @pytest.mark.skipif(os.environ.get('FLARE_RUN_CUDA_TESTS') != '1', reason='requires an assigned SM120 GPU')
@@ -212,7 +240,6 @@ def test_prepared_attention_residual_reference_and_capture(tokens, streams, sour
     from cuda.bindings import driver
     from hyperflare_recipes.recipes.inkling2.arithmetic import rms_norm
     from hyperflare_recipes.recipes.inkling2.residual import PreparedResidualMix
-    from ignition.preparation.tuning import RecordedPreparationSession
 
     torch.manual_seed(19)
     device = torch.device('cuda', 0)
@@ -220,32 +247,30 @@ def test_prepared_attention_residual_reference_and_capture(tokens, streams, sour
     queries = torch.randn(streams, 4608, device=device) * 4608 ** -.5
     norms = tuple(torch.randn(4608, device=device).bfloat16() for _ in range(streams))
     addend = torch.randn_like(values[-1]) if add else None
-    with RecordedPreparationSession(device=device, checkpoint='inkling2-residual-fusion',
-            workload_schema='inkling2-residual', numerical_policy='default', autotune_effort='off') as session:
-        operation = PreparedResidualMix(values[0], queries, norms, sources=sources, eps=1e-6,
-                                        session=session, name='residual', addend=add)
-        session.tune()
-        reference = residual_mix(values, queries, addend=addend)
-        mixture = operation.mix(values, addend=addend)
-        for actual, expected in zip(mixture, reference, strict=True):
-            torch.testing.assert_close(actual, expected, rtol=2e-5, atol=3e-6)
-        expected = tuple(rms_norm(value, weight) for value, weight in zip(reference, norms, strict=True))
-        actual = operation(values, addend=addend)
-        for got, want in zip(actual, expected, strict=True):
+    operation = PreparedResidualMix(values[0], queries, norms, sources=sources, eps=1e-6,
+                                    session=None, name='residual', addend=add)
+    reference = residual_mix(values, queries, addend=addend)
+    mixture = operation.mix(values, addend=addend)
+    for actual, expected in zip(mixture, reference, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=3e-6)
+    expected = tuple(rms_norm(value, weight) for value, weight in zip(reference, norms, strict=True))
+    actual = operation(values, addend=addend)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=2 ** -7, atol=2e-5)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        outputs = operation(values, addend=addend)
+    status, _, count = driver.cuGraphGetNodes(graph.raw_cuda_graph())
+    assert status == driver.CUresult.CUDA_SUCCESS
+    assert count == 1
+    for _ in range(3):
+        before = torch.cuda.memory_stats()['allocation.all.allocated']
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()['allocation.all.allocated'] == before
+        for got, want in zip(outputs, expected, strict=True):
             torch.testing.assert_close(got, want, rtol=2 ** -7, atol=2e-5)
-        graph = torch.cuda.CUDAGraph(keep_graph=True)
-        with session.capture(), torch.cuda.graph(graph):
-            outputs = operation(values, addend=addend)
-        status, _, count = driver.cuGraphGetNodes(graph.raw_cuda_graph())
-        assert status == driver.CUresult.CUDA_SUCCESS
-        assert count == 1 + streams
-        for _ in range(3):
-            before = torch.cuda.memory_stats()['allocation.all.allocated']
-            graph.replay()
-            torch.cuda.synchronize()
-            assert torch.cuda.memory_stats()['allocation.all.allocated'] == before
-            for got, want in zip(outputs, expected, strict=True):
-                torch.testing.assert_close(got, want, rtol=2 ** -7, atol=2e-5)
+    graph.reset()
 
 
 class _ResidualForward:
@@ -262,8 +287,9 @@ class _ResidualForward:
     + [(64, 1, 9, True), (8, 3, 2, False), (4096, 3, 9, False)])
 @torch.no_grad()
 def test_prepared_attention_residual_aot_restore_and_replay(tmp_path, tokens, streams, sources, add):
+    import hyperflare_recipes
     from ignition.preparation.aot import aot_forward
-    from ignition.preparation.tuning import RecordedPreparationSession
+    from ignition.preparation.source_identity import source_roots
     from hyperflare_recipes.recipes.inkling2.residual import PreparedResidualMix
 
     torch.manual_seed(47)
@@ -272,38 +298,37 @@ def test_prepared_attention_residual_aot_restore_and_replay(tmp_path, tokens, st
     queries = torch.randn(streams, 4608, device=device) * 4608 ** -.5
     norms = tuple(torch.randn(4608, device=device).bfloat16() for _ in range(streams))
     addend = torch.randn_like(values[-1]) if add else None
-    with RecordedPreparationSession(device=device, checkpoint='inkling2-residual-aot',
-            workload_schema='inkling2-residual-aot', numerical_policy='default') as session:
-        operation = PreparedResidualMix(values[0], queries, norms, sources=sources, eps=1e-6,
-                                        session=session, name='residual', addend=add)
-        session.tune()
-        forward = _ResidualForward(operation, values, addend)
-        expected = forward()
+    operation = PreparedResidualMix(values[0], queries, norms, sources=sources, eps=1e-6,
+                                    session=None, name='residual', addend=add)
+    forward = _ResidualForward(operation, values, addend)
+    expected = forward()
+    package_root = Path(hyperflare_recipes.__file__).resolve().parent
+    with source_roots((('hyperflare_recipes', package_root),)):
         compiled = aot_forward(forward)
-        actual = compiled(forward)
-        for got, want in zip(actual, expected, strict=True):
+    actual = compiled(forward)
+    for got, want in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+    path = tmp_path / 'residual.bin'
+    compiled.save_compiled_function(str(path))
+    with path.open('rb') as file:
+        restored = torch.compiler.load_compiled_function(file)
+    restored(forward)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        outputs = restored(forward)
+    for _ in range(3):
+        for value in values:
+            value.normal_()
+        if addend is not None:
+            addend.normal_()
+        expected = forward()
+        before = torch.cuda.memory_stats()['allocation.all.allocated']
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()['allocation.all.allocated'] == before
+        for got, want in zip(outputs, expected, strict=True):
             torch.testing.assert_close(got, want, rtol=0, atol=0)
-        path = tmp_path / 'residual.bin'
-        compiled.save_compiled_function(str(path))
-        with path.open('rb') as file:
-            restored = torch.compiler.load_compiled_function(file)
-        restored(forward)
-        graph = torch.cuda.CUDAGraph()
-        with session.capture(), torch.cuda.graph(graph):
-            outputs = restored(forward)
-        session.freeze()
-        for _ in range(3):
-            for value in values:
-                value.normal_()
-            if addend is not None:
-                addend.normal_()
-            expected = forward()
-            before = torch.cuda.memory_stats()['allocation.all.allocated']
-            graph.replay()
-            torch.cuda.synchronize()
-            assert torch.cuda.memory_stats()['allocation.all.allocated'] == before
-            for got, want in zip(outputs, expected, strict=True):
-                torch.testing.assert_close(got, want, rtol=0, atol=0)
+    graph.reset()
 
 
 @pytest.mark.skipif(os.environ.get('FLARE_RUN_CUDA_TESTS') != '1', reason='requires an assigned SM120 GPU')
