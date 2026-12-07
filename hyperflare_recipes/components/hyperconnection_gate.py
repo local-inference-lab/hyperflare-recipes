@@ -292,6 +292,13 @@ def _is_sm121(device: torch.device) -> bool:
     return device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1)
 
 
+# On SM121 (48-SM GB10), _hc_gate_bptr_4acc beats autotuned b12x projection_gate
+# across measured pairs (H=2048, R=128), (H=2048, R=256), and (H=2560, R=320),
+# while larger measured pairs (H=3072, R=384) and (H=4096, R=512) regress against
+# b12x due to L2 weight reuse.
+_SM121_TRITON_GATE_MAX_RANK = 320
+
+
 @triton.autotune(configs=[_BPTR_4ACC_FROM_COMBINED_CONFIG], key=[])
 @triton.jit(do_not_specialize=["ROWS"])
 def _hc_gate_bptr_4acc_from_combined(
@@ -434,7 +441,7 @@ def _supports_triton_gate_geometry(
     streams: int,
     device: torch.device,
 ) -> bool:
-    arch_ok = _is_sm120(device) or (_is_sm121(device) and rank == 256)
+    arch_ok = _is_sm120(device) or (_is_sm121(device) and rank <= _SM121_TRITON_GATE_MAX_RANK)
     return (
         arch_ok
         and streams == 4
@@ -493,12 +500,7 @@ class PreparedHyperconnectionGate:
         is_sm120 = _is_sm120(source.device)
         is_sm121 = _is_sm121(source.device)
         triton_base = (
-            (is_sm120 or (is_sm121 and rank == 256))
-            and streams == 4
-            and rank > 0
-            and rank % 32 == 0
-            and hidden > 0
-            and hidden % 32 == 0
+            _supports_triton_gate_geometry(rank, hidden, streams, source.device)
             and tuple(weight.shape) == (streams * hidden, rank)
             and source.dtype == torch.bfloat16
             and weight.dtype == torch.bfloat16
@@ -532,7 +534,7 @@ class PreparedHyperconnectionGate:
             self.implementation = "triton_bptr_4acc"
             if is_sm121:
                 bm = 64
-                evict_norm = rows >= 256
+                evict_norm = True
             else:
                 bm = 128 if rows >= 512 else 64
                 evict_norm = rows >= 4096
@@ -564,7 +566,7 @@ class PreparedHyperconnectionGate:
                 (rows > 4096 or mxfp8_output_mode in ("bf16_and_mxfp8", "mxfp8_only"))
                 and rows >= 128
                 and hidden % 64 == 0
-                and rank % 64 == 0
+                and rank == 256
                 and is_sm121
             ):
                 fc_bm, fc_bh = 64, 64

@@ -53,7 +53,7 @@ def _make_hc_module(device: torch.device, *, has_injection: bool, seed: int) -> 
 
 
 def test_sm12x_hyperconnection_gate_guard(monkeypatch):
-    """SM120 enables all multiple-of-32 ranks; SM121 scopes Triton gate to measured rank=256."""
+    """SM120 enables all multiple-of-32 ranks; SM121 scopes Triton gate through rank=320."""
     from hyperflare_recipes.components.hyperconnection_gate import (
         _is_sm120,
         _is_sm121,
@@ -69,7 +69,8 @@ def test_sm12x_hyperconnection_gate_guard(monkeypatch):
     assert _is_sm121(torch.device("cpu")) is False
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
     assert supports_triton_gate(64, 256, 2048, 4, device) is True
-    assert supports_triton_gate(64, 320, 2560, 4, device) is False
+    assert supports_triton_gate(64, 320, 2560, 4, device) is True
+    assert supports_triton_gate(64, 384, 3072, 4, device) is False
 
 
 @pytest.mark.parametrize("rows", [1, 16, 64, 100, 128, 512, 520, 2048, 4096])
@@ -109,13 +110,14 @@ def test_prepared_hyperconnection_gate_prefill_matches_reference(rows: int):
             session.tune(show_progress=False)
 
         cap = torch.cuda.get_device_capability(device)
-        if cap == (12, 0) and rows >= 64:
-            expected_bm = 128 if rows >= 512 else 64
+        if cap in ((12, 0), (12, 1)) and rows >= 64:
+            expected_bm = 64 if cap == (12, 1) else (128 if rows >= 512 else 64)
+            expected_evict = True if cap == (12, 1) else (rows >= 4096)
             assert gate.implementation == "triton_bptr_4acc"
             assert gate.plan is None
             assert gate._options["BM"] == expected_bm
             assert gate._options["CHECK_M"] is (rows % expected_bm != 0)
-            assert gate._options["EVICT_NORM"] is (rows >= 4096)
+            assert gate._options["EVICT_NORM"] is expected_evict
         else:
             assert gate.plan is not None and gate.implementation is None
 
@@ -163,8 +165,8 @@ def test_prepared_hyperconnection_gate_inactive_zeros_and_live_nan():
     from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate
 
     device = torch.device("cuda:0")
-    if torch.cuda.get_device_capability(device) != (12, 0):
-        pytest.skip("requires SM120 Triton hyperconnection gate")
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("requires SM120 or SM121 Triton hyperconnection gate")
 
     rows = 520
     gen = torch.Generator(device="cpu").manual_seed(4242)
@@ -245,7 +247,7 @@ def test_prepared_hyperconnection_mix_runtime_compiled_parity(rows: int, has_inj
         hc.functional(session=session)
         session.tune(show_progress=False)
 
-        if torch.cuda.get_device_capability(device) == (12, 0) and rows >= 64:
+        if torch.cuda.get_device_capability(device) in ((12, 0), (12, 1)) and rows >= 64:
             assert hc.gate.implementation == "triton_bptr_4acc"
         else:
             assert hc.gate.plan is not None
