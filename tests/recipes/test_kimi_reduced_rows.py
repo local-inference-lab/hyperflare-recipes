@@ -198,10 +198,21 @@ def test_batch_groups_splits_deterministically_at_budget():
     assert _batch_groups([], budget_bytes=budget) == []
 
 
-def test_row_reduction_tuning_falls_back_to_separate_when_fused_not_bit_exact(monkeypatch):
+@pytest.mark.parametrize(
+    ("local_fused_matches", "remote_ok", "expected_candidates", "expected_fused"),
+    [
+        pytest.param(False, True, {"separate"}, False, id="local_mismatch_falls_back"),
+        pytest.param(True, False, {"separate"}, False, id="remote_rank_veto_falls_back"),
+        pytest.param(True, True, {"separate", "fused"}, True, id="unanimous_pass_offers_fused"),
+    ],
+)
+def test_row_reduction_tuning_fused_precheck_multi_rank_agreement(
+    monkeypatch, local_fused_matches, remote_ok, expected_candidates, expected_fused,
+):
     from contextlib import nullcontext
     from types import SimpleNamespace
     import torch
+    import torch.distributed as dist
     from hyperflare_recipes.recipes.kimi3 import row_reductions
 
     class FakeGraph:
@@ -231,7 +242,7 @@ def test_row_reduction_tuning_falls_back_to_separate_when_fused_not_bit_exact(mo
         compiled = {}
         for name, fn in forwards.items():
             graphs[name] = FakeGraph()
-            if fn.fused:
+            if fn.fused and not local_fused_matches:
                 compiled[name] = FakeCompiled(lambda f=fn: f.out.fill_(1.0))
             else:
                 compiled[name] = FakeCompiled(lambda f=fn: f.out.zero_())
@@ -241,22 +252,33 @@ def test_row_reduction_tuning_falls_back_to_separate_when_fused_not_bit_exact(mo
 
     def fake_race(candidates, **kwargs):
         seen_candidates.append(set(candidates))
-        return {"implementation": "separate", "source": "tuned", "rejected_candidates": 0}
+        winner = "fused" if "fused" in candidates else "separate"
+        return {"implementation": winner, "source": "tuned", "rejected_candidates": 0}
+
+    sentinel_group = object()
+    gather_calls = []
+
+    def fake_all_gather_object(object_list, obj, group=None):
+        gather_calls.append((obj, group))
+        object_list[:] = [obj, remote_ok]
 
     monkeypatch.setattr(row_reductions, "capture_forwards", fake_capture)
     monkeypatch.setattr(row_reductions, "composition_race_session", lambda *a, **kw: nullcontext(object()))
     monkeypatch.setattr(row_reductions, "race_compositions", fake_race)
+    monkeypatch.setattr(dist, "all_gather_object", fake_all_gather_object)
     monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: None)
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 
-    coordinator = SimpleNamespace(ranks=(0, 1), barrier=lambda name, ranks: None)
+    coordinator = SimpleNamespace(ranks=(0, 1), group=sentinel_group, barrier=lambda name, ranks: None)
     catalog = row_reductions.RowReductionTuning(coordinator, torch.device("cpu"), 1e-5, None)
     monkeypatch.setattr(catalog, "groups", lambda: grouped)
     session = SimpleNamespace(autotune=True, autotune_effort="default", _tuning_clocks=lambda: nullcontext())
 
     report = catalog.tune(session)
     assert len(report) == 1
-    assert seen_candidates == [{"separate"}]
-    assert choice.fused is False
+    assert gather_calls == [(local_fused_matches, sentinel_group)]
+    assert seen_candidates == [expected_candidates]
+    assert choice.fused is expected_fused
+    assert report[0]["fused_precheck_ok"] is expected_fused

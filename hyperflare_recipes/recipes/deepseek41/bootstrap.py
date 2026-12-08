@@ -350,6 +350,8 @@ class PreparationConfig(BasePreparationConfig):
                 "DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, "
                 "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, or explicit SM103 TP1 preparation"
             )
+        if self.is_dfly2 and len(self.devices) < 2:
+            raise ValueError("DeepSeek V4.1 DFly2 requires tensor parallelism with at least two GPUs")
         spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
         if len(self.devices) == 3 and not spans_hosts and (
             self.vocabulary_parallel_sampling or self.row_shard_prefill
@@ -1716,8 +1718,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         context_collective = _context_gather_runtime(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
             collective=collective)
+        use_vp_sampling = config.vocabulary_parallel_sampling and shard.world_size > 1
         sampling_collective = logprob_collective = None
-        if config.vocabulary_parallel_sampling and shard.world_size > 1:
+        if use_vp_sampling:
             sampling_collective = (collective if coordinator.spans_hosts else create_all_gather_runtime(
                 group, device, max_rows=verification_samples, columns=64 * shard.world_size,
                 ipc=core_storage.peer_storage))
@@ -1812,7 +1815,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 runtime=collective, vocabulary_runtime=vocabulary_collective,
                 markov_runtime=None, coordinator=coordinator, result_runtime=result_collective,
                 block_proposal_broadcast=True,
-                vocabulary_parallel_sampling=config.vocabulary_parallel_sampling and shard.world_size > 1,
+                vocabulary_parallel_sampling=use_vp_sampling,
                 sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
                 forwards=DSparkForwards(
                     decoder_factory, DraftScratch,
@@ -2094,7 +2097,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "draft_body_quantization": config.draft_body_quantization,
         "draft_head_quantization": config.draft_head_quantization,
         "markov_head_quantization": config.markov_head_quantization,
-        "vocabulary_parallel_sampling": config.vocabulary_parallel_sampling,
+        "vocabulary_parallel_sampling": use_vp_sampling,
         "target_logits_dtype": "float32",
         "draft_logits_dtype": "bfloat16" if config.dspark else None,
         "offloaded_bytes": sum(tables.partition(ordinal, shard.rank).rows * 264

@@ -11,6 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from ignition import planning
 from ignition.declaration import (
     Checkpoint, RankCosts, RankUsage, Recipe, SamplingDefaults, SamplingRange, SpeculativeMethod,
 )
@@ -313,15 +314,28 @@ class DeepSeek41Parameters(RecipeParameters):
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
         if (
             not self.tiered_moe_offload.enabled
-            and (
-                (context.world_size == 2 and _trellismx_sidecar_bytes(context.checkpoint) is not None)
-                or (context.world_size == 4 and self.tiered_moe_offload.uses_shared_extents)
-            )
+            and context.world_size == 2
+            and _trellismx_sidecar_bytes(context.checkpoint) is not None
         ):
-            # TP=2 resident 2.35 bpw TrellisMX (~1.95 GiB free) and TP=4 shared-slab C=64 MXFP4
-            # (~2.72 GiB free) rely on _TUNING_GROWTH_BYTES (1 GiB) for physical headroom while
-            # plan.reserve_bytes still adds on top.
+            # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning; _TUNING_GROWTH_BYTES
+            # (1 GiB) already reserves physical headroom while plan.reserve_bytes still adds on top.
             return 0
+        if (
+            not self.tiered_moe_offload.enabled
+            and context.world_size == 4
+            and self.tiered_moe_offload.uses_shared_extents
+            and context.gpus
+            and all(
+                gpu.capability == (12, 0) and not getattr(gpu, "integrated", False)
+                for gpu in context.gpus
+            )
+            and min(gpu.total_bytes for gpu in context.gpus) <= (100 << 30)
+        ):
+            # TP=4 shared-slab MXFP4 on 96 GiB discrete SM120 GPUs keeps ~2.72 GiB free before
+            # tuning at concurrency 64; _TUNING_GROWTH_BYTES (1 GiB) reserves base physical
+            # headroom while plan.reserve_bytes adds on top, so subtract only the base planning
+            # headroom and preserve chunk-size headroom above 4,096 tokens.
+            return max(0, headroom_bytes - planning.HEADROOM_BYTES)
         return headroom_bytes
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:

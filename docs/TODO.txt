@@ -262,6 +262,14 @@
     request at TP4. Close when complete-model serving passes at the recipe's
     default concurrency.
 
+[ ] Qualify DeepSeek V4.1 --vocabulary-parallel-sampling at TP2 on single-host
+    SM120 PCIe (resident TrellisMX and --enable-offload) and verify unified
+    multi-TP exports combining TP1 offload (single-GPU full-vocabulary
+    execution with vocabulary-parallel markov_head LCM layout) with TP2/TP4.
+    Compare tokens, probabilities, and logprobs against full-vocabulary
+    references. Close when TP2 export and native flare run serving pass parity
+    and multi-request validation.
+
 [ ] Qualify compact vocabulary-parallel verification and overlapped
     DSpark context in DeepSeek V4.1 exports. Compare tokens, probabilities,
     logprobs, and persistent state to expanded verification on TP4 PCIe
