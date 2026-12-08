@@ -286,7 +286,12 @@ class PreparedTieredRoutedExperts:
         )
 
         self._retained_programs: Any = None
-        if self._use_direct_pool_decode:
+        self._ada_pool = runtime.direct_pool_nvfp4 and torch.cuda.get_device_capability(source.device) == (8, 9)
+        if self._ada_pool:
+            self._use_direct_pool_decode = not self.is_tiled_prefill
+            self.plan = _DirectPoolPlan()
+            self.staged = self._example_local_ids = self._example_local_weights = None
+        elif self._use_direct_pool_decode:
             self.staged = None
             self.plan = _DirectPoolPlan()
             self._example_local_ids = None
@@ -413,6 +418,14 @@ class PreparedTieredRoutedExperts:
         self._example_local_weights = None
         return self
 
+    def _ada_experts(self, source, ids, weights):
+        from hyperflare_recipes.components.ada_pool import nvfp4_pool
+        rt = self.runtime
+        return nvfp4_pool(source, ids, weights, rt.device_pool, rt.active_count, rt.active_expert_ids,
+                            rt.gather_src_slots, self._layer_scales_list, self._direct_pool_inter,
+                            self.s_active, self._slab_bytes,
+                            [0, self._b_w1, self._b_w1+self._b_w2, self._b_w1+self._b_w2+self._b_w1s])
+
     def __getstate__(self) -> dict[str, Any]:
         """Omit non-picklable retained CuTe program handles when serializing forwards for AOT workers."""
         state = self.__dict__.copy()
@@ -454,6 +467,8 @@ class PreparedTieredRoutedExperts:
                 raise RuntimeError("direct-pool NVFP4 decode does not accept prequantized MXFP8 activations")
 
             def _run_direct_pool() -> torch.Tensor:
+                if self._ada_pool:
+                    return self._ada_experts(source, local_ids, local_weights).to(source.dtype)
                 scratch = torch.empty(
                     (self._direct_pool_scratch_bytes,), dtype=torch.uint8, device=source.device
                 )
@@ -610,6 +625,29 @@ class PreparedTieredRoutedExperts:
             #    alive across the asynchronous auxiliary-stream window (pred_num_valid is persistent).
             rt.join_pending_predict(pending, out)
             return out
+
+        if self._ada_pool:
+            if prequant_a_values is not None or prequant_a_scales is not None:
+                raise ValueError("Ada NVFP4 experts require BF16 source activations")
+            acc = None
+            for start in range(0, E, self.s_active):
+                end = min(start + self.s_active, E)
+                local_ids, local_weights = torch.empty_like(ids), torch.empty_like(weights)
+                _op_demand_and_wait(
+                    rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                    ids, weights, num_valid_tokens, local_ids, local_weights,
+                    self._layer_handle, E, self.s_active, start, end, rt.cache_dir,
+                )
+                part = self._ada_experts(source, local_ids, local_weights)
+                if end < E:
+                    _op_prefill_prefetch_tile(
+                        rt.dir_meta, rt._state_reads, part, local_ids,
+                        ids, num_valid_tokens, self._layer_handle, E, end,
+                        min(end + self.s_active, E), rt.cache_dir,
+                    )
+                acc = part if acc is None else acc + part
+            out = acc.to(source.dtype)
+            return (out, None) if defer_join else out
 
         if self._use_direct_pool_prefill:
             if prequant_a_values is not None or prequant_a_scales is not None:

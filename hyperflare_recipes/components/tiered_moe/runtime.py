@@ -51,7 +51,7 @@ def supports_direct_pool_nvfp4(
     device: torch.device,
 ) -> bool:
     """Return True when SM120+ direct-pool NVFP4 kernels cover both decode and prefill."""
-    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] < 12:
+    if device.type != "cuda":
         return False
     if getattr(layout, "atoms_per_expert", 0) > 0:
         return False
@@ -77,7 +77,12 @@ def supports_direct_pool_nvfp4(
         and layout.b_w2s == hidden * (inter // 16)
         and layout.slab_bytes % 256 == 0
         and all(off % 16 == 0 for off in (off_w1, off_w2, off_w1s, off_w2s))
-        and nvfp4_prefill_direct_pool_supported(
+        and (
+            (torch.cuda.get_device_capability(device) == (8, 9)
+             and activation == "silu" and w13_layout == "w13"
+             and getattr(impl_plan, "swiglu_limit", None) is None
+             and hidden == 2048 and inter == 512 and config.top_k == 8)
+            or (torch.cuda.get_device_capability(device)[0] >= 12 and nvfp4_prefill_direct_pool_supported(
             k=hidden,
             inter=inter,
             m=16,
@@ -85,7 +90,7 @@ def supports_direct_pool_nvfp4(
             activation=activation,
             w13_layout=w13_layout,
             source_tile_m=64,
-        )
+        )))
     )
 
 

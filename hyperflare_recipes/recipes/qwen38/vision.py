@@ -166,6 +166,11 @@ class _Attention(torch.nn.Module):
             session=session, name=f"{name}.proj", bias=module.proj.bias, workspace=projection_workspace)
         if shared is not None:
             self.attention = shared.attention
+        elif attention_math_mode == "flash" and torch.cuda.get_device_capability(scratch.query.device) == (8, 9):
+            from hyperflare_recipes.components.sm89_vision_attention import PreparedImageAttention
+            self.attention = PreparedImageAttention(
+                scratch.query, scratch.key, scratch.value, metadata.cu_seqlens,
+                scratch.attention.view_as(scratch.query), session=session, workspace=attention_workspace, name=name)
         elif attention_math_mode == "torch_flash":
             self.attention = _TorchFlashAttention(scratch.query.shape[0])
         else:

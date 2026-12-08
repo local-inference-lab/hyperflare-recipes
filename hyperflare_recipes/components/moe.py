@@ -219,6 +219,13 @@ class PreparedRoutedExperts:
         # instance without arguments.
         from hyperflare_recipes.components.moe_sm103 import Sm103Experts, Sm103RoutedExperts
 
+        if (source is not None and source.device.type == "cuda"
+                and torch.cuda.get_device_capability(source.device) == (8, 9)
+                and isinstance(experts, fused_moe.PreparedExperts)
+                and experts._impl.plan.quant_modes == {"nvfp4"}):
+            from .ada_blockscaled import AdaRoutedExperts
+
+            return AdaRoutedExperts(source, experts, *args, **kwargs)
         if isinstance(experts, Sm103Experts):
             return Sm103RoutedExperts(source, experts, *args, **kwargs)
         if getattr(experts, "_is_offloaded_layer_scales", False):

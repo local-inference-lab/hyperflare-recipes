@@ -536,7 +536,8 @@ class PreparedGDN:
         self._fused_verify_q_norm = None
         self._bound_records = None
         use_b12x_fused_verify = (
-            mode == "decode"
+            torch.cuda.get_device_capability(self.device) != (8, 9)
+            and mode == "decode"
             and records is not None
             and self.speculative_tokens >= 1
             and columns <= 8
@@ -696,6 +697,8 @@ class PreparedGDN:
         else:
             caps = gdn_prefill.Caps(
                 device=self.device,
+                intermediate_dtype=(torch.float32 if torch.cuda.get_device_capability(self.device) == (8, 9)
+                                    else torch.bfloat16),
                 max_tokens=self.tokens,
                 max_seqs=self.sequences,
                 max_state_slots=state.recurrent.shape[0],

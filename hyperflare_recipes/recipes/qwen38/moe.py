@@ -13,6 +13,7 @@ from b12x.gemm import blockscaled
 from b12x.moe import fused_moe
 from b12x.preparation import PreparationSession
 
+from hyperflare_recipes.components.bf16_experts import PreparedBF16Experts
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mlp import PreparedMLP
@@ -67,6 +68,47 @@ class SharedExpertWeights:
             loader.load_linear(f"{prefix}.shared_expert.down_proj", columns=full),
             loader.load_tensor(f"{prefix}.shared_expert_gate.weight") if gate is None else gate,
         )
+
+
+@weight_container(("gate_up", "down"))
+@dataclass(frozen=True)
+class BF16DraftExperts:
+    gate_up: torch.Tensor
+    down: torch.Tensor
+
+    @property
+    def num_experts(self):
+        return self.down.shape[0]
+
+    @property
+    def hidden_size(self):
+        return self.down.shape[1]
+
+    @property
+    def intermediate_size(self):
+        return self.down.shape[2]
+
+
+class PreparedBF16DraftExperts(PreparedBF16Experts):
+    """Apply the Qwen router weights and accumulate in checkpoint expert order."""
+
+    def __init__(self, source, experts, router, valid_tokens):
+        self.valid_tokens = (valid_tokens if valid_tokens is not None else
+                             torch.full((1,), source.shape[0], device=source.device, dtype=torch.int32))
+        rows = source.new_empty((*router.ids.shape, source.shape[1]))
+        super().__init__(source, experts.gate_up, experts.down, router.ids, router.weights,
+                         rows, self.valid_tokens)
+
+    def __call__(self, source, ids, weights, *, num_valid_tokens=None):
+        count = self.valid_tokens if num_valid_tokens is None else num_valid_tokens
+        raw = self.run(source, ids, weights, count)
+        contributions = raw * weights.to(source.dtype).unsqueeze(-1)
+        order = ids.argsort(dim=1)
+        ordered = contributions.gather(1, order.long().unsqueeze(-1).expand_as(contributions))
+        total = torch.zeros_like(source)
+        for column in range(ids.shape[1]):
+            total = total + ordered[:, column]
+        return total
 
 
 @weight_container(('router', 'experts', 'shared', 'shared_replicated'))
@@ -279,10 +321,13 @@ class PreparedQwenMoe:
             session=session, name=f"{name}.route_topk", num_valid_tokens=num_valid_tokens)
         self.shared = PreparedSharedExpert(source, weights.shared, session=session, name=f"{name}.shared",
             scratch=scratch.shared, projection_workspace=projection_workspace, gate_source=shard_source)
-        self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
-            self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
-            router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill,
-            reserve_sms=reserve_sms)
+        if isinstance(weights.experts, BF16DraftExperts):
+            self.experts = PreparedBF16DraftExperts(source, weights.experts, self.router, num_valid_tokens)
+        else:
+            self.experts = PreparedRoutedExperts(source, weights.experts, self.router.ids,
+                self.router.weights, self.routed_output, session=session, name=f"{name}.experts", workspace=workspace,
+                router_plan=self.routing.plan, a4_prefill=prefill and weights.experts_a4_prefill,
+                reserve_sms=reserve_sms)
         tokens = int(source.shape[0])
         self.supports_row_shard_a4 = bool(
             allow_row_shard_a4
@@ -314,7 +359,7 @@ class PreparedQwenMoe:
 
             register_finalizer(session, verify_prequant_a4)
         self.concurrent_shared = None
-        if (shard_source is None and source.shape[0] <= 256 and isinstance(workspace, ScratchArena)
+        if (not isinstance(weights.experts, BF16DraftExperts) and shard_source is None and source.shape[0] <= 256 and isinstance(workspace, ScratchArena)
                 and workspace is projection_workspace and workspace.overlap):
             self.concurrent_shared = ConcurrentSharedExpert(self.shared,
                 parallel_plans=(self.router_projection.plan, self.routing.plan, self.experts.plan),

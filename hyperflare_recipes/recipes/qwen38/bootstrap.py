@@ -9,7 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -681,7 +681,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         expert_scale_compression=config.expert_scale_compression,
         tiered_packer=tiered.packer,
         include_replicated_row_shard=include_replicated_row_shard,
-        steering_sidecar=config.steering_sidecar)
+        steering_sidecar=config.steering_sidecar, core_storage=core_storage)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     has_steering = getattr(weights, "steering", None) is not None
     steering_hex = weights.steering.sha256.hex() if has_steering else None
@@ -720,6 +720,10 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
             converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
             draft_head = converters[config.draft_head_quantization](head)
+    # Qwen keeps graph inputs and recurrent state across tuning and capture.
+    # Exit the weight-loading pool before allocating those buffers in the core pool.
+    if (core_storage is not None and torch.cuda.get_device_capability(device) == (8, 9)):
+        transient.close()
     host_storage = {} if core_storage is None else {"host_allocator": core_storage.host_allocate}
     table = PLETable.load(manifest, device, tokens=config.token_capacity, progress=progress, **host_storage)
     active_recipe = RECIPE if g is QWEN38_GEOMETRY else QWEN4_35B_RECIPE
@@ -820,6 +824,21 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             from ignition.components.readiness import ReadinessTimings
             table.timings = ReadinessTimings.allocate(frame, 1)
             completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+            if (core_storage is not None and config.tiered_moe_offload.enabled
+                    and g is QWEN4_35B_GEOMETRY and torch.cuda.get_device_capability(device) == (8, 9)):
+                # A queued D2H from VRAM on the request return stream can block the
+                # expert copies that the running graph needs on single-engine WDDM.
+                def mapped_result(name, tensor):
+                    region = core_storage.host_allocate(name, tuple(tensor.shape), tensor.dtype)
+                    region.host_view.copy_(tensor)
+                    return region.device_view
+
+                completion = replace(completion,
+                    records=mapped_result("completion_records", completion.records),
+                    logprobs=mapped_result("completion_logprobs", completion.logprobs),
+                    speculative_survival=(mapped_result("completion_speculative_survival", completion.speculative_survival)
+                                          if completion.speculative_survival is not None else None))
+                table.timings.timestamps = mapped_result("readiness_timestamps", table.timings.timestamps)
             features = VisionFeatureState.allocate(device, capacity=slots, image_slots=config.image_concurrency,
                 feature_slot=inputs.vision_feature_slot, width=g.vision_out_hidden_size)
             vision_inputs = VisionInputs.allocate(device)
