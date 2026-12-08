@@ -206,7 +206,6 @@ def _fp8_sparse_sort_bq4(
     tmp_rs,
     GROUP_BUDGET: tl.constexpr,
     BLOCK_K: tl.constexpr,
-    DIRECT_GROUPS: tl.constexpr,
 ):
     """Classify each 4-query block and sort its union of selected compress-4 group IDs."""
     blk = tl.program_id(0).to(tl.int64)
@@ -247,21 +246,12 @@ def _fp8_sparse_sort_bq4(
     g_col = idx % GROUP_BUDGET
     pos_q = p0 + q_idx
     n_groups_q = (pos_q + 1) // 4
-    if DIRECT_GROUPS:
-        gid_i = tl.load(
-            Selected + (row0 + q_idx) * sel_rs + g_col,
-            eviction_policy="evict_first",
-        )
-        valid = (gid_i >= 0) & (gid_i < n_groups_q)
-        gid = gid_i.to(tl.uint32)
-    else:
-        tail_start_q = n_groups_q * 4
-        tok_pos = tl.load(
-            Selected + (row0 + q_idx) * sel_rs + g_col * 4,
-            eviction_policy="evict_first",
-        )
-        valid = (tok_pos >= 0) & (tok_pos < tail_start_q)
-        gid = (tok_pos >> 2).to(tl.uint32)
+    gid_i = tl.load(
+        Selected + (row0 + q_idx) * sel_rs + g_col,
+        eviction_policy="evict_first",
+    )
+    valid = (gid_i >= 0) & (gid_i < n_groups_q)
+    gid = gid_i.to(tl.uint32)
     key = tl.where(
         valid,
         (gid << 2) | q_idx.to(tl.uint32),
@@ -557,8 +547,19 @@ class PreparedFp8SparseAttention:
             or page_size <= 0
             or (page_size & (page_size - 1)) != 0
             or q_heads % kv_heads != 0
+            or selected.ndim != 2
+            or selected.shape[0] != rows
             or selected.dtype != torch.int32
+            or block_table.ndim != 2
             or block_table.dtype != torch.int32
+            or requests.shape != (rows,)
+            or positions.shape != (rows,)
+            or requests.dtype not in (torch.int32, torch.int64)
+            or positions.dtype not in (torch.int32, torch.int64)
+            or not requests.is_contiguous()
+            or not positions.is_contiguous()
+            or k_descale.numel() != 1
+            or v_descale.numel() != 1
             or query.stride(2) != 1
             or gate.stride(2) != 1
             or output.stride(2) != 1
@@ -588,7 +589,7 @@ class PreparedFp8SparseAttention:
             rows >= 2048
             and rows % 4 == 0
             and self.group == 8
-            and selected.shape[1] in (2051, _BQ4_GROUP_BUDGET)
+            and self.direct_groups
             and page_size >= 4
         )
         if self.outputs_mxfp8:
@@ -628,7 +629,6 @@ class PreparedFp8SparseAttention:
             self._bq4_sort_options = {
                 "GROUP_BUDGET": _BQ4_GROUP_BUDGET,
                 "BLOCK_K": _BQ4_BLOCK_K,
-                "DIRECT_GROUPS": self.direct_groups,
             }
             self._bq4_dedup_options = {
                 "GROUP_BUDGET": _BQ4_GROUP_BUDGET,

@@ -1071,6 +1071,57 @@ def test_prepared_gdn_l2_ring_getstate_strips_non_picklable_handles():
     assert restored.handle == 99
 
 
+def test_prepared_fp8_sparse_attention_validates_operands_and_restricts_bq4_to_direct_groups(monkeypatch):
+    """PreparedFp8SparseAttention keeps 2051-wide selections off BQ=4 and validates operand shapes/dtypes/contiguity."""
+    from hyperflare_recipes.components import sm121_fp8_sparse_attention as mod
+
+    monkeypatch.setattr(mod, "warmup_triton", lambda *a, **kw: None)
+
+    rows, q_heads, kv_heads, dim, page_size = 2048, 16, 2, 256, 64
+    base = dict(
+        query=torch.empty((rows, q_heads, dim), dtype=torch.bfloat16, device="meta"),
+        key_cache=torch.empty((4, page_size, kv_heads, dim), dtype=torch.float8_e4m3fn, device="meta"),
+        value_cache=torch.empty((4, page_size, kv_heads, dim), dtype=torch.float8_e4m3fn, device="meta"),
+        selected=torch.empty((rows, 2051), dtype=torch.int32, device="meta"),
+        block_table=torch.empty((2, 4), dtype=torch.int32, device="meta"),
+        requests=torch.empty((rows,), dtype=torch.int32, device="meta"),
+        positions=torch.empty((rows,), dtype=torch.int32, device="meta"),
+        output=torch.empty((rows, q_heads, dim), dtype=torch.bfloat16, device="meta"),
+        gate=torch.empty((rows, q_heads, dim), dtype=torch.bfloat16, device="meta"),
+        k_descale=torch.empty((1,), dtype=torch.float32, device="meta"),
+        v_descale=torch.empty((1,), dtype=torch.float32, device="meta"),
+    )
+
+    # 2051-wide position tensors must never activate BQ=4 even when rows >= 2048 and group == 8.
+    per_row = mod.PreparedFp8SparseAttention(**base)
+    assert per_row.direct_groups is False
+    assert per_row.use_bq4 is False
+
+    # 512-wide direct-group tensors activate BQ=4 cleanly.
+    bq4 = mod.PreparedFp8SparseAttention(**{**base, "selected": torch.empty((rows, 512), dtype=torch.int32, device="meta")})
+    assert bq4.direct_groups is True
+    assert bq4.use_bq4 is True
+    assert "DIRECT_GROUPS" not in bq4._bq4_sort_options
+
+    # Every malformed operand shape, dtype, contiguity, or descale numel must raise ValueError.
+    bad_overrides = [
+        {"selected": torch.empty((rows,), dtype=torch.int32, device="meta")},
+        {"selected": torch.empty((rows - 1, 512), dtype=torch.int32, device="meta")},
+        {"block_table": torch.empty((2,), dtype=torch.int32, device="meta")},
+        {"requests": torch.empty((rows - 1,), dtype=torch.int32, device="meta")},
+        {"positions": torch.empty((rows, 1), dtype=torch.int32, device="meta")},
+        {"requests": torch.empty((rows,), dtype=torch.float32, device="meta")},
+        {"positions": torch.empty((rows,), dtype=torch.float32, device="meta")},
+        {"requests": torch.empty((rows * 2,), dtype=torch.int32, device="meta")[::2]},
+        {"positions": torch.empty((rows * 2,), dtype=torch.int32, device="meta")[::2]},
+        {"k_descale": torch.empty((2,), dtype=torch.float32, device="meta")},
+        {"v_descale": torch.empty((0,), dtype=torch.float32, device="meta")},
+    ]
+    for override in bad_overrides:
+        with pytest.raises(ValueError):
+            mod.PreparedFp8SparseAttention(**{**base, **override})
+
+
 def _make_mxfp8_weight(out_f: int, in_f: int, device: torch.device, seed: int, scale: float = 0.02):
     from b12x.gemm.blockscaled import pack_weight
 
