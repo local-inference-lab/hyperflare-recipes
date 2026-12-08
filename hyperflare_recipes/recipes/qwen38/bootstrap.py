@@ -654,6 +654,19 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     # that memory to the device once tuning completes, before compiled forwards are bound.
     if core_storage is not None:
         transient.enter_context(core_storage.transient())
+    if config.tiered_moe_offload.uses_shared_extents:
+        from ignition.preparation.quantization import expert_format
+        from .checkpoint_schema import TEXT_PREFIX
+
+        layer_formats = {
+            expert_format(manifest.quantized_layers, f"{TEXT_PREFIX}.layers.{index}.mlp.experts")[0]
+            for index in range(g.num_hidden_layers)
+        }
+        if len(layer_formats) > 1:
+            raise ValueError(
+                "tiered MoE offload requires uniform routed-expert quantization across decoder layers; "
+                f"found {sorted(layer_formats)}"
+            )
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
     tiered = TieredMoeAttachment.configure(

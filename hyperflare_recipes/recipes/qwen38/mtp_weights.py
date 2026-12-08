@@ -84,7 +84,7 @@ class MTPWeightLoader(QwenWeightLoader):
                 expert_ids=ids,
             )
         fmt, mode = expert_format(self.quantization, prefix)
-        if fmt == "nvfp4_csf":
+        if fmt not in ("nvfp4", "mxfp4"):
             raise ValueError("Qwen MTP experts require ordinary NVFP4 or MXFP4 storage")
         compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
         if compressed and mode == "a16":

@@ -290,16 +290,25 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
     class _StopAfterCheck(RuntimeError):
         pass
 
-    def _run_load(quantization: dict[str, dict[str, object]]) -> None:
+    def _run_load(quantization: dict[str, dict[str, object]], *, force_a16: bool = True, tiered_packer=None) -> None:
+        from ignition.preparation.quantization import expert_format
+
         class _FakeLoader:
             def __init__(self, *_a, **_kw):
                 self.quantization = quantization
+                self.geometry = QWEN4_35B_GEOMETRY
 
             def __enter__(self):
                 return self
 
             def __exit__(self, *_a):
                 return False
+
+            def decoder_routed_expert_formats(self) -> frozenset[str]:
+                return frozenset(
+                    expert_format(self.quantization, f"model.language_model.layers.{layer}.mlp.experts")[0]
+                    for layer in range(self.geometry.num_hidden_layers)
+                )
 
             def load_tensors(self, *_a, **_kw):
                 raise _StopAfterCheck("reached tensor loading")
@@ -310,7 +319,9 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
         monkeypatch.setattr(qwen_decoder, "create_model_tree", lambda _m: SimpleNamespace())
         monkeypatch.setattr(qwen_decoder, "QwenWeightLoader", _FakeLoader)
         manifest = SimpleNamespace(tensors={}, geometry=QWEN4_35B_GEOMETRY)
-        qwen_decoder.ModelWeights.load(manifest, torch.device("cuda", 0), force_moe_decode_a16=True)
+        qwen_decoder.ModelWeights.load(
+            manifest, torch.device("cuda", 0), force_moe_decode_a16=force_a16, tiered_packer=tiered_packer,
+        )
 
     all_mxfp8 = {
         f"model.language_model.layers.{i}.mlp.experts": {"quant_algo": "MXFP8", "group_size": 32}
@@ -324,8 +335,15 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
     with pytest.raises(_StopAfterCheck):
         _run_load(hybrid)
 
-    # Unsupported MXFP8 MTP experts must also fail early at schema inspection time.
-    from hyperflare_recipes.recipes.qwen38.checkpoint_schema import _mlp
+    # Tiered MoE offload requires uniform routed-expert formats and fails before tensor loading on hybrid checkpoints.
+    with pytest.raises(ValueError, match="uniform routed-expert quantization"):
+        _run_load(hybrid, force_a16=False, tiered_packer=object())
+    with pytest.raises(_StopAfterCheck):
+        _run_load(all_mxfp8, force_a16=False, tiered_packer=object())
+
+    # Unsupported MXFP8 MTP experts must also fail early at schema inspection and config validation time.
+    from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointError, _validate_config_and_quantization
+    from hyperflare_recipes.recipes.qwen38.checkpoint_schema import ROPE_GEOMETRY, _mlp, expected_quantization
 
     with pytest.raises(ValueError, match="unsupported expert format 'mxfp8'"):
         list(
@@ -336,6 +354,58 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
                 quantization={"mtp.layers.0.mlp.experts": {"quant_algo": "MXFP8", "group_size": 32}},
             )
         )
+
+    quantized = dict(expected_quantization(QWEN4_35B_GEOMETRY))
+    quantized["mtp.layers.0.mlp.experts"] = {"quant_algo": "MXFP8", "group_size": 32}
+    bad_mtp_cfg = {
+        "model_type": QWEN4_35B_GEOMETRY.model_type,
+        "architectures": [QWEN4_35B_GEOMETRY.architecture],
+        "text_config": {
+            **QWEN4_35B_GEOMETRY.text_geometry,
+            "max_position_embeddings": QWEN4_35B_GEOMETRY.max_position_embeddings,
+            "layer_types": [
+                "full_attention" if i % 4 == 3 else "linear_attention"
+                for i in range(QWEN4_35B_GEOMETRY.num_hidden_layers)
+            ],
+            "rope_parameters": {"rope_type": "default", **ROPE_GEOMETRY},
+        },
+        "vision_config": dict(QWEN4_35B_GEOMETRY.vision_geometry),
+        "quantization_config": {"quantized_layers": quantized},
+    }
+    with pytest.raises(CheckpointError, match="ordinary NVFP4"):
+        _validate_config_and_quantization(bad_mtp_cfg)
+
+
+def test_qwen4_hybrid_checkpoint_rejects_tiered_moe_offload_at_validation() -> None:
+    from dataclasses import replace
+
+    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+    from ignition.cli.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    hybrid_ckpt = next(c for c in QWEN4_35B_RECIPE.checkpoints if c.alias == "qwen4-35b-a3b-hybrid")
+    assert hybrid_ckpt.mixed_routed_expert_formats is True
+    for alias in ("qwen4-35b-a3b", "qwen4-35b-a3b-mxfp8"):
+        uniform_ckpt = next(c for c in QWEN4_35B_RECIPE.checkpoints if c.alias == alias)
+        assert uniform_ckpt.mixed_routed_expert_formats is False
+
+    gpu = SimpleNamespace(capability=(12, 1), total_bytes=120 << 30, free_bytes=100 << 30)
+    for offload_params in (
+        TieredMoeOffloadParameters(enabled=True, offloaded_expert_bytes=18_119_393_280),
+        TieredMoeOffloadParameters(enabled=True, offload_only=True, offloaded_expert_bytes=18_119_393_280),
+        TieredMoeOffloadParameters(extents_dir="/tmp/extents", offloaded_expert_bytes=18_119_393_280),
+    ):
+        params = replace(QWEN4_35B_RECIPE.parameters, tiered_moe_offload=offload_params)
+        ctx = ParameterContext(
+            recipe=QWEN4_35B_RECIPE,
+            checkpoint=hybrid_ckpt,
+            root=params,
+            defaults=QWEN4_35B_RECIPE.parameters,
+            gpus=(gpu,),
+            world_size=1,
+        )
+        with pytest.raises(UsageError, match="uniform routed-expert quantization"):
+            params.validate(ctx)
 
 
 def test_load_bf16_experts_as_nvfp4_rejects_half_fused_sources() -> None:

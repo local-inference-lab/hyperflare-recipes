@@ -58,7 +58,9 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     scales on SM120/SM121 with shared per-rank scratch; incompatible with
     `--enable-offload`.
   - `--enable-offload` (`--offload-only`, `--offload-predictor`): exports a
-    unified fixed-residency + 3-tier MoE offload core on SM120/SM121.
+    unified fixed-residency + 3-tier MoE offload core on SM120/SM121; requires
+    uniform routed-expert quantization across decoder layers (hybrid
+    NVFP4/MXFP8 checkpoints fail closed before loading).
   - `--shard-hyperconnections`: partitions the 320-wide hyperconnection
     bottleneck across TP2/TP4 (rounds partial gate logits to BF16 before
     reduction, changing rounding vs replicated default; incompatible with

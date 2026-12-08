@@ -79,6 +79,7 @@ class Qwen38Checkpoint(Checkpoint):
 
     rope_parameters: Mapping[str, object] | None = None
     bf16_mtp_experts: bool = False
+    mixed_routed_expert_formats: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,6 +160,14 @@ class Qwen38Parameters(RecipeParameters):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
             if self.tiered_moe_offload.uses_shared_extents:
                 raise UsageError("--expert-scale-compression cannot accompany tiered MoE offload")
+        if (
+            self.tiered_moe_offload.uses_shared_extents
+            and isinstance(context.checkpoint, Qwen38Checkpoint)
+            and context.checkpoint.mixed_routed_expert_formats
+        ):
+            raise UsageError(
+                "--enable-offload / --offload-only requires uniform routed-expert quantization across decoder layers"
+            )
         if self.force_moe_decode_a16:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--force-moe-decode-a16 requires SM120/121 packed NVFP4 experts")
@@ -330,6 +339,7 @@ def inspect_replacement(metadata, replacement):
         entry.get("weight_scale_encoding") not in ("csf", "csf_32x2_v1")
         for entry in layer_experts
     )
+    mixed_routed_expert_formats = len({entry.get("quant_algo") for entry in layer_experts if entry}) > 1
     bf16_mtp_experts = (
         (geometry is QWEN4_35B_GEOMETRY or is_compressed)
         and bool(qlayers)
@@ -351,12 +361,13 @@ def inspect_replacement(metadata, replacement):
             })
         else:
             values["scale_compressed_device_bytes"] = MappingProxyType({})
-    if values == original and not bf16_mtp_experts:
+    if values == original and not bf16_mtp_experts and not mixed_routed_expert_formats:
         return None
     return Qwen38Checkpoint(
         **values,
         rope_parameters=MappingProxyType(dict(text["rope_parameters"])),
         bf16_mtp_experts=bf16_mtp_experts,
+        mixed_routed_expert_formats=mixed_routed_expert_formats,
     )
 
 
@@ -484,6 +495,7 @@ QWEN4_35B_RECIPE = Recipe(
             draft_bytes=1_717_249_536,
             expansion_bytes=0,
             bf16_mtp_experts=True,
+            mixed_routed_expert_formats=True,
         ),
     ),
     context=QWEN4_35B_GEOMETRY.max_position_embeddings,

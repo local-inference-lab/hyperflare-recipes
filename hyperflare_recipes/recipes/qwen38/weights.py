@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from b12x.moe.fused_moe import PreparedExperts
 
 
+_NVFP4_EXPERT_FORMATS = frozenset(("nvfp4", "nvfp4_csf"))
+
+
 def _expert_ids(
     layer: int,
     expert_ids: Sequence[int] | None,
@@ -394,6 +397,22 @@ class QwenWeightLoader(DirectWeightLoader):
         out.update(self.load_qsa_kv_scales(prefix))
         return out
 
+    def decoder_routed_expert_formats(self) -> frozenset[str]:
+        from ignition.preparation.quantization import expert_format
+
+        return frozenset(
+            expert_format(self.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")[0]
+            for layer in range(self.geometry.num_hidden_layers)
+        )
+
+    def layer_uses_a4_prefill(self, layer: int) -> bool:
+        if not self.force_moe_decode_a16:
+            return False
+        from ignition.preparation.quantization import expert_format
+
+        fmt, _ = expert_format(self.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
+        return fmt in _NVFP4_EXPERT_FORMATS
+
     def load_experts(
         self, layer: int, *, expert_ids: Sequence[int] | None = None,
         scale_scratch: tuple[torch.Tensor, torch.Tensor] | None = None,
@@ -412,7 +431,7 @@ class QwenWeightLoader(DirectWeightLoader):
         fmt, mode = expert_format(self.quantization, prefix)
         activation_options = {}
         if self.expert_scale_compression is not None:
-            if fmt not in ("nvfp4", "nvfp4_csf"):
+            if fmt not in _NVFP4_EXPERT_FORMATS:
                 raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
             if scale_scratch is None:
                 raise ValueError("Qwen expert scale compression requires scale_scratch")
@@ -424,7 +443,7 @@ class QwenWeightLoader(DirectWeightLoader):
                 intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32),
             )
         if self.force_moe_decode_a16:
-            if fmt not in ("nvfp4", "nvfp4_csf") or mode != "a4":
+            if fmt not in _NVFP4_EXPERT_FORMATS or mode != "a4":
                 raise ValueError("force_moe_decode_a16 requires calibrated W4A4 NVFP4 routed experts")
             if (g.moe_intermediate_size // self.shard.world_size) % 64:
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
