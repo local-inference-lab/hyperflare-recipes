@@ -32,6 +32,38 @@ if TYPE_CHECKING:
 _NVFP4_EXPERT_FORMATS = frozenset(("nvfp4", "nvfp4_csf"))
 
 
+def decoder_routed_expert_specs(
+    quantization: Mapping[str, object],
+    geometry: QwenGeometry,
+) -> frozenset[tuple[str, str]]:
+    """Return distinct ``(format, activation_mode)`` pairs across decoder routed experts."""
+    from ignition.preparation.quantization import expert_format
+
+    return frozenset(
+        expert_format(quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
+        for layer in range(geometry.num_hidden_layers)
+    )
+
+
+def require_uniform_decoder_routed_experts(
+    quantization: Mapping[str, object],
+    geometry: QwenGeometry,
+) -> frozenset[tuple[str, str]]:
+    """Reject mixed routed-expert formats or activation modes under tiered MoE offload."""
+    specs = decoder_routed_expert_specs(quantization, geometry)
+    if len(specs) > 1:
+        raise ValueError(
+            "tiered MoE offload requires uniform routed-expert quantization across decoder layers; "
+            f"found {sorted(specs)}"
+        )
+    return specs
+
+
+def has_nvfp4_a4_routed_experts(specs: frozenset[tuple[str, str]]) -> bool:
+    """Return True when at least one decoder layer has calibrated W4A4 NVFP4 routed experts."""
+    return any(fmt in _NVFP4_EXPERT_FORMATS and mode == "a4" for fmt, mode in specs)
+
+
 def _expert_ids(
     layer: int,
     expert_ids: Sequence[int] | None,
@@ -397,21 +429,13 @@ class QwenWeightLoader(DirectWeightLoader):
         out.update(self.load_qsa_kv_scales(prefix))
         return out
 
-    def decoder_routed_expert_formats(self) -> frozenset[str]:
-        from ignition.preparation.quantization import expert_format
-
-        return frozenset(
-            expert_format(self.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")[0]
-            for layer in range(self.geometry.num_hidden_layers)
-        )
-
     def layer_uses_a4_prefill(self, layer: int) -> bool:
         if not self.force_moe_decode_a16:
             return False
         from ignition.preparation.quantization import expert_format
 
-        fmt, _ = expert_format(self.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
-        return fmt in _NVFP4_EXPERT_FORMATS
+        fmt, mode = expert_format(self.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
+        return fmt in _NVFP4_EXPERT_FORMATS and mode == "a4"
 
     def load_experts(
         self, layer: int, *, expert_ids: Sequence[int] | None = None,

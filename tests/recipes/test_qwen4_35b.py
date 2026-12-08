@@ -291,8 +291,6 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
         pass
 
     def _run_load(quantization: dict[str, dict[str, object]], *, force_a16: bool = True, tiered_packer=None) -> None:
-        from ignition.preparation.quantization import expert_format
-
         class _FakeLoader:
             def __init__(self, *_a, **_kw):
                 self.quantization = quantization
@@ -303,12 +301,6 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
 
             def __exit__(self, *_a):
                 return False
-
-            def decoder_routed_expert_formats(self) -> frozenset[str]:
-                return frozenset(
-                    expert_format(self.quantization, f"model.language_model.layers.{layer}.mlp.experts")[0]
-                    for layer in range(self.geometry.num_hidden_layers)
-                )
 
             def load_tensors(self, *_a, **_kw):
                 raise _StopAfterCheck("reached tensor loading")
@@ -327,19 +319,43 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
         f"model.language_model.layers.{i}.mlp.experts": {"quant_algo": "MXFP8", "group_size": 32}
         for i in range(QWEN4_35B_GEOMETRY.num_hidden_layers)
     }
-    with pytest.raises(ValueError, match="at least one NVFP4 routed-expert layer"):
+    with pytest.raises(ValueError, match="NVFP4 routed-expert layer"):
         _run_load(all_mxfp8)
+
+    all_w4a16 = {
+        f"model.language_model.layers.{i}.mlp.experts": {"quant_algo": "W4A16_NVFP4", "group_size": 16}
+        for i in range(QWEN4_35B_GEOMETRY.num_hidden_layers)
+    }
+    with pytest.raises(ValueError, match="calibrated W4A4 NVFP4 routed-expert layer"):
+        _run_load(all_w4a16)
 
     hybrid = dict(all_mxfp8)
     hybrid["model.language_model.layers.0.mlp.experts"] = {"quant_algo": "NVFP4", "group_size": 16}
     with pytest.raises(_StopAfterCheck):
         _run_load(hybrid)
 
-    # Tiered MoE offload requires uniform routed-expert formats and fails before tensor loading on hybrid checkpoints.
+    # Tiered MoE offload requires uniform (format, mode) across decoder layers, rejecting both
+    # MXFP8/NVFP4 mixes, W4A4/W4A16 NVFP4 mixes, and plain/CSF NVFP4 mixes before tensor loading.
     with pytest.raises(ValueError, match="uniform routed-expert quantization"):
         _run_load(hybrid, force_a16=False, tiered_packer=object())
+    mixed_a4_a16 = dict(all_w4a16)
+    mixed_a4_a16["model.language_model.layers.0.mlp.experts"] = {"quant_algo": "NVFP4", "group_size": 16}
+    with pytest.raises(ValueError, match="uniform routed-expert quantization"):
+        _run_load(mixed_a4_a16, force_a16=False, tiered_packer=object())
+    mixed_plain_csf = {
+        f"model.language_model.layers.{i}.mlp.experts": {
+            "quant_algo": "NVFP4",
+            "group_size": 16,
+            **({"weight_scale_encoding": "csf"} if i == 0 else {}),
+        }
+        for i in range(QWEN4_35B_GEOMETRY.num_hidden_layers)
+    }
+    with pytest.raises(ValueError, match="uniform routed-expert quantization"):
+        _run_load(mixed_plain_csf, force_a16=False, tiered_packer=object())
     with pytest.raises(_StopAfterCheck):
         _run_load(all_mxfp8, force_a16=False, tiered_packer=object())
+    with pytest.raises(_StopAfterCheck):
+        _run_load(all_w4a16, force_a16=False, tiered_packer=object())
 
     # Unsupported MXFP8 MTP experts must also fail early at schema inspection and config validation time.
     from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointError, _validate_config_and_quantization
@@ -370,17 +386,24 @@ def test_model_weights_load_force_moe_decode_a16_rejects_all_mxfp8_and_accepts_h
             "rope_parameters": {"rope_type": "default", **ROPE_GEOMETRY},
         },
         "vision_config": dict(QWEN4_35B_GEOMETRY.vision_geometry),
-        "quantization_config": {"quantized_layers": quantized},
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": quantized,
+        },
     }
     with pytest.raises(CheckpointError, match="ordinary NVFP4"):
         _validate_config_and_quantization(bad_mtp_cfg)
 
 
-def test_qwen4_hybrid_checkpoint_rejects_tiered_moe_offload_at_validation() -> None:
+def test_qwen4_hybrid_checkpoint_rejects_tiered_moe_offload_at_validation(tmp_path) -> None:
+    import json
     from dataclasses import replace
 
     from hyperflare_recipes.parameters import TieredMoeOffloadParameters
-    from ignition.cli.errors import UsageError
+    from hyperflare_recipes.recipes.qwen38.checkpoint_schema import ROPE_GEOMETRY
+    from hyperflare_recipes.recipes.qwen38.recipe import inspect_replacement
+    from ignition.errors import UsageError
     from ignition.parameters import ParameterContext
 
     hybrid_ckpt = next(c for c in QWEN4_35B_RECIPE.checkpoints if c.alias == "qwen4-35b-a3b-hybrid")
@@ -388,6 +411,56 @@ def test_qwen4_hybrid_checkpoint_rejects_tiered_moe_offload_at_validation() -> N
     for alias in ("qwen4-35b-a3b", "qwen4-35b-a3b-mxfp8"):
         uniform_ckpt = next(c for c in QWEN4_35B_RECIPE.checkpoints if c.alias == alias)
         assert uniform_ckpt.mixed_routed_expert_formats is False
+
+    # inspect_replacement must also detect mixed NVFP4/W4A16_NVFP4 and plain/CSF NVFP4 replacements.
+    base_ckpt = next(c for c in QWEN4_35B_RECIPE.checkpoints if c.alias == "qwen4-35b-a3b")
+    for label, qlayers in (
+        (
+            "mixed_a4_a16",
+            {
+                f"model.language_model.layers.{i}.mlp.experts": {
+                    "quant_algo": "NVFP4" if i == 0 else "W4A16_NVFP4",
+                    "group_size": 16,
+                }
+                for i in range(QWEN4_35B_GEOMETRY.num_hidden_layers)
+            },
+        ),
+        (
+            "mixed_plain_csf",
+            {
+                f"model.language_model.layers.{i}.mlp.experts": {
+                    "quant_algo": "NVFP4",
+                    "group_size": 16,
+                    **({"weight_scale_encoding": "csf"} if i == 0 else {}),
+                }
+                for i in range(QWEN4_35B_GEOMETRY.num_hidden_layers)
+            },
+        ),
+    ):
+        ckpt_dir = tmp_path / label
+        ckpt_dir.mkdir()
+        (ckpt_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": QWEN4_35B_GEOMETRY.model_type,
+                    "architectures": [QWEN4_35B_GEOMETRY.architecture],
+                    "text_config": {
+                        **QWEN4_35B_GEOMETRY.text_geometry,
+                        "rope_parameters": {"rope_type": "default", **ROPE_GEOMETRY},
+                    },
+                    "quantization_config": {"quantized_layers": qlayers},
+                }
+            )
+        )
+        rep = replace(
+            base_ckpt,
+            alias=label,
+            repository=str(ckpt_dir),
+            revision="local",
+        )
+        inspected = inspect_replacement(ckpt_dir, rep)
+        assert inspected is not None
+        assert inspected.mixed_routed_expert_formats is True
 
     gpu = SimpleNamespace(capability=(12, 1), total_bytes=120 << 30, free_bytes=100 << 30)
     for offload_params in (

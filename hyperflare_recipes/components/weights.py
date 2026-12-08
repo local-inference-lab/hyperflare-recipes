@@ -1244,16 +1244,16 @@ class DirectWeightLoader:
             # Fused gate_up_proj stores [gate, up]; w13_layout="w13" expects [up, gate].
             gate_src, up_src, down_src = gu[:, :intermediate_size], gu[:, intermediate_size:], dn
         else:
-            sources = {}
-            for projection in ("up", "gate", "down"):
+            def _bf16_source(projection: str, shape: tuple[int, int, int]) -> torch.Tensor:
                 name = f"{prefix}.{projection}_proj.weight"
                 source = self._sources[name]
-                shape = ((num_experts, hidden_size, intermediate_size) if projection == "down"
-                         else (num_experts, intermediate_size, hidden_size))
                 if source.dtype != torch.bfloat16 or source.shape != shape:
                     raise ValueError(f"{name}: storage disagrees with BF16 expert geometry")
-                sources[projection] = source
-            gate_src, up_src, down_src = sources["gate"], sources["up"], sources["down"]
+                return source
+
+            up_src = _bf16_source("up", (num_experts, intermediate_size, hidden_size))
+            gate_src = _bf16_source("gate", (num_experts, intermediate_size, hidden_size))
+            down_src = _bf16_source("down", (num_experts, hidden_size, intermediate_size))
         if hidden_size % 128:
             raise ValueError("NVFP4 W4A16 experts require hidden size divisible by 128")
         first, last = _aligned_range(intermediate_range, intermediate_size, 16)

@@ -339,7 +339,11 @@ def inspect_replacement(metadata, replacement):
         entry.get("weight_scale_encoding") not in ("csf", "csf_32x2_v1")
         for entry in layer_experts
     )
-    mixed_routed_expert_formats = len({entry.get("quant_algo") for entry in layer_experts if entry}) > 1
+    mixed_routed_expert_formats = len({
+        (entry.get("quant_algo"), entry.get("weight_scale_encoding") in ("csf", "csf_32x2_v1"))
+        for entry in layer_experts
+        if entry
+    }) > 1
     bf16_mtp_experts = (
         (geometry is QWEN4_35B_GEOMETRY or is_compressed)
         and bool(qlayers)
