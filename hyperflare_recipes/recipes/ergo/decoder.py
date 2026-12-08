@@ -11,10 +11,10 @@ from dataclasses import dataclass
 import torch
 
 from hyperflare_recipes.components.embedding import PreparedShardedEmbedding
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.examples import declaration_tensor
-from ignition.preparation.persistent import persistent_empty
+from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .attention import PreparedAttention, rotary_inv_freq
@@ -65,6 +65,8 @@ class PreparedLayer(torch.nn.Module):
         inv_freq: torch.Tensor,
         unit_scale: torch.Tensor,
         overlap: bool = True,
+        expert_parallel: bool = False,
+        expert_offset: torch.Tensor | None = None,
     ):
         super().__init__()
         self.index = index
@@ -112,6 +114,8 @@ class PreparedLayer(torch.nn.Module):
                 workspace=workspace,
                 examples=examples,
                 overlap=overlap,
+                expert_parallel=expert_parallel,
+                expert_offset=expert_offset,
             )
             shared_scale = weights.feed_forward.shared_output_norm
         else:
@@ -225,13 +229,22 @@ class PreparedDecoder:
         if self.auxiliary_layers:
             aux_part_ex = example("auxiliary_part", (tokens, local_hidden), torch.bfloat16)
             for slot, layer_index in enumerate(self.auxiliary_layers):
-                self.auxiliary_projections[layer_index] = UnquantizedProjection(
-                    hidden_ex,
-                    weights.draft.projection[slot],
-                    aux_part_ex,
-                    session=session,
-                    name=f"{name}.aux_fc{slot}",
-                ).functional(session=session)
+                proj_weight = weights.draft.projection[slot]
+                if isinstance(proj_weight, torch.Tensor):
+                    proj_op = UnquantizedProjection(
+                        hidden_ex, proj_weight, aux_part_ex, session=session, name=f"{name}.aux_fc{slot}"
+                    )
+                else:
+                    proj_op = QuantizedProjection(
+                        hidden_ex,
+                        proj_weight,
+                        aux_part_ex,
+                        session=session,
+                        name=f"{name}.aux_fc{slot}",
+                        activation_mode="a16",
+                        workspace=workspace,
+                    )
+                self.auxiliary_projections[layer_index] = proj_op.functional(session=session)
 
         self.embedding = PreparedShardedEmbedding(
             weights.embedding,
@@ -255,6 +268,11 @@ class PreparedDecoder:
         unit_scale = persistent_empty((1,), torch.float32, device).fill_(1.0)
         record_numeric_tensor(inv_freq)
         record_numeric_tensor(unit_scale)
+        expert_offset = None
+        if weights.expert_parallel:
+            e0, _ = shard.partition(config.num_experts)
+            expert_offset = persistent_copy(torch.tensor([e0], dtype=torch.int32, device=device))
+            record_numeric_tensor(expert_offset)
 
         self.layers = []
         for index, layer_weights in enumerate(weights.layers):
@@ -281,6 +299,8 @@ class PreparedDecoder:
                     inv_freq=inv_freq,
                     unit_scale=unit_scale,
                     overlap=overlap,
+                    expert_parallel=weights.expert_parallel,
+                    expert_offset=expert_offset,
                 )
             )
 
