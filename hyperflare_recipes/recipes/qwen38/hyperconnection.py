@@ -20,6 +20,10 @@ from hyperflare_recipes.components.hyperconnection_combine import (
     supports_tiled_combine_down,
     supports_triton_combine_norm,
     warmup_combine_norm,
+    launch_combine_only_mlp,
+    launch_embed_broadcast_down_weff,
+    warmup_combine_only_mlp,
+    warmup_embed_broadcast_down_weff,
     warmup_tiled_combine_down,
     warmup_tiled_combine_down_no_norm,
 )
@@ -378,6 +382,81 @@ class PreparedHyperconnection:
         self.gate.functional(session=session)
         register_finalizer(session, self._finalize_functional)
         return self
+
+    def prepare_embed_init(self) -> bool:
+        """Warm up single-pass Layer 0 embedding broadcast + factored down + MXFP8 gate."""
+        from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+
+        device = self.norm_gain.device
+        if (
+            not _is_sm121(device)
+            or self.tokens < 512
+            or self.tokens % 128 != 0
+            or self.hidden_size != 2048
+            or self.lowrank != 256
+            or self.injection is None
+            or not isinstance(self.gate, PreparedHyperconnectionGate)
+            or not self.gate.outputs_mxfp8
+            or self.down.weight.ndim != 2
+            or self.down.weight.shape[0] < 260
+            or self.down.weight.shape[1] != 4 * 2048
+            or self.down.weight.dtype != torch.bfloat16
+            or not self.down.weight.is_contiguous()
+        ):
+            self._embed_init_spec = None
+            self._embed_down_weff = None
+            return False
+        cached = getattr(self.down, "_embed_down_weff", None)
+        if cached is None or cached.device != device:
+            weff = (
+                self.down.weight[:260].float().view(260, 4, self.hidden_size)
+                * self.norm_gain.view(1, 4, self.hidden_size)
+            ).sum(dim=1).to(torch.bfloat16).contiguous()
+            cached = persistent_copy(weff)
+            self.down._embed_down_weff = cached
+        self._embed_down_weff = cached
+        self._embed_init_spec = warmup_embed_broadcast_down_weff(
+            self.tokens, self.hidden_size, self._embed_down_weff, eps=self.eps, device=device,
+        )
+        self.gate.warmup_broadcast_embed_mxfp8()
+        return True
+
+    @property
+    def has_embed_init(self) -> bool:
+        return getattr(self, "_embed_init_spec", None) is not None
+
+    def mix_embed_init_runtime(self, embedding: torch.Tensor):
+        residual, inv_rms, bottleneck, injection = launch_embed_broadcast_down_weff(
+            embedding, self._embed_down_weff, spec=self._embed_init_spec,
+        )
+        mixed, encoded = self.gate.call_from_embed_mxfp8(bottleneck, embedding, inv_rms, self.norm_gain)
+        return residual, mixed, encoded, injection
+
+    def prepare_combine_only_mlp(self) -> bool:
+        """Warm up fused routed + sigmoid(gate)*shared residual injection without following norm."""
+        from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+
+        device = self.norm_gain.device
+        if (
+            not _is_sm121(device)
+            or self.tokens < 512
+            or self.hidden_size % 512 != 0
+            or self.injection is None
+        ):
+            self._combine_only_mlp_spec = None
+            return False
+        self._combine_only_mlp_spec = warmup_combine_only_mlp(self.tokens, self.hidden_size, device=device)
+        return True
+
+    @property
+    def has_combine_only_mlp(self) -> bool:
+        return getattr(self, "_combine_only_mlp_spec", None) is not None
+
+    def combine_only_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
+        return launch_combine_only_mlp(
+            residual, routed, shared_projected, shared_gate, injection,
+            spec=self._combine_only_mlp_spec,
+        )
 
     def _finalize_functional(self):
         self.bindings.clear()
