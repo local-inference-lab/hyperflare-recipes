@@ -32,7 +32,6 @@ from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.parameters import (
-    ParameterContext,
     PromptLogprobsParameters,
     SpeculationParameters,
     VisionParameters,
@@ -58,7 +57,6 @@ from ignition.preparation.runtime_core import record_export_graph
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
-from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
 from hyperflare_recipes.components.packed_prefill import (
@@ -165,6 +163,8 @@ class PreparationConfig(BasePreparationConfig):
     speculation_reference_graphs: bool = False
     sm103: SM103Config | None = None
     lcm_shards: int | None = None
+    trellismx_sidecar_sha256: str | None = None
+    trellismx_source: object | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -335,23 +335,30 @@ class PreparationConfig(BasePreparationConfig):
 
             if isinstance(self.devices, tuple) and len(self.devices) > 0:
                 EmbeddingHeadPartition.resolve_lcm_shards(24, len(self.devices), self.lcm_shards)
-        worlds = (1,) if self.sm103 is not None else ((1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled else (3, 4, 6))
+        worlds = (
+            (1,) if self.sm103 is not None
+            else (
+                (1, 2, 3, 4, 6) if self.tiered_moe_offload.enabled
+                else ((2, 3, 4, 6) if self.trellismx_sidecar_sha256 is not None else (3, 4, 6))
+            )
+        )
         if (not isinstance(self.devices, tuple) or len(self.devices) not in worlds
                 or len(set(placements)) != len(self.devices)
                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
                 or any(type(d) is not int or d < 0 for d in self.devices)):
             raise ValueError(
                 "DeepSeek V4.1 Flash preparation requires three, four, or six distinct GPUs, "
-                "TP1 or TP2 with --enable-offload, or explicit SM103 TP1 preparation"
+                "TP1/TP2 with --enable-offload, TP2 with TrellisMX sidecars, or explicit SM103 TP1 preparation"
             )
         spans_hosts = self.hosts is not None and len(set(self.hosts)) > 1
         if len(self.devices) == 3 and not spans_hosts and (
             self.vocabulary_parallel_sampling or self.row_shard_prefill
         ):
-            raise ValueError(
-                "TP3 vocabulary-parallel sampling and row-sharded prefill require cross-host RoCE ranks;"
-                " single-host PCIe TP3 has no native TP3 gather"
-            )
+            if not self.parameters._pcie_dcp_supports_tp3():
+                raise ValueError(
+                    "TP3 vocabulary-parallel sampling and row-sharded prefill require cross-host RoCE ranks"
+                    " or TP3 support in b12x DcpAllToAll"
+                )
         from ignition.planning import host_shape_error
 
         error = host_shape_error(self.roce_ring, self.roce_chain, None if self.hosts is None else len(self.hosts))
@@ -442,8 +449,21 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def pcie_all_reduce_tokens(self):
-        # Cover [5 * decode_tokens, 5120] BF16 Engram reductions in one PCIe all-reduce.
-        return max(self.all_reduce_tokens, 5 * self.decode_tokens)
+        # Cover [5 * decode_tokens, 5120] BF16 Engram reductions and any prefill
+        # capacities that cannot satisfy DmaAllReduce native shard alignment (e.g.
+        # 512 / 1024 on TP=3/6 where 5120 % world != 0) in one PCIe all-reduce.
+        world = len(self.devices)
+        fallback_prefill = [
+            capacity
+            for capacity in self.prefill_capacities
+            if not _prefill_uses_dma(capacity, world, stream_overlap=self.stream_overlap)
+        ]
+        fallback_prefill.extend(
+            packed
+            for _, _, packed in self.packed_prefill_shapes
+            if not _prefill_uses_dma(packed, world, stream_overlap=self.stream_overlap)
+        )
+        return max(self.all_reduce_tokens, 5 * self.decode_tokens, *fallback_prefill)
 
     @property
     def completion_token_capacity(self):
@@ -537,6 +557,19 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
     return confidence
 
 
+def _prefill_uses_dma(capacity: int, world: int, *, stream_overlap: bool) -> bool:
+    """Return whether a prefill capacity satisfies DmaAllReduce shard alignment."""
+    if capacity < 512 or world <= 1:
+        return False
+    align = world * 8
+    if (capacity * 5120) % align != 0:
+        return False
+    if stream_overlap and capacity >= 1024 and capacity % 2 == 0:
+        if ((capacity // 2) * 5120) % align != 0:
+            return False
+    return True
+
+
 def _prefill_dma_tokens(config) -> int:
     """Compute the DmaAllReduce token capacity needed across all prepared prefill graphs.
 
@@ -550,27 +583,32 @@ def _prefill_dma_tokens(config) -> int:
         return ((cap * 6 + 4) // 5 + 63) // 64 * 64
 
     world = len(config.devices)
+    dma_caps = tuple(
+        cap
+        for cap in config.prefill_capacities
+        if _prefill_uses_dma(cap, world, stream_overlap=config.stream_overlap)
+    )
+    if not dma_caps:
+        return _full_tokens(config.prefill_chunk_size)
     if (
         not config.row_shard_prefill
         or not config.stream_overlap
         or config.prompt_logprobs
         or world <= 1
     ):
-        return _full_tokens(config.prefill_chunk_size)
+        return _full_tokens(max(dma_caps))
 
     align = 2 * world * 128
     needed = 0
-    for cap in config.prefill_capacities:
-        if cap < 512:
-            continue
+    for cap in dma_caps:
         if cap >= 1024 and cap % align == 0:
             needed = max(needed, cap // 2)
         else:
             needed = max(needed, _full_tokens(cap))
     for _, _, packed in getattr(config, "packed_prefill_shapes", ()):
-        if packed >= 512:
+        if _prefill_uses_dma(packed, world, stream_overlap=config.stream_overlap):
             needed = max(needed, _full_tokens(packed))
-    return needed or _full_tokens(config.prefill_chunk_size)
+    return needed or _full_tokens(max(dma_caps))
 
 
 def _collective_runtimes(config, group, device, *, coordinator, core_storage, verification_samples):
@@ -618,9 +656,19 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
         prefill = None
     else:
         collective = create_all_reduce_runtime(group, device, max_tokens=config.pcie_all_reduce_tokens, hidden_size=5120, ipc=ipc)
-        dma_tokens = _prefill_dma_tokens(config)
-        prefill = create_dma_all_reduce_runtime(group, device,
-            max_tokens=dma_tokens, hidden_size=5120, ipc=ipc)
+        has_dma_prefill = any(
+            _prefill_uses_dma(cap, len(config.devices), stream_overlap=config.stream_overlap)
+            for cap in (
+                *config.prefill_capacities,
+                *(packed for _, _, packed in getattr(config, "packed_prefill_shapes", ())),
+            )
+        )
+        if has_dma_prefill:
+            dma_tokens = _prefill_dma_tokens(config)
+            prefill = create_dma_all_reduce_runtime(group, device,
+                max_tokens=dma_tokens, hidden_size=5120, ipc=ipc)
+        else:
+            prefill = None
     _, local_vocab = TensorParallelShard(0, len(config.devices)).padded_partition(129280, alignment=64)
     vocabulary = create_all_gather_runtime(group, device, max_rows=sample_rows,
         columns=local_vocab * len(config.devices) * 2, ipc=ipc)
@@ -679,8 +727,7 @@ def _prepare_reference_rank(snapshot, config, *, rank, group, progress=None, cor
     from .reference_checkpoint import ReferenceCheckpoint
     from .reference_engram import ReferenceEngramDelivery
     from .reference_model import (
-        ReferenceExpertPreparation, ReferenceModel,
-        _restore_reference_process_globals, reference_yoco_keep_tokens,
+        ReferenceExpertPreparation, ReferenceModel, reference_yoco_keep_tokens,
     )
     from .reference_parameters import ReferenceParameters
 
@@ -1246,7 +1293,8 @@ def _assemble_reference_prepared_model(model, *, config, metadata_path, snapshot
         "frontend": prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V41,
             image_spec=DEEPSEEK41_IMAGE_SPEC if vision_state is not None else None),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
-        "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
+        "model_contract": prepare_contract(signatures, buffers, pool,
+            image_slots=config.image_concurrency if vision_state is not None else 0,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None, rows=1,
             embedding_tables=range(delivery.num_tables))}
     staging_estimate = 0
@@ -1537,10 +1585,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         and (coordinator is None or not coordinator.spans_hosts or config.row_shard_prefill)
     )
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    from .trellismx import resolve_trellismx_source, trellismx_predictor_model_tag
 
+    tmx_source = (
+        config.trellismx_source
+        if config.trellismx_source is not None
+        else resolve_trellismx_source(manifest.snapshot, world_size=shard.world_size)
+    )
+    model_tag = trellismx_predictor_model_tag(tmx_source)
+    offload_params = config.tiered_moe_offload
+    if tmx_source is not None and offload_params.enabled:
+        offload_params = replace(offload_params, default_predictor_model=model_tag)
     tiered = TieredMoeAttachment.configure(
-        config.tiered_moe_offload,
-        model_tag="deepseek41",
+        offload_params,
+        model_tag=model_tag,
         num_layers=40,
         num_experts=384,
         hidden_size=5120,
@@ -1549,6 +1607,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         kernel_cache=config.kernel_cache,
         manifest=manifest,
         group=group,
+        checkpoint_key_salt=tmx_source.manifest_sha256 if tmx_source is not None else None,
         s_active_decode=96,
         s_active_prefill=128,
         router_score_mode="sqrtsoftplus",
@@ -1573,7 +1632,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     tiered_packer=tiered.packer,
                                     share_expert_slabs=tiered.shares_resident_slabs,
                                     steering_sidecar=config.steering_sidecar,
-                                    lcm_shards=lcm_shards)
+                                    lcm_shards=lcm_shards,
+                                    trellismx_source=tmx_source)
         if config.is_dfly2:
             dfly_snapshot = Path(config.draft_checkpoint).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
@@ -1668,6 +1728,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         tuning_payload = {"config": json.loads((metadata_path / "config.json").read_text()),
             "headers": [s.header_sha256 for s in manifest.shards], "world_size": shard.world_size,
             "contract": "deepseek41.graph-inputs.v1"}
+        if tmx_source is not None:
+            tuning_payload["trellismx_manifest_sha256"] = tmx_source.manifest_sha256
         if dfly_identity is not None:
             tuning_payload["speculative_method"] = "dfly2"
             tuning_payload["dfly2"] = dfly_identity
@@ -1698,7 +1760,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             if config.prompt_logprobs else None)
         decoder_storage = Scratch.allocate(config.decode_tokens, verification_samples, shard.world_size, device)
         vision_state = vision_inputs = vision_prefill = vision_max = vision_storage = feature_pool = None
-        if weights.vision is not None:
+        if weights.vision is not None and config.image_concurrency > 0:
             vision_inputs = VisionInputs.allocate(device, patches=max(PATCH_CAPACITIES))
             vision_prefill = PrefillVisionInputs.allocate(config.prefill_chunk_size, device)
             feature_pool = core_storage.scratch_pool()
@@ -1820,8 +1882,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         if graph_kind == "scored_prefill":
                             storage = scored_storage
                         scratch[name] = storage.rows(capacity, rows)
+                        from b12x.comm import pcie
                         use_prefill_collective = (
-                            prefill_collective is not None and mode == "prefill" and capacity >= 512
+                            prefill_collective is not None
+                            and mode == "prefill"
+                            and capacity >= 512
+                            and (
+                                not isinstance(prefill_collective, pcie.DmaAllReduce)
+                                or _prefill_uses_dma(capacity, shard.world_size, stream_overlap=config.stream_overlap)
+                            )
                         )
                         decoder = decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
                             mode=mode,
@@ -1856,11 +1925,20 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                     steering=has_steering,
                 )
                 scratch[name] = prefill_storage.rows(packed_tokens, batch_rows)
+                from b12x.comm import pcie
+                use_packed_prefill_collective = (
+                    prefill_collective is not None
+                    and packed_tokens >= 512
+                    and (
+                        not isinstance(prefill_collective, pcie.DmaAllReduce)
+                        or _prefill_uses_dma(packed_tokens, shard.world_size, stream_overlap=config.stream_overlap)
+                    )
+                )
                 decoder = decoder_factory(
                     mode_weights, tables, scratch[name], metadata[name], pool,
                     mode="prefill",
                     scoring=None,
-                    runtime=prefill_collective if packed_tokens >= 512 else collective,
+                    runtime=prefill_collective if use_packed_prefill_collective else collective,
                     suffix_runtime=None,
                     vocabulary_runtime=vocabulary_collective,
                     coordinator=coordinator, session=session, name=name, workspace=arena,
@@ -2000,7 +2078,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         "frontend": prepare_frontend(metadata_path, eos_token_ids=[1], prompt_encoder=PromptEncoder.DEEPSEEK_V41,
             image_spec=DEEPSEEK41_IMAGE_SPEC if vision_state is not None else None),
         "sampling_defaults": RECIPE.sampling_defaults.as_dict(), "assets": assets,
-        "model_contract": prepare_contract(signatures, buffers, pool, image_slots=config.image_concurrency,
+        "model_contract": prepare_contract(signatures, buffers, pool,
+            image_slots=config.image_concurrency if vision_state is not None else 0,
             page_tokens=PAGE_TOKENS, draft_lag=0 if config.dspark else None,
             embedding_tables=range(len(tables.sources)),
             steering=has_steering)}
