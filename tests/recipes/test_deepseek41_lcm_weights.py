@@ -612,16 +612,17 @@ def test_annotate_deepseek41_weights_bit_exact_across_tp1_tp2_tp4():
         for s in range(4):
             assert sh1[(name, s)] == sh2[(name, s)] == sh4[(name, s)], f"shard {s} mismatch for {name}"
 
-    # shared.gate_up.scale_mma and shared.down.scale_mma are Partitioned at TP1/TP2 and Opaque at TP4.
+    # shared.gate_up.scale_mma and shared.down.scale_mma cannot align 128-element MMA tiles across
+    # LCM=4 on N=2304 (2304 / 4 = 576, 576 % 128 != 0), so all TP ranks uniformly mark them Opaque
+    # (preventing schema divergence under --fail-on-divergence while still partitioning at LCM=2/6).
     tp12_only = ({name for name, _ in sh1} & {name for name, _ in sh2}) - {name for name, _ in sh4}
-    assert any("shared.gate_up.weight.scale_mma" in name for name in tp12_only)
-    assert any("shared.down.weight.scale_mma" in name for name in tp12_only)
-    for name in tp12_only:
-        assert name in opq4, f"expected {name} to be Opaque at TP4"
-        for s in range(4):
-            assert sh1[(name, s)] == sh2[(name, s)], f"TP1/TP2 shard {s} mismatch for {name}"
+    assert not tp12_only
+    for suffix in ("shared.gate_up.weight.scale_mma", "shared.down.weight.scale_mma"):
+        assert any(suffix in name for name in opq1), f"expected {suffix} Opaque at TP1 (lcm=4)"
+        assert any(suffix in name for name in opq2), f"expected {suffix} Opaque at TP2 (lcm=4)"
+        assert any(suffix in name for name in opq4), f"expected {suffix} Opaque at TP4 (lcm=4)"
 
-    # Expected Opaque views: TP2 values_tiled, engram projections, draft experts, TP4 scale_mma.
+    # Expected Opaque views: TP2 values_tiled, engram projections, draft experts, shared scale_mma (lcm=4).
     assert any("wo_a.values_tiled" in name for name in opq2)
     assert any("engram['projection']" in name for name in opq1)
     assert any("engram['projection_full']" in name for name in opq2)

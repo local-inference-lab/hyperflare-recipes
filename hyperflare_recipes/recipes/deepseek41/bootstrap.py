@@ -1812,7 +1812,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 runtime=collective, vocabulary_runtime=vocabulary_collective,
                 markov_runtime=None, coordinator=coordinator, result_runtime=result_collective,
                 block_proposal_broadcast=True,
-                vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
+                vocabulary_parallel_sampling=config.vocabulary_parallel_sampling and shard.world_size > 1,
                 sampling_runtime=sampling_collective, logprob_runtime=logprob_collective,
                 forwards=DSparkForwards(
                     decoder_factory, DraftScratch,

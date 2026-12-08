@@ -161,7 +161,7 @@ class DeepSeek41Parameters(RecipeParameters):
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host SM121
     # (GB10, 1 GPU/host over RoCE) uses roce_oneshot collectives, which support TP3 alongside TP4/TP6.
-    vocabulary_parallel_world_sizes: tuple[int, ...] = (4, 6)
+    vocabulary_parallel_world_sizes: tuple[int, ...] = (2, 4, 6)
     row_shard_prefill_world_sizes: tuple[int, ...] = (2, 4)
 
     @staticmethod
@@ -173,9 +173,14 @@ class DeepSeek41Parameters(RecipeParameters):
             return False
 
     def _allowed_vocabulary_parallel_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
+        sizes = list(self.vocabulary_parallel_world_sizes)
         if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
-            return (3, *self.vocabulary_parallel_world_sizes)
-        return self.vocabulary_parallel_world_sizes
+            sizes.append(3)
+        if self.tiered_moe_offload.enabled and not (
+            self.speculation is not None and self.speculation.method == "dfly2"
+        ):
+            sizes.append(1)
+        return tuple(sorted(set(sizes)))
 
     def _allowed_row_shard_prefill_world_sizes(self, context: ParameterContext) -> tuple[int, ...]:
         if (context.gpus and all(gpu.capability == (12, 1) for gpu in context.gpus)) or self._pcie_dcp_supports_tp3():
@@ -308,11 +313,14 @@ class DeepSeek41Parameters(RecipeParameters):
         headroom_bytes = super().adjust_headroom_bytes(headroom_bytes, context)
         if (
             not self.tiered_moe_offload.enabled
-            and context.world_size == 2
-            and _trellismx_sidecar_bytes(context.checkpoint) is not None
+            and (
+                (context.world_size == 2 and _trellismx_sidecar_bytes(context.checkpoint) is not None)
+                or (context.world_size == 4 and self.tiered_moe_offload.uses_shared_extents)
+            )
         ):
-            # TP=2 resident 2.35 bpw TrellisMX keeps ~1.95 GiB free before tuning; _TUNING_GROWTH_BYTES
-            # (1 GiB) already reserves physical headroom while plan.reserve_bytes still adds on top.
+            # TP=2 resident 2.35 bpw TrellisMX (~1.95 GiB free) and TP=4 shared-slab C=64 MXFP4
+            # (~2.72 GiB free) rely on _TUNING_GROWTH_BYTES (1 GiB) for physical headroom while
+            # plan.reserve_bytes still adds on top.
             return 0
         return headroom_bytes
 

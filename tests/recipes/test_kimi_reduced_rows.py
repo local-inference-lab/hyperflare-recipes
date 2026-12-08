@@ -196,3 +196,67 @@ def test_batch_groups_splits_deterministically_at_budget():
     assert len(batches) == 2
     assert len(batches[0]) == 2 and len(batches[1]) == 1
     assert _batch_groups([], budget_bytes=budget) == []
+
+
+def test_row_reduction_tuning_falls_back_to_separate_when_fused_not_bit_exact(monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import torch
+    from hyperflare_recipes.recipes.kimi3 import row_reductions
+
+    class FakeGraph:
+        def reset(self):
+            pass
+
+    class FakeCompiled:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __call__(self):
+            return self.fn()
+
+        def retire_after_capture(self):
+            pass
+
+    geom = RowGeometry(3584, rows=4)
+    control = SimpleNamespace(handle=10, plan="plan-0", stream=None)
+    choice = row_reductions.RowReductionChoice(SimpleNamespace(parts=[control]), geom)
+    row_reductions._BINDINGS[choice].layout = SimpleNamespace(
+        owner=SimpleNamespace(device=torch.device("cpu"), rank=0, stream=None)
+    )
+    grouped = [((geom, ("ctrl-0",)), [choice])]
+
+    def fake_capture(forwards, signatures, **kwargs):
+        graphs = {}
+        compiled = {}
+        for name, fn in forwards.items():
+            graphs[name] = FakeGraph()
+            if fn.fused:
+                compiled[name] = FakeCompiled(lambda f=fn: f.out.fill_(1.0))
+            else:
+                compiled[name] = FakeCompiled(lambda f=fn: f.out.zero_())
+        return graphs, compiled
+
+    seen_candidates = []
+
+    def fake_race(candidates, **kwargs):
+        seen_candidates.append(set(candidates))
+        return {"implementation": "separate", "source": "tuned", "rejected_candidates": 0}
+
+    monkeypatch.setattr(row_reductions, "capture_forwards", fake_capture)
+    monkeypatch.setattr(row_reductions, "composition_race_session", lambda *a, **kw: nullcontext(object()))
+    monkeypatch.setattr(row_reductions, "race_compositions", fake_race)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    coordinator = SimpleNamespace(ranks=(0, 1), barrier=lambda name, ranks: None)
+    catalog = row_reductions.RowReductionTuning(coordinator, torch.device("cpu"), 1e-5, None)
+    monkeypatch.setattr(catalog, "groups", lambda: grouped)
+    session = SimpleNamespace(autotune=True, autotune_effort="default", _tuning_clocks=lambda: nullcontext())
+
+    report = catalog.tune(session)
+    assert len(report) == 1
+    assert seen_candidates == [{"separate"}]
+    assert choice.fused is False
