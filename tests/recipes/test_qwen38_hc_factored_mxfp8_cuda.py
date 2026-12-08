@@ -165,6 +165,19 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
             allow_triton_gate=True, mxfp8_output_mode="mxfp8_only",
             emit_mxfp8_scale_rows=False,
         )
+        gate_both = PreparedHyperconnectionGate(
+            bot_d, gate_w, norm_d, out_d, ws_d,
+            session=session, name="hc_gate_both",
+            allow_triton_gate=True, mxfp8_output_mode="mxfp8_only",
+        )
+        gate_both_no_sr = PreparedHyperconnectionGate(
+            bot_d, gate_w, norm_d, out_d, ws_d,
+            session=session, name="hc_gate_both_no_sr",
+            allow_triton_gate=True, mxfp8_output_mode="mxfp8_only",
+            emit_mxfp8_scale_rows=False,
+        )
+        gate_both.enable_bf16_output()
+        gate_both_no_sr.enable_bf16_output()
         preenc_proj = QuantizedProjection(
             out_d, proj_w, proj_out_d,
             session=session, name="preenc_proj",
@@ -180,6 +193,8 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
         assert gate_no_sr.supports_from_combined and gate_no_sr.outputs_mxfp8
         gate.functional(session=session)
         gate_no_sr.functional(session=session)
+        gate_both.functional(session=session)
+        gate_both_no_sr.functional(session=session)
         preenc_proj.functional(session=session)
         ref_proj.functional(session=session)
         session.tune(show_progress=False)
@@ -189,13 +204,13 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
         fc_mixed = gate.call_from_combined(nn_bot, nn_comb, nn_inv_rms, gain)
         torch.testing.assert_close(fc_mixed, ref_mixed, atol=2e-2, rtol=2e-2)
 
-        # mxfp8_only mode -> enable_bf16_output -> bf16_and_mxfp8 mode (with and without scale_rows).
+        # mxfp8_only mode rejects post-functional enable_bf16_output() (matching enable_bf16_with_mxfp8).
         _, enc_only = gate.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
         _, enc_no_sr = gate_no_sr.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
-        gate.enable_bf16_output()
-        gate_no_sr.enable_bf16_output()
-        mx_bf16, enc_both = gate.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
-        mx_no_sr_bf16, enc_no_sr_both = gate_no_sr.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
+        with pytest.raises(RuntimeError, match="after functional conversion"):
+            gate.enable_bf16_output()
+        mx_bf16, enc_both = gate_both.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
+        mx_no_sr_bf16, enc_no_sr_both = gate_both_no_sr.call_from_combined_mxfp8(nn_bot, nn_comb, nn_inv_rms, gain)
 
         assert enc_no_sr[1] is None
         assert enc_no_sr_both[1] is None
@@ -556,7 +571,7 @@ def test_prepared_decoder_sm121_hc_mxfp8_dispatch_and_capture_context(monkeypatc
     class _FakeHC:
         def __init__(self, module, scratch, *, name, mxfp8_output_mode=None, emit_mxfp8_scale_rows=True, **_kw):
             self.name = name
-            self.norm_gain = torch.ones(512)
+            self.norm_gain = torch.ones(2048)
             self.eps = 1e-6
             self.gate = _FakeGateObj(name, mxfp8_output_mode)
             records["hc"].append((name, mxfp8_output_mode, emit_mxfp8_scale_rows))
@@ -612,7 +627,7 @@ def test_prepared_decoder_sm121_hc_mxfp8_dispatch_and_capture_context(monkeypatc
         lambda _ex, _k, shape, dtype, dev: torch.zeros(shape, dtype=dtype, device=dev),
     )
 
-    tokens, hidden, lowrank = 8192, 128, 256
+    tokens, hidden, lowrank = 8192, 512, 256
     geometry = SimpleNamespace(
         num_hidden_layers=4,
         hidden_size=hidden,

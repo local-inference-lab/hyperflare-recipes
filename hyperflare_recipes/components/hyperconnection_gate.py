@@ -807,6 +807,8 @@ class PreparedHyperconnectionGate:
     def enable_bf16_output(self) -> None:
         if self._mxfp8_mode != "mxfp8_only":
             return
+        if self.output is None:
+            raise RuntimeError("cannot enable BF16 emission after functional conversion")
         self._mxfp8_mode = "bf16_and_mxfp8"
         self._mxfp8_options = {**self._mxfp8_options, "WRITE_BF16": True}
         dev = self.weight.device

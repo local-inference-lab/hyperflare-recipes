@@ -514,89 +514,59 @@ class PreparedHyperconnection:
         )
         return combined, mixed, next_injection
 
-    def combine_mix_runtime(self, residual, block_output, injection):
-        pdl_spec = getattr(self, "_pdl_decode_combine_mix", None)
+    def _combine_mix_runtime(
+        self,
+        residual,
+        block_output,
+        injection,
+        *,
+        mlp: bool = False,
+        mxfp8: bool = False,
+        shared_projected=None,
+        shared_gate=None,
+    ):
+        suffix = "_mlp" if mlp else ""
+        nn_spec = getattr(self, f"_triton_tiled_combine_down_no_norm{suffix}", None)
+        if mxfp8:
+            if nn_spec is None:
+                kind = "MLP " if mlp else ""
+                raise RuntimeError(f"combine_mix{suffix}_mxfp8_runtime requires prepared no-norm tiled {kind}combine-down")
+            return self._launch_no_norm_combine_mix(
+                residual, block_output, injection, spec=nn_spec,
+                shared_projected=shared_projected, shared_gate=shared_gate, mxfp8=True,
+            )
+        extra = {"shared_projected": shared_projected, "shared_gate": shared_gate} if mlp else {}
+        pdl_spec = getattr(self, f"_pdl_decode_combine_mix{suffix}", None)
         if pdl_spec is not None:
             return launch_decode_combine_mix_pdl(
-                residual,
-                block_output,
-                injection,
-                self.following.norm_gain,
-                self.following.down.weight,
-                self.following.gate.weight,
-                spec=pdl_spec,
+                residual, block_output, injection,
+                self.following.norm_gain, self.following.down.weight, self.following.gate.weight,
+                spec=pdl_spec, **extra,
             )
-        nn_spec = getattr(self, "_triton_tiled_combine_down_no_norm", None)
-        if nn_spec is not None:
-            return self._launch_no_norm_combine_mix(residual, block_output, injection, spec=nn_spec)
-        combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
-            residual,
-            block_output,
-            injection,
-            self.following.norm_gain,
-            self.following.down.weight,
-            spec=self._triton_tiled_combine_down,
-        )
-        return combined, self.following.gate(bottleneck, normalized), next_injection
-
-    def combine_mix_mxfp8_runtime(self, residual, block_output, injection):
-        spec = getattr(self, "_triton_tiled_combine_down_no_norm", None)
-        if spec is None:
-            raise RuntimeError("combine_mix_mxfp8_runtime requires prepared no-norm tiled combine-down")
-        return self._launch_no_norm_combine_mix(
-            residual,
-            block_output,
-            injection,
-            spec=spec,
-            mxfp8=True,
-        )
-
-    def combine_mix_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
-        pdl_spec = getattr(self, "_pdl_decode_combine_mix_mlp", None)
-        if pdl_spec is not None:
-            return launch_decode_combine_mix_pdl(
-                residual,
-                routed,
-                injection,
-                self.following.norm_gain,
-                self.following.down.weight,
-                self.following.gate.weight,
-                spec=pdl_spec,
-                shared_projected=shared_projected,
-                shared_gate=shared_gate,
-            )
-        nn_spec = getattr(self, "_triton_tiled_combine_down_no_norm_mlp", None)
         if nn_spec is not None:
             return self._launch_no_norm_combine_mix(
-                residual,
-                routed,
-                injection,
-                spec=nn_spec,
-                shared_projected=shared_projected,
-                shared_gate=shared_gate,
+                residual, block_output, injection, spec=nn_spec, **extra,
             )
         combined, normalized, bottleneck, next_injection = launch_tiled_combine_down(
-            residual,
-            routed,
-            injection,
-            self.following.norm_gain,
-            self.following.down.weight,
-            spec=self._triton_tiled_combine_down_mlp,
-            shared_projected=shared_projected,
-            shared_gate=shared_gate,
+            residual, block_output, injection,
+            self.following.norm_gain, self.following.down.weight,
+            spec=getattr(self, f"_triton_tiled_combine_down{suffix}"), **extra,
         )
         return combined, self.following.gate(bottleneck, normalized), next_injection
 
+    def combine_mix_runtime(self, residual, block_output, injection):
+        return self._combine_mix_runtime(residual, block_output, injection)
+
+    def combine_mix_mxfp8_runtime(self, residual, block_output, injection):
+        return self._combine_mix_runtime(residual, block_output, injection, mxfp8=True)
+
+    def combine_mix_mlp_runtime(self, residual, routed, shared_projected, shared_gate, injection):
+        return self._combine_mix_runtime(
+            residual, routed, injection, mlp=True, shared_projected=shared_projected, shared_gate=shared_gate,
+        )
+
     def combine_mix_mlp_mxfp8_runtime(self, residual, routed, shared_projected, shared_gate, injection):
-        spec = getattr(self, "_triton_tiled_combine_down_no_norm_mlp", None)
-        if spec is None:
-            raise RuntimeError("combine_mix_mlp_mxfp8_runtime requires prepared no-norm tiled MLP combine-down")
-        return self._launch_no_norm_combine_mix(
-            residual,
-            routed,
-            injection,
-            spec=spec,
-            shared_projected=shared_projected,
-            shared_gate=shared_gate,
-            mxfp8=True,
+        return self._combine_mix_runtime(
+            residual, routed, injection, mlp=True, mxfp8=True,
+            shared_projected=shared_projected, shared_gate=shared_gate,
         )

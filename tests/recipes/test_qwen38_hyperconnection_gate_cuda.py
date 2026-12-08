@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""CUDA parity and selection tests for the SM120 prefill hyperconnection gate."""
+"""CUDA parity and selection tests for the SM120 and SM121 prefill hyperconnection gate."""
 
 from __future__ import annotations
 

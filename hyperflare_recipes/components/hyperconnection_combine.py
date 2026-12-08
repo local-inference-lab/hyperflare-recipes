@@ -913,6 +913,25 @@ def launch_tiled_combine_down_no_norm(
     )
     return combined, inv_rms, bottleneck, next_injection
 
+def supports_sm121_hc_mxfp8(
+    device: torch.device,
+    *,
+    tokens: int,
+    hidden: int,
+    rank: int,
+) -> bool:
+    from .hyperconnection_gate import _is_sm121
+
+    return (
+        _is_sm121(device)
+        and tokens > 4096
+        and tokens % 128 == 0
+        and hidden > 0
+        and hidden % 512 == 0
+        and rank == 256
+    )
+
+
 def supports_tiled_combine_down(
     tokens: int,
     following_tokens: int,

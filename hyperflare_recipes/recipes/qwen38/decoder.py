@@ -805,6 +805,8 @@ class PreparedDecoder:
             layer.attn_hyper_connection.input_mix_weight_down.weight.shape[0] < g.hc_lowrank
             for layer in language.layers
         )
+        from b12x.quantization import mxfp8
+
         att_input_encoded = None
         if (
             allow_triton_gate
@@ -815,7 +817,6 @@ class PreparedDecoder:
             and source.is_cuda
             and not sm103.is_sm103(source.device)
         ):
-            from b12x.quantization import mxfp8
 
             values_shape, row_shape, mma_shape = mxfp8.dense_rows_storage_shapes(
                 source.shape[0], source.shape[1]
@@ -840,7 +841,6 @@ class PreparedDecoder:
             and last_index % 4 == 3
         )
         from b12x.gemm.blockscaled import MXFP8LinearWeight
-        from b12x.quantization import mxfp8 as _mxfp8
 
         self.layers, self.reductions, self.pipelined_reductions = [], [], []
         self.row_shard_att_pack: list[_RowShardAttPack] = []
@@ -848,29 +848,27 @@ class PreparedDecoder:
         warmed_mxfp8_pack_modes: set[str] = set()
         warmed_a4_route_pack = False
         self._tail_reductions = ()
-        from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+        from hyperflare_recipes.components.hyperconnection_combine import supports_sm121_hc_mxfp8
 
         can_fuse_hc_mxfp8 = (
             allow_triton_gate
             and not self.pipelined_prefill
             and not self.row_shard_dma
             and runtime is None
-            and self.tokens > 4096
-            and self.tokens % 128 == 0
-            and g.hidden_size % 128 == 0
-            and g.hc_lowrank == 256
-            and _is_sm121(source.device)
+            and supports_sm121_hc_mxfp8(
+                source.device, tokens=self.tokens, hidden=g.hidden_size, rank=g.hc_lowrank
+            )
         )
         hc_mxfp8_example = None
         if can_fuse_hc_mxfp8:
-            shapes = _mxfp8.dense_rows_storage_shapes(self.tokens, g.hidden_size)
+            shapes = mxfp8.dense_rows_storage_shapes(self.tokens, g.hidden_size)
             bases = tuple(
                 torch.zeros(shape, dtype=dtype, device=source.device)
                 for shape, dtype in zip(shapes, (torch.float8_e4m3fn, torch.uint8, torch.uint8), strict=True)
             )
             bases[1].fill_(127)
             bases[2].fill_(127)
-            hc_mxfp8_example = _mxfp8.dense_rows_from_bases(*bases)
+            hc_mxfp8_example = mxfp8.dense_rows_from_bases(*bases)
         for index, (module, layer_weights) in enumerate(zip(language.layers, weights.layers, strict=True)):
             prefix = f"{name}.layer{index}"
             is_qsa = index % 4 == 3
