@@ -1249,7 +1249,7 @@ def launch_embed_broadcast_down_weff(
         or not embedding.is_contiguous()
     ):
         raise ValueError(
-            f"embed_broadcast_down_weff requires contiguous BF16 [*, {options[H]}] embedding, "
+            f"embed_broadcast_down_weff requires contiguous BF16 [*, {options['H']}] embedding, "
             f"got {tuple(embedding.shape)} {embedding.dtype}"
         )
     dev = embedding.device
