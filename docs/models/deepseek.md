@@ -58,8 +58,8 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     Rejected on standalone `--enable-offload` runs; permitted on unified
     `--enable-offload` exports where offloaded entries strip `--row-shard-prefill`
     and `--row-shard-attention` while resident entries retain them. Qualified for
-    text serving at TP4 on single-host SM120 PCIe; SM103, SM121, TP6, RoCE,
-    vision, and scored prefill remain open in [docs/TODO.txt](../TODO.txt).
+    text serving at TP4 on single-host SM120 PCIe; SM103, SM121, TP2, TP3, TP6,
+    RoCE, vision, and scored prefill remain open in [docs/TODO.txt](../TODO.txt).
   - `--enable-offload`: unified fixed-residency + 3-tier MoE offload export on
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local

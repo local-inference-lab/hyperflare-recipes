@@ -817,7 +817,12 @@ __global__ void tiered_moe_init_varrate_kernel(
     // 2. Partition HOST_POOL (RAM) into exact per-(layer, rate) sub-pools
     int64_t total_ram_slots = 0;
     uint64_t ram_used_bytes = 0;
-    const bool ram_inclusive = (!full_resident && host_pool_bytes >= vram_used_bytes && host_pool_bytes > 0);
+    const bool ram_inclusive = (
+        !full_resident
+        && host_pool_bytes >= vram_used_bytes
+        && host_pool_bytes > 0
+        && max_ram_slots >= bypass_base
+    );
     if (!full_resident && host_pool_bytes > 0) {
         if (host_pool_bytes >= total_model_bytes && total_exp <= max_ram_slots) {
             // 100% RAM-resident backing tier: zero NVMe misses ever!

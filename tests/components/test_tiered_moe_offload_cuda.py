@@ -4071,11 +4071,15 @@ def test_tiered_moe_cuda_p8_wait_and_unpack_failed_submission_and_abort_safety(k
         canon_meta[5][s_abort] = 1
 
         abort_cs = 2
-        state[5][3] = s_abort        # inflight_slot[3]
+        rhit_abort = 0
+        state[4][3] = rhit_abort       # ram_slot[3] (HOST_TO_DEV source slot)
+        state[5][3] = s_abort          # inflight_slot[3]
         state[6][3] = 0              # inflight_is_bypass[3]
         state[13][s_abort] = 3       # vram_owner[s_abort]
         state[16][s_abort] = abort_cs  # vram_slot_comp[s_abort]
+        state[20][rhit_abort] = abort_cs  # ram_slot_comp[rhit_abort] (HOST_TO_DEV in-flight)
         canon_meta[0][s_abort] = 2   # vram_slot_n_cmds[s_abort]
+        canon_meta[1][rhit_abort] = 2  # ram_slot_n_cmds[rhit_abort]
         canon_meta[2][3] = 2         # inflight_n_cmds[3]
 
         layer_w13_base[2 * 3 + 0] = 0x44444
@@ -4110,7 +4114,9 @@ def test_tiered_moe_cuda_p8_wait_and_unpack_failed_submission_and_abort_safety(k
         assert int(state[3][3].item()) == -1
         assert int(state[13][s_abort].item()) == -1
         assert int(state[16][s_abort].item()) == -1
+        assert int(state[20][rhit_abort].item()) == -1
         assert int(canon_meta[0][s_abort].item()) == 0
+        assert int(canon_meta[1][rhit_abort].item()) == 0
         assert int(canon_meta[2][3].item()) == 0
         assert int(canon_meta[5][s_abort].item()) == 1
         assert torch.equal(device_pool[off_abort : off_abort + nb_abort].cpu(), poison_bytes)

@@ -1220,12 +1220,11 @@ class PreparedParallelDraftRound:
             proposal.candidates, o.inputs.live_rows, token_capacity=self.target_token_capacity,
             sample_count=b * w, max_query_tokens=w, rotary_offset=proposal.rotary_offsets,
             steering_scales=getattr(o.inputs, "steering_scales", None))
-        ctx_offset = 0 if getattr(getattr(self, "draft", None), "logit_pre_sliced", False) else o.logit_offset
-        draft_ctx = (
-            gather_packed_draft_ctx(proposal.features, metadata, batch=b, logit_offset=ctx_offset)
-            if getattr(self.decoder, "accepts_draft_ctx", False)
-            else None
-        )
+        if getattr(self.decoder, "accepts_draft_ctx", False):
+            ctx_offset = 0 if getattr(getattr(self, "draft", None), "logit_pre_sliced", False) else o.logit_offset
+            draft_ctx = gather_packed_draft_ctx(proposal.features, metadata, batch=b, logit_offset=ctx_offset)
+        else:
+            draft_ctx = None
         draft_surv = (
             gather_packed_draft_surv(proposal.confidence, metadata, batch=b)
             if getattr(self.decoder, "accepts_draft_surv", False)

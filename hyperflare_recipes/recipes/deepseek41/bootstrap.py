@@ -354,12 +354,7 @@ class PreparationConfig(BasePreparationConfig):
         if len(self.devices) == 3 and not spans_hosts and (
             self.vocabulary_parallel_sampling or self.row_shard_prefill
         ):
-            try:
-                from b12x.comm.pcie.pcie_dcp_a2a import SUPPORTED_WORLD_SIZES as _dcp_worlds
-                has_pcie_tp3 = 3 in _dcp_worlds
-            except Exception:
-                has_pcie_tp3 = False
-            if not has_pcie_tp3:
+            if not self.parameters._pcie_dcp_supports_tp3():
                 raise ValueError(
                     "TP3 vocabulary-parallel sampling and row-sharded prefill require cross-host RoCE ranks"
                     " or TP3 support in b12x DcpAllToAll"

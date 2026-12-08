@@ -1881,8 +1881,11 @@ def test_prefill_dma_tokens_tight_row_shard_and_fallbacks():
     assert _prefill_dma_tokens(make_cfg(chunk=8192, row_shard=False)) == 9856
 
 
-def test_tp3_non_dma_aligned_prefill_capacities_route_to_pcie_collective():
+def test_tp3_non_dma_aligned_prefill_capacities_route_to_pcie_collective(monkeypatch):
+    from hyperflare_recipes.recipes.deepseek41 import recipe as ds_recipe
     from ignition.components.capacity import prefill_capacities
+
+    monkeypatch.setattr(ds_recipe.DeepSeek41Parameters, "_pcie_dcp_supports_tp3", staticmethod(lambda: True))
 
     # At TP=3 (5120 % 3 != 0), DmaAllReduce requires rows % 3 == 0 (and half-chunk
     # rows % 3 == 0 when stream_overlap pipelines >= 1024), so 512/1024 fall back to

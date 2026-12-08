@@ -1697,6 +1697,12 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
                     if (failed_rs >= 0 && failed_rc == cs && ram_slot_comp[failed_rs] == cs) {
                         ram_slot_comp[failed_rs] = -1;
                         if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[failed_rs] = 0;
+                    } else {
+                        const int32_t rhit = ram_slot[idx];
+                        if (rhit >= 0 && ram_slot_comp[rhit] == cs) {
+                            ram_slot_comp[rhit] = -1;
+                            if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[rhit] = 0;
+                        }
                     }
                     // Preserve existing bindings on worker abort rather than corrupting to slot 0.
                     continue;
@@ -1746,7 +1752,7 @@ __global__ void tiered_moe_wait_and_bind_p8_kernel(
     }
 }
 
-// Multi-SM cooperative GDDR7 de-interleaver for active canonical multi-atom TrellisMX VRAM slots
+// Multi-CTA (192-block) GDDR7 de-interleaver for active canonical multi-atom TrellisMX VRAM slots
 // whose `vram_slot_needs_unpack[src_slot] != 0`.
 // Phase 1 distributes all `gridDim.x` blocks across the `chunk_k = min(K, scratch_slots)` active
 // slots needing unpack, writing canonical bytes into `unpack_scratch[0..chunk_k-1]`.
