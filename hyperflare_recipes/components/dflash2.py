@@ -752,8 +752,8 @@ class PreparedDraft:
         return hidden, logits, selector_features
 
     def __call__(self, metadata):
-        _, logits, selector_features = self.forward(metadata)
-        return logits, selector_features
+        hidden, logits, selector_features = self.forward(metadata)
+        return logits, selector_features, {"head_hidden": hidden.view(-1, self._output_positions, self.hidden_size)}
 
     def scratch_tensors(self):
         return ()

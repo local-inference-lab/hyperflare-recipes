@@ -214,7 +214,7 @@ def test_recipe_requests_replay_full_table_rows_with_tp_projection_ownership(wor
     sequence = torch.ones(1, dtype=torch.int64, device=device)
     mailbox = MappedHostAllocation((tokens * 24 + 1,), torch.int64, device)
     tables = Tables(geometry, token_map, {}, {1: inputs}, {1: mailbox}, sequence,
-                    TensorParallelShard(world - 1, world), None)
+                    TensorParallelShard(world - 1, world), {1: None}, None)
     pool = SimpleNamespace(region=lambda name: stored_history)
     try:
         with PreparationSession(device=device, autotune=False, compile_workers=2) as session:
