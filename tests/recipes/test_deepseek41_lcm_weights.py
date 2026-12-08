@@ -1189,3 +1189,75 @@ def test_deepseek41_engram_lcm_export_metadata_and_numerical_equivalence_across_
             )
             proj_full_w = torch.index_select(wkv, 1, full_cols)
             torch.testing.assert_close(full_emb @ proj_full_w.T, ref_out, atol=1e-4, rtol=1e-4)
+
+
+def test_draft_main_projection_lcm_schema_consistent_across_tp123_and_tp1234():
+    """When hidden_size=5120 is not divisible by lcm_shards*64 (LCM=6 or LCM=12),
+    TP1, TP2, TP3, TP4 must agree on draft.main_projection partition schema."""
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.deepseek41.weights import (
+        DSparkWeights,
+        ModelWeights,
+        annotate_deepseek41_weights,
+        main_projection_partition,
+    )
+    from ignition.preparation.rebuild_manifest import lookup_partition
+
+    @dataclass
+    class _FakeMxfp8Weight:
+        values: torch.Tensor
+        scale_rows: torch.Tensor
+        scale_mma: torch.Tensor
+
+    @dataclass
+    class _FakeLinear:
+        weight: _FakeMxfp8Weight
+
+    def make_weights(world: int, lcm: int):
+        shard = TensorParallelShard(0, world)
+        part = main_projection_partition(5120, shard, block_size=32)
+        rows = (part[1] - part[0]) if part is not None else 5120
+        main_proj = _FakeLinear(
+            weight=_FakeMxfp8Weight(
+                values=torch.zeros((rows, 5120), dtype=torch.uint8),
+                scale_rows=torch.zeros((rows, 160), dtype=torch.uint8),
+                scale_mma=torch.zeros((32, 4, rows // 128, 4, 40, 1), dtype=torch.uint8),
+            )
+        )
+        draft = DSparkWeights(
+            layers=(),
+            main_projection=main_proj,
+            context_kv=torch.zeros((4, 4)),
+            main_norm=torch.zeros((4,)),
+            norm=torch.zeros((4,)),
+            markov_embedding=torch.zeros((4,)),
+            markov_head=torch.zeros((4, 4)),
+        )
+        cfg = SimpleNamespace(
+            text={"hidden_size": 5120, "vocab_size": 129280, "o_groups": 32, "moe_intermediate_size": 2304},
+            quantization={"weight_block_size": [32, 32]},
+        )
+        w = ModelWeights(
+            config=cfg,
+            embedding=torch.zeros((4, 4)),
+            layers=(),
+            norm=torch.zeros((4,)),
+            head=torch.zeros((4, 4)),
+            draft=draft,
+            vision=None,
+            shard=shard,
+            allocated_bytes=0,
+            replicated_attention=None,
+        )
+        annotate_deepseek41_weights(w, lcm_shards=lcm)
+        return type(lookup_partition(main_proj.weight.values)).__name__
+
+    # LCM=6 (TP1,2,3) and LCM=12 (TP1,2,3,4): all worlds must agree on Opaque.
+    assert {make_weights(w, 6) for w in (1, 2, 3)} == {"Opaque"}
+    assert {make_weights(w, 12) for w in (1, 2, 3, 4)} == {"Opaque"}
+    # Pure TP1,3 (LCM=3): no world shards main_projection, so all worlds share Replicated.
+    assert {make_weights(w, 3) for w in (1, 3)} == {"Replicated"}
+    # Pure TP1,2,4 (LCM=4): 5120 % 256 == 0, so all worlds share Partitioned.
+    assert {make_weights(w, 4) for w in (1, 2, 4)} == {"Partitioned"}

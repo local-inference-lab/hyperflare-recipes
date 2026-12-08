@@ -1386,7 +1386,8 @@ def test_projection_candidates_share_private_strided_operands(backend):
     allocations = []
 
     @contextmanager
-    def transient():
+    def transient(*, allow_pinned=False):
+        assert allow_pinned is True
         allocations.append("enter")
         yield
         allocations.append("exit")
