@@ -547,6 +547,7 @@ def test_prepared_decoder_sm121_hc_mxfp8_dispatch_and_capture_context(monkeypatc
         def __init__(self, name, mode):
             self.name = name
             self.mode = mode
+            self.outputs_mxfp8 = mode is not None
 
         def enable_bf16_output(self):
             records["enable_bf16"].append(self.name)
@@ -563,6 +564,12 @@ def test_prepared_decoder_sm121_hc_mxfp8_dispatch_and_capture_context(monkeypatc
 
         def prepare_combine_norm(self, following, **_kw):
             self.following = following
+
+        def prepare_embed_init(self):
+            return False
+
+        def prepare_combine_only_mlp(self):
+            return False
 
     all_inputs_encoded_flag = {"value": True}
 
@@ -582,6 +589,9 @@ def test_prepared_decoder_sm121_hc_mxfp8_dispatch_and_capture_context(monkeypatc
     class _FakePLE:
         def __init__(self, *_args, **_kw):
             pass
+
+        def prepare_residual_down_mix(self, *_args, **_kw):
+            return False
 
         def prepare_residual_norm(self, *_args, **_kw):
             pass
@@ -682,7 +692,10 @@ def test_prepared_decoder_sm121_hc_mxfp8_dispatch_and_capture_context(monkeypatc
             mode="prefill",
             tokens=tokens,
             rows=1,
-            ple=SimpleNamespace(token_ids=torch.zeros((tokens,), dtype=torch.int32)),
+            ple=SimpleNamespace(
+                token_ids=torch.zeros((tokens,), dtype=torch.int32),
+                query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+            ),
             gdn=SimpleNamespace(num_tokens=torch.tensor([tokens], dtype=torch.int32)),
             qsa=SimpleNamespace(),
             pool=SimpleNamespace(

@@ -15,13 +15,14 @@ from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
 
 from hyperflare_recipes.components.hyperconnection_combine import (
     launch_combine_norm,
+    launch_combine_only_mlp,
+    launch_embed_broadcast_down_weff,
     launch_tiled_combine_down,
     launch_tiled_combine_down_no_norm,
+    supports_sm121_hc_mxfp8_layer01,
     supports_tiled_combine_down,
     supports_triton_combine_norm,
     warmup_combine_norm,
-    launch_combine_only_mlp,
-    launch_embed_broadcast_down_weff,
     warmup_combine_only_mlp,
     warmup_embed_broadcast_down_weff,
     warmup_tiled_combine_down,
@@ -75,6 +76,23 @@ def packed_down_projection(module: torch.nn.Module) -> torch.Tensor:
         module.block_inject_weight.weight = torch.nn.Parameter(packed[down.shape[0]:rows], requires_grad=False)
         module.register_buffer("packed_down_injection", packed, persistent=False)
     return packed
+
+
+def embed_down_weff(module: torch.nn.Module) -> torch.Tensor:
+    """Retain one persistent BF16 folded [260, H] W_eff per immutable layer-0 mixer."""
+    gain = normalization_gain(module)
+    down_weight = packed_down_projection(module)
+    device = gain.device
+    cached = getattr(module, "_flare_embed_down_weff", None)
+    if cached is None or cached.device != device:
+        hidden_size = module.hidden_size
+        weff = (
+            down_weight[:260].float().view(260, 4, hidden_size)
+            * gain.view(1, 4, hidden_size)
+        ).sum(dim=1).to(torch.bfloat16).contiguous()
+        cached = persistent_copy(weff)
+        module._flare_embed_down_weff = cached
+    return cached
 
 
 @dataclass(frozen=True)
@@ -172,6 +190,7 @@ class PreparedHyperconnection:
     ) -> None:
         if module.hc_count != 4 or module.hidden_size not in (2048, 2560):
             raise ValueError("Qwen hyperconnection requires four streams of width 2048 or 2560")
+        self._module = module
         self.hidden_size = module.hidden_size
         self.residual_width = 4 * self.hidden_size
         self.full_lowrank = 320 if self.hidden_size == 2560 else 256
@@ -385,36 +404,22 @@ class PreparedHyperconnection:
 
     def prepare_embed_init(self) -> bool:
         """Warm up single-pass Layer 0 embedding broadcast + factored down + MXFP8 gate."""
-        from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
-
         device = self.norm_gain.device
         if (
-            not _is_sm121(device)
-            or self.tokens < 512
-            or self.tokens % 128 != 0
-            or self.hidden_size != 2048
-            or self.lowrank != 256
+            not supports_sm121_hc_mxfp8_layer01(self.tokens, self.hidden_size, self.lowrank, device)
             or self.injection is None
             or not isinstance(self.gate, PreparedHyperconnectionGate)
             or not self.gate.outputs_mxfp8
             or self.down.weight.ndim != 2
             or self.down.weight.shape[0] < 260
-            or self.down.weight.shape[1] != 4 * 2048
+            or self.down.weight.shape[1] != 4 * self.hidden_size
             or self.down.weight.dtype != torch.bfloat16
             or not self.down.weight.is_contiguous()
         ):
             self._embed_init_spec = None
             self._embed_down_weff = None
             return False
-        cached = getattr(self.down, "_embed_down_weff", None)
-        if cached is None or cached.device != device:
-            weff = (
-                self.down.weight[:260].float().view(260, 4, self.hidden_size)
-                * self.norm_gain.view(1, 4, self.hidden_size)
-            ).sum(dim=1).to(torch.bfloat16).contiguous()
-            cached = persistent_copy(weff)
-            self.down._embed_down_weff = cached
-        self._embed_down_weff = cached
+        self._embed_down_weff = embed_down_weff(self._module)
         self._embed_init_spec = warmup_embed_broadcast_down_weff(
             self.tokens, self.hidden_size, self._embed_down_weff, eps=self.eps, device=device,
         )
@@ -460,7 +465,7 @@ class PreparedHyperconnection:
 
     def _finalize_functional(self):
         self.bindings.clear()
-        self.scratch = self.injection = None
+        self.scratch = self.injection = self._module = None
 
     def mix_runtime(self, residual, normalized=None):
         if normalized is None:

@@ -952,8 +952,8 @@ class PreparedHyperconnectionGate:
         self, source: torch.Tensor, embed: torch.Tensor, inv_rms: torch.Tensor, gain: torch.Tensor,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]]:
         """Run fused broadcast-embedding gate + MXFP8 quantization without reading 4x residual."""
-        if not self.outputs_mxfp8:
-            raise RuntimeError("PreparedHyperconnectionGate was not prepared for from-combined MXFP8 execution")
+        if not self.outputs_mxfp8 or not self._broadcast_embed_warmed:
+            raise RuntimeError("PreparedHyperconnectionGate was not warmed for broadcast-embedding MXFP8 execution")
         if (
             source.ndim != 2
             or tuple(source.shape) != (self.rows, self.rank)

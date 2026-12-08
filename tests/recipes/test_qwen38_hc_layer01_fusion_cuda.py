@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import os
+
 import pytest
 import torch
 
@@ -26,8 +28,10 @@ from hyperflare_recipes.components.hyperconnection_gate import (
 )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or not _is_sm121(torch.device("cuda")),
-    reason="requires SM121 CUDA device",
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
+    or not torch.cuda.is_available()
+    or not _is_sm121(torch.device("cuda")),
+    reason="requires FLARE_RUN_CUDA_TESTS=1 and SM121 CUDA device",
 )
 
 

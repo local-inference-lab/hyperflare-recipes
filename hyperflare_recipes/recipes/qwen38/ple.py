@@ -51,7 +51,7 @@ def _supports_fused_ple_triton(
         and hidden_size % 512 == 0
         and mode == "prefill"
         and device.type == "cuda"
-        and torch.cuda.get_device_capability(device) == (12, 0)
+        and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
         and 0 < sequences <= _PLE_MAX_INLINE_SEQS
     )
 
@@ -1118,26 +1118,24 @@ class PreparedPLE:
 
     def prepare_residual_down_mix(self, layer1_hc) -> bool:
         """Warm up fused PLE residual combine + factored layer-1 down projection + MXFP8 gate."""
-        from hyperflare_recipes.components.hyperconnection_combine import warmup_ple_combine_down_no_norm
-        from hyperflare_recipes.components.hyperconnection_gate import (
-            PreparedHyperconnectionGate,
-            _is_sm121,
+        from hyperflare_recipes.components.hyperconnection_combine import (
+            supports_sm121_hc_mxfp8_layer01,
+            warmup_ple_combine_down_no_norm,
         )
+        from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate
 
         if (
             not self._fused_triton
             or self.scratch is None
-            or not _is_sm121(self.device)
-            or self.tokens < 512
-            or self.tokens % 128 != 0
-            or self.hidden_size != 2048
-            or layer1_hc.lowrank != 256
+            or not supports_sm121_hc_mxfp8_layer01(
+                self.tokens, self.hidden_size, layer1_hc.lowrank, self.device
+            )
             or layer1_hc.injection is None
             or not isinstance(layer1_hc.gate, PreparedHyperconnectionGate)
             or not layer1_hc.gate.outputs_mxfp8
             or layer1_hc.down.weight.ndim != 2
             or layer1_hc.down.weight.shape[0] < 260
-            or layer1_hc.down.weight.shape[1] != 4 * 2048
+            or layer1_hc.down.weight.shape[1] != 4 * self.hidden_size
             or layer1_hc.down.weight.dtype != torch.bfloat16
             or not layer1_hc.down.weight.is_contiguous()
         ):

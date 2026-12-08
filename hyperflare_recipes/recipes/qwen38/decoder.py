@@ -848,7 +848,9 @@ class PreparedDecoder:
         warmed_mxfp8_pack_modes: set[str] = set()
         warmed_a4_route_pack = False
         self._tail_reductions = ()
+        from hyperflare_recipes.components.hyperconnection_combine import supports_sm121_hc_mxfp8_layer01
         from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+        from hyperflare_recipes.recipes.qwen38.ple import _supports_fused_ple_triton
 
         can_fuse_hc_mxfp8 = (
             allow_triton_gate
@@ -861,24 +863,15 @@ class PreparedDecoder:
             and g.hc_lowrank == 256
             and _is_sm121(source.device)
         )
-        from hyperflare_recipes.recipes.qwen38.ple import _supports_fused_ple_triton
-
-        can_fuse_layer0_mxfp8 = (
-            can_fuse_hc_mxfp8
-            and g.hidden_size == 2048
-            and g.hc_lowrank == 256
+        can_fuse_layer0_mxfp8 = can_fuse_hc_mxfp8 and supports_sm121_hc_mxfp8_layer01(
+            self.tokens, g.hidden_size, g.hc_lowrank, source.device
         )
-        can_fuse_layer1_mxfp8 = (
-            can_fuse_hc_mxfp8
-            and g.hidden_size == 2048
-            and g.hc_lowrank == 256
-            and _supports_fused_ple_triton(
-                state.mode,
-                source.device,
-                state.ple.sequences,
-                allow_fused_triton=allow_triton_gate,
-                hidden_size=g.hidden_size,
-            )
+        can_fuse_layer1_mxfp8 = can_fuse_layer0_mxfp8 and _supports_fused_ple_triton(
+            state.mode,
+            source.device,
+            state.ple.query_start_loc.numel() - 1,
+            allow_fused_triton=allow_triton_gate,
+            hidden_size=g.hidden_size,
         )
         hc_mxfp8_example = None
         if can_fuse_hc_mxfp8:
@@ -1251,9 +1244,13 @@ class PreparedDecoder:
             and not self.row_shard_dma
             and not self.pipelined_prefill
             and len(self.layers) > 0
-            and hasattr(self.layers[0][0], "prepare_embed_init")
         ):
-            self.layers[0][0].prepare_embed_init()
+            layer0_hc = self.layers[0][0]
+            fused_embed_init = layer0_hc.prepare_embed_init()
+            if getattr(layer0_hc.gate, "outputs_mxfp8", False) and not fused_embed_init:
+                raise RuntimeError(
+                    f"{name}.layer0: gate.outputs_mxfp8 requires prepare_embed_init() to succeed"
+                )
         if (
             not self.row_shard_dma
             and not self.pipelined_prefill
@@ -1262,10 +1259,13 @@ class PreparedDecoder:
             layer1_hc = self.layers[1][0]
             fused_ple_down = (
                 not self.reductions
-                and hasattr(self.ple, "prepare_residual_down_mix")
                 and self.ple.prepare_residual_down_mix(layer1_hc)
             )
-            if not fused_ple_down and hasattr(self.ple, "prepare_residual_norm"):
+            if getattr(layer1_hc.gate, "outputs_mxfp8", False) and not fused_ple_down:
+                raise RuntimeError(
+                    f"{name}.layer1: gate.outputs_mxfp8 requires ple.prepare_residual_down_mix() to succeed"
+                )
+            if not fused_ple_down:
                 self.ple.prepare_residual_norm(layer1_hc.norm_gain, eps=layer1_hc.eps)
         if self._single_row_final_mixer:
             final_hc_scratch = tail_scratch
@@ -1340,7 +1340,7 @@ class PreparedDecoder:
                     session=session, name=f"{name}.layer{index}.mlp_combine_norm",
                     fuse_mlp=fuse_mlp, allow_triton_combine_norm=allow_triton_combine_norm,
                     allow_combine_mix=allow_combine_mix)
-            elif fuse_mlp and allow_triton_combine_norm and hasattr(mlp_hc, "prepare_combine_only_mlp"):
+            elif fuse_mlp and allow_triton_combine_norm and can_fuse_hc_mxfp8:
                 mlp_hc.prepare_combine_only_mlp()
         if self.row_shard_dma or self.pipelined_prefill:
             from hyperflare_recipes.components.collectives import _collective_reserve_sms

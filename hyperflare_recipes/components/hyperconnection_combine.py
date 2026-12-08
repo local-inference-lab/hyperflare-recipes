@@ -1190,6 +1190,24 @@ def _embed_broadcast_down_weff(
     tl.store(INJ_OUT + ms64 * 4 + 3, (inj3 * inv_rms).to(tl.bfloat16), mask=mm)
 
 
+def supports_sm121_hc_mxfp8_layer01(
+    tokens: int,
+    hidden_size: int,
+    lowrank: int,
+    device: torch.device,
+) -> bool:
+    """Return True when Layer 0/1 SM121 H=2048, R=256 HC-MXFP8 fusion geometry matches."""
+    from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+
+    return (
+        _is_sm121(device)
+        and tokens >= 512
+        and tokens % 128 == 0
+        and hidden_size == 2048
+        and lowrank == 256
+    )
+
+
 def warmup_embed_broadcast_down_weff(
     tokens: int,
     hidden: int,
@@ -1197,7 +1215,7 @@ def warmup_embed_broadcast_down_weff(
     *,
     eps: float,
     device: torch.device,
-) -> tuple[tuple[int, int, int], dict]:
+) -> tuple[tuple[int, int, int], dict, int]:
     if tokens <= 0 or hidden <= 0 or hidden % 64 != 0:
         raise ValueError(f"embed_broadcast_down_weff requires positive tokens and hidden % 64 == 0, got {tokens}, {hidden}")
     if (
@@ -1231,34 +1249,46 @@ def warmup_embed_broadcast_down_weff(
         num_stages=_EMBED_INIT_CONFIG.num_stages,
         **options,
     )
-    return grid, options
+    return grid, options, int(tokens)
 
 
 def launch_embed_broadcast_down_weff(
     embedding: torch.Tensor,
     w_eff: torch.Tensor,
     *,
-    spec: tuple[tuple[int, int, int], dict],
+    spec: tuple[tuple[int, int, int], dict, int],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    grid, options = spec
-    tokens, hidden = embedding.shape
+    grid, options, expected_tokens = spec
+    hidden = options["H"]
+    down_rows = options["DOWN_ROWS"]
     if (
         embedding.ndim != 2
-        or hidden != options["H"]
+        or tuple(embedding.shape) != (expected_tokens, hidden)
         or embedding.dtype != torch.bfloat16
         or not embedding.is_contiguous()
     ):
         raise ValueError(
-            f"embed_broadcast_down_weff requires contiguous BF16 [*, {options['H']}] embedding, "
+            f"embed_broadcast_down_weff requires contiguous BF16 [{expected_tokens}, {hidden}] embedding, "
             f"got {tuple(embedding.shape)} {embedding.dtype}"
         )
+    if (
+        w_eff.ndim != 2
+        or tuple(w_eff.shape) != (down_rows, hidden)
+        or w_eff.dtype != torch.bfloat16
+        or not w_eff.is_contiguous()
+        or w_eff.device != embedding.device
+    ):
+        raise ValueError(
+            f"embed_broadcast_down_weff requires contiguous BF16 [{down_rows}, {hidden}] w_eff on {embedding.device}, "
+            f"got {tuple(w_eff.shape)} {w_eff.dtype} on {w_eff.device}"
+        )
     dev = embedding.device
-    residual = torch.empty((tokens, 4 * hidden), dtype=embedding.dtype, device=dev)
-    inv_rms = torch.empty((tokens,), dtype=torch.float32, device=dev)
-    bottleneck = torch.empty((tokens, 256), dtype=embedding.dtype, device=dev)
-    injection = torch.empty((tokens, 4), dtype=embedding.dtype, device=dev)
+    residual = torch.empty((expected_tokens, 4 * hidden), dtype=embedding.dtype, device=dev)
+    inv_rms = torch.empty((expected_tokens,), dtype=torch.float32, device=dev)
+    bottleneck = torch.empty((expected_tokens, 256), dtype=embedding.dtype, device=dev)
+    injection = torch.empty((expected_tokens, 4), dtype=embedding.dtype, device=dev)
     torch.library.wrap_triton(_embed_broadcast_down_weff)[grid](
-        embedding, w_eff, residual, inv_rms, bottleneck, injection, tokens, **options,
+        embedding, w_eff, residual, inv_rms, bottleneck, injection, expected_tokens, **options,
     )
     return residual, inv_rms, bottleneck, injection
 
@@ -1301,7 +1331,7 @@ def warmup_combine_only_mlp(
     hidden: int,
     *,
     device: torch.device,
-) -> tuple[tuple[int, int, int], dict]:
+) -> tuple[tuple[int, int, int], dict, int]:
     if tokens <= 0 or hidden <= 0 or hidden % 512 != 0:
         raise ValueError(f"combine_only_mlp requires positive tokens and hidden % 512 == 0, got {tokens}, {hidden}")
     grid = (tokens * 4, 1, 1)
@@ -1319,7 +1349,7 @@ def warmup_combine_only_mlp(
         num_stages=_COMBINE_ONLY_MLP_CONFIG.num_stages,
         **options,
     )
-    return grid, options
+    return grid, options, int(tokens)
 
 
 def launch_combine_only_mlp(
@@ -1329,31 +1359,49 @@ def launch_combine_only_mlp(
     shared_gate: torch.Tensor,
     injection_logits: torch.Tensor,
     *,
-    spec: tuple[tuple[int, int, int], dict],
+    spec: tuple[tuple[int, int, int], dict, int],
 ) -> torch.Tensor:
-    grid, options = spec
+    grid, options, expected_tokens = spec
     hidden = options["H"]
-    tokens = state.shape[0]
     if (
         state.ndim != 2
-        or state.shape[1] != 4 * hidden
+        or tuple(state.shape) != (expected_tokens, 4 * hidden)
         or state.dtype != torch.bfloat16
         or not state.is_contiguous()
     ):
-        raise ValueError(f"combine_only_mlp requires contiguous BF16 [tokens, {4 * hidden}] state, got {tuple(state.shape)} {state.dtype}")
+        raise ValueError(
+            f"combine_only_mlp requires contiguous BF16 [{expected_tokens}, {4 * hidden}] state, "
+            f"got {tuple(state.shape)} {state.dtype}"
+        )
+    dev = state.device
     if (
-        routed.shape != (tokens, hidden)
+        routed.shape != (expected_tokens, hidden)
         or routed.dtype != torch.bfloat16
         or not routed.is_contiguous()
-        or shared_projected.shape != (tokens, hidden)
+        or routed.device != dev
+        or shared_projected.shape != (expected_tokens, hidden)
         or shared_projected.dtype != torch.bfloat16
         or not shared_projected.is_contiguous()
+        or shared_projected.device != dev
     ):
-        raise ValueError(f"combine_only_mlp requires contiguous BF16 [{tokens}, {hidden}] routed and shared_projected")
-    if shared_gate.shape != (tokens, 1) or shared_gate.dtype != torch.bfloat16:
-        raise ValueError(f"combine_only_mlp requires BF16 [{tokens}, 1] shared_gate, got {tuple(shared_gate.shape)} {shared_gate.dtype}")
-    if injection_logits.shape != (tokens, 4) or injection_logits.dtype != torch.bfloat16 or injection_logits.stride(1) != 1:
-        raise ValueError(f"combine_only_mlp requires row-contiguous BF16 [{tokens}, 4] injection_logits")
+        raise ValueError(
+            f"combine_only_mlp requires contiguous BF16 [{expected_tokens}, {hidden}] routed and shared_projected on {dev}"
+        )
+    if shared_gate.shape != (expected_tokens, 1) or shared_gate.dtype != torch.bfloat16 or shared_gate.device != dev:
+        raise ValueError(
+            f"combine_only_mlp requires BF16 [{expected_tokens}, 1] shared_gate on {dev}, "
+            f"got {tuple(shared_gate.shape)} {shared_gate.dtype} on {shared_gate.device}"
+        )
+    if (
+        injection_logits.ndim != 2
+        or tuple(injection_logits.shape) != (expected_tokens, 4)
+        or injection_logits.dtype != torch.bfloat16
+        or injection_logits.stride(1) != 1
+        or injection_logits.device != dev
+    ):
+        raise ValueError(
+            f"combine_only_mlp requires row-contiguous BF16 [{expected_tokens}, 4] injection_logits on {dev}"
+        )
     combined = torch.empty_like(state)
     torch.library.wrap_triton(_combine_only_mlp_512)[grid](
         state, routed, shared_projected, shared_gate, injection_logits, combined,
@@ -1466,7 +1514,7 @@ def warmup_ple_combine_down_no_norm(
     *,
     eps: float,
     device: torch.device,
-) -> tuple[tuple[int, int, int], dict, tuple[int, int, int], dict]:
+) -> tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int]:
     if tokens <= 0 or hidden <= 0 or hidden % 64 != 0:
         raise ValueError(f"ple_combine_down_no_norm requires positive tokens and hidden % 64 == 0, got {tokens}, {hidden}")
     if (
@@ -1524,7 +1572,7 @@ def warmup_ple_combine_down_no_norm(
         num_stages=_TILED_REDUCE_CONFIG.num_stages,
         **red_options,
     )
-    return cn_grid, cn_options, red_grid, red_options
+    return cn_grid, cn_options, red_grid, red_options, int(tokens)
 
 
 def launch_ple_combine_down_no_norm(
@@ -1535,16 +1583,22 @@ def launch_ple_combine_down_no_norm(
     norm_gain: torch.Tensor,
     down_weight: torch.Tensor,
     *,
-    spec: tuple[tuple[int, int, int], dict, tuple[int, int, int], dict],
+    spec: tuple[tuple[int, int, int], dict, tuple[int, int, int], dict, int],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    cn_grid, cn_options, red_grid, red_options = spec
-    tokens = residual.shape[0]
+    cn_grid, cn_options, red_grid, red_options, expected_tokens = spec
     hidden = cn_options["H"]
+    residual_width = 4 * hidden
+    expected_down_rows = cn_options["DOWN_ROWS"]
+    dev = residual.device
     if (
-        residual.shape != (tokens, 4 * hidden)
-        or convolved.shape != (tokens, 4 * hidden)
-        or value.shape != (tokens, hidden)
-        or sig_gate.shape != (tokens, 4)
+        residual.ndim != 2
+        or tuple(residual.shape) != (expected_tokens, residual_width)
+        or convolved.ndim != 2
+        or tuple(convolved.shape) != (expected_tokens, residual_width)
+        or value.ndim != 2
+        or tuple(value.shape) != (expected_tokens, hidden)
+        or sig_gate.ndim != 2
+        or tuple(sig_gate.shape) != (expected_tokens, 4)
         or residual.dtype != torch.bfloat16
         or convolved.dtype != torch.bfloat16
         or value.dtype != torch.bfloat16
@@ -1553,18 +1607,44 @@ def launch_ple_combine_down_no_norm(
         or not convolved.is_contiguous()
         or not value.is_contiguous()
         or not sig_gate.is_contiguous()
+        or convolved.device != dev
+        or value.device != dev
+        or sig_gate.device != dev
     ):
-        raise ValueError(f"ple_combine_down_no_norm requires contiguous BF16 inputs matching [{tokens}, {hidden}]")
-    dev = residual.device
+        raise ValueError(
+            f"ple_combine_down_no_norm requires contiguous BF16 inputs matching [{expected_tokens}, {hidden}] on {dev}"
+        )
+    if (
+        norm_gain.ndim != 1
+        or tuple(norm_gain.shape) != (residual_width,)
+        or norm_gain.dtype != torch.float32
+        or not norm_gain.is_contiguous()
+        or norm_gain.device != dev
+    ):
+        raise ValueError(
+            f"ple_combine_down_no_norm requires contiguous FP32 [{residual_width}] norm_gain on {dev}, "
+            f"got {tuple(norm_gain.shape)} {norm_gain.dtype} on {norm_gain.device}"
+        )
+    if (
+        down_weight.ndim != 2
+        or tuple(down_weight.shape) != (expected_down_rows, residual_width)
+        or down_weight.dtype != torch.bfloat16
+        or not down_weight.is_contiguous()
+        or down_weight.device != dev
+    ):
+        raise ValueError(
+            f"ple_combine_down_no_norm requires contiguous BF16 [{expected_down_rows}, {residual_width}] down_weight on {dev}, "
+            f"got {tuple(down_weight.shape)} {down_weight.dtype} on {down_weight.device}"
+        )
     out = torch.empty_like(residual)
-    inv_rms = torch.empty((tokens, 4), dtype=torch.float32, device=dev)
-    partial = torch.empty((tokens, 4, cn_options["OUT_ROWS"]), dtype=torch.float32, device=dev)
-    bottleneck = torch.empty((tokens, 256), dtype=torch.bfloat16, device=dev)
-    next_inj = torch.empty((tokens, 4), dtype=torch.bfloat16, device=dev)
+    inv_rms = torch.empty((expected_tokens, 4), dtype=torch.float32, device=dev)
+    partial = torch.empty((expected_tokens, 4, cn_options["OUT_ROWS"]), dtype=torch.float32, device=dev)
+    bottleneck = torch.empty((expected_tokens, 256), dtype=torch.bfloat16, device=dev)
+    next_inj = torch.empty((expected_tokens, 4), dtype=torch.bfloat16, device=dev)
     torch.library.wrap_triton(_ple_combine_down_factored_split4)[cn_grid](
-        residual, convolved, value, sig_gate, norm_gain, down_weight, out, inv_rms, partial, tokens, **cn_options,
+        residual, convolved, value, sig_gate, norm_gain, down_weight, out, inv_rms, partial, expected_tokens, **cn_options,
     )
     torch.library.wrap_triton(_reduce_down_partial_silu)[red_grid](
-        partial, bottleneck, next_inj, tokens, **red_options,
+        partial, bottleneck, next_inj, expected_tokens, **red_options,
     )
     return out, inv_rms, bottleneck, next_inj
