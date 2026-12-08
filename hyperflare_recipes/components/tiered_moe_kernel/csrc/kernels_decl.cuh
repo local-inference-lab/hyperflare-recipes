@@ -5,10 +5,27 @@
 #pragma once
 
 #include <torch/extension.h>
+#include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
 namespace tiered_moe {
+
+template <typename... Kernels>
+inline void prematerialize_kernels_once(std::atomic<uint64_t>& loaded_mask, Kernels... kernels) {
+    int cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
+        const uint64_t bit = uint64_t{1} << cur_dev;
+        if ((loaded_mask.load(std::memory_order_acquire) & bit) == 0) {
+            cudaFuncAttributes attr{};
+            bool ok = ((cudaFuncGetAttributes(&attr, kernels) == cudaSuccess) && ...);
+            if (ok) {
+                loaded_mask.fetch_or(bit, std::memory_order_release);
+            }
+        }
+    }
+}
 
 void tiered_moe_init(
     torch::Tensor control, torch::Tensor dev_comp, torch::Tensor dir_meta,

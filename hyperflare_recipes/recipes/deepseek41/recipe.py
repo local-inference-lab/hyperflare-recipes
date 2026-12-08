@@ -35,8 +35,6 @@ from hyperflare_recipes.parameters import (
 )
 from .config import DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
 
-_TRELLISMX_NON_MOE_BYTES = 16_000_000_000
-_TRELLISMX_DRAFT_BYTES = 5_500_000_000
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
 _DS41_WORLD_SIZES = (1, 2, 3, 4, 6)
@@ -423,11 +421,15 @@ def _inspect_trellismx_replacement(metadata: Path, replacement: Checkpoint) -> C
     source = resolve_trellismx_source(metadata)
     if source is None:
         return None
-    device_bytes = source.total_sidecar_bytes + _TRELLISMX_NON_MOE_BYTES
+    non_moe_bytes = max(
+        0,
+        replacement.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes,
+    )
+    device_bytes = source.total_sidecar_bytes + non_moe_bytes
     base_fields = {item.name: getattr(replacement, item.name) for item in fields(Checkpoint)}
     base_fields.update(
         device_bytes=device_bytes,
-        draft_bytes=_TRELLISMX_DRAFT_BYTES,
+        draft_bytes=replacement.draft_bytes,
         scale_compressed_device_bytes={"csf": device_bytes},
         ranks=_rank_costs_table(3_043_840, low_overhead_worlds=(1, 2)),
         plain_ranks=_rank_costs_table(2_841_088, low_overhead_worlds=(1, 2)),

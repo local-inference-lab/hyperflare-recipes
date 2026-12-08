@@ -658,7 +658,10 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, ve
         collective = create_all_reduce_runtime(group, device, max_tokens=config.pcie_all_reduce_tokens, hidden_size=5120, ipc=ipc)
         has_dma_prefill = any(
             _prefill_uses_dma(cap, len(config.devices), stream_overlap=config.stream_overlap)
-            for cap in config.prefill_capacities
+            for cap in (
+                *config.prefill_capacities,
+                *(packed for _, _, packed in getattr(config, "packed_prefill_shapes", ())),
+            )
         )
         if has_dma_prefill:
             dma_tokens = _prefill_dma_tokens(config)

@@ -9,6 +9,8 @@ import dataclasses
 import gc
 import hashlib
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -106,9 +108,21 @@ def _compute_manifest_sha256(sidecar_dir: Path, files: list[Path]) -> str:
     for cand in (sidecar_dir.parent / "manifest.json", sidecar_dir / "manifest.json"):
         if cand.is_file():
             return hashlib.sha256(cand.read_bytes()).hexdigest()
+
+    def _hash_one(path: Path) -> str:
+        with path.open("rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+
+    if len(files) <= 1:
+        file_digests = [_hash_one(path) for path in files]
+    else:
+        workers = min(len(files), max(2, min(16, os.cpu_count() or 4)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            file_digests = list(pool.map(_hash_one, files))
+
     digest = hashlib.sha256()
-    for path in files:
-        digest.update(f"{path.name}:{path.stat().st_size}\n".encode())
+    for path, content_sha in zip(files, file_digests):
+        digest.update(f"{path.name}:{content_sha}\n".encode())
     return digest.hexdigest()
 
 
@@ -675,6 +689,7 @@ def load_ds41_trellis_experts(
     with layer_transient_scope():
         dev_payload = {k: v.to(device=device) for k, v in cpu_tensors.items()}
         del cpu_tensors
+        has_all_sha256 = bool(dev_payload) and all(f"sha256_{k}" in metadata for k in dev_payload)
         prepared = prepare_trellismx_experts(
             dev_payload,
             metadata,
@@ -684,7 +699,7 @@ def load_ds41_trellis_experts(
             top_k=top_k,
             device=device,
             global_intermediate_size=global_intermediate_size,
-            verify_sha256=False,
+            verify_sha256=(not source.needs_tp2_reshard) and has_all_sha256,
         )
         del dev_payload
         prepared = _persist_tiny_prepared_fields(prepared)

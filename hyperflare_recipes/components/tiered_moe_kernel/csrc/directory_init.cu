@@ -1501,19 +1501,11 @@ void tiered_moe_init_varrate(
         scratch_slots = static_cast<int>(unpack_scratch->size(0));
         scratch_stride = static_cast<int64_t>(unpack_scratch->size(1)) * unpack_scratch->element_size();
         // Pre-materialize unpack kernels before init kernel launches to prevent lazy module load deadlock.
-        static uint64_t trellis_init_unpack_loaded_mask = 0;
-        int cur_dev = 0;
-        if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
-            const uint64_t bit = uint64_t{1} << cur_dev;
-            if ((trellis_init_unpack_loaded_mask & bit) == 0) {
-                cudaFuncAttributes attr{};
-                bool ok = (cudaFuncGetAttributes(&attr, tiered_moe_init_unpack_trellismx_kernel) == cudaSuccess);
-                ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_init_canonicalize_ram_trellismx_kernel) == cudaSuccess);
-                if (ok) {
-                    trellis_init_unpack_loaded_mask |= bit;
-                }
-            }
-        }
+        static std::atomic<uint64_t> trellis_init_unpack_loaded_mask{0};
+        prematerialize_kernels_once(
+            trellis_init_unpack_loaded_mask,
+            tiered_moe_init_unpack_trellismx_kernel,
+            tiered_moe_init_canonicalize_ram_trellismx_kernel);
     }
 
     auto stream = c10::cuda::getCurrentCUDAStream();

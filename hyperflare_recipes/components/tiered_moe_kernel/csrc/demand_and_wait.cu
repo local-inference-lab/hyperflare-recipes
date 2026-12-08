@@ -2075,20 +2075,12 @@ __global__ void tiered_moe_finish_trellismx_unpack_kernel(
 
 void prematerialize_trellis_unpack_kernels() {
     static std::atomic<uint64_t> p8_unpack_loaded_mask{0};
-    int cur_dev = 0;
-    if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev >= 0 && cur_dev < 64) {
-        const uint64_t bit = uint64_t{1} << cur_dev;
-        if ((p8_unpack_loaded_mask.load(std::memory_order_acquire) & bit) == 0) {
-            cudaFuncAttributes attr{};
-            bool ok = (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_phase1_kernel) == cudaSuccess);
-            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_phase2_kernel) == cudaSuccess);
-            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_unpack_trellismx_overflow_kernel) == cudaSuccess);
-            ok = ok && (cudaFuncGetAttributes(&attr, tiered_moe_finish_trellismx_unpack_kernel) == cudaSuccess);
-            if (ok) {
-                p8_unpack_loaded_mask.fetch_or(bit, std::memory_order_release);
-            }
-        }
-    }
+    prematerialize_kernels_once(
+        p8_unpack_loaded_mask,
+        tiered_moe_unpack_trellismx_phase1_kernel,
+        tiered_moe_unpack_trellismx_phase2_kernel,
+        tiered_moe_unpack_trellismx_overflow_kernel,
+        tiered_moe_finish_trellismx_unpack_kernel);
 }
 
 void launch_trellis_unpack_active(

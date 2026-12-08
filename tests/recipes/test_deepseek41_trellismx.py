@@ -18,7 +18,6 @@ from hyperflare_recipes.recipes.deepseek41.bootstrap import PreparationConfig
 from hyperflare_recipes.recipes.deepseek41.recipe import (
     DeepSeek41Checkpoint,
     RECIPE,
-    _TRELLISMX_NON_MOE_BYTES,
     _inspect_trellismx_replacement,
 )
 from hyperflare_recipes.recipes.deepseek41.trellismx import (
@@ -319,8 +318,10 @@ def test_deepseek41_trellismx_planning_for_2p35bpw_and_3bpw_without_env_vars(tmp
         )
         tmx_ckpt = _inspect_trellismx_replacement(tmp_path, base_ckpt)
         assert isinstance(tmx_ckpt, DeepSeek41Checkpoint)
+        expected_non_moe = base_ckpt.device_bytes - RECIPE.parameters.tiered_moe_offload.offloaded_expert_bytes
         assert tmx_ckpt.trellismx_sidecar_bytes == sidecar_bytes
-        assert tmx_ckpt.device_bytes == sidecar_bytes + _TRELLISMX_NON_MOE_BYTES
+        assert tmx_ckpt.device_bytes == sidecar_bytes + expected_non_moe
+        assert tmx_ckpt.draft_bytes == base_ckpt.draft_bytes
         assert tmx_ckpt.ranks[2].graph_bytes == 4 << 30
 
         # Resident TP=2 allowed for TrellisMX checkpoints without env vars; TP=1 requires --enable-offload.
@@ -1311,3 +1312,149 @@ def test_tiered_moe_attachment_identity_fields_separates_trellismx_modes(tmp_pat
     assert "tiered_moe_lcm_shards" not in id_tmx_standalone
     assert id_tmx_canon_c1["tiered_moe_lcm_shards"] == "2" and id_tmx_canon_c1["tiered_moe_atoms_per_expert"] == "1"
     assert id_tmx_canon_c2["tiered_moe_lcm_shards"] == "2" and id_tmx_canon_c2["tiered_moe_atoms_per_expert"] == "2"
+
+
+def test_compute_manifest_sha256_fallback_hashes_file_contents_for_same_size_sidecars(tmp_path):
+    """Without manifest.json, sidecars with identical filenames and byte sizes but different contents
+    must produce distinct digests so extent reuse cannot silently serve stale weights."""
+    from hyperflare_recipes.recipes.deepseek41.trellismx import _compute_manifest_sha256
+
+    dir_a = tmp_path / "snap_a" / "trellismx_tp2"
+    dir_b = tmp_path / "snap_b" / "trellismx_tp2"
+    dir_a.mkdir(parents=True)
+    dir_b.mkdir(parents=True)
+
+    payload_a0 = bytes([0x11] * 4096)
+    payload_a1 = bytes([0x22] * 4096)
+    payload_b0 = bytes([0x11] * 4096)
+    payload_b1 = bytes([0x22] * 4095 + [0x23])  # identical size (4096 B), 1 byte different
+    assert len(payload_a1) == len(payload_b1)
+
+    files_a = [dir_a / "layer_00_rank0.safetensors", dir_a / "layer_00_rank1.safetensors"]
+    files_b = [dir_b / "layer_00_rank0.safetensors", dir_b / "layer_00_rank1.safetensors"]
+    files_a[0].write_bytes(payload_a0)
+    files_a[1].write_bytes(payload_a1)
+    files_b[0].write_bytes(payload_b0)
+    files_b[1].write_bytes(payload_b1)
+
+    sha_a = _compute_manifest_sha256(dir_a, files_a)
+    sha_b = _compute_manifest_sha256(dir_b, files_b)
+    assert len(sha_a) == 64 and len(sha_b) == 64
+    assert sha_a != sha_b
+    assert sha_a == _compute_manifest_sha256(dir_a, files_a)
+
+    # Single-file fallback also hashes content rather than filename:size.
+    assert _compute_manifest_sha256(dir_a, [files_a[1]]) != _compute_manifest_sha256(dir_b, [files_b[1]])
+
+    # When manifest.json exists, it takes precedence.
+    (dir_a / "manifest.json").write_text('{"version": 1}\n', encoding="utf-8")
+    assert _compute_manifest_sha256(dir_a, files_a) != sha_a
+
+
+def test_load_ds41_trellis_experts_verify_sha256_contract(monkeypatch):
+    """Native un-resharded sidecars with complete sha256_* metadata enable verify_sha256;
+    resharded sidecars or sidecars omitting sha256_* pass verify_sha256=False."""
+    import contextlib
+    import sys
+    import types
+    import hyperflare_recipes.recipes.deepseek41.trellismx as tmx_mod
+
+    seen_verify: list[bool] = []
+
+    fake_trellismx = types.ModuleType("b12x.moe.fused_moe.trellismx")
+    fake_trellismx.prepare_trellismx_experts = lambda payload, meta, **kw: (
+        seen_verify.append(bool(kw["verify_sha256"])) or SimpleNamespace()
+    )
+    fake_p8 = types.ModuleType("b12x.moe.fused_moe.trellismx_p8")
+    fake_p8.attach_trellismx_p8_runtime = lambda prep, rt, **kw: ("attached", prep, rt)
+    fake_p8_rt = types.ModuleType("b12x.moe.fused_moe.trellismx_p8_runtime")
+    fake_p8_rt.P8NativeTPMoE = lambda *a, **kw: SimpleNamespace()
+    fake_p8_rt.P8TensorSource = lambda *a, **kw: SimpleNamespace()
+    fake_p8_rt.in_tree_p8_backend = lambda: "backend"
+
+    monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx", fake_trellismx)
+    monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx_p8", fake_p8)
+    monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx_p8_runtime", fake_p8_rt)
+    monkeypatch.setattr(tmx_mod, "layer_transient_scope", contextlib.nullcontext)
+    monkeypatch.setattr(tmx_mod, "persist_p8_runtime_fields", lambda rt, include_streams=True: None)
+    monkeypatch.setattr(tmx_mod, "_persist_tiny_prepared_fields", lambda prep: prep)
+    monkeypatch.setattr(tmx_mod, "ds41_inline_csf_options", lambda: None)
+
+    dummy_tensors = {"w13": torch.zeros((2,), dtype=torch.uint8)}
+    for needs_reshard, meta, expected in (
+        (False, {"sha256_w13": "0" * 64}, True),
+        (False, {}, False),
+        (True, {"sha256_w13": "0" * 64}, False),
+    ):
+        src = SimpleNamespace(needs_tp2_reshard=needs_reshard, manifest_sha256="a" * 64)
+        monkeypatch.setattr(tmx_mod, "load_trellismx_layer_payload", lambda _s, layer, rank, _m=meta: (dummy_tensors, _m))
+        tmx_mod.load_ds41_trellis_experts(
+            src, layer=0, rank=0, world_size=2,
+            num_experts=4, hidden_size=64, global_intermediate_size=64,
+            top_k=2, swiglu_limit=7.0, device=torch.device("cpu"),
+        )
+        assert seen_verify[-1] is expected
+
+
+def test_tiered_moe_runtime_trellis_import_error_names_flashinfer_pr228(tmp_path, monkeypatch):
+    """Missing prepare_trellismx_p8_external_experts surfaces an actionable RuntimeError naming flashinfer#228."""
+    import builtins
+    import sys
+    import types
+    import hyperflare_recipes.components.tiered_moe.runtime as rt_mod
+    from hyperflare_recipes.components.tiered_moe.packer import TrellisSlabLayout
+    from hyperflare_recipes.components.tiered_moe_offload import TieredMoeConfig
+
+    cfg = TieredMoeConfig(
+        num_layers=1, num_experts=4, hidden_size=64, intermediate_size=32, top_k=2,
+        extents_dir=tmp_path / "ext", predictor_mode="none",
+    )
+    layout = TrellisSlabLayout(
+        rate_bytes=(4096, 8192), max_slab_bytes=8192, total_model_bytes=32768,
+        atoms_per_expert=0, lcm_shards=0,
+    )
+    dir_p = tmp_path / "directory.bin"
+    seg_p = tmp_path / "seg0.bin"
+    dir_p.write_bytes(b"\x00" * 24)
+    seg_p.write_bytes(b"\x00" * 4096)
+
+    monkeypatch.setattr(rt_mod, "init_tiered_kernel", lambda _p: SimpleNamespace())
+    monkeypatch.setattr(rt_mod, "persistent_zeros", lambda shape, **kw: torch.zeros(shape, dtype=kw["dtype"]))
+    monkeypatch.setattr(rt_mod, "persistent_copy", lambda t, **kw: t.clone())
+    monkeypatch.setattr(rt_mod, "persistent_empty", lambda shape, **kw: torch.empty(shape, dtype=kw["dtype"]))
+
+    fake_p8 = types.ModuleType("b12x.moe.fused_moe.trellismx_p8")
+    monkeypatch.setitem(sys.modules, "b12x.moe.fused_moe.trellismx_p8", fake_p8)
+    real_import = builtins.__import__
+
+    def _missing_external(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "b12x.moe.fused_moe.trellismx_p8" and "prepare_trellismx_p8_external_experts" in (fromlist or ()):
+            raise ImportError("cannot import name 'prepare_trellismx_p8_external_experts'")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", _missing_external)
+
+    fake_packer = SimpleNamespace(
+        finalize=lambda: (dir_p, (seg_p,), layout),
+        segment_names=("seg0.bin",),
+        trellis_layers=(),
+        layer_scales=(),
+        expert_rates_cpu=[torch.zeros((4,), dtype=torch.int32)],
+    )
+    fake_storage = SimpleNamespace(
+        RESERVATION_BYTES=1 << 40,
+        device_allocate=lambda _name, *, shape, dtype, **kw: torch.zeros(shape, dtype=dtype),
+        host_allocate=lambda _name, *, shape, dtype, **kw: SimpleNamespace(
+            host_view=torch.zeros(shape, dtype=dtype),
+            device_view=torch.zeros(shape, dtype=dtype),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="local-inference-lab/flashinfer#228"):
+        rt_mod.TieredMoeRuntime(
+            config=cfg,
+            packer=fake_packer,
+            router_weights=(),
+            device=torch.device("cpu"),
+            kernel_cache=tmp_path / "cache",
+            core_storage=fake_storage,
+        )

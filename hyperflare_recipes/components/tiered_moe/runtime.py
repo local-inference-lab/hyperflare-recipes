@@ -421,8 +421,14 @@ class TieredMoeRuntime:
         self.staging_tensors: list[torch.Tensor] = []
         self.staged_experts_weights: fused_moe.PreparedExperts | None = None
         if self.is_trellis_p8:
-            from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_p8_external_experts
-            from b12x.moe.fused_moe.trellismx_p8_runtime import in_tree_p8_backend
+            try:
+                from b12x.moe.fused_moe.trellismx_p8 import prepare_trellismx_p8_external_experts
+                from b12x.moe.fused_moe.trellismx_p8_runtime import in_tree_p8_backend
+            except ImportError as exc:
+                raise RuntimeError(
+                    "TrellisMX P8 tiered MoE offload requires FlashInfer with "
+                    "prepare_trellismx_p8_external_experts (local-inference-lab/flashinfer#228)."
+                ) from exc
 
             backend = in_tree_p8_backend()
             attached_layers: list[fused_moe.PreparedExperts] = []
