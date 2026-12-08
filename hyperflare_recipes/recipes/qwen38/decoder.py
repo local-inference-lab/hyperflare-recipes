@@ -168,7 +168,17 @@ class ModelWeights:
                 packed_down_projection(tree.get_submodule(prefix))
 
             parameters((f"{TEXT_PREFIX}.embed_tokens.weight",))
-            parameters(("lm_head.weight",), (slice(*shard.partition(g.vocab_size)),), temporary=online_mxfp8)
+            lm_head_is_quantized = "lm_head" in (getattr(manifest, "quantized_layers", None) or ())
+            head = loader.load_linear(
+                "lm_head",
+                rows=shard.partition(g.vocab_size),
+                temporary=online_mxfp8 and not lm_head_is_quantized,
+            )
+            if isinstance(head, torch.Tensor):
+                tree.get_submodule("lm_head").weight = torch.nn.Parameter(head, requires_grad=False)
+                packed_head = None
+            else:
+                packed_head = head
             hyperconnection(f"{TEXT_PREFIX}.hyper_connection_mixer")
             for layer in range(g.num_hidden_layers):
                 prefix = f"{TEXT_PREFIX}.layers.{layer}"
@@ -227,7 +237,7 @@ class ModelWeights:
             steering_sidecar, device, hidden_size=g.hidden_size, layer_count=len(layers)
         )
         return cls(tree, tuple(layers), vision,
-                   allocated_tensor_bytes(device) - before, shard, g, steering)
+                   allocated_tensor_bytes(device) - before, shard, g, steering, packed_head)
 
 
 @dataclass(frozen=True)

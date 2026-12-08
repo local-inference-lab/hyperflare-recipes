@@ -12,6 +12,12 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   pages); `qwen4-35b-a3b` -> local `/data/models/Qwen4-35B-A3B-NVFP4` (32.6 GiB
   stored / 21.9 GiB device, TP1/2/4, 1,048,576-token context, 64-token pages).
 - **Precision and PLE tables:** FP8 E4M3 KV pages with BF16 QSA selector keys.
+  Checkpoints may store `lm_head` in BF16 or checkpoint-native MXFP8
+  (`quant_algo: "MXFP8"` with `group_size: 32` or `weight_block_size: [1, 32]`);
+  native MXFP8 vocabulary heads are
+  loaded directly and shared across target decoding, prompt logprobs, prefix
+  resume, MTP (without synthesizing an NVFP4 draft head), and DFlash2
+  (`--draft-head-quantization` requires BF16 checkpoint `lm_head`).
   Qwen PLE n-gram tables (26.8 GiB for Flash Next) store once in the core and
   deliver indirectly into GPU row buffers before layer 1; Helios reads from disk
   by default (sharing reader and row cache across local GPUs) or from host RAM
@@ -77,7 +83,8 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
   opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
   exported-core serving + `--reuse-weights` reload are verified on GB10; TP4,
-  `qwen4-35b-a3b` RoCE sharded QSA, and SM120 TP2 A4 prefill remain open in
+  `qwen4-35b-a3b` RoCE sharded QSA, SM120 TP2 A4 prefill, and checkpoint-native
+  MXFP8 `lm_head` GPU export and serving remain open in
   [docs/TODO.txt](../TODO.txt).
 
 ## `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`)

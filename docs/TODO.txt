@@ -472,3 +472,11 @@
     qualified path in docs/models/deepseek.md. Close once the advanced
     FlashInfer pin, matched TP4 SM120 export and serving runs, and SM121
     qualification pass.
+
+[ ] Qualify checkpoint-native MXFP8 `lm_head` export and native `flare run`
+    serving on `qwen38` and `qwen4_35b` (for example
+    `local-inference-lab/Qwen4-35B-A3B`) across SM120, SM121, and SM103 at
+    TP1/TP2/TP4 with MTP, DFlash2, resume, and prompt logprobs. Checkpoint
+    validation, weight loading/declaration, projection dispatch, and memory
+    planning are implemented and covered by CPU unit tests; close when full GPU
+    export and serving parity complete.
