@@ -151,7 +151,7 @@ class ContextParallelParameters(ParameterGroup):
         world = None if context is None else context.world_size
         return {
             "context_parallel": effective,
-            "context_parallel_size": self.effective_size(world),
+            "context_parallel_size": self.effective_size(world) if effective else 1,
         }
 
 
@@ -182,6 +182,8 @@ class HybridContextParallelParameters(ContextParallelParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
+        if not self.enabled and self.size is not None:
+            raise UsageError("--no-context-parallel cannot accompany --dcp-size")
         if self.size is not None and context.world_size is not None:
             if self.size != context.world_size and (context.world_size, self.size) not in self.hybrid_topologies:
                 raise UsageError(
@@ -191,7 +193,7 @@ class HybridContextParallelParameters(ContextParallelParameters):
 
     def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
         costs = super().adjust_rank_costs(costs, context)
-        if context.world_size is None:
+        if not self._effective_enabled(context) or context.world_size is None:
             return costs
         credit_spec = dict(self.graph_credits).get((context.world_size, self.size))
         if credit_spec is not None:
@@ -201,6 +203,8 @@ class HybridContextParallelParameters(ContextParallelParameters):
         return costs
 
     def reproduction_args(self, context: ParameterContext) -> list[str]:
+        if not self.enabled and self.allow_disable:
+            return ["--no-context-parallel"]
         if self.size is not None and context.world_size is not None and self.size != context.world_size:
             return ["--dcp-size", str(self.size)]
         return []
@@ -454,6 +458,16 @@ class DraftQuantizationParameters(ParameterGroup):
         help="prepare eligible DFlash2 or DFly2 draft-body projections as MXFP8 independently of"
              " target and proposal-head precision",
     )
+    draft_experts_quantization: str | None = param(
+        None,
+        flag="--draft-experts-quantization",
+        choices_attr="draft_experts_choices",
+        enabled_attr="draft_experts_choices",
+        scope=ParameterScope.DRAFT_WEIGHT,
+        requires_speculation=True,
+        default_label="checkpoint precision",
+        help="prepare routed draft-layer experts in a quantized format independently of target precision",
+    )
     markov_head_quantization: str | None = param(
         None,
         flag="--markov-head-quantization",
@@ -469,6 +483,7 @@ class DraftQuantizationParameters(ParameterGroup):
     draft_body_choices: tuple[str, ...] = ()
     draft_body_methods: tuple[str, ...] = ("dflash2", "dfly2")
     default_method: str | None = None
+    draft_experts_choices: tuple[str, ...] = ()
     markov_head_choices: tuple[str, ...] = ()
 
     def effective_method(self, speculation) -> str | None:
@@ -482,6 +497,7 @@ class DraftQuantizationParameters(ParameterGroup):
         spec = None if root is None else root.speculation
         for label, value, choices, kind in (
             ("--draft-head-quantization", self.draft_head_quantization, self.draft_head_choices, "proposal head format"),
+            ("--draft-experts-quantization", self.draft_experts_quantization, self.draft_experts_choices, "draft expert format"),
             ("--markov-head-quantization", self.markov_head_quantization, self.markov_head_choices, "proposal head format"),
             ("--draft-body-quantization", self.draft_body_quantization, self.draft_body_choices, "draft body format"),
         ):
@@ -492,6 +508,8 @@ class DraftQuantizationParameters(ParameterGroup):
             if spec is None or spec.draft_tokens < 1:
                 if label == "--draft-body-quantization":
                     raise UsageError("draft body quantization requires positive learned draft depth")
+                if label == "--draft-experts-quantization":
+                    raise UsageError("draft experts quantization requires positive learned draft depth")
                 raise UsageError("draft head quantization requires positive learned draft depth")
         method = self.effective_method(spec)
         if (self.draft_body_quantization is not None and spec is not None
@@ -519,6 +537,8 @@ class DraftQuantizationParameters(ParameterGroup):
             section["draft_head_quantization"] = self.draft_head_quantization
         if self.draft_body_choices and self.draft_body_quantization is not None:
             section["draft_body_quantization"] = self.draft_body_quantization
+        if self.draft_experts_choices:
+            section["draft_experts_quantization"] = self.draft_experts_quantization
         if self.markov_head_choices:
             section["markov_head_quantization"] = self.markov_head_quantization
         return {"speculation": section} if section else {}
@@ -529,6 +549,8 @@ class DraftQuantizationParameters(ParameterGroup):
         parts = []
         if self.draft_body_quantization is not None:
             parts.append(f"draft body {self.draft_body_quantization.upper()}")
+        if self.draft_experts_quantization is not None:
+            parts.append(f"draft experts {self.draft_experts_quantization.upper()}")
         if self.draft_head_quantization is not None:
             parts.append(f"draft head {self.draft_head_quantization.upper()}")
         if self.markov_head_quantization is not None:
