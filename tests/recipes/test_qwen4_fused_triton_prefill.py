@@ -216,6 +216,7 @@ def _assert_close_rel(label: str, got: torch.Tensor, ref: torch.Tensor, *, rel_t
 
 def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
     from hyperflare_recipes.components.hyperconnection_combine import (
+        supports_sm121_hc_mxfp8,
         supports_tiled_combine_down,
         supports_triton_combine_norm,
     )
@@ -249,8 +250,17 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
         assert supports_triton_gate(63, 256, 2048, 4, cuda_dev) is False
         assert supports_triton_gate(64, 256, 2048, 4, cuda_dev, allow_triton_gate=False) is False
         assert _supports_fused_ple_triton("prefill", cuda_dev, 1, allow_fused_triton=True, hidden_size=2048) is False
+        assert supports_sm121_hc_mxfp8(cuda_dev, tokens=8192, hidden=2048, rank=256) is (cap == (12, 1))
+        assert supports_sm121_hc_mxfp8(cuda_dev, tokens=4224, hidden=2048, rank=256) is (cap == (12, 1))
+        assert supports_sm121_hc_mxfp8(cuda_dev, tokens=4224, hidden=2560, rank=256) is (cap == (12, 1))
+        assert supports_sm121_hc_mxfp8(cuda_dev, tokens=4096, hidden=2048, rank=256) is False
+        assert supports_sm121_hc_mxfp8(cuda_dev, tokens=4160, hidden=2048, rank=256) is False
+        assert supports_sm121_hc_mxfp8(cuda_dev, tokens=8192, hidden=128, rank=256) is False
+        assert supports_sm121_hc_mxfp8(cuda_dev, tokens=8192, hidden=2560, rank=320) is False
+        assert supports_sm121_hc_mxfp8(cpu_dev, tokens=8192, hidden=2048, rank=256) is False
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    assert supports_sm121_hc_mxfp8(cuda_dev, tokens=8192, hidden=2048, rank=256) is False
 
     # 1. combine_norm: Qwen4-35B (2048), Qwen3.8 (2560), and future multiples of 512 (3072, 4096).
     for hidden in (2048, 2560, 3072, 4096):

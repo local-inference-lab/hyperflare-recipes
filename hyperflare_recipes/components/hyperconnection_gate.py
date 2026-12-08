@@ -616,21 +616,8 @@ class PreparedHyperconnectionGate:
                         "WRITE_MXFP8": True,
                         "WRITE_SCALE_ROWS": bool(emit_mxfp8_scale_rows),
                     }
-                    vals_d = torch.empty(shapes[0], dtype=dtypes[0], device=source.device)
-                    sr_d = (
-                        torch.empty(shapes[1], dtype=dtypes[1], device=source.device)
-                        if self._mxfp8_options["WRITE_SCALE_ROWS"]
-                        else torch.empty((1,), dtype=dtypes[1], device=source.device)
-                    )
-                    sm_d = torch.empty(shapes[2], dtype=dtypes[2], device=source.device)
-                    out_d = output if self._mxfp8_options["WRITE_BF16"] else torch.empty((1,), dtype=torch.bfloat16, device=source.device)
-                    warmup_triton(
-                        _hc_gate_bptr_4acc_from_combined.fn,
-                        (source, weight, normalized, inv_rms_dummy, gain_dummy, out_d, vals_d, sr_d, sm_d, rows),
-                        self._fc_grid,
-                        num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
-                        num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
-                        **self._mxfp8_options,
+                    self._warmup_from_combined_mxfp8(
+                        source, normalized, inv_rms_dummy, gain_dummy, output
                     )
             return
 
@@ -804,6 +791,26 @@ class PreparedHyperconnectionGate:
     def outputs_mxfp8(self) -> bool:
         return getattr(self, "_mxfp8_mode", None) is not None
 
+    def _warmup_from_combined_mxfp8(self, source, combined, inv_rms, gain, output) -> None:
+        dev = source.device
+        (vals_shape, vals_dt), (sr_shape, sr_dt), (sm_shape, sm_dt) = self._mxfp8_layout
+        vals_d = torch.empty(vals_shape, dtype=vals_dt, device=dev)
+        sr_d = (
+            torch.empty(sr_shape, dtype=sr_dt, device=dev)
+            if self._mxfp8_options["WRITE_SCALE_ROWS"]
+            else torch.empty((1,), dtype=sr_dt, device=dev)
+        )
+        sm_d = torch.empty(sm_shape, dtype=sm_dt, device=dev)
+        out_d = output if self._mxfp8_options["WRITE_BF16"] else torch.empty((1,), dtype=torch.bfloat16, device=dev)
+        warmup_triton(
+            _hc_gate_bptr_4acc_from_combined.fn,
+            (source, self.weight, combined, inv_rms, gain, out_d, vals_d, sr_d, sm_d, self.rows),
+            self._fc_grid,
+            num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
+            num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
+            **self._mxfp8_options,
+        )
+
     def enable_bf16_output(self) -> None:
         if self._mxfp8_mode != "mxfp8_only":
             return
@@ -829,30 +836,14 @@ class PreparedHyperconnectionGate:
         out_d = (
             self.output
             if (
-                self.output is not None
-                and tuple(self.output.shape) == (self.rows, self.hidden)
+                tuple(self.output.shape) == (self.rows, self.hidden)
                 and self.output.dtype == torch.bfloat16
                 and self.output.device == dev
                 and self.output.is_contiguous()
             )
             else torch.empty((self.rows, self.hidden), dtype=torch.bfloat16, device=dev)
         )
-        (vals_shape, vals_dt), (sr_shape, sr_dt), (sm_shape, sm_dt) = self._mxfp8_layout
-        vals_d = torch.empty(vals_shape, dtype=vals_dt, device=dev)
-        sr_d = (
-            torch.empty(sr_shape, dtype=sr_dt, device=dev)
-            if self._mxfp8_options["WRITE_SCALE_ROWS"]
-            else torch.empty((1,), dtype=sr_dt, device=dev)
-        )
-        sm_d = torch.empty(sm_shape, dtype=sm_dt, device=dev)
-        warmup_triton(
-            _hc_gate_bptr_4acc_from_combined.fn,
-            (src_d, self.weight, comb_d, ir_d, g_d, out_d, vals_d, sr_d, sm_d, self.rows),
-            self._fc_grid,
-            num_warps=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_warps,
-            num_stages=_BPTR_4ACC_FROM_COMBINED_CONFIG.num_stages,
-            **self._mxfp8_options,
-        )
+        self._warmup_from_combined_mxfp8(src_d, comb_d, ir_d, g_d, out_d)
 
     def call_from_combined(self, source, combined, inv_rms, gain):
         if not self.supports_from_combined:
