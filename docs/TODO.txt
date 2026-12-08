@@ -443,10 +443,9 @@
     on each supported SM120 topology and unsupported architectures remain
     explicitly rejected.
 
-[ ] Complete clean unmodified locked-`uv.lock` SM121 Layer 3 exported-core
-    verification (`ignition export`, `--reuse-weights` reload, and live
-    `flare run CORE` prefill/decode A/B for default-on SM121 fused PLE + packed
-    `router_and_gate`, plus opt-in `--speculative-method dflash2 --online-mxfp8
-    --online-mxfp8-scope all` export/reload), and qualify SM120 TP2 row-sharded
-    A4 prefill (`test_qwen38_pipelined_prefill_cuda.py`) with packed
-    `router_and_gate` gate reuse.
+[ ] Qualify SM120 TP2 row-sharded A4 prefill
+    (`test_qwen38_pipelined_prefill_cuda.py`) with packed `[E+16, H]`
+    `router_and_gate` gate reuse (SM121 TP1 default-on fused PLE + packed
+    `router_and_gate` and opt-in `--speculative-method dflash2 --online-mxfp8
+    --online-mxfp8-scope all` exported-core serving + `--reuse-weights` reload
+    and KLD ablation are verified on GB10).
