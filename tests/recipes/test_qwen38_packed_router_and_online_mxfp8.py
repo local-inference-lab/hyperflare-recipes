@@ -258,7 +258,12 @@ def test_launch_combine_norm_accepts_row_strided_shared_gate(monkeypatch):
 
 
 def test_qwen_moe_scratch_shares_combined_router_logits_and_route_shard_keeps_strided_gate():
-    scratch = qwen_moe.QwenMoeScratch.allocate(8, "cpu", intermediate=64, hidden_size=128, num_experts=32, top_k=4)
+    unpacked_scratch = qwen_moe.QwenMoeScratch.allocate(8, "cpu", intermediate=64, hidden_size=128, num_experts=32, top_k=4)
+    assert unpacked_scratch.combined_router_logits is None
+    assert unpacked_scratch.router_logits.shape == (8, 32)
+    scratch = qwen_moe.QwenMoeScratch.allocate(
+        8, "cpu", intermediate=64, hidden_size=128, num_experts=32, top_k=4, pack_router_and_gate=True
+    )
     assert scratch.router_logits.shape == (8, 32) and scratch.router_logits.is_contiguous()
     assert scratch.combined_router_logits is not None
     assert scratch.combined_router_logits.shape == (8, 48) and scratch.combined_router_logits.is_contiguous()

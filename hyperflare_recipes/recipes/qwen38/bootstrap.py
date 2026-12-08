@@ -844,7 +844,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
                 world_size=shard.world_size,
                 hyperconnection_lowrank=g.hc_lowrank // shard.world_size if config.shard_hyperconnections else g.hc_lowrank,
                 geometry=g,
-                pack_gdn_ba=any("in_proj_qkvzba" in layer.attention for layer in weights.layers))
+                pack_gdn_ba=any("in_proj_qkvzba" in layer.attention for layer in weights.layers),
+                pack_router_and_gate=any(layer.moe.router_and_gate is not None for layer in weights.layers))
             workspaces = ScratchArena(device, overlap=config.stream_overlap)
             text_config = weights.tree.config.text_config
             _validate_rotary_context(text_config, config.context, device, geometry=g)

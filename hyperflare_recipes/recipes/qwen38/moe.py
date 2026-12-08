@@ -122,31 +122,48 @@ class QwenMoeWeights:
         include_replicated_shared: bool = True,
     ) -> QwenMoeWeights:
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp"
-        router_tmp = loader.load_tensor(f"{prefix}.gate.weight", temporary=True)
-        gate_tmp = loader.load_tensor(f"{prefix}.shared_expert_gate.weight", temporary=True)
+        router_name = f"{prefix}.gate.weight"
+        gate_name = f"{prefix}.shared_expert_gate.weight"
+        sources = getattr(loader, "_sources", None)
+        can_try_pack = True
+        if sources is not None and router_name in sources and gate_name in sources:
+            r_meta, g_meta = sources[router_name], sources[gate_name]
+            can_try_pack = (
+                r_meta.dtype == torch.bfloat16
+                and g_meta.dtype == torch.bfloat16
+                and len(r_meta.shape) == 2
+                and r_meta.shape[0] % 16 == 0
+                and tuple(g_meta.shape) == (1, r_meta.shape[1])
+            )
         router_and_gate = None
-        if (
-            isinstance(router_tmp, torch.Tensor)
-            and isinstance(gate_tmp, torch.Tensor)
-            and router_tmp.dtype == torch.bfloat16
-            and gate_tmp.dtype == torch.bfloat16
-            and router_tmp.ndim == 2
-            and router_tmp.shape[0] % 16 == 0
-            and gate_tmp.shape == (1, router_tmp.shape[1])
-            and router_tmp.device == gate_tmp.device
-        ):
-            num_experts = router_tmp.shape[0]
-            # Pad E + 1 rows (router + shared_expert_gate) by 15 zero rows to a multiple of 16
-            # (528 for Qwen3.8, 272 for Qwen4-35B) for tensor-core GEMM alignment.
-            pad = torch.zeros((15, router_tmp.shape[1]), dtype=router_tmp.dtype, device=router_tmp.device)
-            router_and_gate = persistent_cat((router_tmp, gate_tmp, pad), dim=0)
-            del router_tmp, gate_tmp, pad
-            router = router_and_gate[:num_experts]
-            shared_gate = router_and_gate[num_experts:num_experts + 1]
+        if can_try_pack:
+            router_tmp = loader.load_tensor(router_name, temporary=True)
+            gate_tmp = loader.load_tensor(gate_name, temporary=True)
+            if (
+                isinstance(router_tmp, torch.Tensor)
+                and isinstance(gate_tmp, torch.Tensor)
+                and router_tmp.dtype == torch.bfloat16
+                and gate_tmp.dtype == torch.bfloat16
+                and router_tmp.ndim == 2
+                and router_tmp.shape[0] % 16 == 0
+                and gate_tmp.shape == (1, router_tmp.shape[1])
+                and router_tmp.device == gate_tmp.device
+            ):
+                num_experts = router_tmp.shape[0]
+                # Pad E + 1 rows (router + shared_expert_gate) by 15 zero rows to a multiple of 16
+                # (528 for Qwen3.8, 272 for Qwen4-35B) for tensor-core GEMM alignment.
+                pad = torch.zeros((15, router_tmp.shape[1]), dtype=router_tmp.dtype, device=router_tmp.device)
+                router_and_gate = persistent_cat((router_tmp, gate_tmp, pad), dim=0)
+                del router_tmp, gate_tmp, pad
+                router = router_and_gate[:num_experts]
+                shared_gate = router_and_gate[num_experts:num_experts + 1]
+            else:
+                router = persistent_copy(router_tmp) if isinstance(router_tmp, torch.Tensor) else router_tmp
+                shared_gate = persistent_copy(gate_tmp) if isinstance(gate_tmp, torch.Tensor) else gate_tmp
+                del router_tmp, gate_tmp
         else:
-            router = persistent_copy(router_tmp) if isinstance(router_tmp, torch.Tensor) else router_tmp
-            shared_gate = persistent_copy(gate_tmp) if isinstance(gate_tmp, torch.Tensor) else gate_tmp
-            del router_tmp, gate_tmp
+            router = loader.load_tensor(router_name)
+            shared_gate = loader.load_tensor(gate_name)
         shared = SharedExpertWeights.load(loader, layer, gate=shared_gate)
         experts = (
             tiered_packer.load_or_ingest(
@@ -213,17 +230,30 @@ class QwenMoeScratch:
 
     @classmethod
     def allocate(
-        cls, tokens: int, device, *, intermediate=640, hidden_size=2560, num_experts=512, top_k=10, output=None
+        cls,
+        tokens: int,
+        device,
+        *,
+        intermediate=640,
+        hidden_size=2560,
+        num_experts=512,
+        top_k=10,
+        output=None,
+        pack_router_and_gate: bool = False,
     ) -> QwenMoeScratch:
         if tokens <= 0:
             raise ValueError("MoE capacity must be positive")
         def zeros(width):
             return torch.zeros((tokens, width), dtype=torch.bfloat16, device=device)
-        # Share one backing buffer between router_logits [tokens, E] and
-        # combined_router_logits [tokens, E + 16] (mutually exclusive per layer).
-        logits_backing = torch.zeros((tokens * (num_experts + 16),), dtype=torch.bfloat16, device=device)
-        router_logits = logits_backing[:tokens * num_experts].view(tokens, num_experts)
-        combined_router_logits = logits_backing.view(tokens, num_experts + 16)
+        if pack_router_and_gate:
+            # Share one backing buffer between router_logits [tokens, E] and
+            # combined_router_logits [tokens, E + 16] (mutually exclusive per layer).
+            logits_backing = torch.zeros((tokens * (num_experts + 16),), dtype=torch.bfloat16, device=device)
+            router_logits = logits_backing[:tokens * num_experts].view(tokens, num_experts)
+            combined_router_logits = logits_backing.view(tokens, num_experts + 16)
+        else:
+            router_logits = zeros(num_experts)
+            combined_router_logits = None
         return cls(
             router_logits,
             RouterScratch.allocate(tokens, device, experts=num_experts, top_k=top_k),
@@ -343,6 +373,7 @@ class PreparedQwenMoe:
             QwenMoeScratch.allocate(
                 source.shape[0], source.device, intermediate=weights.experts.intermediate_size,
                 hidden_size=hidden_size, num_experts=num_experts, top_k=top_k,
+                pack_router_and_gate=getattr(weights, "router_and_gate", None) is not None,
             )
             if scratch is None else scratch.rows(source.shape[0])
         )

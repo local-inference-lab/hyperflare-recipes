@@ -250,7 +250,7 @@ class DecoderScratch:
     def allocate(cls, tokens: int, device, *, sample_rows: int = 4, world_size: int = 1,
                  hyperconnection_lowrank: int | None = None,
                  geometry: QwenGeometry = QWEN38_GEOMETRY,
-                 pack_gdn_ba: bool = False):
+                 pack_gdn_ba: bool = False, pack_router_and_gate: bool = False):
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("decoder token capacity must be a positive integer")
         if type(sample_rows) is not int or sample_rows <= 0:
@@ -288,6 +288,7 @@ class DecoderScratch:
             tokens, device, intermediate=g.moe_intermediate_size // world_size,
             output=block_output, hidden_size=g.hidden_size,
             num_experts=g.num_experts, top_k=g.num_experts_per_tok,
+            pack_router_and_gate=pack_router_and_gate,
         )
         hc = HyperconnectionScratch.allocate(
             tokens, device, projected=projected, block_input=block_input,
