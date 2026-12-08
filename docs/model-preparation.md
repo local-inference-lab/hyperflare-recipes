@@ -149,7 +149,7 @@ alongside universal `ignition` flags (`--max-concurrency`,
 
 ## Official recipe catalog
 
-All 18 recipes registered in
+All 19 recipes registered in
 [`hyperflare_recipes/recipes/__init__.py`](../hyperflare_recipes/recipes/__init__.py)
 (context limits, default capacities, and links to family notes with
 architecture, quirks, and qualification status):
@@ -174,5 +174,6 @@ architecture, quirks, and qualification status):
 | [Ergo](models/ergo.md) | `ergo` (`ergo`, `ergo-mxfp8`) | 4, 8, 16 | 1,048,576 (128) | 8 / 4096 / 8 packed (128, b=64) | N / Y / N | `--no-stream-overlap`, `--native-dense-activations` |
 | [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `gemma4` (`gemma-4-{e2b,e4b,12b,26b-a4b,31b}[-nvfp4]`) | 1, 2, 4 | 262,144 (128) | 4 / 4096 / 5 rect (derived) | N / Y / N | `--packed-prefill`, `--mixed-prefill`, `--native-dense-activations` |
 | [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `muse_spark` (`muse-spark-open-nvfp4`) | 8 | 262,144 (128) | 4 / 4096 / 7 packed (32, b=64) | N / Y / N | `--native-dense-activations` |
+| [Gemma 4 & Muse Spark](models/gemma4-and-muse.md) | `muse_glimmer_nvfp4` (`muse-glimmer-30b-w4a4`) | 1 | 1,048,576 (128) | 8 / 4096 / 15 packed (128, b=64, `dflash2`) | Y / Y / N | `--language-model-only`, `--max-concurrency` (1–16), `--max-context-tokens` |
 
 `*` `deepseek41` TP2 requires `--enable-offload` (and explicit SM103 TP1 exists for SM103 preparation). `LP` = `--prompt-logprobs`; `Bench` = `ignition bench` support.

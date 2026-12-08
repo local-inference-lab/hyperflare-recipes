@@ -47,3 +47,29 @@
 - **Flags:** `--packed-prefill` (opt-in text-only packed `TERMINAL_PREFILL`),
   `--mixed-prefill` (ordinary width-1 and speculative Assistant MTP `width > 1`
   `MIXED` graphs), and `--native-dense-activations`.
+
+## `muse_glimmer_nvfp4` (`muse-glimmer-30b-w4a4`)
+
+- **Checkpoint and topology:** `original-el8/Muse-Glimmer-30B-NVFP4@b47e1e9f`
+  (uniform W4A4 NVFP4 across all eight decoder projections per layer with BF16
+  `lm_head`, norms, and vision tower; TP1 on SM120, 1,048,576-token context
+  over the trained 131,072-token window without rotary scaling, 128-token pages,
+  default concurrency 8 max 16, 4,096-token prefill chunks, `--prompt-logprobs`).
+  Neither model card publishes sampling parameters; the recipe sets
+  `temperature=1.0`, `top_p=1.0`, `top_k=-1`, and neutral penalties.
+- **Vision:** Prepared by default for up to four 32 MiB images per request
+  through the `muse_glimmer` image profile (`smart_resize` factor 28 under
+  4,096 merged tokens, antialiased Lanczos, 32x32-patch windowed layout across
+  37 window and 13 full vision layers, 2x2 pixel shuffle, adapter, and
+  projection injected at `<|patch|>` between `<|image_start|>` and
+  `<|image_end|>`). Video inputs (`<|video|>`) are rejected;
+  `--language-model-only` omits vision preparation.
+- **Speculation (`z-lab/Muse-Glimmer-30B-DFlash2@b54ffdd1`):** 5-layer BF16
+  DFlash2 draft (5,544,328,424 bytes) tapping layers 1/13/25/37/49 with
+  2,048-token unit-scale FP8 E4M3 sliding windows, mask token `201818`,
+  kernel-2 group-16 convolutions, rank-256 top-16 selector, and target
+  `output_multiplier` / softcap; defaults to 15 drafts, 128 packed target rows,
+  and 64-graph budget (`--no-mtp` skips draft weights and graphs).
+- **Template and reasoning:** Applies
+  `hyperflare_recipes/recipes/muse_glimmer_nvfp4/assets/chat_template.patch.json`
+  with Muse Spark's recipient headers, ATEM tools, and message-end markers.

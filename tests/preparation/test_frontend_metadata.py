@@ -22,6 +22,7 @@ from hyperflare_recipes.components.image_specs import (
     MIMO_V2_IMAGE_SPEC,
     QWEN38_DENSE_IMAGE_SPEC,
     QWEN38_IMAGE_SPEC,
+    muse_glimmer_image_spec,
     qwen_image_spec,
 )
 from hyperflare_recipes.recipes import recipes
@@ -31,8 +32,9 @@ from ignition.declaration import SamplingDefaults, SamplingRange
 @pytest.mark.parametrize("recipe", recipes(), ids=lambda recipe: recipe.name)
 def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
     qwen = recipe.name in ("qwen38", "qwen38_dense", "qwen4_35b")
+    # Muse Glimmer publishes no sampling parameters on its model cards; the recipe sets top-p to 1.
     top_p = (
-        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax") else
+        1. if recipe.name in ("deepseek41", "kimi3", "muse_spark", "inkling2", "inkling2_mini", "inkling2_parallax", "muse_glimmer_nvfp4") else
         .99 if recipe.name == "ergo" else .95
     )
     expected = dict(seed=0, temperature=1., top_p=top_p,
@@ -354,8 +356,14 @@ def test_cached_checkpoint_structural_metadata_extracts_without_model_weights(re
                 / "snapshots" / checkpoint.revision)
     if not (snapshot / "tokenizer_config.json").exists():
         pytest.skip("checkpoint structural metadata is not cached")
-    specs = {"qwen38": QWEN38_IMAGE_SPEC, "mimo_v2": MIMO_V2_IMAGE_SPEC,
-             "deepseek4": DEEPSEEK4_IMAGE_SPEC, "deepseek41": DEEPSEEK41_IMAGE_SPEC}
+    specs = {
+        "qwen38": QWEN38_IMAGE_SPEC,
+        "mimo_v2": MIMO_V2_IMAGE_SPEC,
+        "deepseek4": DEEPSEEK4_IMAGE_SPEC,
+        "deepseek41": DEEPSEEK41_IMAGE_SPEC,
+    }
+    if recipe.name == "muse_glimmer_nvfp4":
+        specs["muse_glimmer_nvfp4"] = muse_glimmer_image_spec()
     preprocessor = Path("hyperflare_recipes/recipes/deepseek4/assets/preprocessor_config.json") if recipe.name == "deepseek4" else None
     token_source = snapshot / "generation_config.json"
     if not token_source.exists():

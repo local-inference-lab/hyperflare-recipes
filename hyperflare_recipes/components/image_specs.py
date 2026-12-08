@@ -236,3 +236,61 @@ MIMO_V2_IMAGE_SPEC = ImageProcessorSpec(
     },
     extract=_extract_mimo,
 )
+
+
+def _extract_muse_glimmer(image, _model):
+    max_image_tokens = image.get("max_image_tokens")
+    if type(max_image_tokens) is not int or not 0 < max_image_tokens <= 4096:
+        raise ValueError("Muse Glimmer max_image_tokens must be in 1..=4096")
+    return {
+        "max_image_tokens": max_image_tokens,
+        "image_mean": image.get("image_mean"),
+        "image_std": image.get("image_std"),
+        "image_token": "<|patch|>",
+        "start_token": "<|image_start|>",
+        "end_token": "<|image_end|>",
+    }
+
+
+def muse_glimmer_image_spec() -> ImageProcessorSpec:
+    """Build the recipe-owned Muse Glimmer ImageProcessorSpec on demand.
+
+    Constructed lazily so importing this module does not fail while uv.lock
+    still pins an Ignition revision preceding NVIDIA/hyperflare-inference#229.
+    """
+    return ImageProcessorSpec(
+        profile="muse_glimmer",
+        label="Muse Glimmer",
+        processor_fields={"processor_class": "MuseGlimmerProcessor"},
+        image_processor_key="image_processor",
+        image_processor_fields={
+            "image_processor_type": "MuseGlimmerImageProcessor",
+            "patch_size": 14,
+            "merge_size": 2,
+            "temporal_patch_size": 2,
+            "resample": 1,
+            "image_mean": [0.5] * 3,
+            "image_std": [0.5] * 3,
+        },
+        image_processor_optional_fields={
+            "rescale_factor": 1 / 255,
+            "do_resize": True,
+            "do_rescale": True,
+            "do_normalize": True,
+            "do_convert_rgb": True,
+        },
+        model_fields={
+            "model_type": "muse_glimmer",
+            "image_token_id": 200092,
+            "video_token_id": 200091,
+        },
+        vision_fields={
+            "patch_size": 14,
+            "merge_size": 2,
+            "patch_temporal": 2,
+            "pos_emb_height": 32,
+            "pos_emb_width": 32,
+        },
+        default_preprocessor="processor_config.json",
+        extract=_extract_muse_glimmer,
+    )

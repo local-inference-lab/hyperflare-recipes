@@ -413,7 +413,6 @@
 [ ] Qualify `deepseek-v4.1-flash` valid-token MoE routing at TP3 and TP6.
     Close when TP3 and TP6 compiled-layer replay and signed serving pass
     validation with padded rows.
-
 [ ] Qualify narrowed packed speculative proposal and target widths
     (`min(draft_tokens, packed_tokens - 1)`) and selector-aware
     `round_combined_logits` pre-sliced draft logits on full TP4 MiniMax M3
@@ -450,3 +449,12 @@
     TrellisMX offload targets. Close once locked exported-core serving passes
     on each supported SM120 topology and unsupported architectures remain
     explicitly rejected.
+
+[ ] Fold Muse Glimmer's attention back onto Muse Spark's.
+    `hyperflare_recipes/recipes/muse_glimmer_nvfp4/attention.py` takes packed
+    metadata per forward and returns local values, which `PreparedGeneration`
+    and `PreparedParallelDraftRound` require;
+    `hyperflare_recipes/recipes/muse_spark/attention.py` binds its metadata and
+    scratch at construction. Remove the Glimmer module when Spark's attention
+    accepts per-forward metadata, by importing it with Glimmer's separate gate
+    projection and unnormalized gate input.
