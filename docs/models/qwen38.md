@@ -70,9 +70,10 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   projection/selection with QKV/norm/RoPE/KV-write; multi-host RoCE TP2 and TP4
   run group-split sharded QSA serially on the single captured stream.
 - **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
-  TP4, `qwen4-35b-a3b` RoCE sharded QSA, SM121 fused PLE + packed
-  `router_and_gate` / `--online-mxfp8-scope all` exported-core serving, and
-  SM120 TP2 A4 prefill remain open in [docs/TODO.txt](../TODO.txt).
+  TP4, `qwen4-35b-a3b` RoCE sharded QSA, clean locked-`uv.lock` SM121
+  exported-core serving (including `--online-mxfp8-scope all` DFlash2
+  export/reload), and SM120 TP2 A4 prefill remain open in
+  [docs/TODO.txt](../TODO.txt).
 
 ## `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`)
 

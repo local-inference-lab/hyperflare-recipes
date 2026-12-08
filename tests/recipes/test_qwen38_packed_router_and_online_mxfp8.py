@@ -388,6 +388,7 @@ def test_shared_mxfp8_lm_head_and_draft_head_export_declaration():
     from ignition.preparation.rebuild_manifest import (
         declare_container_fields,
         declare_weights,
+        rebuild_weights_metadata,
         weight_payload_declaration,
     )
 
@@ -410,14 +411,23 @@ def test_shared_mxfp8_lm_head_and_draft_head_export_declaration():
     FakeMXFP8LinearWeight.__module__ = "tests"
     FakeMXFP8LinearWeight.__qualname__ = "FakeMXFP8LinearWeight"
 
+    class FakeTree(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lm_head = torch.nn.Module()
+            self.lm_head.weight = torch.nn.Parameter(
+                torch.empty(0, dtype=torch.bfloat16, device="meta"), requires_grad=False
+            )
+
     @dataclass
     class FakeModelWeights:
+        tree: FakeTree
         lm_head: object
 
     shared_head = FakeMXFP8LinearWeight()
-    weights = FakeModelWeights(lm_head=shared_head)
+    weights = FakeModelWeights(tree=FakeTree(), lm_head=shared_head)
     draft_head = shared_head
-    components = {"lm_head": "head", "draft_head": "head"}
+    components = {"tree.lm_head": "head", "lm_head": "head", "draft_head": "head"}
 
     # Passing container names to aliases raises ValueError inside weight_payload_declaration.
     with pytest.raises(ValueError):
@@ -430,21 +440,24 @@ def test_shared_mxfp8_lm_head_and_draft_head_export_declaration():
             )
         )
 
-    # Omitting the duplicated draft_head root declares each MXFP8 leaf tensor once cleanly.
+    # Omitting the duplicated draft_head root declares each MXFP8 leaf tensor once cleanly
+    # while leaving the meta tree.lm_head placeholder omitted from payload views and cataloged cleanly.
     declared_draft_head = None if draft_head is weights.lm_head else draft_head
-    payload = weight_payload_declaration(
-        declare_weights(
-            {"weights": weights, "draft_head": declared_draft_head},
-            components=components,
-            layers=(),
-        )
+    declaration = declare_weights(
+        {"weights": weights, "draft_head": declared_draft_head},
+        components=components,
+        layers=(),
     )
+    payload = weight_payload_declaration(declaration)
     view_names = [v["name"] for v in payload["views"]]
     assert view_names == [
         "weights.lm_head.weight.values",
         "weights.lm_head.weight.scale_rows",
         "weights.lm_head.weight.scale_mma",
     ]
+    catalog = rebuild_weights_metadata(declaration)
+    assert "weights.tree.lm_head.weight" in catalog["unavailable"]
+    assert [entry["name"] for entry in catalog["tensors"]] == view_names
 
 
 def test_qwen38_online_mxfp8_scope_and_planner_weights_bytes():
