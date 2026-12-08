@@ -19,7 +19,6 @@ from hyperflare_recipes.components.hyperconnection_combine import (
     launch_embed_broadcast_down_weff,
     launch_tiled_combine_down,
     launch_tiled_combine_down_no_norm,
-    supports_sm121_hc_mxfp8_layer01,
     supports_tiled_combine_down,
     supports_triton_combine_norm,
     warmup_combine_norm,
@@ -76,6 +75,24 @@ def packed_down_projection(module: torch.nn.Module) -> torch.Tensor:
         module.block_inject_weight.weight = torch.nn.Parameter(packed[down.shape[0]:rows], requires_grad=False)
         module.register_buffer("packed_down_injection", packed, persistent=False)
     return packed
+
+
+def supports_sm121_hc_mxfp8_layer01(
+    tokens: int,
+    hidden_size: int,
+    lowrank: int,
+    device: torch.device,
+) -> bool:
+    """Return True when Layer 0/1 SM121 H=2048, R=256 HC-MXFP8 fusion geometry matches."""
+    from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
+
+    return (
+        _is_sm121(device)
+        and tokens >= 512
+        and tokens % 128 == 0
+        and hidden_size == 2048
+        and lowrank == 256
+    )
 
 
 def embed_down_weff(module: torch.nn.Module) -> torch.Tensor:

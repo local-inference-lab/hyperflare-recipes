@@ -226,8 +226,8 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
     cpu_dev = torch.device("cpu")
 
     # Non-SM12x GPUs opt out across every kernel; SM121 opts into the Triton gate
-    # (through rank=320) and rank=256 tiled_combine_down while keeping standalone
-    # combine_norm and fused PLE SM120-only.
+    # (through rank=320), rank=256 tiled_combine_down, and fused PLE while keeping
+    # standalone combine_norm SM120-only.
     for cap in ((10, 3), (12, 1)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
         assert supports_triton_combine_norm(4096, cuda_dev, hidden=2048, fuse_mlp=False) is False
@@ -248,7 +248,7 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
         assert supports_triton_gate(64, 512, 4096, 4, cuda_dev) is False
         assert supports_triton_gate(63, 256, 2048, 4, cuda_dev) is False
         assert supports_triton_gate(64, 256, 2048, 4, cuda_dev, allow_triton_gate=False) is False
-        assert _supports_fused_ple_triton("prefill", cuda_dev, 1, allow_fused_triton=True, hidden_size=2048) is False
+        assert _supports_fused_ple_triton("prefill", cuda_dev, 1, allow_fused_triton=True, hidden_size=2048) is (cap == (12, 1))
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
 

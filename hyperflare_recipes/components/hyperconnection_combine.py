@@ -427,7 +427,7 @@ def _combine_norm_down_tiled_split4_body(
     stream = pid % S
     m0 = pid_m * BM
     ms = m0 + tl.arange(0, BM)
-    mm = ms < ROWS
+    mm = (ms >= 0) & (ms < ROWS)
     ms64 = ms.to(tl.int64)
 
     logit = tl.load(INJ + ms64 * INJ_STRIDE + stream, mask=mm, other=0.0).to(tl.float32)
@@ -1190,24 +1190,6 @@ def _embed_broadcast_down_weff(
     tl.store(INJ_OUT + ms64 * 4 + 3, (inj3 * inv_rms).to(tl.bfloat16), mask=mm)
 
 
-def supports_sm121_hc_mxfp8_layer01(
-    tokens: int,
-    hidden_size: int,
-    lowrank: int,
-    device: torch.device,
-) -> bool:
-    """Return True when Layer 0/1 SM121 H=2048, R=256 HC-MXFP8 fusion geometry matches."""
-    from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
-
-    return (
-        _is_sm121(device)
-        and tokens >= 512
-        and tokens % 128 == 0
-        and hidden_size == 2048
-        and lowrank == 256
-    )
-
-
 def warmup_embed_broadcast_down_weff(
     tokens: int,
     hidden: int,
@@ -1432,14 +1414,19 @@ def _ple_combine_down_factored_split4(
     BK: tl.constexpr,
     CHECK_M: tl.constexpr,
 ):
-    """Single-pass PLE residual combine + factored layer-1 down projection without writing NEXT_NORM."""
+    """Single-pass PLE residual combine + factored layer-1 down projection without writing NEXT_NORM.
+
+    Specialized for S=4, R=256, OUT_ROWS=260 (accepting DOWN_ROWS >= 260, including 16-row padded
+    packed_down_projection = 272). Rounds ``(cf * g).to(bf16)`` before ``tl.dot`` and applies
+    ``inv_rms`` to the FP32 accumulator, matching the factored no-norm HC combine-down contract.
+    """
     pid = tl.program_id(0)
     num_m = tl.cdiv(ROWS, BM)
     pid_m = (num_m - 1) - (pid // S)
     stream = pid % S
     m0 = pid_m * BM
     ms = m0 + tl.arange(0, BM)
-    mm = ms < ROWS
+    mm = (ms >= 0) & (ms < ROWS)
     ms64 = ms.to(tl.int64)
     sig = tl.load(SIG_GATE + ms64 * S + stream, mask=mm, other=-1.0).to(tl.float32)
     live_sig = sig != -1.0

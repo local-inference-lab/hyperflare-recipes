@@ -1118,8 +1118,8 @@ class PreparedPLE:
 
     def prepare_residual_down_mix(self, layer1_hc) -> bool:
         """Warm up fused PLE residual combine + factored layer-1 down projection + MXFP8 gate."""
+        from .hyperconnection import supports_sm121_hc_mxfp8_layer01
         from hyperflare_recipes.components.hyperconnection_combine import (
-            supports_sm121_hc_mxfp8_layer01,
             warmup_ple_combine_down_no_norm,
         )
         from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate

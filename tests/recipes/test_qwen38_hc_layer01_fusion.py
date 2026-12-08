@@ -10,11 +10,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from hyperflare_recipes.recipes.qwen38.hyperconnection import supports_sm121_hc_mxfp8_layer01
 from hyperflare_recipes.components.hyperconnection_combine import (
     launch_combine_only_mlp,
     launch_embed_broadcast_down_weff,
     launch_ple_combine_down_no_norm,
-    supports_sm121_hc_mxfp8_layer01,
 )
 from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate
 

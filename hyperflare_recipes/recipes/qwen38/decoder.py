@@ -848,7 +848,7 @@ class PreparedDecoder:
         warmed_mxfp8_pack_modes: set[str] = set()
         warmed_a4_route_pack = False
         self._tail_reductions = ()
-        from hyperflare_recipes.components.hyperconnection_combine import supports_sm121_hc_mxfp8_layer01
+        from .hyperconnection import supports_sm121_hc_mxfp8_layer01
         from hyperflare_recipes.components.hyperconnection_gate import _is_sm121
         from hyperflare_recipes.recipes.qwen38.ple import _supports_fused_ple_triton
 
@@ -1323,9 +1323,7 @@ class PreparedDecoder:
                 session=session, name=f"{name}.layer{index}.attn_combine_norm",
                 allow_triton_combine_norm=allow_triton_combine_norm,
                 allow_combine_mix=allow_combine_mix)
-            mlp_uses_combine_only = (
-                index == 0 or ((not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers))
-            )
+            mlp_uses_combine_only = self._mlp_uses_combine_only(index)
             fuse_mlp = (
                 (allow_triton_combine_norm or allow_decode_combine_mix)
                 and not self.pipelined_prefill
@@ -2386,6 +2384,11 @@ class PreparedDecoder:
                     self._capture_context_layer(capture, index, residual)
         return residual, normalized
 
+    def _mlp_uses_combine_only(self, index: int) -> bool:
+        return index == 0 or (
+            (not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers)
+        )
+
     def __call__(self, runtime):
         from hyperflare_recipes.components.gdn_recovery import GDNLayerRecords
         hidden_size = self.geometry.hidden_size
@@ -2519,9 +2522,7 @@ class PreparedDecoder:
                     self._tiered_moe.join_pending_predict(pending_pred[0], mixed)
                     pending_pred[0] = None
                 moe_valid = None if is_single_row_tail else runtime.gdn.num_tokens
-                mlp_uses_combine_only = (
-                    index == 0 or ((not self.sample or self._single_row_final_mixer) and index + 1 == len(self.layers))
-                )
+                mlp_uses_combine_only = self._mlp_uses_combine_only(index)
                 moe_enc_kwargs = {"shared_encoded_bases": mixed_encoded} if mixed_encoded is not None else {}
                 if (not self.reductions
                         and not mlp_uses_combine_only

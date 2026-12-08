@@ -686,13 +686,13 @@ def test_qwen38_ple_lookahead_cuda_graph_matches_next_chunk_hashes(cuda_componen
 
 
 def test_fused_ple_sm120_and_prefill_gating(monkeypatch):
-    """Fused PLE Triton kernels opt in only on SM120 prefill with sequences <= 512."""
+    """Fused PLE Triton kernels opt in on SM120/SM121 prefill with sequences <= 512."""
     from hyperflare_recipes.recipes.qwen38.ple import _supports_fused_ple_triton
 
     device = torch.device("cuda:0")
     for cap in ((10, 3), (12, 1)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
-        assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2560) is False
+        assert _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True, hidden_size=2560) is (cap == (12, 1))
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
     with pytest.raises(TypeError):
         _supports_fused_ple_triton("prefill", device, 1, allow_fused_triton=True)
