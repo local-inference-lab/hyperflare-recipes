@@ -1258,3 +1258,77 @@ def _op_add_bf16_if_active(
 @_op_add_bf16_if_active.register_fake
 def _fake_add_bf16_if_active(dst, src, active_flag, cache_dir) -> None:
     pass
+
+
+@torch.library.custom_op(
+    "flare::tiered_moe_expand_csf_scales",
+    mutates_args=("stg_w1s", "stg_w2s", "exp_w1s", "exp_w2s"),
+)
+def _op_expand_csf_scales(
+    csf_w1s_view: torch.Tensor,
+    csf_w2s_view: torch.Tensor,
+    active_expert_ids: torch.Tensor,
+    stg_w1s: torch.Tensor,
+    stg_w2s: torch.Tensor,
+    exp_w1s: torch.Tensor,
+    exp_w2s: torch.Tensor,
+    num_experts: int,
+    hidden_size: int,
+    intermediate_size: int,
+    s_active: int,
+) -> None:
+    from b12x._lib.quant.csf_blocks import (
+        BlockStorageLayout,
+        CsfBlockPayload,
+        Nvfp4CompactBlockPlane,
+    )
+    from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair, decode_nvfp4_csf_pair
+
+    def _full_plane(view: torch.Tensor, rows: int, cols: int) -> Nvfp4CompactBlockPlane:
+        layout = BlockStorageLayout(rows, cols, num_experts, "nvfp4", group_records=True)
+        storage = view.untyped_storage()
+        avail = storage.nbytes() - view.storage_offset()
+        # Bound within Int32 while exposing the full exception tail beyond the uniform prefix view.
+        max_len = min(avail, layout.source_records + num_experts * rows * cols * 3, (1 << 30))
+        full = torch.empty(0, dtype=torch.uint8, device=view.device).set_(
+            storage, view.storage_offset(), (max_len,)
+        )
+        return Nvfp4CompactBlockPlane(
+            CsfBlockPayload(
+                full,
+                rows=rows,
+                columns=cols,
+                num_experts=num_experts,
+                quantization="nvfp4",
+                native_codes=True,
+                group_record_bytes=3,
+                destination=0,
+                sections=1,
+            )
+        )
+
+    p1 = _full_plane(csf_w1s_view, 2 * intermediate_size, hidden_size // 16)
+    p2 = _full_plane(csf_w2s_view, hidden_size, intermediate_size // 16)
+    prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)
+    active_slice = active_expert_ids[:s_active]
+    decode_nvfp4_csf_pair(p1, p2, active_slice, exp_w1s, exp_w2s, mode=0, program=prog)
+    safe_ids = active_slice.clamp(min=0)
+    torch.index_select(exp_w1s, 0, safe_ids, out=stg_w1s[:s_active])
+    torch.index_select(exp_w2s, 0, safe_ids, out=stg_w2s[:s_active])
+
+
+@_op_expand_csf_scales.register_fake
+def _fake_expand_csf_scales(
+    csf_w1s_view,
+    csf_w2s_view,
+    active_expert_ids,
+    stg_w1s,
+    stg_w2s,
+    exp_w1s,
+    exp_w2s,
+    num_experts,
+    hidden_size,
+    intermediate_size,
+    s_active,
+) -> None:
+    pass

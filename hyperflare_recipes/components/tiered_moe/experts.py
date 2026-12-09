@@ -37,6 +37,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_trellis_tiled_plan,
     _op_trellis_tiled_wave_prepare,
     _op_wait_and_bind_p8,
+    _op_expand_csf_scales,
     _op_wait_and_gather,
     _op_wait_only,
     register_pred_params,
@@ -323,10 +324,6 @@ class PreparedTieredRoutedExperts:
             )
         )
         if self._csf_resident:
-            if not (self._use_direct_pool_decode or self._use_direct_pool_prefill):
-                raise ValueError(
-                    f"layer {layer}: resident NVFP4 CSF scales in tiered MoE offload require SM120 direct-pool NVFP4 kernels"
-                )
             from b12x._lib.quant.csf_blocks import BlockStorageLayout
 
             assert self._csf_w1s is not None and self._csf_w2s is not None
@@ -477,6 +474,41 @@ class PreparedTieredRoutedExperts:
                 reserve_sms=reserve_sms,
             )
             self.plan = self.staged.plan
+            if self._csf_resident:
+                from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
+                from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
+
+                assert self._csf_w1s is not None and self._csf_w2s is not None
+                p1 = Nvfp4CompactBlockPlane(
+                    CsfBlockPayload(
+                        self._csf_w1s,
+                        rows=2 * inter,
+                        columns=hidden // 16,
+                        num_experts=runtime.config.num_experts,
+                        quantization="nvfp4",
+                        native_codes=True,
+                        group_record_bytes=3,
+                        destination=0,
+                        sections=1,
+                    )
+                )
+                p2 = Nvfp4CompactBlockPlane(
+                    CsfBlockPayload(
+                        self._csf_w2s,
+                        rows=hidden,
+                        columns=inter // 16,
+                        num_experts=runtime.config.num_experts,
+                        quantization="nvfp4",
+                        native_codes=True,
+                        group_record_bytes=3,
+                        destination=0,
+                        sections=1,
+                    )
+                )
+                with retain_compiled_programs() as retained:
+                    prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)
+                    retained.owners[id(prog)] = prog
+                self._retained_programs = retained
 
     @property
     def binding(self):
@@ -498,6 +530,25 @@ class PreparedTieredRoutedExperts:
         state = self.__dict__.copy()
         state["_retained_programs"] = None
         return state
+
+    def _expand_staged_csf_scales(self, rt: TieredMoeRuntime) -> None:
+        if not self._csf_resident:
+            return
+        assert self._csf_w1s_view is not None and self._csf_w2s_view is not None
+        assert rt.stg_csf_exp_w1s is not None and rt.stg_csf_exp_w2s is not None
+        _op_expand_csf_scales(
+            self._csf_w1s_view,
+            self._csf_w2s_view,
+            rt._active_reads[0],
+            rt.staging_tensors[2],
+            rt.staging_tensors[3],
+            rt.stg_csf_exp_w1s,
+            rt.stg_csf_exp_w2s,
+            rt.config.num_experts,
+            self._direct_pool_hidden,
+            self._direct_pool_inter,
+            self.s_active,
+        )
 
     def __call__(
         self,
@@ -660,6 +711,7 @@ class PreparedTieredRoutedExperts:
                         self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                         self._hidden_size, self._i_atom, self._n64_repack,
                     )
+                    self._expand_staged_csf_scales(rt)
                     out = self.staged(
                         source,
                         local_ids,
@@ -760,6 +812,7 @@ class PreparedTieredRoutedExperts:
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                     self._hidden_size, self._i_atom, self._n64_repack,
                 )
+                self._expand_staged_csf_scales(rt)
                 # 4. Run unmodified b12x Routed Experts over the contiguous S_active staging buffer.
                 out = self.staged(
                     source,
@@ -1039,6 +1092,7 @@ class PreparedTieredRoutedExperts:
                     rt.cache_dir,
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                 )
+            self._expand_staged_csf_scales(rt)
             part = self.staged(
                 source,
                 local_ids,

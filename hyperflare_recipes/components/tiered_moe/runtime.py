@@ -427,6 +427,8 @@ class TieredMoeRuntime:
         self.stg_a2g: torch.Tensor | None = None
         self.stg_w2a: torch.Tensor | None = None
         self.stg_rep_workspace: torch.Tensor | None = None
+        self.stg_csf_exp_w1s: torch.Tensor | None = None
+        self.stg_csf_exp_w2s: torch.Tensor | None = None
         self.staging_tensors: list[torch.Tensor] = []
         self.staged_experts_weights: fused_moe.PreparedExperts | None = None
         if self.is_trellis_p8:
@@ -607,7 +609,7 @@ class TieredMoeRuntime:
             # Inductor's pattern matcher skips auto_functionalized_v2 nodes whose mutated base
             # tensor uses float8_e8m0fnu. Back those buffers with uint8 for wait_and_gather while
             # exposing the typed view to b12x.
-            if e8m0_dtype is not None and dtype == e8m0_dtype:
+            if dtype == torch.float8_e4m3fn or (e8m0_dtype is not None and dtype == e8m0_dtype):
                 raw = persistent_empty(shape, dtype=torch.uint8, device=self.device)
                 return raw.view(dtype), raw
             tensor = persistent_empty(shape, dtype=dtype, device=self.device)
@@ -627,13 +629,35 @@ class TieredMoeRuntime:
         ]
         for t in self.staging_tensors:
             record_numeric_tensor(t)
+        if getattr(self.layout, "csf_resident_scales", False):
+            self.stg_csf_exp_w1s = persistent_empty(
+                (self.config.num_experts, *self.layout.w1s_shape),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            self.stg_csf_exp_w2s = persistent_empty(
+                (self.config.num_experts, *self.layout.w2s_shape),
+                dtype=torch.uint8,
+                device=self.device,
+            )
+            record_numeric_tensor(self.stg_csf_exp_w1s)
+            record_numeric_tensor(self.stg_csf_exp_w2s)
 
-        stg_impl_plan = replace(self.layout.template_impl_plan, num_experts=S_max)
-        stg_outer_plan = replace(
-            self.layout.template_outer_plan,
-            geometry=replace(self.layout.template_outer_plan.geometry, num_experts=S_max),
-            _impl=stg_impl_plan,
-        )
+        impl_updates: dict[str, Any] = {"num_experts": S_max}
+        if getattr(self.layout, "csf_resident_scales", False) and hasattr(
+            self.layout.template_impl_plan, "csf_inline_scales"
+        ):
+            impl_updates["csf_inline_scales"] = False
+        stg_impl_plan = replace(self.layout.template_impl_plan, **impl_updates)
+        outer_updates: dict[str, Any] = {
+            "geometry": replace(self.layout.template_outer_plan.geometry, num_experts=S_max),
+            "_impl": stg_impl_plan,
+        }
+        if getattr(self.layout, "csf_resident_scales", False) and hasattr(
+            self.layout.template_outer_plan, "scale_compression"
+        ):
+            outer_updates["scale_compression"] = None
+        stg_outer_plan = replace(self.layout.template_outer_plan, **outer_updates)
         stg_rep = None
         self.stg_rep_workspace = None
         if self.layout.template_rep_spec is not None:
@@ -694,6 +718,10 @@ class TieredMoeRuntime:
             tensors.extend((self.stg_w1, self.stg_w2, self.stg_w1s, self.stg_w2s))
             if self.stg_rep_workspace is not None:
                 tensors.append(self.stg_rep_workspace)
+            if self.stg_csf_exp_w1s is not None:
+                tensors.append(self.stg_csf_exp_w1s)
+            if self.stg_csf_exp_w2s is not None:
+                tensors.append(self.stg_csf_exp_w2s)
         tensors.extend((
             *self.prefill_wave_tensors,
             self.wait_n_cmds,

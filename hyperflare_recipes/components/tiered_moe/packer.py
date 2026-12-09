@@ -2157,11 +2157,43 @@ class TieredExpertExtentPacker:
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
                     w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
-                    w1s_shape=() if csf_resident else tuple(w1s.shape[1:]),
-                    w2s_shape=() if csf_resident else tuple(w2s.shape[1:]),
+                    w1s_shape=(
+                        (
+                            tuple(impl.w1_blockscale.shape[1:])
+                            if getattr(impl, "w1_blockscale", None) is not None
+                            else (2 * self.config.intermediate_size, self.config.hidden_size // 16)
+                        )
+                        if csf_resident
+                        else tuple(w1s.shape[1:])
+                    ),
+                    w2s_shape=(
+                        (
+                            tuple(impl.w2_blockscale.shape[1:])
+                            if getattr(impl, "w2_blockscale", None) is not None
+                            else (self.config.hidden_size, self.config.intermediate_size // 16)
+                        )
+                        if csf_resident
+                        else tuple(w2s.shape[1:])
+                    ),
                     w1_dtype=w1.dtype, w2_dtype=w2.dtype,
-                    w1s_dtype=torch.uint8 if csf_resident else w1s.dtype,
-                    w2s_dtype=torch.uint8 if csf_resident else w2s.dtype,
+                    w1s_dtype=(
+                        (
+                            impl.w1_blockscale.dtype
+                            if getattr(impl, "w1_blockscale", None) is not None
+                            else torch.float8_e4m3fn
+                        )
+                        if csf_resident
+                        else w1s.dtype
+                    ),
+                    w2s_dtype=(
+                        (
+                            impl.w2_blockscale.dtype
+                            if getattr(impl, "w2_blockscale", None) is not None
+                            else torch.float8_e4m3fn
+                        )
+                        if csf_resident
+                        else w2s.dtype
+                    ),
                     template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                     template_rep_spec=rep_spec,
                     template_a4_prefill_scales=layer_a4_prefill_scales,
@@ -3010,11 +3042,43 @@ class TieredExpertExtentPacker:
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
                     w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
-                    w1s_shape=() if csf_resident else tuple(w1s.shape[1:]),
-                    w2s_shape=() if csf_resident else tuple(w2s.shape[1:]),
+                    w1s_shape=(
+                        (
+                            tuple(impl.w1_blockscale.shape[1:])
+                            if getattr(impl, "w1_blockscale", None) is not None
+                            else (2 * self.config.intermediate_size, self.config.hidden_size // 16)
+                        )
+                        if csf_resident
+                        else tuple(w1s.shape[1:])
+                    ),
+                    w2s_shape=(
+                        (
+                            tuple(impl.w2_blockscale.shape[1:])
+                            if getattr(impl, "w2_blockscale", None) is not None
+                            else (self.config.hidden_size, self.config.intermediate_size // 16)
+                        )
+                        if csf_resident
+                        else tuple(w2s.shape[1:])
+                    ),
                     w1_dtype=w1.dtype, w2_dtype=w2.dtype,
-                    w1s_dtype=torch.uint8 if csf_resident else w1s.dtype,
-                    w2s_dtype=torch.uint8 if csf_resident else w2s.dtype,
+                    w1s_dtype=(
+                        (
+                            impl.w1_blockscale.dtype
+                            if getattr(impl, "w1_blockscale", None) is not None
+                            else torch.float8_e4m3fn
+                        )
+                        if csf_resident
+                        else w1s.dtype
+                    ),
+                    w2s_dtype=(
+                        (
+                            impl.w2_blockscale.dtype
+                            if getattr(impl, "w2_blockscale", None) is not None
+                            else torch.float8_e4m3fn
+                        )
+                        if csf_resident
+                        else w2s.dtype
+                    ),
                     template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                     csf_resident_scales=csf_resident,
