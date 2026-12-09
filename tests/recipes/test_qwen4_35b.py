@@ -207,7 +207,7 @@ def test_qwen_moe_weights_load_gates_experts_a4_prefill_by_layer_format(monkeypa
     """QwenMoeWeights.load reads a4_prefill from prepared experts and falls back to layer format."""
     from hyperflare_recipes.recipes.qwen38 import moe as qwen_moe
 
-    monkeypatch.setattr(qwen_moe.SharedExpertWeights, "load", classmethod(lambda cls, _l, _layer: "shared"))
+    monkeypatch.setattr(qwen_moe.SharedExpertWeights, "load", classmethod(lambda cls, _l, _layer, *, gate=None: "shared"))
 
     # Path 1: PreparedExperts exposes plan.activation.a4_prefill directly (no duplicate expert_format lookup).
     prepared_by_layer = {
@@ -244,7 +244,7 @@ def test_qwen_moe_weights_load_gates_experts_a4_prefill_by_layer_format(monkeypa
     # whereas NVFP4 A16 layers (experts_a4_prefill=True) do.
     replicated_calls = []
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
-    monkeypatch.setattr(qwen_moe.SharedExpertWeights, "load", classmethod(lambda cls, _l, _layer: SimpleNamespace(gate="g")))
+    monkeypatch.setattr(qwen_moe.SharedExpertWeights, "load", classmethod(lambda cls, _l, _layer, *, gate=None: SimpleNamespace(gate="g")))
     monkeypatch.setattr(
         qwen_moe.SharedExpertWeights,
         "load_replicated",
