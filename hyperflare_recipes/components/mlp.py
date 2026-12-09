@@ -154,7 +154,8 @@ class PreparedUngatedMLP:
     """Two projections with a BF16 ReLU-squared or SiLU intermediate."""
 
     def __init__(self, source, up_weight, down_weight, projected, intermediate, output, *,
-                 activation, session, name, workspace, up_bias=None, down_bias=None):
+                 activation, session, name, workspace, up_bias=None, down_bias=None,
+                 activation_mode="auto", activation_scale=None):
         if activation not in ("relu2", "silu"):
             raise ValueError("ungated MLP activation must be relu2 or silu")
         if (source.ndim != 2 or projected.ndim != 2 or projected.shape != intermediate.shape
@@ -174,7 +175,8 @@ class PreparedUngatedMLP:
             kwargs = dict(session=session, name=name + suffix, bias=bias)
             if isinstance(weight, torch.Tensor):
                 return UnquantizedProjection(x, weight, y, **kwargs)
-            return QuantizedProjection(x, weight, y, workspace=workspace, activation_mode="auto", **kwargs)
+            return QuantizedProjection(x, weight, y, workspace=workspace, activation_mode=activation_mode,
+                                       activation_scale=activation_scale, **kwargs)
 
         self.up_projection = projection(source, up_weight, projected, ".up", up_bias)
         self.down_projection = projection(intermediate, down_weight, output, ".down", down_bias)
