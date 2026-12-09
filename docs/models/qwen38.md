@@ -107,16 +107,22 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
 
 On Linux with an RTX 4090, use the SM89 exporter for
 `local-inference-lab/Qwen4-35B-A3B-NVFP4`. It places device and mapped host
-allocations below 1 TiB so the single-rank core can also load on an RTX 4070
-SUPER. Point `snapshot` at the unpacked Hugging Face revision
-`42496ec4a707b56858943534cf3cd5b5aab93f15`.
+allocations below 1 TiB to fit the RTX 4070 SUPER address window.
+The QAD target and DFlash2 drafter share the checkpoint's native MXFP8
+vocabulary head. Use the same Hub cache for download and export.
 
 ```sh
+snapshot=$(hf download --quiet local-inference-lab/Qwen4-35B-A3B-NVFP4 \
+  --revision ec22828e5c35e505b43c195133deb49a97e1c851)
 .venv/bin/python tools/export_qwen4_sm89.py "$snapshot" \
-  --gpus 0 --enable-offload --offload-only --offload-extents-dir "$PWD/extents" \
+  --gpus 0 --enable-offload --offload-only --offload-extents-dir "$PWD/extents-ec22828e" \
   --autotune-effort off --max-concurrency 8 --prefill-chunk-size 4096 \
-  --mtp-draft-tokens 5 --speculative-token-capacity 128
+  --speculative-method dflash2 --mtp-draft-tokens 5 --speculative-token-capacity 128
 ```
+
+For the MTP core with unpacked revision
+`42496ec4a707b56858943534cf3cd5b5aab93f15`, use its own expert extent
+directory and omit `--speculative-method dflash2`.
 
 The GPU writes completion records, log probabilities, speculative survival
 counts and embedding readiness timestamps into mapped host buffers. Speculative

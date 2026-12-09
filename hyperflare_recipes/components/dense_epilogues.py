@@ -445,7 +445,9 @@ def supports_fused_swiglu_down(
         down_weight, blockscaled.MXFP8LinearWeight
     ):
         return False
-    if sm103_projection.is_sm103(intermediate.device):
+    if intermediate.device.type == "cuda" and torch.cuda.get_device_capability(intermediate.device) not in (
+        (12, 0), (12, 1)
+    ):
         return False
     if (
         intermediate.ndim != 2

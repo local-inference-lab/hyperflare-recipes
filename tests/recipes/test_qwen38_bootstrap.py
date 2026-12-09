@@ -351,6 +351,21 @@ def test_prepared_model_retains_persistent_storage_until_confirmed_drain(monkeyp
     assert events.count("persistent storage") == 1
 
 
+class UnfusedLayerStub:
+    gate = SimpleNamespace(outputs_mxfp8=False)
+    norm_gain = None
+    eps = 1e-6
+
+    def prepare_embed_init(self):
+        return False
+
+    def prepare_residual_down_mix(self, layer):
+        return False
+
+    def prepare_residual_norm(self, gain, *, eps):
+        pass
+
+
 def test_qwen38_decoder_routes_ple_barrier_to_barrier_runtime(monkeypatch):
     """PreparedDecoder keeps PLE's 16-byte readiness barrier on barrier_runtime when layer reductions use DMA."""
     import hyperflare_recipes.components.embedding as embedding_mod
@@ -365,7 +380,7 @@ def test_qwen38_decoder_routes_ple_barrier_to_barrier_runtime(monkeypatch):
 
     seen = {"hc": [], "reduce": [], "ple": [], "attn": []}
 
-    class DummyOp:
+    class DummyOp(UnfusedLayerStub):
         def __init__(self, *args, **kwargs):
             self.scratch = SimpleNamespace(output=torch.zeros((1, 1)))
             self.output = torch.zeros((1, 1))
@@ -506,7 +521,7 @@ def _build_stub_decoder_env(monkeypatch, *, tokens=4096, rows=1, mode="prefill",
 
     events = {"combine_norm": [], "hc_triton_gate": {}, "completion": 0, "sampling": 0, "rope_delta": 0, "hidden": 0, "residual": 0}
 
-    class DummyOp:
+    class DummyOp(UnfusedLayerStub):
         def __init__(self, *args, **kwargs):
             self.scratch = SimpleNamespace(output=torch.zeros((1, 1)))
             self.output = torch.zeros((1, 1))
