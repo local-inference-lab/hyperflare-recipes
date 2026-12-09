@@ -1652,7 +1652,8 @@ def test_unified_resident_child_expands_scales_and_separates_checkpoint_extents(
     specs = att_res.export_kwargs(stream=None, graph_pool=None, core_storage=None, serving_graph_names=())
     assert len(specs["strided_initializers"]) == 1
 
-    # 5. Qwen3.8 rejects --expert-scale-compression csf whenever shared slab extents are active.
+    # 5. Qwen3.8 accepts --expert-scale-compression csf with shared slab extents or offload
+    #    (keeping CSF scales resident in VRAM), and rejects it only with --force-moe-decode-a16.
     import hyperflare_recipes.recipes.qwen38.recipe as qwen38_recipe
     from hyperflare_recipes.parameters import ExpertScaleCompressionParameters
 
@@ -1673,8 +1674,15 @@ def test_unified_resident_child_expands_scales_and_separates_checkpoint_extents(
         root=qwen_csf_shared,
         command="export",
     )
-    with pytest.raises(UsageError, match="--expert-scale-compression cannot accompany tiered MoE offload"):
-        qwen_csf_shared.validate(qwen_ctx)
+    qwen_csf_shared.validate(qwen_ctx)
+
+    qwen_csf_offload_a16 = replace(
+        qwen_csf_shared,
+        force_moe_decode_a16=True,
+        tiered_moe_offload=replace(qwen_csf_shared.tiered_moe_offload, enabled=True),
+    )
+    with pytest.raises(UsageError, match="--force-moe-decode-a16"):
+        qwen_csf_offload_a16.validate(replace(qwen_ctx, root=qwen_csf_offload_a16))
 
 
 def _with_shadow_ctx_keys(

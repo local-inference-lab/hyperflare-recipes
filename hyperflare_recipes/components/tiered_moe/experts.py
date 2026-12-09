@@ -14,6 +14,7 @@ from b12x.moe._shared.kernels.nvfp4_decode_tc import (
     compile_nvfp4_decode_tc,
     nvfp4_decode_tc_scratch_layout,
     nvfp4_decode_tc_supported,
+    validate_nvfp4_decode_tc_csf_storage,
 )
 from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
     compile_nvfp4_prefill_direct_pool_prepare,
@@ -244,8 +245,15 @@ class PreparedTieredRoutedExperts:
         swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
         off_w1 = 0
         off_w2 = self._b_w1
-        off_w1s = self._b_w1 + self._b_w2
-        off_w2s = self._b_w1 + self._b_w2 + self._b_w1s
+        w1_csf = None if self._is_trellis_p8 else getattr(lay, "w1_csf", None)
+        w2_csf = None if self._is_trellis_p8 else getattr(lay, "w2_csf", None)
+        self._csf_resident = bool(w1_csf is not None and w2_csf is not None)
+        if (w1_csf is None) != (w2_csf is None):
+            raise ValueError(f"layer {layer}: w1_csf and w2_csf must both be set or both None")
+        self._csf_w1s: torch.Tensor | None = w1_csf
+        self._csf_w2s: torch.Tensor | None = w2_csf
+        off_w1s = 0 if self._csf_resident else self._b_w1 + self._b_w2
+        off_w2s = 0 if self._csf_resident else self._b_w1 + self._b_w2 + self._b_w1s
         self._direct_pool_inter = inter
         self._direct_pool_hidden = hidden
         self._direct_pool_w13_layout = w13_layout
@@ -258,6 +266,14 @@ class PreparedTieredRoutedExperts:
         self._direct_pool_prefill_wave_cap = 0
         self._direct_pool_prefill_k_max = 0
 
+        scales_ok = (
+            (self._b_w1s == 0 and self._b_w2s == 0)
+            if self._csf_resident
+            else (
+                self._b_w1s == 2 * inter * (hidden // 16)
+                and self._b_w2s == hidden * (inter // 16)
+            )
+        )
         base_direct_pool_ok = (
             not self._is_trellis_p8
             and not a4_prefill
@@ -272,8 +288,7 @@ class PreparedTieredRoutedExperts:
             and getattr(runtime.layout, "w2_dtype", None) == torch.uint8
             and self._b_w1 == 2 * inter * (hidden // 2)
             and self._b_w2 == hidden * (inter // 2)
-            and self._b_w1s == 2 * inter * (hidden // 16)
-            and self._b_w2s == hidden * (inter // 16)
+            and scales_ok
             and self._slab_bytes % 256 == 0
             and all(off % 16 == 0 for off in (off_w1, off_w2, off_w1s, off_w2s))
         )
@@ -304,8 +319,46 @@ class PreparedTieredRoutedExperts:
                 activation=activation,
                 w13_layout=w13_layout,
                 source_tile_m=self._direct_pool_prefill_tile_m,
+                csf_inline_scales=self._csf_resident,
             )
         )
+        if self._csf_resident:
+            if not (self._use_direct_pool_decode or self._use_direct_pool_prefill):
+                raise ValueError(
+                    f"layer {layer}: resident NVFP4 CSF scales in tiered MoE offload require SM120 direct-pool NVFP4 kernels"
+                )
+            from b12x._lib.quant.csf_blocks import BlockStorageLayout
+
+            assert self._csf_w1s is not None and self._csf_w2s is not None
+            validate_nvfp4_decode_tc_csf_storage(
+                self._csf_w1s,
+                rows=2 * inter,
+                columns=hidden // 16,
+                num_experts=runtime.config.num_experts,
+                device=source.device,
+                name="w1_csf",
+            )
+            validate_nvfp4_decode_tc_csf_storage(
+                self._csf_w2s,
+                rows=hidden,
+                columns=inter // 16,
+                num_experts=runtime.config.num_experts,
+                device=source.device,
+                name="w2_csf",
+            )
+            # Uniform-shape prefix views over the full CSF allocations keep Dynamo/AOT
+            # stage signatures identical across layers whose exception tails differ in length.
+            csf1_layout = BlockStorageLayout(
+                2 * inter, hidden // 16, runtime.config.num_experts, "nvfp4", group_records=True
+            )
+            csf2_layout = BlockStorageLayout(
+                hidden, inter // 16, runtime.config.num_experts, "nvfp4", group_records=True
+            )
+            self._csf_w1s_view: torch.Tensor | None = self._csf_w1s[: csf1_layout.source_records]
+            self._csf_w2s_view: torch.Tensor | None = self._csf_w2s[: csf2_layout.source_records]
+        else:
+            self._csf_w1s_view = None
+            self._csf_w2s_view = None
 
         self._retained_programs: Any = None
         if self._use_direct_pool_decode:
@@ -331,6 +384,7 @@ class PreparedTieredRoutedExperts:
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                     fast_math=True,
                     use_slot_map=True,
+                    csf_inline_scales=self._csf_resident,
                     device_ordinal=source.device.index,
                 )
                 retained.owners[id(bundle)] = bundle
@@ -390,6 +444,7 @@ class PreparedTieredRoutedExperts:
                     swiglu_limit=swiglu_limit,
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                     fast_math=True,
+                    csf_inline_scales=self._csf_resident,
                     device_ordinal=source.device.index,
                 )
                 retained.owners[id(wave_bundle)] = wave_bundle
@@ -530,12 +585,14 @@ class PreparedTieredRoutedExperts:
                     self._slab_bytes,
                     0,
                     self._b_w1,
-                    self._b_w1 + self._b_w2,
-                    self._b_w1 + self._b_w2 + self._b_w1s,
+                    0 if self._csf_resident else self._b_w1 + self._b_w2,
+                    0 if self._csf_resident else self._b_w1 + self._b_w2 + self._b_w1s,
                     self._direct_pool_w13_layout,
                     self._direct_pool_swiglu_limit,
                     self._direct_pool_swiglu_clamp_after_silu,
                     True,
+                    self._csf_w1s_view,
+                    self._csf_w2s_view,
                 )
                 return out_dp
 
@@ -787,13 +844,15 @@ class PreparedTieredRoutedExperts:
                 self._slab_bytes,
                 0,
                 self._b_w1,
-                self._b_w1 + self._b_w2,
-                self._b_w1 + self._b_w2 + self._b_w1s,
+                0 if self._csf_resident else self._b_w1 + self._b_w2,
+                0 if self._csf_resident else self._b_w1 + self._b_w2 + self._b_w1s,
                 self._direct_pool_w13_layout,
                 self._direct_pool_prefill_tile_m,
                 self._direct_pool_swiglu_limit,
                 self._direct_pool_swiglu_clamp_after_silu,
                 True,
+                self._csf_w1s_view,
+                self._csf_w2s_view,
             )
             # Waves 0..K_max-1: enqueue wave w+1 into alternate bypass buffer, wait for wave w, and accumulate into out.
             for wave_idx in range(self._direct_pool_prefill_k_max):
@@ -837,13 +896,15 @@ class PreparedTieredRoutedExperts:
                     self._slab_bytes,
                     0,
                     self._b_w1,
-                    self._b_w1 + self._b_w2,
-                    self._b_w1 + self._b_w2 + self._b_w1s,
+                    0 if self._csf_resident else self._b_w1 + self._b_w2,
+                    0 if self._csf_resident else self._b_w1 + self._b_w2 + self._b_w1s,
                     self._direct_pool_w13_layout,
                     self._direct_pool_prefill_tile_m,
                     self._direct_pool_swiglu_limit,
                     self._direct_pool_swiglu_clamp_after_silu,
                     True,
+                    self._csf_w1s_view,
+                    self._csf_w2s_view,
                 )
             return (out, None) if defer_join else out
 

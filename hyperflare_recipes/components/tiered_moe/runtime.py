@@ -70,18 +70,26 @@ def supports_direct_pool_nvfp4(
     w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
     hidden = int(config.hidden_size)
     inter = int(config.intermediate_size)
+    csf_resident = bool(getattr(layout, "csf_resident_scales", False))
     off_w1 = 0
     off_w2 = layout.b_w1
-    off_w1s = layout.b_w1 + layout.b_w2
-    off_w2s = layout.b_w1 + layout.b_w2 + layout.b_w1s
+    off_w1s = 0 if csf_resident else layout.b_w1 + layout.b_w2
+    off_w2s = 0 if csf_resident else layout.b_w1 + layout.b_w2 + layout.b_w1s
+    scales_ok = (
+        (layout.b_w1s == 0 and layout.b_w2s == 0)
+        if csf_resident
+        else (
+            layout.b_w1s == 2 * inter * (hidden // 16)
+            and layout.b_w2s == hidden * (inter // 16)
+        )
+    )
     return bool(
         "nvfp4" in quant_modes
         and layout.w1_dtype == torch.uint8
         and layout.w2_dtype == torch.uint8
         and layout.b_w1 == 2 * inter * (hidden // 2)
         and layout.b_w2 == hidden * (inter // 2)
-        and layout.b_w1s == 2 * inter * (hidden // 16)
-        and layout.b_w2s == hidden * (inter // 16)
+        and scales_ok
         and layout.slab_bytes % 256 == 0
         and all(off % 16 == 0 for off in (off_w1, off_w2, off_w1s, off_w2s))
         and nvfp4_prefill_direct_pool_supported(
@@ -92,6 +100,7 @@ def supports_direct_pool_nvfp4(
             activation=activation,
             w13_layout=w13_layout,
             source_tile_m=64,
+            csf_inline_scales=csf_resident,
         )
     )
 
@@ -1448,6 +1457,8 @@ class TieredMoeAttachment:
                 if trellis_layout.lcm_shards > 1:
                     fields["tiered_moe_lcm_shards"] = str(int(trellis_layout.lcm_shards))
                 fields["tiered_moe_atoms_per_expert"] = str(int(trellis_layout.atoms_per_expert))
+        if self.packer is not None and self.packer.layout is not None and self.packer.layout.csf_resident_scales:
+            fields["tiered_moe_csf_resident"] = "1"
         return fields
 
     def bind_weights(

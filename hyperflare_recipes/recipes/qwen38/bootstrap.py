@@ -190,8 +190,14 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("MTP expert quantization must be nvfp4")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("expert scale compression must be None or 'csf'")
-        if self.expert_scale_compression is not None and self.tiered_moe_offload.uses_shared_extents:
-            raise ValueError("--expert-scale-compression cannot accompany tiered MoE offload")
+        if (
+            self.expert_scale_compression is not None
+            and self.tiered_moe_offload.uses_shared_extents
+            and self.force_moe_decode_a16
+        ):
+            raise ValueError(
+                "--expert-scale-compression cannot accompany --force-moe-decode-a16 with tiered MoE offload"
+            )
         if self.mtp_expert_quantization is not None and (not self.mtp or self.speculative_method != "mtp"):
             raise ValueError("--mtp-expert-quantization requires MTP speculation")
         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
@@ -582,7 +588,7 @@ def _collective_runtimes(
         create_dma_all_reduce_runtime(
             group, device, max_tokens=config.prefill_chunk_size, hidden_size=reduction_width, ipc=ipc
         )
-        if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS
+        if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS and not config.tiered_moe_offload.enabled
         else None
     )
     vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=g.vocab_size, ipc=ipc)
@@ -665,7 +671,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     if core_storage is not None:
         transient.enter_context(core_storage.transient(allow_pinned=True))
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    from ignition.preparation import core_snapshot
 
+    lcm_shards = core_snapshot.current_lcm_shards()
     tiered = TieredMoeAttachment.configure(
         config.tiered_moe_offload,
         model_tag=g.name,
@@ -677,6 +685,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         s_active_decode=128, s_active_prefill=128, max_decode_tokens=12,
         is_sigmoid_router=False, k_dma=2, k_nvme=4,
         rank=shard.rank, world_size=shard.world_size,
+        lcm_shards=lcm_shards,
     )
     spans_hosts = config.hosts is not None and len(set(config.hosts)) > 1
     include_replicated_row_shard = (
