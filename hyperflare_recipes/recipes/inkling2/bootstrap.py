@@ -50,7 +50,7 @@ from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .vocabulary import head_rows
 from .weights import ModelWeights
-from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
+from .pool import KV_FORMATS, PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
 from .recipe import Inkling2Parameters, RECIPE, resolve_speculative_method
 from hyperflare_recipes.components.prompt_logprobs import prefill_variants, terminal_prefill_capacities
 from ignition.preparation import runtime_core_pb2 as contract_proto
@@ -104,6 +104,10 @@ class PreparationConfig(BasePreparationConfig):
         if self.parameters.draft_quantization is None:
             return None
         return self.parameters.draft_quantization.draft_head_quantization
+
+    @property
+    def kv_cache_format(self) -> str:
+        return self.parameters.kv_cache_format
 
     @property
     def markov_head_quantization(self) -> str | None:
@@ -198,6 +202,8 @@ class PreparationConfig(BasePreparationConfig):
         if (self.draft_head_quantization is not None or self.draft_body_quantization is not None
                 or self.markov_head_quantization is not None) and not self.drafting:
             raise ValueError("DSpark proposal quantization requires drafting")
+        if self.kv_cache_format not in KV_FORMATS:
+            raise ValueError(f"unsupported Inkling KV cache format: {self.kv_cache_format!r}")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError(f"unsupported Inkling 2 expert scale compression: {self.expert_scale_compression!r}")
         if self.row_shard_prefill:
@@ -280,7 +286,7 @@ def preparation_identity_payload(
     drafting=False, speculative_method="dspark", draft_headers=None,
     draft_head_quantization=None, draft_body_quantization=None, markov_head_quantization=None,
     online_mxfp8=False, online_mxfp8_scope="all", expert_scale_compression=None,
-    row_shard_prefill=False,
+    row_shard_prefill=False, kv_cache_format="fp8",
 ):
     """Build the canonical Inkling 2 preparation/tuning cache identity payload."""
     payload = {
@@ -308,6 +314,8 @@ def preparation_identity_payload(
         payload["expert_scale_compression"] = expert_scale_compression
     if row_shard_prefill:
         payload["row_shard_prefill"] = True
+    if kv_cache_format != "fp8":
+        payload["kv_cache_format"] = kv_cache_format
     return payload
 
 
@@ -359,6 +367,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         if model.text.loop is not None:
             from .mini_decoder import PreparedLoopDecoder
             decoder_type = PreparedLoopDecoder
+            if config.kv_cache_format != 'fp8':
+                from .recipe import _check_nvfp4_kv_support
+                _check_nvfp4_kv_support()
+        elif config.kv_cache_format != 'fp8':
+            raise ValueError(f'KV cache format {config.kv_cache_format!r} is only supported for Inkling-2-Mini')
     # Continuation rows and pages hold the prepared layers only.
     text = (model.text if config.decoder_layers is None else model.text.prefix(config.decoder_layers)).cache_config
     if not text.global_layers:
@@ -385,7 +398,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     release_unused()
     transient = contextlib.ExitStack()
     transient.enter_context(core_storage.transient(allow_pinned=True))
-    geometry = RankGeometry.of(text, world)
+    geometry = RankGeometry.of(text, world, kv_format=config.kv_cache_format)
     draft = model.draft if config.drafting else None
     layout = continuation_layout(text, geometry, draft, shard=shard)
     page_bytes = sum(shape[0] for _, shape in page_specs(text, geometry, draft))
@@ -431,6 +444,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             online_mxfp8_scope=config.online_mxfp8_scope,
             expert_scale_compression=config.expert_scale_compression,
             row_shard_prefill=config.row_shard_prefill,
+            kv_cache_format=config.kv_cache_format,
         )
         session = RecordedPreparationSession(compile_workers=config.compile_workers,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -642,7 +656,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         weights_bytes=weights_bytes, mapped_host_bytes=0, offloaded_bytes=0, continuation_bytes=pool.backing.nbytes,
         state_rows=state_rows, preparation_state_rows=int(pool.memory_capacity[0].item()),
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes, pages=pages,
-        page_bytes=page_bytes, page_tokens=PAGE_TOKENS, kv_bytes=pages * page_bytes, kv_dtype="float8_e4m3fn",
+        page_bytes=page_bytes, page_tokens=PAGE_TOKENS, kv_bytes=pages * page_bytes,
+        kv_dtype="nvfp4_4o6k" if config.kv_cache_format == "nvfp4_4o6k" else "float8_e4m3fn",
+        kv_cache_format=config.kv_cache_format,
         operator_scratch_bytes=arena.nbytes, graph_buffer_bytes=0, private_buffer_bytes=0, graphs=len(graphs),
         prefill_capacities=prefills, free_device_bytes=free, total_device_bytes=total,
         allocated_tensor_bytes=torch.cuda.memory_allocated(device),

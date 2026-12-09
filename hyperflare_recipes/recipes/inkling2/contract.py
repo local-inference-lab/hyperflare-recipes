@@ -11,13 +11,14 @@ from .frontend import frontend
 from .pool import PAGE_TOKENS
 
 
-def checkpoint_encoding(name, dtype, shape):
+def checkpoint_encoding(name, dtype, shape, *, kv_format='fp8'):
     """Lossless KV codec encoding for one contiguous Inkling 2 checkpoint field."""
     base = name.removeprefix('cache.')
     dtype_name = str(dtype)
     dims = tuple(shape)
     if base.startswith(('layer', 'draft')) and base.endswith(('.key', '.value')):
-        if dtype_name == 'torch.uint8' and dims == (PAGE_TOKENS * 512,):
+        if (dtype_name == 'torch.uint8' and dims == (PAGE_TOKENS * 512,)
+                and (base.startswith('draft') or kv_format == 'fp8')):
             return c.CodecEncoding.FP8_PAGE_512
         if (dtype_name == 'torch.float8_e4m3fn' and len(dims) >= 2 and dims[0] > 0
                 and dims[0] % 64 == 0 and math.prod(dims[1:]) == 512):
@@ -35,9 +36,12 @@ def prepare(signatures, buffers, pool, *, vocabulary, image_slots=4, vision=True
     regions = [dict(kind=p.CONTINUATION_STATE, storage=continuation, tokens_per_record=1, window_tokens=0)]
     regions.extend(c.history_region(buffers, f'cache.{name}', tensor, p.PAGED_KEY_VALUE)
                    for name, tensor in pool.pages.items())
+    kv_format = getattr(getattr(pool, 'geometry', None), 'kv_format', 'fp8')
+    field_encoding = (checkpoint_encoding if kv_format == 'fp8'
+                      else lambda name, dtype, shape: checkpoint_encoding(name, dtype, shape, kv_format=kv_format))
     return c.model_contract(vocabulary=vocabulary, page_tokens=PAGE_TOKENS,
         page_tables=[dict(buffer='page_tables', page_offset=0)],
-        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=checkpoint_encoding),
+        codec_layout=c.codec_layout(pool, regions, buffers, field_encoding=field_encoding),
         regions=regions,
         graphs=c.graph_contracts(signatures, inputs, continuation=continuation,
             pending=c.state_view('request_pending_token', 8), cursor=cursor),

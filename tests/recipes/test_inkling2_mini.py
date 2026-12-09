@@ -57,6 +57,11 @@ def test_mini_visits_and_cache_storage(mini_config_dir):
     assert len({r.offset for r in histories}) == 3
     assert cache.global_layers == (5, 11, 17, 23, 29, 35, 41, 47)
     assert sum(s[0] for _, s in page_specs(cache, geometry)) == 2097152
+    nvfp4_geometry = RankGeometry.of(cache, 1, kv_format="nvfp4_4o6k")
+    assert sum(s[0] for _, s in page_specs(cache, nvfp4_geometry)) == 1_179_648
+    assert sum(s[0] for _, s in page_specs(cache, nvfp4_geometry, config.draft)) == 1_441_792
+    assert continuation_layout(cache, nvfp4_geometry).row_bytes == 97_517_568
+    assert continuation_layout(cache, nvfp4_geometry, config.draft).row_bytes == 101_974_016
     assert config.draft.taps == (5, 23, 41, 48)
     draft_layout = continuation_layout(cache, geometry, config.draft)
     assert draft_layout.row_bytes == 102_891_520
@@ -508,3 +513,296 @@ def test_prepared_ring_window_tracks_stage_prepared_boolean(monkeypatch):
     assert out_l.shape == staged_lengths.shape
     assert len(launched) == 1
     assert launched[0][0] is attention._stage_kv_kernel
+
+
+_NVFP4_E2M1_LUT = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+
+
+def _dequantize_nvfp4_4o6k(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    lut = torch.tensor(_NVFP4_E2M1_LUT, dtype=torch.float32, device=packed.device)
+    lo = lut[(packed & 0x0F).long()]
+    hi = lut[((packed >> 4) & 0x0F).long()]
+    vals = torch.stack((lo, hi), dim=-1).reshape(*packed.shape[:-1], packed.shape[-1] * 2)
+    sf = scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=-1)
+    return vals * sf
+
+
+def _nvfp4_reference_attention(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    k_scales: torch.Tensor,
+    v_cache: torch.Tensor,
+    v_scales: torch.Tensor,
+    pages: torch.Tensor,
+    lengths: torch.Tensor,
+    cu: torch.Tensor,
+    sink: torch.Tensor,
+    *,
+    relative_bias: torch.Tensor | None = None,
+    relative_bias_factors: torch.Tensor | None = None,
+    relative_bias_projection: torch.Tensor | None = None,
+) -> torch.Tensor:
+    k_full = _dequantize_nvfp4_4o6k(k_cache, k_scales)
+    v_full = _dequantize_nvfp4_4o6k(v_cache, v_scales)
+    starts = cu.tolist()
+    num_q_heads, head_dim = q.shape[1], q.shape[2]
+    num_kv_heads = k_full.shape[2]
+    group = num_q_heads // num_kv_heads
+    if relative_bias is None and relative_bias_factors is not None:
+        relative_bias = torch.einsum(
+            "thr,dr->thd", relative_bias_factors.float(), relative_bias_projection.float()
+        )
+    expected = torch.zeros_like(q, dtype=torch.float64)
+    for request, length in enumerate(lengths.tolist()):
+        begin, end = starts[request:request + 2]
+        if begin == end:
+            continue
+        k = k_full[pages[request].long()].reshape(-1, num_kv_heads, head_dim)[:length].double().repeat_interleave(group, 1)
+        v = v_full[pages[request].long()].reshape(-1, num_kv_heads, head_dim)[:length].double().repeat_interleave(group, 1)
+        distance = (
+            length - (end - begin)
+            + torch.arange(end - begin, device=q.device)[:, None]
+            - torch.arange(length, device=q.device)[None]
+        )
+        logits = torch.einsum("thd,khd->thk", q[begin:end].double(), k) / (head_dim ** 0.5)
+        if relative_bias is not None:
+            extent = relative_bias.shape[-1]
+            in_extent = (distance >= 0) & (distance < extent)
+            indices = distance.clamp(0, extent - 1)[:, None].expand(-1, num_q_heads, -1)
+            logits += relative_bias[begin:end].double().gather(2, indices) * in_extent[:, None]
+        logits.masked_fill_(distance[:, None] < 0, -float("inf"))
+        row_sink = sink[begin:end].double()
+        positive = torch.isposinf(row_sink)
+        logits = torch.cat((logits, row_sink.masked_fill(positive, 0)[:, :, None]), dim=-1)
+        probs = logits.softmax(-1)[..., :-1].masked_fill(positive[:, :, None], 0)
+        expected[begin:end] = torch.einsum("thk,khd->thd", probs, v)
+    return expected
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned CUDA device")
+@pytest.mark.parametrize("mode,batch,width", [("decode", 4, 1), ("verify", 4, 8), ("extend", 4, 64)])
+@torch.no_grad()
+def test_nvfp4_paged_attention_component_modes_and_inactive_rows(mini_config_dir, mode, batch, width):
+    from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
+    from hyperflare_recipes.recipes.inkling2.pool import ContinuationPool, PAGE_TOKENS, RankGeometry
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(707 + batch * 11 + width)
+    config = ModelConfig.load(mini_config_dir)
+    text = config.text.cache_config
+    geometry = RankGeometry.of(text, 1, kv_format="nvfp4_4o6k")
+    pool = ContinuationPool.allocate(text, geometry, 4, 16, device, draft=config.draft)
+    layer = text.global_layers[0]
+    k_cache, k_scales = pool.cache(layer, "key"), pool.cache_scales(layer, "key")
+    v_cache, v_scales = pool.cache(layer, "value"), pool.cache_scales(layer, "value")
+    assert k_cache.shape[1:] == (PAGE_TOKENS, geometry.kv_heads, geometry.head_dim // 2)
+    assert k_scales.shape[1:] == (PAGE_TOKENS, geometry.kv_heads, geometry.head_dim // 16)
+
+    total_q = batch * width
+    q = (torch.randn(total_q, geometry.heads, geometry.head_dim, device=device) * 0.5).to(torch.bfloat16)
+    out = torch.empty_like(q)
+    pages = torch.zeros((batch, 4), dtype=torch.int32, device=device)
+    lengths = torch.zeros((batch,), dtype=torch.int32, device=device)
+    cu = torch.arange(0, total_q + 1, width, dtype=torch.int32, device=device)
+    sink = torch.randn(total_q, geometry.heads, dtype=torch.float32, device=device) * 0.5
+    key_in = (torch.randn(total_q, geometry.kv_heads, geometry.head_dim, device=device) * 0.5).to(torch.bfloat16)
+    val_in = (torch.randn(total_q, geometry.kv_heads, geometry.head_dim, device=device) * 0.5).to(torch.bfloat16)
+    slots = torch.full((total_q,), -1, dtype=torch.int64, device=device)
+
+    bias_kw = (
+        dict(
+            relative_bias_factors=(torch.randn(total_q, geometry.heads, 16, device=device) * 0.25).to(torch.bfloat16),
+            relative_bias_projection=(torch.randn(1024, 16, device=device) * 0.25).to(torch.bfloat16),
+        )
+        if mode == "extend"
+        else dict(relative_bias=(torch.randn(total_q, geometry.heads, 1024, device=device) * 0.1).to(torch.bfloat16))
+    )
+
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(
+        device=device, checkpoint="test", workload_schema="inkling2", numerical_policy="default", autotune_effort="off"
+    ) as session:
+        session.register_scratch(arena)
+        if mode == "extend":
+            dense_bias = torch.zeros(total_q, geometry.heads, 1024, dtype=torch.bfloat16, device=device)
+            with pytest.raises(ValueError, match="dense relative_bias"):
+                PreparedPagedAttention(
+                    q, k_cache, v_cache, pages, lengths, cu, out, sink=sink, mode=mode, width=width,
+                    kv_format="nvfp4_4o6k", k_scales=k_scales, v_scales=v_scales,
+                    relative_bias=dense_bias, session=session, workspace=arena, name="test_nvfp4_reject_dense",
+                )
+        attn = PreparedPagedAttention(
+            q, k_cache, v_cache, pages, lengths, cu, out, sink=sink, mode=mode, width=width,
+            kv_format="nvfp4_4o6k", k_scales=k_scales, v_scales=v_scales,
+            session=session, workspace=arena, name=f"test_nvfp4_{mode}", **bias_kw,
+        )
+        writer = PreparedPagedKVWriter(
+            key_in, val_in, k_cache, v_cache, slots, kv_format="nvfp4_4o6k",
+            k_scales=k_scales, v_scales=v_scales,
+            session=session, name=f"test_nvfp4_{mode}_write",
+        ).functional()
+        fn = attn.functional(
+            session=session, cache_seqlens=None, page_table=None, cu_seqlens_q=None, sink=None,
+            **({"relative_bias_factors": None, "relative_bias_projection": None}
+               if mode == "extend" else {"relative_bias": None}),
+        )
+        session.tune()
+
+        # Exercise multi-page request 0, an interior inactive hole at request 1, active request 2, and inactive tail request 3.
+        seq0 = 140
+        pages[0, 0], pages[0, 1] = 0, 1
+        lengths[0] = seq0
+        lengths[1] = 0
+        pages[2, 0] = 3
+        lengths[2] = width
+        lengths[3] = 0
+        counts = [width, 0, width, 0]
+        cu.copy_(torch.tensor([0, counts[0], counts[0] + counts[1], sum(counts[:3]), sum(counts)],
+                              dtype=torch.int32, device=device))
+        k_hist = (torch.randn(seq0, geometry.kv_heads, geometry.head_dim, device=device) * 0.5).to(torch.bfloat16)
+        v_hist = (torch.randn(seq0, geometry.kv_heads, geometry.head_dim, device=device) * 0.5).to(torch.bfloat16)
+        writer(k_hist, v_hist, torch.arange(seq0, dtype=torch.int64, device=device))
+        k_req2 = (torch.randn(width, geometry.kv_heads, geometry.head_dim, device=device) * 0.5).to(torch.bfloat16)
+        v_req2 = (torch.randn(width, geometry.kv_heads, geometry.head_dim, device=device) * 0.5).to(torch.bfloat16)
+        writer(k_req2, v_req2, torch.arange(3 * PAGE_TOKENS, 3 * PAGE_TOKENS + width, dtype=torch.int64, device=device))
+        # Also write with -1 slots on the inactive tail rows.
+        slots[:width] = torch.arange(seq0 - width, seq0, dtype=torch.int64, device=device)
+        writer(key_in, val_in, slots)
+
+        # Verify dequantized KV pages match the quantized sources (catches scale/stride mismatches).
+        deq_req2_k = _dequantize_nvfp4_4o6k(k_cache[3, :width], k_scales[3, :width])
+        assert torch.nn.functional.cosine_similarity(
+            deq_req2_k.reshape(-1), k_req2.float().reshape(-1), dim=0
+        ).item() > 0.985
+
+        min_cos = 0.998 if mode == "extend" else 0.999
+        max_rel_l2 = 0.06 if mode == "extend" else 0.04
+
+        def assert_matches_reference(actual: torch.Tensor, active_rows: int) -> None:
+            assert torch.isfinite(actual[:active_rows]).all()
+            expected = _nvfp4_reference_attention(
+                q, k_cache, k_scales, v_cache, v_scales, pages, lengths, cu, sink, **bias_kw
+            )
+            act_f = actual[:active_rows].double().reshape(-1)
+            exp_f = expected[:active_rows].reshape(-1)
+            cos = torch.nn.functional.cosine_similarity(act_f, exp_f, dim=0).item()
+            rel_l2 = ((act_f - exp_f).norm() / exp_f.norm().clamp_min(1e-12)).item()
+            assert cos > min_cos, f"{mode}: cosine={cos:.6f} <= {min_cos}"
+            assert rel_l2 < max_rel_l2, f"{mode}: rel_l2={rel_l2:.6f} >= {max_rel_l2}"
+            assert actual[active_rows:].abs().max().item() == 0.0
+
+        result = fn(q, sink=sink, cache_seqlens=lengths, page_table=pages, cu_seqlens_q=cu, **bias_kw)
+        torch.cuda.synchronize()
+        assert_matches_reference(result, sum(counts))
+
+        # Capture & replay under CUDA graph across varying cu_seqlens_q with zero allocations.
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            captured_out = fn(q, sink=sink, cache_seqlens=lengths, page_table=pages, cu_seqlens_q=cu, **bias_kw)
+        session.freeze()
+        arena.release_preparation()
+
+        replay_patterns = (
+            [width, 0, width, 0],
+            [0, 0, 1, 0] if width == 1 else [max(1, width // 2), 0, 1, 0],
+        )
+        for pattern in replay_patterns:
+            cu.copy_(torch.tensor([0, *torch.tensor(pattern).cumsum(0).tolist()], dtype=torch.int32, device=device))
+            q.normal_(std=0.5)
+            sink.normal_(std=0.5)
+            for tensor in bias_kw.values():
+                tensor.normal_(std=0.2)
+            torch.cuda.synchronize()
+            before = torch.cuda.memory_stats()
+            graph.replay()
+            torch.cuda.synchronize()
+            after = torch.cuda.memory_stats()
+            for key in ("allocation.all.allocated", "allocation.all.freed", "segment.all.allocated", "segment.all.freed"):
+                assert before[key] == after[key], f"CUDA graph replay mutated {key}: {before[key]} -> {after[key]}"
+            eager = fn(q, sink=sink, cache_seqlens=lengths, page_table=pages, cu_seqlens_q=cu, **bias_kw)
+            torch.cuda.synchronize()
+            assert torch.equal(captured_out, eager)
+            assert_matches_reference(captured_out, sum(pattern))
+        graph.reset()
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned CUDA device")
+@pytest.mark.parametrize("endpoint", [127, 128, 129])
+@torch.no_grad()
+def test_nvfp4_scale_partial_pages_snapshot_branch_restore(mini_config_dir, endpoint):
+    from ignition import runtime_patches
+    runtime_patches.apply()
+    from ignition.components.sampling import DeviceRequestState
+    from ignition.components.state_transfer import PreparedStateTransfer, StateCommands
+    from hyperflare_recipes.recipes.inkling2.pool import ContinuationPool, RankGeometry
+
+    config = ModelConfig.load(mini_config_dir)
+    text = config.text.cache_config
+    pool = ContinuationPool.allocate(
+        text, RankGeometry.of(text, 1, kv_format="nvfp4_4o6k"), 8, 5, "cuda:0", draft=config.draft
+    )
+    partial_names = [name for name, _ in pool.partial_pages()]
+    assert any(name.endswith(".key_scales") for name in partial_names)
+    assert any(name.endswith(".value_scales") for name in partial_names)
+
+    commands = StateCommands.allocate("cuda:0", capacity=4)
+    tables = torch.full((4, endpoint // 128 + 1), 3, dtype=torch.int32, device="cuda")
+    tables[1].fill_(2)
+    tables[2].fill_(1)
+    consumed = pool.region("consumed_tokens")
+    requests = DeviceRequestState.allocate("cuda:0", vocab_size=128, capacity=4, consumed_tokens=consumed[1:5, 0])
+    rows = torch.arange(1, 5, device="cuda")[:, None].expand(4, 8).contiguous()
+    transfer = PreparedStateTransfer(
+        pool, commands, tables, pages=pool.partial_pages(), page_tokens=128, state_rows=rows, requests=requests
+    )
+    transfer.prepare()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        transfer.validate()
+        transfer.apply()
+
+    def replay(operations):
+        commands.num_ops.fill_(len(operations))
+        for index, (source, destination, slot) in enumerate(operations):
+            commands.source_slots[index] = source
+            commands.destination_slots[index] = destination
+            commands.operation[index] = 0
+            commands.expected_consumed[index] = endpoint
+            commands.request_slots[index] = slot
+        torch.cuda.synchronize()
+        before = torch.cuda.memory_stats()
+        graph.replay()
+        torch.cuda.synchronize()
+        after = torch.cuda.memory_stats()
+        for key in ("allocation.all.allocated", "allocation.all.freed", "segment.all.allocated", "segment.all.freed"):
+            assert before[key] == after[key]
+        assert not commands.errors.count_nonzero()
+
+    pool.backing[1].random_(0, 256)
+    consumed[1] = endpoint
+    for cache in pool.pages.values():
+        cache.random_(0, 256)
+    tails = {name: cache[3].clone() for name, cache in pool.partial_pages()} if endpoint % 128 else {}
+    expected = pool.backing[1].clone()
+    for name, value in tails.items():
+        region = pool.layout.region(name)
+        expected[region.offset:region.offset + region.nbytes].copy_(value)
+    replay([(1, 5, 0)])
+    assert torch.equal(pool.backing[5], expected)
+    pool.backing[1].fill_(255)
+    for cache in pool.pages.values():
+        cache.zero_()
+    replay([(5, 2, 1), (5, 3, 2)])
+    for row in (2, 3, 5):
+        assert torch.equal(pool.backing[row], expected)
+    for name, cache in pool.partial_pages():
+        if tails:
+            assert torch.equal(cache[1], tails[name])
+            assert torch.equal(cache[2], tails[name])
+        assert not cache[3:].count_nonzero()
+    graph.reset()

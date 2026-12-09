@@ -56,6 +56,60 @@ def _check_small_csf_support() -> None:
         ) from error
 
 
+# Delta between FP8 and NVFP4-4o6k global KV page/partial-page bytes on Inkling-2-Mini TP1
+# (8 global layers x 128 tokens x 8 kv_heads x (128 B data -> 64 B data + 8 B scale) x 2 K/V).
+_MINI_NVFP4_KV_PAGE_SAVINGS = 917_504
+
+
+def _check_nvfp4_kv_support() -> None:
+    """Fail closed if the installed b12x lacks NVFP4 (4o6k) paged KV support."""
+    try:
+        from b12x.attention import paged_decode, paged_kv_write, paged_nvfp4
+
+        if not paged_nvfp4.supports(
+            kv_format="nvfp4_4o6k",
+            num_q_heads=24,
+            num_kv_heads=8,
+            head_dim_qk=128,
+            head_dim_vo=128,
+            page_size=128,
+            causal=True,
+            has_sinks=True,
+            sink_layout="row",
+            has_factored_relative_bias=True,
+        ):
+            raise RuntimeError("b12x.attention.paged_nvfp4 does not support Inkling-2-Mini nvfp4_4o6k")
+        if not paged_decode.supports(
+            kv_dtype="nvfp4_4o6k",
+            num_q_heads=24,
+            num_kv_heads=8,
+            head_dim_qk=128,
+            head_dim_vo=128,
+            page_size=128,
+            max_q_per_req=8,
+            causal=True,
+            has_sinks=True,
+            sink_layout="row",
+            has_relative_bias=True,
+        ):
+            raise RuntimeError("b12x.attention.paged_decode does not support Inkling-2-Mini nvfp4_4o6k")
+        paged_kv_write.plan(
+            paged_kv_write.Caps(
+                device="cuda:0",
+                num_kv_heads=8,
+                head_dim_k=128,
+                head_dim_v=128,
+                page_size=128,
+                kv_dtype="nvfp4_4o6k",
+            )
+        )
+    except Exception as error:
+        raise UsageError(
+            "--kv-cache-format nvfp4_4o6k: installed flashinfer/b12x does not support"
+            f" NVFP4 (4o6k) paged KV attention ({error})"
+        ) from error
+
+
 @dataclass(frozen=True)
 class Inkling2Parameters(RecipeParameters):
     """Preparation parameters for Inkling 2 checkpoints."""
@@ -69,6 +123,21 @@ class Inkling2Parameters(RecipeParameters):
     )
     packed_prefill: PackedPrefillParameters = PackedPrefillParameters()
     draft_quantization: DraftQuantizationParameters | None = None
+    kv_cache_format: str = param(
+        "fp8",
+        flag="--kv-cache-format",
+        metavar="FORMAT",
+        choices_attr="kv_cache_formats",
+        enabled_fn=lambda g, _: len(g.kv_cache_formats) > 1,
+        group="capacity and compression",
+        manifest_key="kv_cache_format",
+        dict_key="kv_cache_format",
+        scope=ParameterScope.DEPLOYMENT,
+        help="paged KV cache storage format for Inkling-2-Mini (fp8 or nvfp4_4o6k)",
+        status_label=lambda v: f"kv cache format {v}" if v != "fp8" else None,
+    )
+    # Recipe capability constraint (picklable tuple, never a CLI flag or manifest entry).
+    kv_cache_formats: tuple[str, ...] = ("fp8",)
     row_shard_prefill: bool = param(
         False,
         flag="--row-shard-prefill",
@@ -118,6 +187,21 @@ class Inkling2Parameters(RecipeParameters):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
             if self.expert_scale_compression.encoding == "csf":
                 _check_small_csf_support()
+        if self.kv_cache_format not in self.kv_cache_formats:
+            supported = ", ".join(self.kv_cache_formats)
+            raise UsageError(
+                f"--kv-cache-format {self.kv_cache_format!r} is not supported for {context.alias};"
+                f" supported formats: {supported}"
+            )
+        if self.kv_cache_format != "fp8":
+            if context.world_size is not None and context.world_size != 1:
+                raise UsageError(
+                    f"--kv-cache-format {self.kv_cache_format} is only supported at TP1"
+                    f" (got TP{context.world_size})"
+                )
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError(f"--kv-cache-format {self.kv_cache_format} requires SM120/121 GPUs")
+            _check_nvfp4_kv_support()
         if self.row_shard_prefill:
             if context.world_size is not None:
                 if context.world_size < 2:
@@ -134,6 +218,16 @@ class Inkling2Parameters(RecipeParameters):
                 raise UsageError(f"--row-shard-prefill is not supported for {context.alias}")
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
+
+    def adjust_rank_costs(self, costs, context: ParameterContext):
+        costs = super().adjust_rank_costs(costs, context)
+        if self.kv_cache_format == "nvfp4_4o6k" and context.world_size == 1:
+            return replace(
+                costs,
+                page_bytes=costs.page_bytes - _MINI_NVFP4_KV_PAGE_SAVINGS,
+                state_row_bytes=costs.state_row_bytes - _MINI_NVFP4_KV_PAGE_SAVINGS,
+            )
+        return costs
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -218,7 +312,8 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
             draft_body_methods=("dspark", "dflash2"),
             default_method="dspark",
             markov_head_choices=("nvfp4", "mxfp8", "fp8"),
-        )),
+        ),
+        kv_cache_formats=("fp8", "nvfp4_4o6k")),
     checkpoints=(Checkpoint(alias="inkling-2-mini", repository="thinkingmachines/Inkling-2-Mini",
         revision="ed40e7da625f594fc9c4990f5f66be24873c22d7", architecture="Inkling2LoopForConditionalGeneration",
         stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),

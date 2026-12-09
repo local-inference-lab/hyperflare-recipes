@@ -456,10 +456,16 @@
     `router_and_gate` and opt-in `--speculative-method dflash2 --online-mxfp8
     --online-mxfp8-scope all` exported-core serving + `--reuse-weights` reload
     and KLD ablation are verified on GB10).
-    
+
 [ ] Qualify Inkling 2 DSpark FP8 E4M3 draft KV caches on Small TP4, SM103, and
     SM121, and measure live MTP mean accepted tokens per round against matched
     BF16-draft cores (Mini TP1 SM120 live export/serving was validated with
     `--no-compile`, as compiled export is blocked by pre-existing
     `inkling2/attention.py:261`). Close when TP4/SM103/SM121 runs and
     acceptance-rate comparisons are recorded.
+
+[ ] Qualify `inkling2_mini` `--kv-cache-format nvfp4_4o6k` on SM121 (GB10) and
+    `tml-d24-varloop-research` after completing SM120 exported-core
+    `inkling-2-mini` FP8-vs-NVFP4 comparison. Close once matched exported-core
+    `flare run` serving passes numerical and capacity checks on SM120/SM121
+    across both checkpoints.

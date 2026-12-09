@@ -62,12 +62,15 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   BF16 recurrent context) taps unfolded visits 5/23/41 and
   final norm (`--speculative-method dflash2` also supported).
 - **Optional flags:** `--packed-prefill` (text-only packed `TERMINAL_PREFILL`
-  shapes), `--draft-head-quantization`, `--draft-body-quantization`,
+  shapes), `--kv-cache-format` (`fp8` default or `nvfp4_4o6k` block-16 NVFP4
+  global KV cache on SM120/SM121 TP1; local sliding-window rings remain FP8),
+  `--draft-head-quantization`, `--draft-body-quantization`,
   `--markov-head-quantization`, `--online-mxfp8` (`all` or
   `with-vocabulary-head`, converting DFlash2 body under `dflash2` without
   touching DSpark), `--expert-scale-compression`. Matched throughput/accuracy
-  qualification for `--online-mxfp8`, `--draft-body-quantization mxfp8`, and
-  `--markov-head-quantization fp8` is tracked in [docs/TODO.txt](../TODO.txt).
+  qualification for `--kv-cache-format nvfp4_4o6k`, `--online-mxfp8`,
+  `--draft-body-quantization mxfp8`, and `--markov-head-quantization fp8` is
+  tracked in [docs/TODO.txt](../TODO.txt).
 - **Qualification and harnesses:** `inkling-2-mini` is qualified on GB10 (SM121)
   and RTX PRO 6000 Blackwell (SM120) across plain, fixed-draft, and adaptive
   serving, multi-image/branch-restore tests, and vLLM logit/expert/vision parity;

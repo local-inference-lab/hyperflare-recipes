@@ -404,3 +404,180 @@ def test_mini_dflash2_codec_layout_covers_fp8_draft_rings():
             entry = by_offset[region.offset]
             assert entry.length == region.nbytes == 2048 * 8 * 128
             assert entry.encoding == c.CodecEncoding.BYTES
+
+
+def test_mini_kv_cache_format_nvfp4_4o6k_plans_and_prepares(monkeypatch, tmp_path):
+    import copy
+    import pickle
+    from dataclasses import replace
+    from types import SimpleNamespace
+    import torch
+    from google.protobuf.json_format import ParseDict
+    from ignition.errors import UsageError
+    from ignition.preparation import contract as c
+    from ignition.preparation import runtime_core_pb2 as wire
+    from hyperflare_recipes.recipes.inkling2 import bootstrap, contract as inkling2_contract, pool
+
+    model = ResolvedModel(MINI_RECIPE, MINI_RECIPE.checkpoints[0])
+    fp8_args = parse_args(["export", model.checkpoint.alias, "--no-mtp"], recipes=recipes())
+    nvfp4_args = parse_args(["export", model.checkpoint.alias, "--no-mtp", "--kv-cache-format", "nvfp4_4o6k"], recipes=recipes())
+    dspark_nvfp4_args = parse_args(["export", model.checkpoint.alias, "--kv-cache-format", "nvfp4_4o6k"], recipes=recipes())
+    dflash2_nvfp4_args = parse_args([
+        "export", model.checkpoint.alias, "--speculative-method", "dflash2", "--kv-cache-format", "nvfp4_4o6k",
+    ], recipes=recipes())
+    fp8_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,),
+                      parameters=preparation.resolve_parameters(model, fp8_args))
+    nvfp4_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,),
+                        parameters=preparation.resolve_parameters(model, nvfp4_args))
+    dspark_nvfp4_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,),
+                               parameters=preparation.resolve_parameters(model, dspark_nvfp4_args))
+    dflash2_nvfp4_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,),
+                                parameters=preparation.resolve_parameters(model, dflash2_nvfp4_args))
+    # Parameters must be picklable, deepcopyable, and hashable for spawn-based multi-GPU tuning replicas.
+    for plan in (fp8_plan, nvfp4_plan, dspark_nvfp4_plan, dflash2_nvfp4_plan):
+        assert pickle.loads(pickle.dumps(plan.parameters)) == plan.parameters
+        assert copy.deepcopy(plan.parameters) == plan.parameters
+        assert isinstance(hash(plan.parameters), int)
+
+    assert nvfp4_plan.costs.page_bytes == 1_179_648
+    assert nvfp4_plan.costs.state_row_bytes == 98_435_072 - 917_504
+    assert fp8_plan.costs.page_bytes == 2_097_152
+    assert dspark_nvfp4_plan.costs.page_bytes == 1_441_792
+    assert dspark_nvfp4_plan.costs.state_row_bytes == 102_891_520 - 917_504
+    assert dflash2_nvfp4_plan.costs.page_bytes == 1_179_648
+    assert dflash2_nvfp4_plan.costs.state_row_bytes == 119_406_592 - 917_504
+    assert nvfp4_plan.pages > fp8_plan.pages
+
+    # Programmatic unsupported format and non-SM120/SM121 GPUs must fail closed at validate().
+    with pytest.raises(UsageError, match="--kv-cache-format"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,),
+               parameters=replace(fp8_plan.parameters, kv_cache_format="bogus"))
+    with pytest.raises(UsageError, match="SM120/121"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 31, capability=(10, 3)),), selected=(0,),
+               parameters=nvfp4_plan.parameters)
+
+    text = _mini_text_config()
+    dflash_cfg = _mini_dflash2_config(text)
+    cache_text = text.cache_config
+    geom = pool.RankGeometry.of(cache_text, 1, kv_format="nvfp4_4o6k")
+    assert sum(shape[0] for _, shape in pool.page_specs(cache_text, geom, dflash_cfg)) == 1_179_648
+    layout = pool.continuation_layout(cache_text, geom, dflash_cfg)
+    assert layout.row_bytes == dflash2_nvfp4_plan.costs.state_row_bytes
+    pages = {
+        name: torch.zeros((2, *shape), dtype=torch.uint8)
+        for name, shape in pool.page_specs(cache_text, geom, dflash_cfg)
+    }
+    fake_pool = SimpleNamespace(layout=layout, pages=pages, geometry=geom)
+    buffers = {"state_pool": torch.zeros((2, layout.row_bytes), dtype=torch.uint8)}
+    parsed = ParseDict(
+        inkling2_contract.prepare({}, buffers, fake_pool, vocabulary=text.valid_vocabulary, vision=False, drafting=True),
+        wire.ModelContract(),
+    )
+    for field in parsed.cache.codec_layout.fields:
+        if field.buffer.startswith("cache.layer"):
+            assert c.CodecEncoding(field.encoding) == c.CodecEncoding.BYTES
+    state_by_offset = {f.offset: f for f in parsed.cache.codec_layout.fields if f.buffer == "state_pool"}
+    for name, _ in pool.page_specs(cache_text, geom, dflash_cfg):
+        if name.startswith("layer"):
+            region = layout.region(name)
+            entry = state_by_offset[region.offset]
+            assert entry.length == region.nbytes
+            assert c.CodecEncoding(entry.encoding) == c.CodecEncoding.BYTES
+
+    captured = []
+    configuration = bootstrap.PreparationConfig
+    class ConfigurationCaptured(Exception):
+        pass
+    def capture_config(**kwargs):
+        captured.append(configuration(**kwargs))
+        raise ConfigurationCaptured
+    monkeypatch.setattr(bootstrap, "PreparationConfig", capture_config)
+    with pytest.raises(ConfigurationCaptured):
+        MINI_RECIPE.prepare(tmp_path, nvfp4_plan, compile_forwards=False, kernel_cache=None, progress=None)
+    assert captured.pop().kv_cache_format == "nvfp4_4o6k"
+
+
+def test_mini_kv_cache_format_nvfp4_4o6k_fails_closed_when_b12x_lacks_support(monkeypatch):
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from ignition.errors import UsageError
+    from b12x import attention as b12x_attention
+
+    model = ResolvedModel(MINI_RECIPE, MINI_RECIPE.checkpoints[0])
+    nvfp4_args = parse_args(["export", model.checkpoint.alias, "--no-mtp", "--kv-cache-format", "nvfp4_4o6k"],
+                            recipes=recipes())
+
+    seen_prefill = []
+    seen_decode = []
+    seen_write = []
+
+    fake_nvfp4 = ModuleType("b12x.attention.paged_nvfp4")
+    fake_nvfp4.supports = lambda **kw: (seen_prefill.append(kw), True)[1]
+    monkeypatch.setitem(sys.modules, "b12x.attention.paged_nvfp4", fake_nvfp4)
+    monkeypatch.setattr(b12x_attention, "paged_nvfp4", fake_nvfp4, raising=False)
+
+    fake_decode = SimpleNamespace(supports=lambda **kw: (seen_decode.append(kw), True)[1])
+    fake_write = SimpleNamespace(
+        Caps=lambda **kw: SimpleNamespace(**kw),
+        plan=lambda caps: seen_write.append(caps),
+    )
+    monkeypatch.setattr(b12x_attention, "paged_decode", fake_decode)
+    monkeypatch.setattr(b12x_attention, "paged_kv_write", fake_write)
+
+    nvfp4_params = preparation.resolve_parameters(model, nvfp4_args)
+    seen_prefill.clear()
+    seen_decode.clear()
+    seen_write.clear()
+
+    plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,), parameters=nvfp4_params)
+    assert plan.parameters.kv_cache_format == "nvfp4_4o6k"
+    expected_prefill = dict(
+        kv_format="nvfp4_4o6k",
+        num_q_heads=24,
+        num_kv_heads=8,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        causal=True,
+        has_sinks=True,
+        sink_layout="row",
+        has_factored_relative_bias=True,
+    )
+    expected_decode = dict(
+        kv_dtype="nvfp4_4o6k",
+        num_q_heads=24,
+        num_kv_heads=8,
+        head_dim_qk=128,
+        head_dim_vo=128,
+        page_size=128,
+        max_q_per_req=8,
+        causal=True,
+        has_sinks=True,
+        sink_layout="row",
+        has_relative_bias=True,
+    )
+    assert seen_prefill and all(call == expected_prefill for call in seen_prefill)
+    assert seen_decode and all(call == expected_decode for call in seen_decode)
+    assert seen_write and all(
+        (c.kv_dtype, c.num_kv_heads, c.head_dim_k, c.head_dim_v, c.page_size) == ("nvfp4_4o6k", 8, 128, 128, 128)
+        for c in seen_write
+    )
+
+    # Reject when paged_nvfp4 declines support.
+    monkeypatch.setattr(fake_nvfp4, "supports", lambda **kw: False)
+    with pytest.raises(UsageError, match="--kv-cache-format nvfp4_4o6k.*paged_nvfp4"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,), parameters=nvfp4_params)
+
+    # Reject when paged_decode declines support.
+    monkeypatch.setattr(fake_nvfp4, "supports", lambda **kw: True)
+    monkeypatch.setattr(fake_decode, "supports", lambda **kw: False)
+    with pytest.raises(UsageError, match="--kv-cache-format nvfp4_4o6k.*paged_decode"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,), parameters=nvfp4_params)
+
+    # Reject when paged_kv_write rejects kv_dtype='nvfp4_4o6k'.
+    monkeypatch.setattr(fake_decode, "supports", lambda **kw: True)
+    def reject_write(caps):
+        raise ValueError("paged KV writes require BF16 or FP8 E4M3 caches")
+    monkeypatch.setattr(fake_write, "plan", reject_write)
+    with pytest.raises(UsageError, match="--kv-cache-format nvfp4_4o6k.*BF16 or FP8"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 31),), selected=(0,), parameters=nvfp4_params)
