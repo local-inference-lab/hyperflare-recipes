@@ -38,6 +38,7 @@ from hyperflare_recipes.parameters import (
     DraftQuantizationParameters,
     ExpertScaleCompressionParameters,
     NativeDenseActivationsParameters,
+    mxfp8_packed_bytes,
     OnlineMXFP8Parameters,
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
@@ -71,6 +72,11 @@ def _geometry_for_context(context: ParameterContext):
             or (context.recipe is not None and context.recipe.name == QWEN4_35B_GEOMETRY.name)):
         return QWEN4_35B_GEOMETRY
     return QWEN38_GEOMETRY
+
+
+def _target_head_mxfp8_savings(geometry) -> int:
+    bf16_bytes = geometry.vocab_size * geometry.hidden_size * 2
+    return bf16_bytes - mxfp8_packed_bytes(geometry.vocab_size, geometry.hidden_size)
 
 
 @dataclass(frozen=True)
@@ -143,6 +149,17 @@ class Qwen38Parameters(RecipeParameters):
         help="path to a safetensors steering sidecar removing up to two orthonormal directions from attention outputs, scaled per request by core_parameters.steering_scale in [0, 1]",
         status_label=lambda v: f"steering sidecar ({Path(v).name})" if v else None,
     )
+    target_head_quantization: str | None = param(
+        None,
+        flag="--target-head-quantization",
+        group="advanced options",
+        choices=("mxfp8",),
+        manifest_key="target_head_quantization",
+        scope=ParameterScope.TARGET_WEIGHT,
+        default_label="checkpoint precision",
+        help="store the target vocabulary head as MXFP8 while loading instead of BF16",
+        status_label=lambda v: f"target head {v.upper()}" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -200,6 +217,15 @@ class Qwen38Parameters(RecipeParameters):
                 "--draft-head-quantization requires BF16 checkpoint vocabulary weights; "
                 "this checkpoint's lm_head is already MXFP8"
             )
+        if (
+            self.target_head_quantization is not None
+            and isinstance(context.checkpoint, Qwen38Checkpoint)
+            and context.checkpoint.mxfp8_lm_head
+        ):
+            raise UsageError(
+                "--target-head-quantization requires BF16 checkpoint vocabulary weights; "
+                "this checkpoint's lm_head is already MXFP8"
+            )
         if self.mtp_expert_quantization is not None and (
             self.speculation is None or (self.speculation.method or "mtp") != "mtp"
         ):
@@ -232,18 +258,18 @@ class Qwen38Parameters(RecipeParameters):
             # independently of --online-mxfp8.
             weights_bytes += g.num_hidden_layers * 15 * g.hidden_size * 2
         if (
-            self.online_mxfp8.enabled
-            and self.online_mxfp8.effective_scope == "all"
+            (
+                self.target_head_quantization == "mxfp8"
+                or (self.online_mxfp8.enabled and self.online_mxfp8.effective_scope == "all")
+            )
             and not (isinstance(checkpoint, Qwen38Checkpoint) and checkpoint.mxfp8_lm_head)
             and context.world_size
         ):
-            # Conservative BF16 -> MXFP8 target savings (2 B -> 17/16 B, saving 15/16 B/elem)
-            # on schema-guaranteed BF16 sharded lm_head. Projections that may already be
+            # BF16 -> MXFP8 savings (2 B -> 17/16 B, saving 15/16 B/elem) on sharded lm_head.
+            # Under --online-mxfp8 --online-mxfp8-scope all, projections that may already be
             # pre-quantized in checkpoints (in_proj_ba, indexer.index_qk_proj, shared_expert)
             # are not subtracted here so pre-quantized checkpoints are never underestimated.
-            world = context.world_size
-            lm_head_saving = ((g.vocab_size * g.hidden_size) // world) * 15 // 16
-            weights_bytes = max(1, weights_bytes - lm_head_saving)
+            weights_bytes = max(1, weights_bytes - _target_head_mxfp8_savings(g) // context.world_size)
         return weights_bytes
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:

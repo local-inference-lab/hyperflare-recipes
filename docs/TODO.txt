@@ -480,3 +480,10 @@
     validation, weight loading/declaration, projection dispatch, and memory
     planning are implemented and covered by CPU unit tests; close when full GPU
     export and serving parity complete.
+
+[ ] Re-verify post-#211 SM121 end-to-end export and native serving for
+    `qwen3.8-flash` with `--target-head-quantization mxfp8` (DFlash2), and
+    qualify the remaining CPU-tested-only configurations: `qwen4-35b-a3b`,
+    classic MTP (`--speculative-method mtp`), `--prompt-logprobs`, and
+    SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
+    supported target pass exported-core qualification.
