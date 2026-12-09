@@ -829,9 +829,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             slots = config.request_capacity
             # Verification commits into each request's live row, so a request holds one row.
             state_rows = snapshots + slots
+            state_maximum = minimum_across_ranks(torch.cuda.mem_get_info(device)[1] // layout.row_bytes, group)
             state = HybridStatePool.allocate(state_rows + 1, device,
                 speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
                 backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
+                maximum_rows=state_maximum,
                 draft_config=draft_config, geometry=g)
             register_benchmark_state(
                 session, next(iter(state.gdn.values())).recurrent,
