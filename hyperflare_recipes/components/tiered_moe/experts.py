@@ -44,6 +44,13 @@ from hyperflare_recipes.components.tiered_moe.runtime import (
 )
 
 
+def _direct_pool_scratch_nbytes(specs: Any) -> int:
+    """Validate that a direct-pool plan declares one byte workspace and return its size."""
+    if len(specs) != 1 or specs[0].dtype != torch.uint8:
+        raise ValueError("direct-pool experts require one prepared byte workspace")
+    return int(specs[0].nbytes)
+
+
 class PreparedTieredRoutedExperts:
     """Drop-in replacement for PreparedRoutedExperts backed by TieredMoeRuntime."""
 
@@ -253,9 +260,8 @@ class PreparedTieredRoutedExperts:
         self._csf_w2s: torch.Tensor | None = w2_csf
         self._direct_pool_inter = inter
         self._direct_pool_hidden = hidden
-        self._direct_pool_w13_layout = w13_layout
-        self._direct_pool_swiglu_limit = 1.0e30 if swiglu_limit is None else float(swiglu_limit)
-        self._direct_pool_swiglu_clamp_after_silu = swiglu_clamp_after_silu
+        self._dp_off_w1s = 0 if self._csf_resident else (self._b_w1 + self._b_w2)
+        self._dp_off_w2s = 0 if self._csf_resident else (self._b_w1 + self._b_w2 + self._b_w1s)
         self._direct_pool_prefill_tile_m = 64
         self._direct_pool_prefill_share_a1 = False
         self._direct_pool_prefill_wave_cap = 0
@@ -329,6 +335,9 @@ class PreparedTieredRoutedExperts:
             self.staged = None
             self._example_local_ids = None
             self._example_local_weights = None
+            # nvfp4_decode_tc launches non-cooperative multi-tile kernels without an
+            # SM-reservation parameter, so it does not forward reserve_sms or register
+            # a cooperative SM budget with ScratchArena.
             self.plan = fused_moe.plan_nvfp4_decode_tc_direct_pool(
                 fused_moe.Nvfp4DecodeTcDirectPoolInvocation(
                     max_tokens=self.tokens,
@@ -352,8 +361,8 @@ class PreparedTieredRoutedExperts:
             dp_slab_bytes = self._slab_bytes
             dp_off_w1 = 0
             dp_off_w2 = self._b_w1
-            dp_off_w1s = 0 if self._csf_resident else (self._b_w1 + self._b_w2)
-            dp_off_w2s = 0 if self._csf_resident else (self._b_w1 + self._b_w2 + self._b_w1s)
+            dp_off_w1s = self._dp_off_w1s
+            dp_off_w2s = self._dp_off_w2s
             dp_scales = self._layer_scales_list
             dp_w1s_csf = self._csf_w1s_view
             dp_w2s_csf = self._csf_w2s_view
@@ -399,7 +408,7 @@ class PreparedTieredRoutedExperts:
 
             def finalize_decode():
                 specs = dp_plan.scratch_specs()
-                self.workspace_nbytes = int(specs[0].nbytes)
+                self.workspace_nbytes = _direct_pool_scratch_nbytes(specs)
                 self.scratch = planned_scratch(specs, workspace)
 
             register_finalizer(session, finalize_decode, workspace=workspace)
@@ -445,8 +454,8 @@ class PreparedTieredRoutedExperts:
             dp_slab_bytes = self._slab_bytes
             dp_off_w1 = 0
             dp_off_w2 = self._b_w1
-            dp_off_w1s = 0 if self._csf_resident else (self._b_w1 + self._b_w2)
-            dp_off_w2s = 0 if self._csf_resident else (self._b_w1 + self._b_w2 + self._b_w1s)
+            dp_off_w1s = self._dp_off_w1s
+            dp_off_w2s = self._dp_off_w2s
             dp_scales = self._layer_scales_list
             dp_w1s_csf = self._csf_w1s_view
             dp_w2s_csf = self._csf_w2s_view
@@ -501,7 +510,7 @@ class PreparedTieredRoutedExperts:
 
             def finalize_prefill():
                 specs = dp_plan.scratch_specs()
-                self.workspace_nbytes = int(specs[0].nbytes)
+                self.workspace_nbytes = _direct_pool_scratch_nbytes(specs)
                 self.scratch = planned_scratch(specs, workspace)
 
             register_finalizer(session, finalize_prefill, workspace=workspace)
@@ -563,12 +572,14 @@ class PreparedTieredRoutedExperts:
         return self
 
     def _finalize_direct_pool_functional(self) -> None:
-        specs = self.plan.scratch_specs()
-        if len(specs) != 1 or specs[0].dtype != torch.uint8:
-            raise ValueError("functional direct-pool experts require one prepared byte workspace")
-        self.workspace_nbytes = int(specs[0].nbytes)
+        self.workspace_nbytes = _direct_pool_scratch_nbytes(self.plan.scratch_specs())
         self.scratch = None
         self.preparation_arena = None
+
+    def _direct_pool_scratch(self, device: torch.device) -> torch.Tensor:
+        if self.scratch is not None:
+            return self.scratch
+        return torch.empty((self.workspace_nbytes,), dtype=torch.uint8, device=device)
 
     def _expand_staged_csf_scales(self, rt: TieredMoeRuntime) -> None:
         if not self._csf_resident:
@@ -658,18 +669,10 @@ class PreparedTieredRoutedExperts:
                 raise RuntimeError("direct-pool NVFP4 decode does not accept prequantized MXFP8 activations")
 
             def _run_direct_pool() -> torch.Tensor:
-                scratch = (
-                    self.scratch
-                    if self.scratch is not None
-                    else torch.empty(
-                        (self.workspace_nbytes,), dtype=torch.uint8, device=source.device
-                    )
-                )
+                scratch = self._direct_pool_scratch(source.device)
                 out_dp = torch.empty(
                     (self.tokens, self._direct_pool_hidden), dtype=source.dtype, device=source.device
                 )
-                off_w1s = 0 if self._csf_resident else (self._b_w1 + self._b_w2)
-                off_w2s = 0 if self._csf_resident else (self._b_w1 + self._b_w2 + self._b_w1s)
                 torch.ops.b12x.prepared_nvfp4_decode_tc_direct_pool(
                     source,
                     local_ids,
@@ -687,8 +690,8 @@ class PreparedTieredRoutedExperts:
                     self._slab_bytes,
                     0,
                     self._b_w1,
-                    off_w1s,
-                    off_w2s,
+                    self._dp_off_w1s,
+                    self._dp_off_w2s,
                     self.plan.handle,
                     self._csf_w1s_view,
                     self._csf_w2s_view,
@@ -884,13 +887,7 @@ class PreparedTieredRoutedExperts:
         if self._use_direct_pool_prefill:
             if prequant_a_values is not None or prequant_a_scales is not None:
                 raise RuntimeError("direct-pool NVFP4 prefill does not accept prequantized MXFP8 activations")
-            scratch = (
-                self.scratch
-                if self.scratch is not None
-                else torch.empty(
-                    (self.workspace_nbytes,), dtype=torch.uint8, device=source.device
-                )
-            )
+            scratch = self._direct_pool_scratch(source.device)
             out = torch.empty(
                 (self.tokens, self._direct_pool_hidden), dtype=source.dtype, device=source.device
             )
@@ -928,8 +925,6 @@ class PreparedTieredRoutedExperts:
                 self._sfb_bytes,
             )
             # Pass 0: compute all VRAM-resident experts directly from DEVICE_POOL while Cold Wave 0 transfers overlap.
-            off_w1s = 0 if self._csf_resident else (self._b_w1 + self._b_w2)
-            off_w2s = 0 if self._csf_resident else (self._b_w1 + self._b_w2 + self._b_w1s)
             torch.ops.b12x.prepared_nvfp4_prefill_direct_pool_wave(
                 rt.device_pool,
                 rt.prefill_expert_tile_base,
@@ -943,8 +938,8 @@ class PreparedTieredRoutedExperts:
                 self._slab_bytes,
                 0,
                 self._b_w1,
-                off_w1s,
-                off_w2s,
+                self._dp_off_w1s,
+                self._dp_off_w2s,
                 self.plan.handle,
                 self._csf_w1s_view,
                 self._csf_w2s_view,
@@ -987,8 +982,8 @@ class PreparedTieredRoutedExperts:
                     self._slab_bytes,
                     0,
                     self._b_w1,
-                    off_w1s,
-                    off_w2s,
+                    self._dp_off_w1s,
+                    self._dp_off_w2s,
                     self.plan.handle,
                     self._csf_w1s_view,
                     self._csf_w2s_view,

@@ -99,7 +99,7 @@ def supports_direct_pool_nvfp4(
     layout: ExpertSlabLayout,
     device: torch.device,
 ) -> bool:
-    """Return True when layout and b12x support SM120+ direct-pool NVFP4 prefill (decode is probed per layer)."""
+    """Return True when layout and b12x support SM120+ direct-pool NVFP4 (gates both prefill and decode; each layer also probes its own geometry)."""
     hidden = int(config.hidden_size)
     inter = int(config.intermediate_size)
     csf_resident = bool(getattr(layout, "csf_resident_scales", False))
