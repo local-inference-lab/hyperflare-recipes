@@ -1370,7 +1370,7 @@ class TieredExpertExtentPacker:
         self._manifest_path = self.extents_dir / "extents_manifest.json"
         self._dir_path = self.extents_dir / "directory.bin"
         self._scales_path = self.extents_dir / "layer_scales.pt"
-        self._cached_scales_cpu: list[dict[str, torch.Tensor]] | None = None
+        self._cached_scales_cpu: list[dict[str, torch.Tensor] | None] | None = None
         self._scales_to_save: list[dict[str, torch.Tensor]] = []
         self._seg_paths: list[Path] = []
         self._seg_names: list[str] = []
@@ -1979,8 +1979,38 @@ class TieredExpertExtentPacker:
             layer_idx > 0
             and self._reuse_existing
             and self._cached_scales_cpu is not None
+            and layer_idx < len(self._cached_scales_cpu)
+            and self._cached_scales_cpu[layer_idx] is not None
             and self.layout is not None
         )
+
+    def _scale_layout_metadata(
+        self,
+        impl: Any,
+        w1s: torch.Tensor | None,
+        w2s: torch.Tensor | None,
+        *,
+        csf_resident: bool,
+    ) -> tuple[tuple[int, ...], tuple[int, ...], torch.dtype, torch.dtype]:
+        """Derive expanded block-scale shapes and dtypes for ExpertSlabLayout."""
+        if csf_resident:
+            src_w1s = getattr(impl, "w1_blockscale", None)
+            src_w2s = getattr(impl, "w2_blockscale", None)
+            w1s_shape = (
+                tuple(src_w1s.shape[1:])
+                if src_w1s is not None
+                else (2 * self.config.intermediate_size, self.config.hidden_size // 16)
+            )
+            w2s_shape = (
+                tuple(src_w2s.shape[1:])
+                if src_w2s is not None
+                else (self.config.hidden_size, self.config.intermediate_size // 16)
+            )
+            w1s_dtype = src_w1s.dtype if src_w1s is not None else torch.float8_e4m3fn
+            w2s_dtype = src_w2s.dtype if src_w2s is not None else torch.float8_e4m3fn
+            return w1s_shape, w2s_shape, w1s_dtype, w2s_dtype
+        assert w1s is not None and w2s is not None
+        return tuple(w1s.shape[1:]), tuple(w2s.shape[1:]), w1s.dtype, w2s.dtype
 
     def load_cached_layer(self, layer_idx: int, *, device: torch.device) -> OffloadedLayerScales:
         """Fast-path layer ingest when verified external extents and layer scales already exist."""
@@ -1990,6 +2020,8 @@ class TieredExpertExtentPacker:
             raise ValueError(f"layers must be ingested in order: expected {len(self.layer_scales)}, got {layer_idx}")
         assert self._cached_scales_cpu is not None and self.layout is not None
         entry = self._cached_scales_cpu[layer_idx]
+        if entry is None:
+            raise RuntimeError(f"cached layer scales already released for layer {layer_idx}")
         num_experts = self.config.num_experts
         w1_csf = w2_csf = None
         if self.layout.csf_resident_scales:
@@ -2009,6 +2041,8 @@ class TieredExpertExtentPacker:
             w1_csf=w1_csf,
             w2_csf=w2_csf,
         )
+        # Release this layer's CPU scale copy once persistent GPU tensors are materialized.
+        self._cached_scales_cpu[layer_idx] = None
         for t in (scales.a1_gscale, scales.w1_alphas, scales.a2_gscale, scales.w2_alphas, scales.w1_csf, scales.w2_csf):
             if t is not None:
                 record_numeric_tensor(t)
@@ -2073,7 +2107,10 @@ class TieredExpertExtentPacker:
             raise ValueError("tiered MoE packer does not support MXFP4 CSF scales")
         csf_resident = impl.nvfp4_csf is not None
         if csf_resident and (impl.representation is not None or bool(getattr(impl, "a4_prefill_scales", False))):
-            raise ValueError("tiered MoE resident NVFP4 CSF scales require direct-pool W4A4 NVFP4 experts")
+            raise ValueError(
+                "tiered MoE resident NVFP4 CSF scales require W4A4 NVFP4 experts "
+                "(without a4_prefill_scales or custom representation)"
+            )
 
         rep_spec: _RepresentationSpec | None = None
         if impl.representation is not None:
@@ -2154,46 +2191,15 @@ class TieredExpertExtentPacker:
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                 )
             else:
+                w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
+                    impl, w1s, w2s, csf_resident=csf_resident
+                )
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
                     w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
-                    w1s_shape=(
-                        (
-                            tuple(impl.w1_blockscale.shape[1:])
-                            if getattr(impl, "w1_blockscale", None) is not None
-                            else (2 * self.config.intermediate_size, self.config.hidden_size // 16)
-                        )
-                        if csf_resident
-                        else tuple(w1s.shape[1:])
-                    ),
-                    w2s_shape=(
-                        (
-                            tuple(impl.w2_blockscale.shape[1:])
-                            if getattr(impl, "w2_blockscale", None) is not None
-                            else (self.config.hidden_size, self.config.intermediate_size // 16)
-                        )
-                        if csf_resident
-                        else tuple(w2s.shape[1:])
-                    ),
+                    w1s_shape=w1s_shape, w2s_shape=w2s_shape,
                     w1_dtype=w1.dtype, w2_dtype=w2.dtype,
-                    w1s_dtype=(
-                        (
-                            impl.w1_blockscale.dtype
-                            if getattr(impl, "w1_blockscale", None) is not None
-                            else torch.float8_e4m3fn
-                        )
-                        if csf_resident
-                        else w1s.dtype
-                    ),
-                    w2s_dtype=(
-                        (
-                            impl.w2_blockscale.dtype
-                            if getattr(impl, "w2_blockscale", None) is not None
-                            else torch.float8_e4m3fn
-                        )
-                        if csf_resident
-                        else w2s.dtype
-                    ),
+                    w1s_dtype=w1s_dtype, w2s_dtype=w2s_dtype,
                     template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                     template_rep_spec=rep_spec,
                     template_a4_prefill_scales=layer_a4_prefill_scales,
@@ -2259,7 +2265,7 @@ class TieredExpertExtentPacker:
             live_scales_cpu["w2_csf"] = scales.w2_csf.detach().cpu()
         if self._canonical_mode and layer_idx == 0 and self._cached_scales_cpu is not None:
             cached0 = self._cached_scales_cpu[0]
-            if any(
+            if cached0 is None or any(
                 not torch.equal(
                     live_scales_cpu[key],
                     _normalize_expert_scale_cpu(cached0[key], num_experts=E, name=key),
@@ -3001,7 +3007,10 @@ class TieredExpertExtentPacker:
             raise ValueError("shared slab extents do not support MXFP4 CSF scales")
         csf_resident = impl.nvfp4_csf is not None
         if csf_resident and (impl.representation is not None or bool(getattr(impl, "a4_prefill_scales", False))):
-            raise ValueError("shared slab extents with resident NVFP4 CSF scales require direct-pool W4A4 NVFP4 experts")
+            raise ValueError(
+                "shared slab extents with resident NVFP4 CSF scales require W4A4 NVFP4 experts "
+                "(without a4_prefill_scales or custom representation)"
+            )
 
         w1 = impl.w1_fp4
         w2 = impl.w2_fp4
@@ -3039,46 +3048,15 @@ class TieredExpertExtentPacker:
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                 )
             else:
+                w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
+                    impl, w1s, w2s, csf_resident=csf_resident
+                )
                 self.layout = ExpertSlabLayout(
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, slab_bytes=slab_bytes,
                     w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
-                    w1s_shape=(
-                        (
-                            tuple(impl.w1_blockscale.shape[1:])
-                            if getattr(impl, "w1_blockscale", None) is not None
-                            else (2 * self.config.intermediate_size, self.config.hidden_size // 16)
-                        )
-                        if csf_resident
-                        else tuple(w1s.shape[1:])
-                    ),
-                    w2s_shape=(
-                        (
-                            tuple(impl.w2_blockscale.shape[1:])
-                            if getattr(impl, "w2_blockscale", None) is not None
-                            else (self.config.hidden_size, self.config.intermediate_size // 16)
-                        )
-                        if csf_resident
-                        else tuple(w2s.shape[1:])
-                    ),
+                    w1s_shape=w1s_shape, w2s_shape=w2s_shape,
                     w1_dtype=w1.dtype, w2_dtype=w2.dtype,
-                    w1s_dtype=(
-                        (
-                            impl.w1_blockscale.dtype
-                            if getattr(impl, "w1_blockscale", None) is not None
-                            else torch.float8_e4m3fn
-                        )
-                        if csf_resident
-                        else w1s.dtype
-                    ),
-                    w2s_dtype=(
-                        (
-                            impl.w2_blockscale.dtype
-                            if getattr(impl, "w2_blockscale", None) is not None
-                            else torch.float8_e4m3fn
-                        )
-                        if csf_resident
-                        else w2s.dtype
-                    ),
+                    w1s_dtype=w1s_dtype, w2s_dtype=w2s_dtype,
                     template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                     csf_resident_scales=csf_resident,
@@ -3114,7 +3092,7 @@ class TieredExpertExtentPacker:
             live_scales_cpu["w2_csf"] = impl.nvfp4_csf.second.scales.storage.detach().to(device="cpu", dtype=torch.uint8).contiguous()
         if self._canonical_mode and self._cached_scales_cpu is not None:
             cached_l = self._cached_scales_cpu[layer_idx]
-            if any(
+            if cached_l is None or any(
                 not torch.equal(
                     live_scales_cpu[key],
                     _normalize_expert_scale_cpu(cached_l[key], num_experts=E, name=key),
@@ -3784,6 +3762,8 @@ class TieredExpertExtentPacker:
             if old_dir != pub_dir and old_dir.exists():
                 shutil.rmtree(old_dir, ignore_errors=True)
 
+        self._scales_to_save.clear()
+        self._cached_scales_cpu = None
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), layout
 
@@ -4014,6 +3994,8 @@ class TieredExpertExtentPacker:
             )
             if self._reuse_existing:
                 self._manifest_path.write_text(json.dumps(manifest_data, indent=2))
+        self._scales_to_save.clear()
+        self._cached_scales_cpu = None
         self._finalized = True
         return self._dir_path, tuple(self._seg_paths), self.layout
 
@@ -4032,4 +4014,6 @@ class TieredExpertExtentPacker:
         if self._rank_staging_dir is not None and self._rank_staging_dir.exists():
             shutil.rmtree(self._rank_staging_dir, ignore_errors=True)
             self._rank_staging_dir = None
+        self._scales_to_save.clear()
+        self._cached_scales_cpu = None
         self._trellis_dummy_pool = None

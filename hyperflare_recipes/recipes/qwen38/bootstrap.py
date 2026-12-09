@@ -35,7 +35,12 @@ from ignition.preparation.tuning import with_autotune_effort
 from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
+from hyperflare_recipes.components.collectives import (
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_prefill_dma_all_reduce_runtime,
+    create_result_broadcast_runtime,
+)
 from ignition.components.capacity import speculative_token_capacity, batch_capacities, request_capacity, serving_modes
 from ignition.components.sampling import AdmissionBuffers
 from hyperflare_recipes.recipes.qwen38.checkpoint import (
@@ -585,10 +590,15 @@ def _collective_runtimes(
         group, device, max_tokens=max(config.token_capacity, draft_rows), hidden_size=reduction_width, ipc=ipc
     )
     prefill = (
-        create_dma_all_reduce_runtime(
-            group, device, max_tokens=config.prefill_chunk_size, hidden_size=reduction_width, ipc=ipc
+        create_prefill_dma_all_reduce_runtime(
+            group,
+            device,
+            max_tokens=config.prefill_chunk_size,
+            hidden_size=reduction_width,
+            ipc=ipc,
+            async_transfer_enabled=config.tiered_moe_offload.enabled,
         )
-        if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS and not config.tiered_moe_offload.enabled
+        if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS
         else None
     )
     vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows, columns=g.vocab_size, ipc=ipc)

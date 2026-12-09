@@ -14,7 +14,6 @@ from b12x.moe._shared.kernels.nvfp4_decode_tc import (
     compile_nvfp4_decode_tc,
     nvfp4_decode_tc_scratch_layout,
     nvfp4_decode_tc_supported,
-    validate_nvfp4_decode_tc_csf_storage,
 )
 from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
     compile_nvfp4_prefill_direct_pool_prepare,
@@ -43,7 +42,10 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     register_pred_params,
 )
 from hyperflare_recipes.components.tiered_moe.packer import OffloadedLayerScales, OffloadedTrellisLayer
-from hyperflare_recipes.components.tiered_moe.runtime import TieredMoeRuntime
+from hyperflare_recipes.components.tiered_moe.runtime import (
+    TieredMoeRuntime,
+    direct_pool_nvfp4_slab_compatible,
+)
 
 
 class _DirectPoolMemoryRequirements:
@@ -239,22 +241,28 @@ class PreparedTieredRoutedExperts:
         hidden = int(source.shape[1])
         inter = int(runtime.config.intermediate_size)
         impl_plan = getattr(runtime.layout, "template_impl_plan", None)
-        quant_modes = getattr(impl_plan, "quant_modes", ())
         activation = str(getattr(impl_plan, "activation", "silu"))
         w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
         swiglu_limit = getattr(impl_plan, "swiglu_limit", None)
         swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
-        off_w1 = 0
-        off_w2 = self._b_w1
         w1_csf = None if self._is_trellis_p8 else getattr(lay, "w1_csf", None)
         w2_csf = None if self._is_trellis_p8 else getattr(lay, "w2_csf", None)
         self._csf_resident = bool(w1_csf is not None and w2_csf is not None)
         if (w1_csf is None) != (w2_csf is None):
             raise ValueError(f"layer {layer}: w1_csf and w2_csf must both be set or both None")
+        layout_csf_resident = bool(getattr(runtime.layout, "csf_resident_scales", False))
+        if not self._is_trellis_p8 and self._csf_resident != layout_csf_resident:
+            raise ValueError(
+                f"layer {layer}: resident CSF scales ({self._csf_resident}) "
+                f"disagree with layout.csf_resident_scales ({layout_csf_resident})"
+            )
+        if self._csf_resident and (self._b_w1s != 0 or self._b_w2s != 0):
+            raise ValueError(
+                f"layer {layer}: resident CSF scales require 2-tensor offload slabs "
+                f"(b_w1s=0, b_w2s=0), got {(self._b_w1s, self._b_w2s)}"
+            )
         self._csf_w1s: torch.Tensor | None = w1_csf
         self._csf_w2s: torch.Tensor | None = w2_csf
-        off_w1s = 0 if self._csf_resident else self._b_w1 + self._b_w2
-        off_w2s = 0 if self._csf_resident else self._b_w1 + self._b_w2 + self._b_w1s
         self._direct_pool_inter = inter
         self._direct_pool_hidden = hidden
         self._direct_pool_w13_layout = w13_layout
@@ -267,36 +275,24 @@ class PreparedTieredRoutedExperts:
         self._direct_pool_prefill_wave_cap = 0
         self._direct_pool_prefill_k_max = 0
 
-        scales_ok = (
-            (self._b_w1s == 0 and self._b_w2s == 0)
-            if self._csf_resident
-            else (
-                self._b_w1s == 2 * inter * (hidden // 16)
-                and self._b_w2s == hidden * (inter // 16)
-            )
-        )
         base_direct_pool_ok = (
             not self._is_trellis_p8
             and not a4_prefill
-            and self._atoms_per_expert == 0
-            and source.device.type == "cuda"
-            and torch.cuda.get_device_capability(source.device)[0] >= 12
             and source.dtype == torch.bfloat16
             and ids.dtype in (torch.int32, torch.int64)
-            and getattr(runtime.layout, "template_rep_spec", None) is None
-            and "nvfp4" in quant_modes
-            and getattr(runtime.layout, "w1_dtype", None) == torch.uint8
-            and getattr(runtime.layout, "w2_dtype", None) == torch.uint8
-            and self._b_w1 == 2 * inter * (hidden // 2)
-            and self._b_w2 == hidden * (inter // 2)
-            and scales_ok
-            and self._slab_bytes % 256 == 0
-            and all(off % 16 == 0 for off in (off_w1, off_w2, off_w1s, off_w2s))
+            and direct_pool_nvfp4_slab_compatible(
+                runtime.layout,
+                hidden=hidden,
+                inter=inter,
+                device=source.device,
+                csf_resident=self._csf_resident,
+            )
         )
 
         self._use_direct_pool_decode = (
             not self.is_tiled_prefill
             and base_direct_pool_ok
+            and (not self._csf_resident or bool(getattr(runtime, "direct_pool_nvfp4", False)))
             and weights.dtype in (torch.float32, torch.bfloat16)
             and nvfp4_decode_tc_supported(
                 k=hidden,
@@ -305,6 +301,7 @@ class PreparedTieredRoutedExperts:
                 top_k=self.top_k,
                 activation=activation,
                 w13_layout=w13_layout,
+                csf_inline_scales=self._csf_resident,
             )
         )
         self._use_direct_pool_prefill = (
@@ -325,6 +322,7 @@ class PreparedTieredRoutedExperts:
         )
         if self._csf_resident:
             from b12x._lib.quant.csf_blocks import BlockStorageLayout
+            from b12x.moe._shared.kernels.nvfp4_decode_tc import validate_nvfp4_decode_tc_csf_storage
 
             assert self._csf_w1s is not None and self._csf_w2s is not None
             validate_nvfp4_decode_tc_csf_storage(
@@ -535,11 +533,18 @@ class PreparedTieredRoutedExperts:
         if not self._csf_resident:
             return
         assert self._csf_w1s_view is not None and self._csf_w2s_view is not None
-        assert rt.stg_csf_exp_w1s is not None and rt.stg_csf_exp_w2s is not None
+        assert (
+            rt.stg_csf_exp_w1s is not None
+            and rt.stg_csf_exp_w2s is not None
+            and rt.stg_csf_active_ids is not None
+        )
         _op_expand_csf_scales(
             self._csf_w1s_view,
             self._csf_w2s_view,
+            rt.active_count,
             rt._active_reads[0],
+            rt._active_reads[1],
+            rt.stg_csf_active_ids,
             rt.staging_tensors[2],
             rt.staging_tensors[3],
             rt.stg_csf_exp_w1s,
@@ -548,6 +553,7 @@ class PreparedTieredRoutedExperts:
             self._direct_pool_hidden,
             self._direct_pool_inter,
             self.s_active,
+            rt.cache_dir,
         )
 
     def __call__(

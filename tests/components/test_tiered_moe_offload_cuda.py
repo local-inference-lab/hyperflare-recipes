@@ -2684,6 +2684,88 @@ def test_tiered_moe_cuda_nvfp4_staged_csf_resident_decode_and_prefill_parity(tmp
                         ).item()
                         assert cos_dec >= 0.9995, f"{regime} L{l} decode cos={cos_dec:.6f}"
                         assert cos_pre >= 0.9995, f"{regime} L{l} prefill cos={cos_pre:.6f}"
+
+                        nv_part = torch.tensor([20], dtype=torch.int32, device=device)
+                        with torch.cuda.stream(compute_stream):
+                            y_part_off = off_pre[l](x_pre, ids_pre, wts_pre, num_valid_tokens=nv_part).clone()
+                            y_zero_off = off_pre[l](
+                                x_pre, ids_pre, wts_pre,
+                                num_valid_tokens=torch.tensor([0], dtype=torch.int32, device=device),
+                            ).clone()
+                        compute_stream.synchronize()
+                        cos_part = torch.nn.functional.cosine_similarity(
+                            y_part_off[:20].float().reshape(-1), y_pre_ref[:20].float().reshape(-1), dim=0
+                        ).item()
+                        assert cos_part >= 0.9995, f"{regime} L{l} prefill partial cos={cos_part:.6f}"
+                        assert torch.all(y_part_off[20:] == 0), f"{regime} L{l} invalid rows must be zero"
+                        assert torch.all(y_zero_off == 0), f"{regime} L{l} zero valid tokens must yield zero"
+
+                    if regime == "full_vram":
+                        # Verify inactive stale active_expert_ids slots are cleared to -1 and not decoded.
+                        tok0_experts = set(ids_dec[0].tolist())
+                        stale_e = next(e for e in range(E) if e not in tok0_experts)
+                        rt.active_expert_ids.fill_(stale_e)
+                        rt.stg_csf_exp_w1s[stale_e].fill_(0xAB)
+                        rt.stg_csf_exp_w2s[stale_e].fill_(0xAB)
+                        nv_one = torch.tensor([1], dtype=torch.int32, device=device)
+                        with torch.cuda.stream(compute_stream):
+                            y_one_off = off_dec[0](x_dec, ids_dec, wts_dec, num_valid_tokens=nv_one).clone()
+                            y_one_ref = ref_dec[0](x_dec, ids_dec, wts_dec).clone()
+                        compute_stream.synchronize()
+                        u_one = int(rt.active_count.item())
+                        assert 1 <= u_one <= top_k < cfg.s_active_decode
+                        assert torch.all(rt.active_expert_ids[u_one : cfg.s_active_decode] == -1)
+                        assert torch.all(rt.stg_csf_exp_w1s[stale_e] == 0xAB)
+                        assert torch.all(rt.stg_csf_exp_w2s[stale_e] == 0xAB)
+                        cos_one = torch.nn.functional.cosine_similarity(
+                            y_one_off[:1].float().reshape(-1), y_one_ref[:1].float().reshape(-1), dim=0
+                        ).item()
+                        assert cos_one >= 0.9995, f"partial decode cos={cos_one:.6f}"
+                        assert torch.all(y_one_off[1:] == 0)
+
+                        # Verify failed-transfer slots (gather_src_slots[u] < 0) zero staged CSF scales
+                        # without decoding the failed expert or touching inactive slots >= U.
+                        rt.active_count.fill_(2)
+                        rt.active_expert_ids.fill_(-1)
+                        rt.active_expert_ids[0] = 0
+                        rt.active_expert_ids[1] = 1
+                        rt.gather_src_slots.fill_(-1)
+                        rt.gather_src_slots[0] = 0
+                        rt.gather_src_slots[1] = -1
+                        rt.staging_tensors[2].fill_(0xCD)
+                        rt.staging_tensors[3].fill_(0xCD)
+                        rt.stg_csf_exp_w1s[1].fill_(0xEF)
+                        rt.stg_csf_exp_w2s[1].fill_(0xEF)
+                        with torch.cuda.stream(compute_stream):
+                            off_dec[0]._expand_staged_csf_scales(rt)
+                        compute_stream.synchronize()
+                        assert torch.equal(rt.staging_tensors[2][0], rt.stg_csf_exp_w1s[0])
+                        assert torch.equal(rt.staging_tensors[3][0], rt.stg_csf_exp_w2s[0])
+                        assert torch.all(rt.staging_tensors[2][1] == 0)
+                        assert torch.all(rt.staging_tensors[3][1] == 0)
+                        assert torch.all(rt.stg_csf_exp_w1s[1] == 0xEF)
+                        assert torch.all(rt.stg_csf_exp_w2s[1] == 0xEF)
+                        assert torch.all(rt.staging_tensors[2][2 : cfg.s_active_decode] == 0xCD)
+                        assert torch.all(rt.staging_tensors[3][2 : cfg.s_active_decode] == 0xCD)
+
+                        # Verify TorchInductor AOT compilation succeeds for staged resident-CSF decode.
+                        from ignition.preparation.aot import aot_forward
+                        from ignition.runtime_patches import apply as apply_runtime_patches
+
+                        apply_runtime_patches()
+
+                        def _compiled_staged_csf_decode():
+                            return off_dec[0](x_dec, ids_dec, wts_dec)
+
+                        compiled = aot_forward(_compiled_staged_csf_decode)
+                        with torch.cuda.stream(compute_stream):
+                            y_aot = compiled(_compiled_staged_csf_decode).clone()
+                            y_eager = off_dec[0](x_dec, ids_dec, wts_dec).clone()
+                        compute_stream.synchronize()
+                        cos_aot = torch.nn.functional.cosine_similarity(
+                            y_aot.float().reshape(-1), y_eager.float().reshape(-1), dim=0
+                        ).item()
+                        assert cos_aot >= 0.9999, f"AOT staged CSF decode cos={cos_aot:.6f}"
                 finally:
                     worker.stop()
     finally:

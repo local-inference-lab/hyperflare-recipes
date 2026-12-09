@@ -998,6 +998,7 @@ def test_qwen38_decoder_sm121_rank320_triton_gate_dispatch_boundary(
 def test_collective_runtimes_omits_dma_all_reduce_under_tiered_offload(monkeypatch):
     """TP>1 tiered MoE offload skips Copy Engine DmaAllReduce so AsyncTransfer channels do not deadlock."""
     from dataclasses import replace
+    import hyperflare_recipes.components.collectives as collectives_mod
     import hyperflare_recipes.recipes.qwen38.bootstrap as bootstrap_mod
 
     dma_calls: list[dict] = []
@@ -1009,7 +1010,7 @@ def test_collective_runtimes_omits_dma_all_reduce_under_tiered_offload(monkeypat
         lambda group, device, **kw: (ar_calls.append(kw), "ar-rt")[1],
     )
     monkeypatch.setattr(
-        bootstrap_mod,
+        collectives_mod,
         "create_dma_all_reduce_runtime",
         lambda group, device, **kw: (dma_calls.append(kw), "dma-rt")[1],
     )

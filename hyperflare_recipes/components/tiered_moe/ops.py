@@ -1262,12 +1262,15 @@ def _fake_add_bf16_if_active(dst, src, active_flag, cache_dir) -> None:
 
 @torch.library.custom_op(
     "flare::tiered_moe_expand_csf_scales",
-    mutates_args=("stg_w1s", "stg_w2s", "exp_w1s", "exp_w2s"),
+    mutates_args=("valid_active_ids", "stg_w1s", "stg_w2s", "exp_w1s", "exp_w2s"),
 )
 def _op_expand_csf_scales(
     csf_w1s_view: torch.Tensor,
     csf_w2s_view: torch.Tensor,
+    active_count: torch.Tensor,
     active_expert_ids: torch.Tensor,
+    gather_src_slots: torch.Tensor,
+    valid_active_ids: torch.Tensor,
     stg_w1s: torch.Tensor,
     stg_w2s: torch.Tensor,
     exp_w1s: torch.Tensor,
@@ -1276,6 +1279,7 @@ def _op_expand_csf_scales(
     hidden_size: int,
     intermediate_size: int,
     s_active: int,
+    cache_dir: str,
 ) -> None:
     from b12x._lib.quant.csf_blocks import (
         BlockStorageLayout,
@@ -1288,8 +1292,10 @@ def _op_expand_csf_scales(
         layout = BlockStorageLayout(rows, cols, num_experts, "nvfp4", group_records=True)
         storage = view.untyped_storage()
         avail = storage.nbytes() - view.storage_offset()
-        # Bound within Int32 while exposing the full exception tail beyond the uniform prefix view.
-        max_len = min(avail, layout.source_records + num_experts * rows * cols * 3, (1 << 30))
+        # Expose the full exception tail beyond the uniform prefix view and fail closed above 1 GiB.
+        max_len = min(avail, layout.source_records + num_experts * rows * cols * 3)
+        if max_len > (1 << 30):
+            raise ValueError(f"CSF scale plane byte length {max_len} exceeds 1 GiB limit ({1 << 30})")
         full = torch.empty(0, dtype=torch.uint8, device=view.device).set_(
             storage, view.storage_offset(), (max_len,)
         )
@@ -1307,21 +1313,35 @@ def _op_expand_csf_scales(
             )
         )
 
+    mod = _kernel_mod(cache_dir)
+    mod.tiered_moe_mask_csf_active_ids(
+        active_count, active_expert_ids, gather_src_slots, valid_active_ids, s_active
+    )
     p1 = _full_plane(csf_w1s_view, 2 * intermediate_size, hidden_size // 16)
     p2 = _full_plane(csf_w2s_view, hidden_size, intermediate_size // 16)
     prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)
-    active_slice = active_expert_ids[:s_active]
-    decode_nvfp4_csf_pair(p1, p2, active_slice, exp_w1s, exp_w2s, mode=0, program=prog)
-    safe_ids = active_slice.clamp(min=0)
-    torch.index_select(exp_w1s, 0, safe_ids, out=stg_w1s[:s_active])
-    torch.index_select(exp_w2s, 0, safe_ids, out=stg_w2s[:s_active])
+    decode_nvfp4_csf_pair(p1, p2, valid_active_ids[:s_active], exp_w1s, exp_w2s, mode=1, program=prog)
+    mod.tiered_moe_gather_csf_scales(
+        active_count,
+        active_expert_ids,
+        gather_src_slots,
+        exp_w1s,
+        exp_w2s,
+        stg_w1s,
+        stg_w2s,
+        num_experts,
+        s_active,
+    )
 
 
 @_op_expand_csf_scales.register_fake
 def _fake_expand_csf_scales(
     csf_w1s_view,
     csf_w2s_view,
+    active_count,
     active_expert_ids,
+    gather_src_slots,
+    valid_active_ids,
     stg_w1s,
     stg_w2s,
     exp_w1s,
@@ -1330,5 +1350,6 @@ def _fake_expand_csf_scales(
     hidden_size,
     intermediate_size,
     s_active,
+    cache_dir,
 ) -> None:
     pass

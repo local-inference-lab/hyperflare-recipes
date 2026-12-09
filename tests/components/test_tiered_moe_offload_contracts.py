@@ -2929,3 +2929,226 @@ def test_prepared_tiered_routed_experts_trellis_prefill_uses_prefill_wave_cap_fo
     assert plan_calls == [expected_wave_cap]
     assert wave_calls == [(w, expected_wave_cap) for w in range(expected_k_max)]
     assert len(add_calls) == expected_k_max
+
+
+def test_prepared_tiered_experts_rejects_csf_layout_mismatch_and_forwards_decode_probe(tmp_path, monkeypatch):
+    """Mismatched layout/layer CSF flags raise ValueError, and decode probe receives csf_inline_scales."""
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+    from hyperflare_recipes.components.tiered_moe.experts import PreparedTieredRoutedExperts
+    from hyperflare_recipes.components.tiered_moe.packer import OffloadedLayerScales
+
+    H, I, E, top_k = 256, 256, 4, 2
+    b_w1 = 2 * I * (H // 2)
+    b_w2 = H * (I // 2)
+    slab_bytes = ((b_w1 + b_w2 + 4095) // 4096) * 4096
+
+    def _make_rt(*, layout_csf: bool, layer_csf: bool, direct_pool_nvfp4: bool = True):
+        layout = SimpleNamespace(
+            slab_bytes=slab_bytes,
+            b_w1=b_w1,
+            b_w2=b_w2,
+            b_w1s=0 if layout_csf else 2 * I * (H // 16),
+            b_w2s=0 if layout_csf else H * (I // 16),
+            w1_dtype=torch.uint8,
+            w2_dtype=torch.uint8,
+            atoms_per_expert=0,
+            atom_bytes=0,
+            sfb_aligned_bytes=0,
+            i_atom=0,
+            n64_repack=False,
+            template_rep_spec=None,
+            template_impl_plan=SimpleNamespace(quant_modes=("nvfp4",), activation="silu", w13_layout="w13"),
+            csf_resident_scales=layout_csf,
+        )
+        csf_buf = torch.zeros((64,), dtype=torch.uint8) if layer_csf else None
+        lay = OffloadedLayerScales(
+            a1_gscale=torch.ones((E,), dtype=torch.float32),
+            w1_alphas=torch.ones((E,), dtype=torch.float32),
+            a2_gscale=torch.ones((E,), dtype=torch.float32),
+            w2_alphas=torch.ones((E,), dtype=torch.float32),
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=I,
+            layer=0,
+            w1_csf=csf_buf,
+            w2_csf=csf_buf,
+        )
+        cfg = TieredMoeConfig(
+            num_layers=1,
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=I,
+            top_k=top_k,
+            extents_dir=tmp_path / "ext",
+            predictor_mode="none",
+            s_active_decode=8,
+            s_active_prefill=8,
+            max_decode_tokens=4,
+        )
+        return SimpleNamespace(
+            stream_handle=0,
+            is_trellis_p8=False,
+            layout=layout,
+            config=cfg,
+            layer_scales=(lay,),
+            horizons_for_layer=lambda _l: (-1, -1),
+            router_weights=(),
+            router_biases=(),
+            direct_pool_nvfp4=direct_pool_nvfp4,
+            ensure_staging=lambda: object(),
+            staged_experts_weights=object(),
+        )
+
+    src = torch.zeros((2, H), dtype=torch.bfloat16)
+    ids = torch.zeros((2, top_k), dtype=torch.int32)
+    wts = torch.full((2, top_k), 0.5, dtype=torch.float32)
+    out = torch.zeros((2, H), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="disagree with layout.csf_resident_scales"):
+        PreparedTieredRoutedExperts(
+            src, _make_rt(layout_csf=True, layer_csf=False), 0, ids, wts, out, session=None, name="l0"
+        )
+    with pytest.raises(ValueError, match="disagree with layout.csf_resident_scales"):
+        PreparedTieredRoutedExperts(
+            src, _make_rt(layout_csf=False, layer_csf=True), 0, ids, wts, out, session=None, name="l0"
+        )
+
+    probe_kwargs: list[dict] = []
+
+    def _fake_decode_probe(**kw):
+        probe_kwargs.append(kw)
+        return False
+
+    monkeypatch.setattr(experts_mod, "direct_pool_nvfp4_slab_compatible", lambda *a, **kw: True)
+    monkeypatch.setattr(experts_mod, "nvfp4_decode_tc_supported", _fake_decode_probe)
+    monkeypatch.setattr(
+        experts_mod,
+        "PreparedRoutedExperts",
+        lambda *a, **kw: SimpleNamespace(plan=SimpleNamespace(), binding=None),
+    )
+    import b12x.moe._shared.kernels.nvfp4_decode_tc as decode_tc_mod
+    import b12x._lib.quant.csf_blocks as csf_blocks_mod
+    import b12x._lib.quant.nvfp4_csf as nvfp4_csf_mod
+
+    monkeypatch.setattr(decode_tc_mod, "validate_nvfp4_decode_tc_csf_storage", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "BlockStorageLayout",
+        lambda *a, **kw: SimpleNamespace(source_records=16),
+    )
+    monkeypatch.setattr(csf_blocks_mod, "CsfBlockPayload", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "Nvfp4CompactBlockPlane",
+        lambda *a, **kw: SimpleNamespace(geometry=(1, 1, 0, 0)),
+    )
+    monkeypatch.setattr(nvfp4_csf_mod, "compile_nvfp4_csf_pair", lambda *a, **kw: object())
+
+    prepared = PreparedTieredRoutedExperts(
+        src, _make_rt(layout_csf=True, layer_csf=True), 0, ids, wts, out, session=None, name="l0"
+    )
+    assert prepared._use_direct_pool_decode is False
+    assert probe_kwargs and probe_kwargs[-1]["csf_inline_scales"] is True
+
+
+def test_packer_releases_cpu_scale_caches_after_load_finalize_and_close(tmp_path):
+    """Packer drops per-layer and full CPU scale caches (including CSF planes) once materialized or finalized."""
+    L, E, H, I = 2, 4, 64, 64
+    cfg = TieredMoeConfig(
+        num_layers=L,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=I,
+        top_k=2,
+        extents_dir=tmp_path / "csf_cache_release",
+    )
+
+    def _make_fake_csf_experts(seed: int):
+        g = torch.Generator().manual_seed(seed)
+        w1 = torch.randint(0, 256, (E, 2 * I, H // 2), dtype=torch.uint8, generator=g)
+        w2 = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, generator=g)
+        csf1 = torch.randint(0, 256, (128,), dtype=torch.uint8, generator=g)
+        csf2 = torch.randint(0, 256, (96,), dtype=torch.uint8, generator=g)
+        impl = SimpleNamespace(
+            w1_fp4=w1,
+            w2_fp4=w2,
+            w1_blockscale=None,
+            w2_blockscale=None,
+            a1_gscale=torch.ones((E,), dtype=torch.float32),
+            w1_alphas=torch.ones((E,), dtype=torch.float32),
+            a2_gscale=torch.ones((E,), dtype=torch.float32),
+            w2_alphas=torch.ones((E,), dtype=torch.float32),
+            representation=None,
+            a4_prefill_scales=False,
+            nvfp4_csf=SimpleNamespace(
+                first=SimpleNamespace(scales=SimpleNamespace(storage=csf1)),
+                second=SimpleNamespace(scales=SimpleNamespace(storage=csf2)),
+            ),
+            plan=SimpleNamespace(quant_modes=("nvfp4",), activation="silu", w13_layout="w13"),
+        )
+        return SimpleNamespace(
+            _impl=impl,
+            plan=SimpleNamespace(geometry=SimpleNamespace(num_experts=E)),
+            num_experts=E,
+            hidden_size=H,
+            intermediate_size=I,
+        )
+
+    packer1 = TieredExpertExtentPacker(cfg)
+    for l in range(L):
+        packer1.ingest_layer(l, _make_fake_csf_experts(l + 1), device=torch.device("cpu"))
+    assert len(packer1._scales_to_save) == L
+    packer1.finalize()
+    assert packer1._scales_to_save == []
+    assert packer1._cached_scales_cpu is None
+
+    packer2 = TieredExpertExtentPacker(cfg)
+    packer2.ingest_layer(0, _make_fake_csf_experts(1), device=torch.device("cpu"))
+    assert packer2.can_reuse_cached_scales(1)
+    packer2.load_cached_layer(1, device=torch.device("cpu"))
+    assert packer2._cached_scales_cpu is not None
+    assert packer2._cached_scales_cpu[1] is None
+    assert not packer2.can_reuse_cached_scales(1)
+    packer2.finalize()
+    assert packer2._scales_to_save == []
+    assert packer2._cached_scales_cpu is None
+
+    packer3 = TieredExpertExtentPacker(cfg)
+    packer3.ingest_layer(0, _make_fake_csf_experts(1), device=torch.device("cpu"))
+    packer3.close()
+    assert packer3._scales_to_save == []
+    assert packer3._cached_scales_cpu is None
+
+
+def test_create_prefill_dma_all_reduce_runtime_helper(monkeypatch):
+    """Shared prefill DMA helper returns None under AsyncTransfer and delegates otherwise."""
+    import hyperflare_recipes.components.collectives as collectives_mod
+
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        collectives_mod,
+        "create_dma_all_reduce_runtime",
+        lambda group, device, **kw: (calls.append(kw), "dma-rt")[1],
+    )
+    assert (
+        collectives_mod.create_prefill_dma_all_reduce_runtime(
+            object(),
+            torch.device("cpu"),
+            max_tokens=4096,
+            hidden_size=2560,
+            async_transfer_enabled=True,
+        )
+        is None
+    )
+    assert calls == []
+    assert (
+        collectives_mod.create_prefill_dma_all_reduce_runtime(
+            object(),
+            torch.device("cpu"),
+            max_tokens=4096,
+            hidden_size=2560,
+            async_transfer_enabled=False,
+        )
+        == "dma-rt"
+    )
+    assert len(calls) == 1
