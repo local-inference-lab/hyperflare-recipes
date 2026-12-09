@@ -3020,7 +3020,7 @@ def test_prepared_tiered_experts_rejects_csf_layout_mismatch_and_forwards_decode
         return False
 
     monkeypatch.setattr(experts_mod, "direct_pool_nvfp4_slab_compatible", lambda *a, **kw: True)
-    monkeypatch.setattr(experts_mod, "nvfp4_decode_tc_supported", _fake_decode_probe)
+    monkeypatch.setattr(experts_mod.fused_moe, "nvfp4_decode_tc_direct_pool_supported", _fake_decode_probe)
     monkeypatch.setattr(
         experts_mod,
         "PreparedRoutedExperts",
@@ -3057,7 +3057,7 @@ def test_prepared_tiered_experts_rejects_csf_layout_mismatch_and_forwards_decode
     prefill_probe_kwargs: list[dict] = []
     monkeypatch.setattr(runtime_mod, "direct_pool_nvfp4_slab_compatible", lambda *a, **kw: True)
     monkeypatch.setattr(
-        runtime_mod,
+        runtime_mod.fused_moe,
         "nvfp4_prefill_direct_pool_supported",
         lambda **kw: (prefill_probe_kwargs.append(kw), True)[1],
     )
@@ -3195,3 +3195,93 @@ def test_create_prefill_dma_all_reduce_runtime_helper(monkeypatch):
         == "dma-rt"
     )
     assert len(calls) == 1
+
+
+def test_tiered_moe_direct_pool_uses_only_public_b12x_preparation_apis():
+    import ast
+
+    root = Path(__file__).resolve().parents[2] / "hyperflare_recipes" / "components" / "tiered_moe"
+    for name in ("experts.py", "runtime.py"):
+        src = (root / name).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=name)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("b12x.moe._shared"), (
+                    f"{name} must not import private b12x kernels: {node.module}"
+                )
+                assert not node.module.startswith("b12x._lib"), (
+                    f"{name} must not import private b12x internals: {node.module}"
+                )
+            elif isinstance(node, ast.ClassDef):
+                assert node.name not in {"_DirectPoolPlan", "_DirectPoolMemoryRequirements"}
+            elif name == "experts.py" and isinstance(node, ast.FunctionDef):
+                assert node.name != "__getstate__"
+
+
+def test_qwen38_offload_restores_prefill128_and_rectangular_low_concurrency_spec():
+    from dataclasses import replace
+
+    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE
+
+    base = PreparationConfig(parameters=QWEN4_35B_RECIPE.parameters)
+    assert base.prefill_capacities[0] == 256
+    assert base.packed_verification is True
+
+    offload_c4 = PreparationConfig(
+        parameters=replace(
+            base.parameters,
+            max_concurrency=4,
+            tiered_moe_offload=TieredMoeOffloadParameters(enabled=True, offload_only=True),
+            speculation=replace(base.parameters.speculation, graph_budget=None),
+        )
+    )
+    assert offload_c4.prefill_capacities[0] == 128
+    assert offload_c4.packed_verification is False
+    assert (1, 2, 2) in offload_c4.speculative_round_shapes
+    assert (2, 3, 6) in offload_c4.speculative_round_shapes
+    assert (4, 2, 8) in offload_c4.speculative_round_shapes
+
+    # High-concurrency offload keeps packed verification when max_active > 4.
+    offload_c8 = PreparationConfig(
+        parameters=replace(
+            base.parameters,
+            max_concurrency=8,
+            tiered_moe_offload=TieredMoeOffloadParameters(enabled=True, offload_only=True),
+            speculation=replace(base.parameters.speculation, graph_budget=None),
+        )
+    )
+    assert offload_c8.prefill_capacities[0] == 128
+    assert offload_c8.packed_verification is True
+
+
+def test_prepared_tiered_routed_experts_rejects_invalid_reserve_sms(tmp_path):
+    cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=8,
+        hidden_size=64,
+        intermediate_size=64,
+        top_k=2,
+        extents_dir=tmp_path / "ext",
+        predictor_mode="none",
+    )
+    rt = SimpleNamespace(
+        stream_handle=0,
+        is_trellis_p8=False,
+        layout=SimpleNamespace(slab_bytes=256, b_w1=64, b_w2=64, b_w1s=16, b_w2s=16),
+        config=cfg,
+        layer_scales=(_dummy_scales(layer=0),),
+        horizons_for_layer=lambda _layer: (-1, -1),
+        router_weights=(),
+        router_biases=(),
+    )
+    src = torch.zeros((2, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    wts = torch.full((2, 2), 0.5, dtype=torch.float32)
+    out = torch.zeros((2, 64), dtype=torch.bfloat16)
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="reserve_sms"):
+            PreparedTieredRoutedExperts(
+                src, rt, 0, ids, wts, out, session=None, name="l0.experts", reserve_sms=bad
+            )

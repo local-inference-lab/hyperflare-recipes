@@ -1353,3 +1353,96 @@ def _fake_expand_csf_scales(
     cache_dir,
 ) -> None:
     pass
+
+
+class _RetainedProgramHandle:
+    """Picklable wrapper holding retained compiled programs for staged CSF expansion."""
+
+    def __init__(self, retained: Any) -> None:
+        self._retained = retained
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"_retained": None}
+
+
+def validate_and_slice_resident_csf(
+    w1_csf: torch.Tensor,
+    w2_csf: torch.Tensor,
+    *,
+    hidden: int,
+    inter: int,
+    num_experts: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Validate resident CSF scale allocations and return uniform-shape prefix views."""
+    from b12x._lib.quant.csf_blocks import BlockStorageLayout
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import validate_nvfp4_decode_tc_csf_storage
+
+    validate_nvfp4_decode_tc_csf_storage(
+        w1_csf,
+        rows=2 * inter,
+        columns=hidden // 16,
+        num_experts=num_experts,
+        device=device,
+        name="w1_csf",
+    )
+    validate_nvfp4_decode_tc_csf_storage(
+        w2_csf,
+        rows=hidden,
+        columns=inter // 16,
+        num_experts=num_experts,
+        device=device,
+        name="w2_csf",
+    )
+    csf1_layout = BlockStorageLayout(
+        2 * inter, hidden // 16, num_experts, "nvfp4", group_records=True
+    )
+    csf2_layout = BlockStorageLayout(
+        hidden, inter // 16, num_experts, "nvfp4", group_records=True
+    )
+    return w1_csf[: csf1_layout.source_records], w2_csf[: csf2_layout.source_records]
+
+
+def precompile_staged_csf_scales(
+    w1_csf: torch.Tensor,
+    w2_csf: torch.Tensor,
+    *,
+    hidden: int,
+    inter: int,
+    num_experts: int,
+) -> _RetainedProgramHandle:
+    """Precompile and retain the staged CSF pair decompression kernel outside CUDA graph capture."""
+    from b12x._lib.compile_plan import retain_compiled_programs
+    from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
+    from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
+
+    p1 = Nvfp4CompactBlockPlane(
+        CsfBlockPayload(
+            w1_csf,
+            rows=2 * inter,
+            columns=hidden // 16,
+            num_experts=num_experts,
+            quantization="nvfp4",
+            native_codes=True,
+            group_record_bytes=3,
+            destination=0,
+            sections=1,
+        )
+    )
+    p2 = Nvfp4CompactBlockPlane(
+        CsfBlockPayload(
+            w2_csf,
+            rows=hidden,
+            columns=inter // 16,
+            num_experts=num_experts,
+            quantization="nvfp4",
+            native_codes=True,
+            group_record_bytes=3,
+            destination=0,
+            sections=1,
+        )
+    )
+    with retain_compiled_programs() as retained:
+        prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)
+        retained.owners[id(prog)] = prog
+    return _RetainedProgramHandle(retained)

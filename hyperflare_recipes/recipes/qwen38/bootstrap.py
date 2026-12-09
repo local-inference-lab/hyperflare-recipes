@@ -328,7 +328,15 @@ class PreparationConfig(BasePreparationConfig):
 
     @property
     def packed_verification(self) -> bool:
-        return bool(self.parameters.speculation and self.parameters.speculation.packed_verification)
+        if not (self.parameters.speculation and self.parameters.speculation.packed_verification):
+            return False
+        if (
+            self.tiered_moe_offload.enabled
+            and self.max_active <= 4
+            and self.parameters.speculation.graph_budget is None
+        ):
+            return False
+        return True
 
     @property
     def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
@@ -362,7 +370,10 @@ class PreparationConfig(BasePreparationConfig):
     def prefill_capacities(self) -> tuple[int, ...]:
         from ignition.components.capacity import prefill_capacities
 
-        return prefill_capacities(self.prefill_chunk_size)
+        caps = prefill_capacities(self.prefill_chunk_size)
+        if self.tiered_moe_offload.enabled and 128 < self.prefill_chunk_size and 128 not in caps:
+            return (128, *caps)
+        return caps
 
     @property
     def completion_token_capacity(self):

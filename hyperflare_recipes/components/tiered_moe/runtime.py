@@ -15,9 +15,6 @@ from safetensors.torch import load_file
 import torch
 
 from b12x.moe import fused_moe
-from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
-    nvfp4_prefill_direct_pool_supported,
-)
 from hyperflare_recipes.components.tiered_moe.ops import (
     _op_embed_prefetch,
     _op_join_predict,
@@ -115,7 +112,7 @@ def supports_direct_pool_nvfp4(
     w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
     probe_kwargs: dict[str, Any] = {"csf_inline_scales": True} if csf_resident else {}
     return bool(
-        nvfp4_prefill_direct_pool_supported(
+        fused_moe.nvfp4_prefill_direct_pool_supported(
             k=hidden,
             inter=inter,
             m=16,

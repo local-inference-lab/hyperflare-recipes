@@ -2159,7 +2159,7 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_zero_staging_decode_and_prefill_parit
             off_dec = [
                 PreparedRoutedExperts(
                     x_dec, scales[l], ids_dec, wts_dec, out_dec_off,
-                    session=session, name=f"off_dec_l{l}", workspace=arena,
+                    session=session, name=f"off_dec_l{l}", workspace=arena, reserve_sms=8,
                 ).functional(session=session)
                 for l in range(L)
             ]
@@ -2173,7 +2173,7 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_zero_staging_decode_and_prefill_parit
             off_pre = [
                 PreparedRoutedExperts(
                     x_pre, scales[l], ids_pre, wts_pre, out_pre_off,
-                    session=session, name=f"off_pre_l{l}", workspace=arena,
+                    session=session, name=f"off_pre_l{l}", workspace=arena, reserve_sms=8,
                 ).functional(session=session)
                 for l in range(L)
             ]
@@ -2186,8 +2186,13 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_zero_staging_decode_and_prefill_parit
             for l in range(L):
                 assert off_dec[l]._use_direct_pool_decode is True
                 assert off_dec[l].staged is None
+                assert off_dec[l].plan.component_id == "moe.nvfp4_decode_tc_direct_pool"
+                assert off_dec[l].workspace_nbytes == off_dec[l].plan.scratch_specs()[0].nbytes > 0
                 assert off_pre[l]._use_direct_pool_prefill is True
                 assert off_pre[l].staged is None
+                assert off_pre[l].plan.component_id == "moe.nvfp4_prefill_direct_pool"
+                assert off_pre[l].plan.query.reserve_sms == 8
+                assert off_pre[l].workspace_nbytes == off_pre[l].plan.scratch_specs()[0].nbytes > 0
 
             compute_stream = torch.cuda.Stream(device=device)
             # Test across 3 residency regimes: 100% VRAM, partial VRAM + RAM, and 0% persistent VRAM (pure bypass).
