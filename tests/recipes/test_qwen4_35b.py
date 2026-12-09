@@ -219,7 +219,7 @@ def test_qwen_moe_weights_load_gates_experts_a4_prefill_by_layer_format(monkeypa
         device=torch.device("cpu"),
         shard=SimpleNamespace(world_size=1),
         quantization={},
-        load_tensor=lambda _name: torch.zeros(1),
+        load_tensor=lambda _name, *, temporary=False: torch.zeros(1),
         load_experts=lambda layer, scale_scratch=None: prepared_by_layer[layer],
     )
     assert qwen_moe.QwenMoeWeights.load(loader_with_plan, 0).experts_a4_prefill is False
@@ -234,7 +234,7 @@ def test_qwen_moe_weights_load_gates_experts_a4_prefill_by_layer_format(monkeypa
             "model.language_model.layers.0.mlp.experts": {"quant_algo": "MXFP8", "group_size": 32},
             "model.language_model.layers.16.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
         },
-        load_tensor=lambda _name: torch.zeros(1),
+        load_tensor=lambda _name, *, temporary=False: torch.zeros(1),
         load_experts=lambda _layer, scale_scratch=None: "offloaded_scales",
     )
     assert qwen_moe.QwenMoeWeights.load(loader_fallback, 0).experts_a4_prefill is False
@@ -259,7 +259,7 @@ def test_qwen_moe_weights_load_gates_experts_a4_prefill_by_layer_format(monkeypa
         device=torch.device("cuda", 0),
         shard=SimpleNamespace(world_size=2),
         quantization={},
-        load_tensor=lambda _name: torch.zeros(1),
+        load_tensor=lambda _name, *, temporary=False: torch.zeros(1),
         load_experts=lambda layer, scale_scratch=None: prepared_sm120[layer],
     )
     assert qwen_moe.QwenMoeWeights.load(loader_sm120_tp2, 4).shared_replicated is None

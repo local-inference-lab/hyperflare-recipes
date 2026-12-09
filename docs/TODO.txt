@@ -285,10 +285,6 @@
     by continuation. Close when matched TP4 PCIe and RoCE export and
     serving runs pass parity and performance validation.
 
-[ ] Correct the QSA tuning label in hyperflare_recipes/recipes/qwen38/tuning.py, which
-    reads "fixed attention_splits=16" while the QSA declaration uses the
-    library's default partition policy (docs/model-development.md).
-
 [ ] Qualify GLM full-model numerical acceptance for its sparse-selection and
     atomic-reduction paths: component bounds on matched operands and measured
     repeatability. See NVIDIA/hyperflare-inference/docs/performance-work.md.
@@ -430,9 +426,10 @@
     CPU and single-GPU SM120 CUDA tests; close after matched TP4 checkpoint
     export and native serving validation complete.
 
-[ ] Qualify multi-host RoCE sharded QSA on `Qwen4-35B-A3B` RoCE, TP4 RoCE,
-    SM120, and SM103. Close when `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py`
-    and exported-core serving pass numerical parity on each target.
+[ ] Qualify multi-host RoCE sharded QSA on TP4 RoCE, SM120, and SM103
+    (TP2 ConnectX-7 RoCE on SM121/GB10 is qualified). Close when
+    `tests/recipes/test_qwen38_roce_sharded_qsa_cuda.py` and exported-core
+    serving pass numerical parity on each remaining target.
 
 [ ] Measure native serving throughput and speculative acceptance for tiered MoE
     offload with default speculative draft depth 5 versus depth 3
@@ -441,12 +438,6 @@
     is covered only by parameter-resolution tests. Close when a regenerated
     offload core at draft depth 5 is compared against depth 3 under matched
     prompts and cache budgets.
-
-[ ] Run a full single-GPU (TP1) SM121 `ignition export` for `qwen4-35b-a3b`
-    to measure exported `graph_bytes` / `operator_scratch_bytes` and KV-page
-    capacity impact of the unsharded SM121 QSA score workspace cap (~1.008 GiB
-    at 4,096 prefill rows). Close when TP1 SM121 export and serving parity are
-    recorded.
 
 [ ] Complete DeepSeek V4.1 TrellisMX (`2.35 bpw`) locked-environment serving
     and architecture qualification: pin companion `local-inference-lab/flashinfer#228`
@@ -458,6 +449,20 @@
     TrellisMX offload targets. Close once locked exported-core serving passes
     on each supported SM120 topology and unsupported architectures remain
     explicitly rejected.
+
+[ ] Qualify SM120 TP2 row-sharded A4 prefill
+    (`test_qwen38_pipelined_prefill_cuda.py`) with packed `[E+16, H]`
+    `router_and_gate` gate reuse (SM121 TP1 default-on fused PLE + packed
+    `router_and_gate` and opt-in `--speculative-method dflash2 --online-mxfp8
+    --online-mxfp8-scope all` exported-core serving + `--reuse-weights` reload
+    and KLD ablation are verified on GB10).
+
+[ ] Qualify Inkling 2 DSpark FP8 E4M3 draft KV caches on Small TP4, SM103, and
+    SM121, and measure live MTP mean accepted tokens per round against matched
+    BF16-draft cores (Mini TP1 SM120 live export/serving was validated with
+    `--no-compile`, as compiled export is blocked by pre-existing
+    `inkling2/attention.py:261`). Close when TP4/SM103/SM121 runs and
+    acceptance-rate comparisons are recorded.
 
 [ ] Qualify `qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, and `qwen4-35b-a3b-hybrid`
     at TP2/TP4 on SM120/121, and qualify all-NVFP4 `qwen4-35b-a3b` on SM103

@@ -77,9 +77,10 @@ def test_mtp_expert_quantization_flag_scope_validation_and_identity():
     assert isinstance(base, Qwen38Checkpoint) and base.bf16_mtp_experts is True
     adjusted = params_mtp.adjust_weights_bytes(25_000_000_000, ctx)
     assert adjusted < 25_000_000_000
+    router_pad_bytes = QWEN4_35B_GEOMETRY.num_hidden_layers * 15 * QWEN4_35B_GEOMETRY.hidden_size * 2
     non_bf16_ckpt = dataclasses.replace(base, bf16_mtp_experts=False)
     ctx_non_bf16 = ParameterContext(recipe=QWEN4_35B_RECIPE, checkpoint=non_bf16_ckpt, world_size=1, gpus=(_gpu(32),))
-    assert params_mtp.adjust_weights_bytes(25_000_000_000, ctx_non_bf16) == 25_000_000_000
+    assert params_mtp.adjust_weights_bytes(25_000_000_000, ctx_non_bf16) == 25_000_000_000 + router_pad_bytes
 
     manifest = SimpleNamespace(
         geometry=QWEN4_35B_GEOMETRY,
