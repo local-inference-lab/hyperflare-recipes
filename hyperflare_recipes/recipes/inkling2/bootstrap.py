@@ -3,7 +3,6 @@
 
 """Prepare Inkling 2 text, vision and complete DSpark generation graphs."""
 
-import contextlib
 from functools import partial
 import hashlib
 import json

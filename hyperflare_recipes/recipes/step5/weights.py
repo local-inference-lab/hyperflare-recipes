@@ -9,7 +9,6 @@ from functools import cached_property
 
 import torch
 from ignition.preparation.persistent import (
-    active_core_storage,
     allocated_tensor_bytes,
     persistent_empty,
     persistent_zeros,
@@ -20,6 +19,7 @@ from hyperflare_recipes.components.weights import (
     MLPWeights,
     _aligned_range,
     quantize_bf16_linear_as_mxfp8,
+    retained_storage_context,
 )
 
 from .config import ModelConfig
@@ -96,13 +96,7 @@ class Step5WeightLoader(DirectWeightLoader):
         first, last = self.shard.partition(c["moe_intermediate_size"], alignment=32)
         padded = (last - first + 127) // 128 * 128
         # Routed layers run serially; A4 and padded A16 layouts share these allocations.
-        storage = active_core_storage()
-        pool_ctx = (
-            nullcontext()
-            if storage is None
-            else storage.retained_storage()
-        )
-        with pool_ctx:
+        with retained_storage_context():
             return tuple(torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device)
                 for shape in ((c["moe_num_experts"], 2 * padded, c["hidden_size"] // 16),
                               (c["moe_num_experts"], c["hidden_size"], padded // 16)))

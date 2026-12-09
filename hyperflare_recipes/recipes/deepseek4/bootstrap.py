@@ -4,7 +4,6 @@
 
 """Prepare V4 vision, C4/C128 attention, and integrated DSpark graph catalogs."""
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace

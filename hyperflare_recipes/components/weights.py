@@ -23,6 +23,12 @@ from ignition.preparation.rebuild_manifest import declare_container_fields, weig
 from ignition.progress import phase
 from ignition.preparation.quantization import linear_format, projection_group_format, quantized_layers
 
+
+def retained_storage_context():
+    """Return a context routing retained mutable allocations outside any active transient pool."""
+    storage = active_core_storage()
+    return nullcontext() if storage is None else storage.retained_storage()
+
 # Weight-bearing fields of external b12x containers. Every other field of these
 # types is runtime state: scale-expansion scratch buffers, planner representations,
 # cached plans, and mutability counters, whose bytes are never stored as weights.
@@ -1806,13 +1812,7 @@ class DirectWeightLoader:
         local, count = last - first, len(prefixes)
         key = count, hidden_size, local
         if key not in scale_scratch:
-            storage = active_core_storage()
-            pool_ctx = (
-                nullcontext()
-                if storage is None
-                else storage.retained_storage()
-            )
-            with pool_ctx:
+            with retained_storage_context():
                 scale_scratch[key] = tuple(
                     torch.empty(shape, dtype=torch.uint8, device=self.device)
                     for shape in ((count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size))

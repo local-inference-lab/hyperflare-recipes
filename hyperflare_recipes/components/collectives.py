@@ -560,7 +560,7 @@ class PreparedAllReduce:
                     return PreparedCall(
                         run=lambda: state.all_reduce(source, out=output, addend=zero_addend),
                         output=output,
-                        owners=(runtime, zero_addend),
+                        owners=(runtime,),
                     )
                 return PreparedCall(run=lambda: state.all_reduce(source, out=output), output=output,
                                     owners=(runtime,))
@@ -609,7 +609,7 @@ class PreparedAllReduce:
                             run=call.run,
                             output=call.output,
                             capture_safe=call.capture_safe,
-                            owners=(*call.owners, runtime, zero_addend),
+                            owners=(*call.owners, runtime),
                         )
                     return pcie.twoshot_prepared_call(state, payload=source, out=output)
                 state.bind_input(source)
@@ -617,7 +617,7 @@ class PreparedAllReduce:
                     run=((lambda: state.run_plain(source, output, addend=zero_addend))
                          if zero_addend is not None else (lambda: state.run_plain(source, output))),
                     output=output,
-                    owners=(runtime,) if zero_addend is None else (runtime, zero_addend),
+                    owners=(runtime,),
                 )
 
         ranks = tuple(dist.get_process_group_ranks(group))
@@ -907,7 +907,7 @@ class PreparedReduceScatter:
                     return PreparedCall(
                         run=lambda: state.reduce_scatter(source, out=output, addend=zero_addend),
                         output=output,
-                        owners=(runtime, source, output, zero_addend),
+                        owners=(runtime, source, output),
                     )
                 return PreparedCall(run=lambda: state.reduce_scatter(source, out=output), output=output,
                                     owners=(runtime, source, output))

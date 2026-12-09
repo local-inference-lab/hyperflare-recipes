@@ -4,7 +4,6 @@
 
 """Prepare a single-GPU dense Qwen text and image graph catalog with device-resident state."""
 
-import contextlib
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from functools import partial
 import hashlib

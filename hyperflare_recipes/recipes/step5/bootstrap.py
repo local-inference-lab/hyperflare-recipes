@@ -4,7 +4,6 @@
 
 """Prepare Step-5 text, MTP, and image graphs for the shared native runtime."""
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace

@@ -4,7 +4,6 @@
 
 """Prepare Kimi K3 text and image graphs with tensor-parallel decoder storage."""
 
-import contextlib
 from dataclasses import dataclass, field, fields as dataclass_fields, replace
 import hashlib
 import json
@@ -371,7 +370,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         world_size=shard.world_size,
     )
     replicate_routers = bool(tiered.enabled and tiered.config is not None and tiered.config.predictor_mode != "none")
-    with core_storage.transient(allow_pinned=True):
+    with core_storage.transient():
         peers = None if group is None or core_storage.peer_storage is None else (group, core_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
                                     draft_checkpoint=config.draft_checkpoint if config.drafting else None, peers=peers,
@@ -786,13 +785,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         torch.cuda.empty_cache()
 
         if decoder_buffers.row_tuning is not None and decoder_buffers.row_tuning.choices:
-            with phase(progress, "Tune four-row reduction epilogues"), core_storage.transient(allow_pinned=True):
+            with phase(progress, "Tune four-row reduction epilogues"), core_storage.transient():
                 tuning["row_reductions"] = decoder_buffers.row_tuning.tune(session)
 
         if context is not None and getattr(context, "selection_tuning", None) is not None:
             with phase(progress, "Tune sparse candidate compositions"):
                 tuning["candidate_compositions"] = context.selection_tuning.tune(
-                    session, transient=lambda: core_storage.transient(allow_pinned=True))
+                    session, transient=core_storage.transient)
 
         gc.collect()
         torch.cuda.empty_cache()

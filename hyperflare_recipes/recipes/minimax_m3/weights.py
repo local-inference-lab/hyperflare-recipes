@@ -9,9 +9,8 @@ from functools import cached_property
 
 import torch
 
-from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
+from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights, retained_storage_context
 from ignition.preparation.persistent import (
-    active_core_storage,
     allocated_tensor_bytes,
     persistent_empty,
     persistent_zeros,
@@ -186,9 +185,7 @@ class MiniMaxWeightLoader(DirectWeightLoader):
                 key = len(names), c["hidden_size"], local
                 if key not in self.expert_scale_scratch:
                     e, h, n = key
-                    storage = active_core_storage()
-                    pool_ctx = nullcontext() if storage is None else storage.retained_storage()
-                    with pool_ctx:
+                    with retained_storage_context():
                         self.expert_scale_scratch[key] = tuple(
                             torch.empty(shape, dtype=torch.uint8, device=self.device)
                             for shape in ((e, 2 * n, h // 16), (e, h, n // 16)))
