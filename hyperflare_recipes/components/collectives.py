@@ -188,6 +188,34 @@ def create_dma_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc
     return DmaAllReduce(exchange_group=group, device=device, max_bytes=max_tokens * hidden_size * element_bytes, ipc=ipc)
 
 
+def create_prefill_dma_all_reduce_runtime(
+    group,
+    device,
+    *,
+    max_tokens,
+    hidden_size,
+    ipc=None,
+    element_bytes=2,
+    async_transfer_enabled: bool = False,
+):
+    """Allocate a copy-engine prefill all-reduce runtime, or return None when AsyncTransfer is active.
+
+    Helios rejects combining peer DMA copy nodes with AsyncTransfer channels, so recipes using
+    tiered MoE offloading or other AsyncTransfer channels omit the DMA ring and route prefill
+    reductions through the SM AllReduce runtime.
+    """
+    if async_transfer_enabled:
+        return None
+    return create_dma_all_reduce_runtime(
+        group,
+        device,
+        max_tokens=max_tokens,
+        hidden_size=hidden_size,
+        ipc=ipc,
+        element_bytes=element_bytes,
+    )
+
+
 def packed_broadcast_layout(fields):
     """Return byte offsets and extent for eight-byte-aligned typed fields."""
     offsets, size = [], 0

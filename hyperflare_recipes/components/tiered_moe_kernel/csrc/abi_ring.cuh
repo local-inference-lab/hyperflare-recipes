@@ -32,6 +32,7 @@ constexpr uint32_t PRIO_WARM = 2;
 constexpr uint32_t STATE_RUNNING = 1;
 constexpr uint32_t FLAG_DEVICE_COMPLETIONS = 1u << 0;
 constexpr uint64_t BOUNCE_HOST_OFFSET = 0xffffffffffffffffULL;
+constexpr uint64_t COMPLETION_ERROR_BIT = 1ULL << 63;
 
 constexpr int SMEM_CAP = 1024;
 constexpr int MAX_STAGING_SLOTS = 256;
@@ -109,6 +110,10 @@ __device__ __forceinline__ uint64_t ld_acquire_gpu_u64(const uint64_t* ptr) {
 
 __device__ __forceinline__ uint64_t ld_comp_u64(const uint64_t* ptr, bool is_dev) {
     return is_dev ? ld_acquire_gpu_u64(ptr) : ld_acquire_sys_u64(ptr);
+}
+
+__device__ __forceinline__ bool comp_is_error(uint64_t val) {
+    return (val & COMPLETION_ERROR_BIT) != 0ULL;
 }
 
 __device__ __forceinline__ uint64_t shfl_down_u64(uint64_t v, int off) {
@@ -252,7 +257,14 @@ __device__ __forceinline__ bool wait_cookie(
     bool is_dev
 ) {
     uint32_t spins = 0;
-    while (ld_comp_u64(comp + slot, is_dev) < expected) {
+    while (true) {
+        const uint64_t val = ld_comp_u64(comp + slot, is_dev);
+        if (comp_is_error(val)) {
+            return false;
+        }
+        if (val >= expected) {
+            return true;
+        }
         if ((++spins & 0x3ffffu) == 0u) {
             if (ld_acquire_sys_u32(&hdr->worker_state) != STATE_RUNNING) return false;
         }
@@ -260,7 +272,6 @@ __device__ __forceinline__ bool wait_cookie(
         __nanosleep(64);
 #endif
     }
-    return true;
 }
 
 // Parallel 256-thread argmin over SMEM u64 array `scores[0..cap)`.
@@ -575,26 +586,32 @@ __device__ __forceinline__ bool acquire_cookie_group(
     if (cur >= part_len) cur = 0;
     const uint32_t base = (priority == PRIO_DEMAND) ? cur : (half + cur);
 
-    if (comp_slot_expected != nullptr) {
+    if (comp != nullptr) {
         const uint64_t cur_cookie = static_cast<uint64_t>(dir_meta[9]);
         const uint64_t cur_gen_mask = cur_cookie & 0x7fffff0000000000ULL;
         bool flushed = false;
         for (uint32_t k = 0; k < count; ++k) {
             const uint32_t slot = comp_group_slot(comp_slots, base, k);
-            const uint64_t prev = comp_slot_expected[slot];
-            const bool prev_live = (prev > 0)
-                && ((prev & 0x7fffff0000000000ULL) == cur_gen_mask)
-                && (prev <= cur_cookie);
-            if (prev_live && ld_comp_u64(comp + slot, is_dev) < prev) {
-                if (!blocking) {
-                    return false;
-                }
-                if (!flushed) {
-                    commit_ring_tail(hdr, ring_cap, tail);
-                    flushed = true;
-                }
-                if (!wait_cookie(hdr, comp, slot, prev, is_dev)) {
-                    return false;
+            const uint64_t val = ld_comp_u64(comp + slot, is_dev);
+            if (comp_is_error(val)) {
+                return false;
+            }
+            if (comp_slot_expected != nullptr) {
+                const uint64_t prev = comp_slot_expected[slot];
+                const bool prev_live = (prev > 0)
+                    && ((prev & 0x7fffff0000000000ULL) == cur_gen_mask)
+                    && (prev <= cur_cookie);
+                if (prev_live && val < prev) {
+                    if (!blocking) {
+                        return false;
+                    }
+                    if (!flushed) {
+                        commit_ring_tail(hdr, ring_cap, tail);
+                        flushed = true;
+                    }
+                    if (!wait_cookie(hdr, comp, slot, prev, is_dev)) {
+                        return false;
+                    }
                 }
             }
         }
@@ -621,7 +638,8 @@ __device__ __forceinline__ bool acquire_cookie_group(
 }
 
 // Check that all `n_cmds` contiguous completion slots starting at `base` (within its partition)
-// reached `>= cookie`, handling out-of-order io_uring completions across multi-extent reads.
+// reached `>= cookie` without a bit-63 fault sentinel, handling out-of-order io_uring completions
+// across multi-extent reads.
 __device__ __forceinline__ bool slot_group_done(
     const uint64_t* comp,
     uint32_t comp_slots,
@@ -634,7 +652,8 @@ __device__ __forceinline__ bool slot_group_done(
     const uint32_t count = (n_cmds > 0) ? static_cast<uint32_t>(n_cmds) : 1u;
     for (uint32_t k = 0; k < count; ++k) {
         const uint32_t slot = comp_group_slot(comp_slots, static_cast<uint32_t>(base), k);
-        if (ld_comp_u64(comp + slot, is_dev) < cookie) {
+        const uint64_t val = ld_comp_u64(comp + slot, is_dev);
+        if (comp_is_error(val) || val < cookie) {
             return false;
         }
     }

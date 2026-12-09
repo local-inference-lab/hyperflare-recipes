@@ -56,7 +56,7 @@ from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .frontend import chat_template_asset
 from .pool import ContinuationPool, continuation_layout, page_bytes
-from .weights import ModelWeights
+from .weights import ModelWeights, NRV2_MOCK_MODES, inspect_nemotron_checkpoint
 from .vision import PATCH_CAPACITIES, FEATURES, HIDDEN, VisionInputs, VisionScratch, PreparedVision
 from .vision_state import PreparedVisionGeneration
 from .recipe import NemotronHParameters, RECIPE
@@ -80,6 +80,7 @@ class PreparationConfig(BasePreparationConfig):
     hub_cache: Path | None = None
     draft_checkpoint: Path | None = None
     benchmark_selection: BenchmarkSelection | None = None
+    nrv2_mock_mode: str | None = None
 
     @property
     def native_dense_activations(self) -> bool:
@@ -88,6 +89,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
+
+    @property
+    def draft_body_quantization(self) -> str | None:
+        return self.parameters.effective_draft_body_quantization()
 
     @property
     def speculative_round_shapes(self):
@@ -159,6 +164,18 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Nemotron-H prefill chunk must be 128-aligned and fit the context")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
+        if self.nrv2_mock_mode is not None and self.nrv2_mock_mode not in NRV2_MOCK_MODES:
+            raise ValueError(f"unsupported NRV2 mock mode: {self.nrv2_mock_mode!r}")
+        if (self.parameters.online_mxfp8.enabled
+                and self.parameters.draft_quantization.draft_body_quantization not in (None, "mxfp8")):
+            raise ValueError(
+                "online_mxfp8 conflicts with draft_body_quantization="
+                f"{self.parameters.draft_quantization.draft_body_quantization!r}"
+            )
+        if self.draft_body_quantization not in (None, "mxfp8", "nvfp4"):
+            raise ValueError(f"unsupported draft_body_quantization: {self.draft_body_quantization!r}")
+        if self.draft_body_quantization is not None and self.draft_checkpoint is None:
+            raise ValueError("draft body quantization requires an enabled draft checkpoint")
 
     @property
     def preparation_pages(self):
@@ -202,23 +219,18 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     device = torch.device("cuda", device_ordinal)
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
-        manifest = inspect_indexed_checkpoint(snapshot)
+        manifest = inspect_nemotron_checkpoint(snapshot)
     transient = contextlib.ExitStack()
+    # Model state construction retains serving buffers while retiring construction temporaries.
     transient.enter_context(core_storage.transient(allow_pinned=True))
     draft_checkpoint = config.draft_checkpoint
     if draft_checkpoint is not None and not (Path(draft_checkpoint) / "config.json").is_file():
-        from huggingface_hub import snapshot_download
-        from .draft_config import draft_source
+        from .draft_config import download_draft_checkpoint
 
-        repo, rev = draft_source("", snapshot=snapshot)
-        draft_checkpoint = Path(snapshot_download(
-            repo,
-            revision=rev,
-            cache_dir=config.hub_cache,
-            allow_patterns=("config.json", "model.safetensors"),
-        ))
+        draft_checkpoint = download_draft_checkpoint("", snapshot=snapshot, cache_dir=config.hub_cache)
     weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
-                                draft_checkpoint=draft_checkpoint)
+                                draft_checkpoint=draft_checkpoint, nrv2_mock_mode=config.nrv2_mock_mode,
+                                draft_body_quantization=config.draft_body_quantization)
     if config.context > weights.config.text["max_position_embeddings"]:
         raise ValueError(
             f"Nemotron-H context {config.context} exceeds checkpoint limit {weights.config.text['max_position_embeddings']}"
@@ -297,11 +309,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 vocabulary_collective = create_all_gather_runtime(group, device, max_rows=gather_rows,
                                                                   columns=vocabulary, ipc=ipc)
                 result_collective = create_result_broadcast_runtime(group, device, layouts=result_layouts, ipc=ipc)
-        identity = hashlib.sha256(json.dumps({
+        identity_payload = {
             "config": weights.config.text, "draft": weights.config.draft.text if drafting else None,
             "headers": [s.header_sha256 for s in manifest.shards],
             "world_size": shard.world_size,
-            "contract": "nemotron-h.graph-inputs.v1"}, sort_keys=True).encode()).hexdigest()
+            "contract": "nemotron-h.graph-inputs.v1"}
+        if config.nrv2_mock_mode is not None:
+            identity_payload["nrv2_mock_mode"] = config.nrv2_mock_mode
+        if config.draft_body_quantization is not None:
+            identity_payload["draft_body_quantization"] = config.draft_body_quantization
+        identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -387,7 +404,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         from .dflash import PreparedContext
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=collective,
                             coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                            context_factory=partial(PreparedContext, examples=examples) if enabled else None,
+                            context_factory=(
+                                partial(PreparedContext, examples=examples, compact_prefill=(mode == "prefill"))
+                                if enabled
+                                else None
+                            ),
                             sample=sample, absorb_context=enabled)
                         add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1,
                             (*inputs.buffers(), "sampling_grammar_mask", *(vision_prefill.buffers() if mode == "prefill" else ())), enabled=enabled)

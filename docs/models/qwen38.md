@@ -69,8 +69,12 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     NVFP4 routed-expert layer (all-MXFP8 checkpoints fail closed; hybrid
     checkpoints keep MXFP8 routed layers on A8).
   - `--expert-scale-compression csf`: losslessly compresses NVFP4 routed-expert
-    scales on SM120/SM121 with shared per-rank scratch; incompatible with
-    `--enable-offload`.
+    scales on SM120/SM121 with shared per-rank scratch. Works alongside
+    `--enable-offload` on W4A4 NVFP4 paths by keeping compressed CSF scales
+    resident in VRAM and offloading 2-tensor FP4 expert slabs (using zero-copy
+    direct-pool kernels when rank-local intermediate width is divisible by 128
+    and staged per-layer CSF scale expansion otherwise); incompatible with
+    `--force-moe-decode-a16` when offload is active.
   - `--enable-offload` (`--offload-only`, `--offload-predictor`): exports a
     unified fixed-residency + 3-tier MoE offload core on SM120/SM121; requires
     uniform routed-expert quantization across decoder layers (hybrid

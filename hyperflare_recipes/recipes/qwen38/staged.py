@@ -202,6 +202,8 @@ def _moe_structural_tag(moe, tiered_moe) -> tuple:
         exp.is_tiled_prefill,
         exp._use_direct_pool_decode,
         exp._use_direct_pool_prefill,
+        getattr(exp, "_csf_resident", False),
+        getattr(exp, "_is_layer_zero", False),
         exp._direct_pool_prefill_share_a1,
         exp._direct_pool_prefill_k_max,
         exp._has_tl_dma,

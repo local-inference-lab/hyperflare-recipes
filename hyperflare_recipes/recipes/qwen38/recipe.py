@@ -163,8 +163,10 @@ class Qwen38Parameters(RecipeParameters):
         if self.expert_scale_compression.encoding is not None:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
-            if self.tiered_moe_offload.uses_shared_extents:
-                raise UsageError("--expert-scale-compression cannot accompany tiered MoE offload")
+            if self.tiered_moe_offload.uses_shared_extents and self.force_moe_decode_a16:
+                raise UsageError(
+                    "--expert-scale-compression cannot accompany --force-moe-decode-a16 with tiered MoE offload"
+                )
         if (
             self.tiered_moe_offload.uses_shared_extents
             and isinstance(context.checkpoint, Qwen38Checkpoint)
@@ -206,6 +208,14 @@ class Qwen38Parameters(RecipeParameters):
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
         checkpoint = context.checkpoint
         g = _geometry_for_context(context)
+        if (
+            self.expert_scale_compression.encoding is not None
+            and self.tiered_moe_offload.enabled
+            and (self.tiered_moe_offload.offload_only or getattr(context, "command", None) != "export")
+            and context.world_size
+        ):
+            # Resident CSF scales stay in VRAM while only 2-tensor FP4 payloads offload.
+            weights_bytes += g.routed_expert_scale_bytes // context.world_size
         if (
             self.mtp_expert_quantization == "nvfp4"
             and isinstance(checkpoint, Qwen38Checkpoint)

@@ -125,7 +125,14 @@ alongside universal `ignition` flags (`--max-concurrency`,
   auto|learned|direct|none`, `--offload-predictor-weights PATH|hf://...`
   (defaulting to pinned `local-inference-lab/hyperflare-offload-predictors` when
   available), and `--offload-extents-dir DIR`. Incompatible with
-  `--mixed-prefill`, `--row-shard-prefill`, and `--expert-scale-compression csf`.
+  `--mixed-prefill` and `--row-shard-prefill`. On `qwen38` and `qwen4_35b`
+  W4A4 NVFP4 paths, `--expert-scale-compression csf` works alongside
+  `--enable-offload` by keeping compressed CSF scales resident in VRAM while
+  offloading 2-tensor FP4 expert slabs (incompatible with
+  `--force-moe-decode-a16`); other offload recipes (`deepseek41`, `kimi3`,
+  `kimi31`, `glm53`) bypass or unpack scale compression into 4-tensor slabs
+  rather than keeping compressed MXFP4 scales resident (pre-encoded `mxfp4_csf`
+  checkpoints cannot be packed into offload slabs).
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`

@@ -35,7 +35,12 @@ from ignition.preparation.tuning import with_autotune_effort
 from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
-from hyperflare_recipes.components.collectives import create_all_gather_runtime, create_all_reduce_runtime, create_dma_all_reduce_runtime, create_result_broadcast_runtime
+from hyperflare_recipes.components.collectives import (
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_prefill_dma_all_reduce_runtime,
+    create_result_broadcast_runtime,
+)
 from ignition.components.capacity import speculative_token_capacity, batch_capacities, request_capacity, serving_modes
 from ignition.components.sampling import AdmissionBuffers
 from hyperflare_recipes.recipes.qwen38.checkpoint import (
@@ -190,8 +195,14 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("MTP expert quantization must be nvfp4")
         if self.expert_scale_compression not in (None, "csf"):
             raise ValueError("expert scale compression must be None or 'csf'")
-        if self.expert_scale_compression is not None and self.tiered_moe_offload.uses_shared_extents:
-            raise ValueError("--expert-scale-compression cannot accompany tiered MoE offload")
+        if (
+            self.expert_scale_compression is not None
+            and self.tiered_moe_offload.uses_shared_extents
+            and self.force_moe_decode_a16
+        ):
+            raise ValueError(
+                "--expert-scale-compression cannot accompany --force-moe-decode-a16 with tiered MoE offload"
+            )
         if self.mtp_expert_quantization is not None and (not self.mtp or self.speculative_method != "mtp"):
             raise ValueError("--mtp-expert-quantization requires MTP speculation")
         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
@@ -579,8 +590,13 @@ def _collective_runtimes(
         group, device, max_tokens=max(config.token_capacity, draft_rows), hidden_size=reduction_width, ipc=ipc
     )
     prefill = (
-        create_dma_all_reduce_runtime(
-            group, device, max_tokens=config.prefill_chunk_size, hidden_size=reduction_width, ipc=ipc
+        create_prefill_dma_all_reduce_runtime(
+            group,
+            device,
+            max_tokens=config.prefill_chunk_size,
+            hidden_size=reduction_width,
+            ipc=ipc,
+            async_transfer_enabled=config.tiered_moe_offload.enabled,
         )
         if config.prefill_chunk_size >= _DMA_PREFILL_TOKENS
         else None
@@ -669,7 +685,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
 
         require_uniform_decoder_routed_experts(manifest.quantized_layers, g)
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+    from ignition.preparation import core_snapshot
 
+    lcm_shards = core_snapshot.current_lcm_shards()
     tiered = TieredMoeAttachment.configure(
         config.tiered_moe_offload,
         model_tag=g.name,
@@ -681,6 +699,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         s_active_decode=128, s_active_prefill=128, max_decode_tokens=12,
         is_sigmoid_router=False, k_dma=2, k_nvme=4,
         rank=shard.rank, world_size=shard.world_size,
+        lcm_shards=lcm_shards,
     )
     spans_hosts = config.hosts is not None and len(set(config.hosts)) > 1
     include_replicated_row_shard = (
@@ -833,9 +852,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             slots = config.request_capacity
             # Verification commits into each request's live row, so a request holds one row.
             state_rows = snapshots + slots
+            state_maximum = minimum_across_ranks(torch.cuda.mem_get_info(device)[1] // layout.row_bytes, group)
             state = HybridStatePool.allocate(state_rows + 1, device,
                 speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
                 backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
+                maximum_rows=state_maximum,
                 draft_config=draft_config, geometry=g)
             register_benchmark_state(
                 session, next(iter(state.gdn.values())).recurrent,
