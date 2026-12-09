@@ -464,6 +464,15 @@
     `inkling2/attention.py:261`). Close when TP4/SM103/SM121 runs and
     acceptance-rate comparisons are recorded.
 
+[ ] Qualify the fused inv-RoPE MXFP8 WO prefill MLA epilogue in DeepSeek V4.1
+    after advancing the FlashInfer pin in uv.lock past
+    local-inference-lab/flashinfer#324. Run matched TP4 SM120 ignition export
+    and native flare run parity, latency, and fixed-VRAM comparisons against
+    unfused prefill, run SM121 hardware qualification, and document the
+    qualified path in docs/models/deepseek.md. Close once the advanced
+    FlashInfer pin, matched TP4 SM120 export and serving runs, and SM121
+    qualification pass.
+
 [ ] Qualify `qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, and `qwen4-35b-a3b-hybrid`
     at TP2/TP4 on SM120/121, and qualify all-NVFP4 `qwen4-35b-a3b` on SM103
     (including verifying calibrated FP8 KV scales on SM103 where unit-scaled
