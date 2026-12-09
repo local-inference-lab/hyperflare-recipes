@@ -149,6 +149,7 @@ class PreparedTieredRoutedExperts:
         self.runtime = runtime
         self.stream_handle = runtime.stream_handle
         self.layer = layer
+        self._is_layer_zero = layer == 0
         self._layer_handle = int(layer)
         self._is_trellis_p8 = bool(getattr(runtime, "is_trellis_p8", False))
         if self._is_trellis_p8:
@@ -289,6 +290,7 @@ class PreparedTieredRoutedExperts:
             )
         )
 
+        csf_kwargs: dict[str, Any] = {"csf_inline_scales": True} if self._csf_resident else {}
         self._use_direct_pool_decode = (
             not self.is_tiled_prefill
             and base_direct_pool_ok
@@ -301,7 +303,7 @@ class PreparedTieredRoutedExperts:
                 top_k=self.top_k,
                 activation=activation,
                 w13_layout=w13_layout,
-                csf_inline_scales=self._csf_resident,
+                **csf_kwargs,
             )
         )
         self._use_direct_pool_prefill = (
@@ -317,7 +319,7 @@ class PreparedTieredRoutedExperts:
                 activation=activation,
                 w13_layout=w13_layout,
                 source_tile_m=self._direct_pool_prefill_tile_m,
-                csf_inline_scales=self._csf_resident,
+                **csf_kwargs,
             )
         )
         if self._csf_resident:
@@ -379,7 +381,7 @@ class PreparedTieredRoutedExperts:
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                     fast_math=True,
                     use_slot_map=True,
-                    csf_inline_scales=self._csf_resident,
+                    **csf_kwargs,
                     device_ordinal=source.device.index,
                 )
                 retained.owners[id(bundle)] = bundle
@@ -439,7 +441,7 @@ class PreparedTieredRoutedExperts:
                     swiglu_limit=swiglu_limit,
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                     fast_math=True,
-                    csf_inline_scales=self._csf_resident,
+                    **csf_kwargs,
                     device_ordinal=source.device.index,
                 )
                 retained.owners[id(wave_bundle)] = wave_bundle
@@ -623,6 +625,8 @@ class PreparedTieredRoutedExperts:
                 out_dp = torch.empty(
                     (self.tokens, self._direct_pool_hidden), dtype=source.dtype, device=source.device
                 )
+                # Full CSF allocations are immutable weights pre-validated in __init__.
+                csf_op_args = (self._csf_w1s_view, self._csf_w2s_view, True) if self._csf_resident else ()
                 torch.ops.b12x.nvfp4_decode_tc_direct_pool(
                     source,
                     local_ids,
@@ -648,8 +652,7 @@ class PreparedTieredRoutedExperts:
                     self._direct_pool_swiglu_limit,
                     self._direct_pool_swiglu_clamp_after_silu,
                     True,
-                    self._csf_w1s_view,
-                    self._csf_w2s_view,
+                    *csf_op_args,
                 )
                 return out_dp
 
@@ -760,8 +763,8 @@ class PreparedTieredRoutedExperts:
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
                     kv_slot_offset,
                     start_slot,
-                    run_l0_gru if self.layer == 0 else 0,
-                    l0_add_ctx if self.layer == 0 else 0,
+                    run_l0_gru if self._is_layer_zero else 0,
+                    l0_add_ctx if self._is_layer_zero else 0,
                     *var_args,
                 )
             else:
@@ -885,6 +888,8 @@ class PreparedTieredRoutedExperts:
                 self._sfb_bytes,
             )
             # Pass 0: compute all VRAM-resident experts directly from DEVICE_POOL while Cold Wave 0 transfers overlap.
+            # Full CSF allocations are immutable weights pre-validated in __init__.
+            csf_op_args = (self._csf_w1s_view, self._csf_w2s_view, True) if self._csf_resident else ()
             torch.ops.b12x.nvfp4_prefill_direct_pool_wave(
                 rt.device_pool,
                 rt.prefill_expert_tile_base,
@@ -910,8 +915,7 @@ class PreparedTieredRoutedExperts:
                 self._direct_pool_swiglu_limit,
                 self._direct_pool_swiglu_clamp_after_silu,
                 True,
-                self._csf_w1s_view,
-                self._csf_w2s_view,
+                *csf_op_args,
             )
             # Waves 0..K_max-1: enqueue wave w+1 into alternate bypass buffer, wait for wave w, and accumulate into out.
             for wave_idx in range(self._direct_pool_prefill_k_max):
@@ -962,8 +966,7 @@ class PreparedTieredRoutedExperts:
                     self._direct_pool_swiglu_limit,
                     self._direct_pool_swiglu_clamp_after_silu,
                     True,
-                    self._csf_w1s_view,
-                    self._csf_w2s_view,
+                    *csf_op_args,
                 )
             return (out, None) if defer_join else out
 

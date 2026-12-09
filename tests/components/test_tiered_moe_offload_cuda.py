@@ -2276,6 +2276,13 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_csf_resident_decode_and_prefill_parit
         pytest.skip("SM120+ required for NVFP4 direct-pool CSF kernels")
 
     from b12x.moe import fused_moe as moe
+    from b12x.moe._shared.kernels.nvfp4_prefill_direct_pool import (
+        nvfp4_prefill_direct_pool_supported,
+    )
+    if not nvfp4_prefill_direct_pool_supported(
+        k=512, inter=256, m=16, top_k=4, csf_inline_scales=True
+    ):
+        pytest.skip("b12x inline CSF direct-pool kernels require flashinfer#317")
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
     from hyperflare_recipes.components.moe import PreparedRoutedExperts
@@ -2496,6 +2503,24 @@ def test_tiered_moe_cuda_nvfp4_direct_pool_csf_resident_decode_and_prefill_parit
 
                     if regime == "full_vram":
                         assert len(worker.commands_seen) == cmds_after_init
+                        # Verify CUDA graph capture and replay with pre-validated resident CSF views.
+                        for cap_fn, ref_fn, tol in (
+                            (lambda: off_dec[0](x_dec, ids_dec, wts_dec), lambda: ref_dec[0](x_dec, ids_dec, wts_dec), 0.9995),
+                            (lambda: off_pre[0](x_pre, ids_pre, wts_pre), lambda: ref_pre[0](x_pre, ids_pre, wts_pre), 0.9999),
+                        ):
+                            with torch.cuda.stream(compute_stream):
+                                ref_y = ref_fn()
+                                _ = cap_fn()
+                            compute_stream.synchronize()
+                            g = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(g, stream=compute_stream):
+                                y_cap = cap_fn()
+                            g.replay()
+                            compute_stream.synchronize()
+                            cos_cap = torch.nn.functional.cosine_similarity(
+                                y_cap.float().reshape(-1), ref_y.float().reshape(-1), dim=0
+                            ).item()
+                            assert cos_cap >= tol, f"CUDA graph replay cos={cos_cap:.6f}"
                     else:
                         assert len(worker.commands_seen) > cmds_after_init
                 finally:

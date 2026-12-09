@@ -1061,7 +1061,7 @@ class _RepresentationSpec:
 
 @dataclass(frozen=True)
 class ExpertSlabLayout:
-    """Byte geometry of one 4 KiB-aligned packed 4-tensor b12x FP4 expert slab."""
+    """Byte geometry of one 4 KiB-aligned packed b12x FP4 expert slab (4-tensor, or 2-tensor with resident CSF scales)."""
 
     b_w1: int
     b_w2: int
@@ -1999,12 +1999,18 @@ class TieredExpertExtentPacker:
             w1s_shape = (
                 tuple(src_w1s.shape[1:])
                 if src_w1s is not None
-                else (2 * self.config.intermediate_size, self.config.hidden_size // 16)
+                else (
+                    ((2 * self.config.intermediate_size + 127) // 128) * 128,
+                    ((self.config.hidden_size // 16 + 3) // 4) * 4,
+                )
             )
             w2s_shape = (
                 tuple(src_w2s.shape[1:])
                 if src_w2s is not None
-                else (self.config.hidden_size, self.config.intermediate_size // 16)
+                else (
+                    ((self.config.hidden_size + 127) // 128) * 128,
+                    ((self.config.intermediate_size // 16 + 3) // 4) * 4,
+                )
             )
             w1s_dtype = src_w1s.dtype if src_w1s is not None else torch.float8_e4m3fn
             w2s_dtype = src_w2s.dtype if src_w2s is not None else torch.float8_e4m3fn

@@ -3050,6 +3050,49 @@ def test_prepared_tiered_experts_rejects_csf_layout_mismatch_and_forwards_decode
     assert prepared._use_direct_pool_decode is False
     assert probe_kwargs and probe_kwargs[-1]["csf_inline_scales"] is True
 
+    # Non-CSF paths omit csf_inline_scales entirely so locked flashinfer builds without
+    # inline-CSF direct-pool support remain isolated.
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime_mod
+
+    prefill_probe_kwargs: list[dict] = []
+    monkeypatch.setattr(runtime_mod, "direct_pool_nvfp4_slab_compatible", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        runtime_mod,
+        "nvfp4_prefill_direct_pool_supported",
+        lambda **kw: (prefill_probe_kwargs.append(kw), True)[1],
+    )
+    rt_plain = _make_rt(layout_csf=False, layer_csf=False)
+    assert runtime_mod.supports_direct_pool_nvfp4(rt_plain.config, rt_plain.layout, torch.device("cpu")) is True
+    assert "csf_inline_scales" not in prefill_probe_kwargs[-1]
+
+    rt_csf = _make_rt(layout_csf=True, layer_csf=True)
+    assert runtime_mod.supports_direct_pool_nvfp4(rt_csf.config, rt_csf.layout, torch.device("cpu")) is True
+    assert prefill_probe_kwargs[-1]["csf_inline_scales"] is True
+
+    probe_kwargs.clear()
+    PreparedTieredRoutedExperts(
+        src, rt_plain, 0, ids, wts, out, session=None, name="l0_plain"
+    )
+    assert probe_kwargs and "csf_inline_scales" not in probe_kwargs[-1]
+
+    # _is_layer_zero is a boolean so Dynamo/AOT staged compilation groups non-zero layers
+    # without emitting a strict layer-index guard.
+    from hyperflare_recipes.recipes.qwen38.staged import _moe_structural_tag
+
+    rt_multi = _make_rt(layout_csf=False, layer_csf=False)
+    rt_multi.layer_scales = (rt_multi.layer_scales[0],) * 3
+    p0 = PreparedTieredRoutedExperts(src, rt_multi, 0, ids, wts, out, session=None, name="l0_tag")
+    p1 = PreparedTieredRoutedExperts(src, rt_multi, 1, ids, wts, out, session=None, name="l1_tag")
+    p2 = PreparedTieredRoutedExperts(src, rt_multi, 2, ids, wts, out, session=None, name="l2_tag")
+    assert p0._is_layer_zero is True
+    assert p1._is_layer_zero is False and p2._is_layer_zero is False
+    tag = lambda p: _moe_structural_tag(
+        SimpleNamespace(experts=p, concurrent_shared=None, _packed_router_gate=False),
+        rt_multi,
+    )
+    assert tag(p0) != tag(p1)
+    assert tag(p1) == tag(p2)
+
 
 def test_packer_releases_cpu_scale_caches_after_load_finalize_and_close(tmp_path):
     """Packer drops per-layer and full CPU scale caches (including CSF planes) once materialized or finalized."""

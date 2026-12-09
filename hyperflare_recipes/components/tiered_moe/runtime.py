@@ -102,7 +102,7 @@ def supports_direct_pool_nvfp4(
     layout: ExpertSlabLayout,
     device: torch.device,
 ) -> bool:
-    """Return True when SM120+ direct-pool NVFP4 kernels cover both decode and prefill."""
+    """Return True when layout and b12x support SM120+ direct-pool NVFP4 prefill (decode is probed per layer)."""
     hidden = int(config.hidden_size)
     inter = int(config.intermediate_size)
     csf_resident = bool(getattr(layout, "csf_resident_scales", False))
@@ -113,6 +113,7 @@ def supports_direct_pool_nvfp4(
     impl_plan = getattr(layout, "template_impl_plan", None)
     activation = str(getattr(impl_plan, "activation", "silu"))
     w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
+    probe_kwargs: dict[str, Any] = {"csf_inline_scales": True} if csf_resident else {}
     return bool(
         nvfp4_prefill_direct_pool_supported(
             k=hidden,
@@ -122,7 +123,7 @@ def supports_direct_pool_nvfp4(
             activation=activation,
             w13_layout=w13_layout,
             source_tile_m=64,
-            csf_inline_scales=csf_resident,
+            **probe_kwargs,
         )
     )
 
