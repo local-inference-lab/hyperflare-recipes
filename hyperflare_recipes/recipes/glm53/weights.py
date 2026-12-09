@@ -322,9 +322,19 @@ class GlmWeightLoader(DirectWeightLoader):
 
         if type(expert_count) is not int or not 1 <= expert_count <= 288:
             raise ValueError("GLM expert count must be in [1, 288]")
+        from contextlib import nullcontext
+        from ignition.preparation.persistent import active_core_storage
+
         local = 2048 // self.shard.world_size
-        return tuple(torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device) for shape in (
-            (expert_count, 2 * local, 256), (expert_count, 4096, local // 16)))
+        storage = active_core_storage()
+        pool_ctx = (
+            nullcontext()
+            if storage is None
+            else storage.retained_storage()
+        )
+        with pool_ctx:
+            return tuple(torch.empty(shape, dtype=torch.float8_e4m3fn, device=self.device) for shape in (
+                (expert_count, 2 * local, 256), (expert_count, 4096, local // 16)))
 
     def load_mtp(self, scale_scratch, *, temporary_draft_proj=False):
         prefix = self._layer(45)

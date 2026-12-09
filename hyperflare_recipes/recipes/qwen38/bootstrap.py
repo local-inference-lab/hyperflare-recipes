@@ -699,10 +699,6 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
         raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
     g = manifest.geometry
-    # Loading, construction and tuning free most of what they allocate; a transient core pool returns
-    # that memory to the device once tuning completes, before compiled forwards are bound.
-    if core_storage is not None:
-        transient.enter_context(core_storage.transient(allow_pinned=True))
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
     from ignition.preparation import core_snapshot
 
@@ -728,15 +724,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         and not spans_hosts
     )
     target_online_mxfp8 = config.online_mxfp8 and config.online_mxfp8_scope == "all"
-    weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
-        shard_hyperconnections=config.shard_hyperconnections,
-        force_moe_decode_a16=config.force_moe_decode_a16,
-        expert_scale_compression=config.expert_scale_compression,
-        tiered_packer=tiered.packer,
-        include_replicated_row_shard=include_replicated_row_shard,
-        steering_sidecar=config.steering_sidecar,
-        online_mxfp8=target_online_mxfp8,
-        target_head_quantization=config.target_head_quantization)
+    with (contextlib.nullcontext() if core_storage is None else core_storage.transient()):
+        weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
+            shard_hyperconnections=config.shard_hyperconnections,
+            force_moe_decode_a16=config.force_moe_decode_a16,
+            expert_scale_compression=config.expert_scale_compression,
+            tiered_packer=tiered.packer,
+            include_replicated_row_shard=include_replicated_row_shard,
+            steering_sidecar=config.steering_sidecar,
+            online_mxfp8=target_online_mxfp8,
+            target_head_quantization=config.target_head_quantization)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     has_steering = getattr(weights, "steering", None) is not None
     steering_hex = weights.steering.sha256.hex() if has_steering else None
@@ -756,19 +753,21 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     if has_mtp:
         from .mtp_weights import MTPWeights
 
-        mtp_weights = MTPWeights.load(manifest, device,
-            embedding_weight=weights.tree.model.language_model.embed_tokens.weight,
-            lm_head_weight=weights.target_lm_head, progress=progress, shard=shard,
-            shard_hyperconnections=config.shard_hyperconnections,
-            expert_quantization=config.mtp_expert_quantization)
+        with (contextlib.nullcontext() if core_storage is None else core_storage.transient()):
+            mtp_weights = MTPWeights.load(manifest, device,
+                embedding_weight=weights.tree.model.language_model.embed_tokens.weight,
+                lm_head_weight=weights.target_lm_head, progress=progress, shard=shard,
+                shard_hyperconnections=config.shard_hyperconnections,
+                expert_quantization=config.mtp_expert_quantization)
     if has_dflash:
         from .draft_config import load as load_draft_config
         from hyperflare_recipes.components.dflash2_weights import DraftWeights
 
         draft_config = load_draft_config(config.draft_snapshot, geometry=g)
         draft_config.validate_context(config.context)
-        draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
-                                          progress=progress, online_mxfp8=config.online_mxfp8)
+        with (contextlib.nullcontext() if core_storage is None else core_storage.transient()):
+            draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
+                                              progress=progress, online_mxfp8=config.online_mxfp8)
         from .dflash import draft_embedding as rank_draft_embedding
 
         draft_embedding = rank_draft_embedding(weights.tree.model.language_model.embed_tokens.weight, shard)
@@ -779,7 +778,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
             if not isinstance(head, torch.Tensor) or head.dtype != torch.bfloat16:
                 raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
             converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
-            draft_head = converters[config.draft_head_quantization](head)
+            with (contextlib.nullcontext() if core_storage is None else core_storage.transient()):
+                draft_head = converters[config.draft_head_quantization](head)
             del head
     if (
         (config.target_head_quantization is not None or target_online_mxfp8)
@@ -791,7 +791,11 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         bf16_head = weights.tree.lm_head.weight
         bf16_head_bytes = bf16_head.nbytes
         reused_draft_head = config.draft_head_quantization == "mxfp8" and draft_head is not None
-        target_head = draft_head if reused_draft_head else mxfp8_draft_head(bf16_head)
+        if reused_draft_head:
+            target_head = draft_head
+        else:
+            with (contextlib.nullcontext() if core_storage is None else core_storage.transient()):
+                target_head = mxfp8_draft_head(bf16_head)
         if has_dflash and draft_head is None and config.target_head_quantization is None:
             draft_head = target_head
         if mtp_weights is not None:
@@ -1155,7 +1159,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         if config.mixed_shapes and speculation is None:
             mixed_owner.scratch = mixed_owner.sampling_workspace = None
         session.register_scratch(workspaces)
-        with phase(progress, "Prepare and tune kernels") as stage, transient:
+        transient_tune = contextlib.nullcontext() if core_storage is None else core_storage.transient()
+        with phase(progress, "Prepare and tune kernels") as stage, transient, transient_tune:
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
         workspaces.release_preparation()
         scratch = s = None

@@ -222,9 +222,6 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
-    transient = contextlib.ExitStack()
-    if core_storage is not None:
-        transient.enter_context(core_storage.transient(allow_pinned=True))
     draft_checkpoint = config.draft_checkpoint
     if draft_checkpoint is not None and not (Path(draft_checkpoint) / "config.json").is_file():
         from huggingface_hub import snapshot_download
@@ -237,13 +234,15 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             cache_dir=config.hub_cache,
             allow_patterns=("config.json", "model.safetensors"),
         )
-    weights = ModelWeights.load(
-        manifest,
-        device,
-        shard=shard,
-        progress=progress,
-        draft_checkpoint=draft_checkpoint,
-    )
+    transient_weights = contextlib.nullcontext() if core_storage is None else core_storage.transient()
+    with transient_weights:
+        weights = ModelWeights.load(
+            manifest,
+            device,
+            shard=shard,
+            progress=progress,
+            draft_checkpoint=draft_checkpoint,
+        )
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
 
@@ -700,7 +699,8 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
     del m, scratch
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    transient_tune = contextlib.nullcontext() if core_storage is None else core_storage.transient()
+    with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     examples.clear()
     if speculation is not None:

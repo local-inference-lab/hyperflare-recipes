@@ -294,8 +294,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     release_unused()
     if config.context > weights.config.text["max_position_embeddings"]:
         raise ValueError("prepared context exceeds the checkpoint's rotary position extent")
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient(allow_pinned=True))
     layout = continuation_layout(weights.config, shard)
     snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
     if snapshots < 1:
@@ -524,7 +522,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     for owner in (*declaration_owners, *((speculation,) if speculation is not None else ())):
         owner.scratch = owner.draft_scratch = None
     declaration_owners.clear()
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     arena.release_preparation()

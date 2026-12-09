@@ -94,7 +94,7 @@ def test_fixture_factories_pass_allow_pinned_true(kind):
     assert unscoped() is not None
 
 
-@pytest.mark.parametrize("compression,expected_allow_pinned", [(None, False), ("csf", True)])
+@pytest.mark.parametrize("compression,expected_allow_pinned", [(None, False), ("csf", False)])
 def test_step5_model_weights_load_derives_allow_pinned_from_compression(
     monkeypatch, compression, expected_allow_pinned
 ):
@@ -203,7 +203,7 @@ def test_muse_spark_model_weights_load_keeps_target_and_draft_strict(monkeypatch
     assert storage.calls == [False, False]
 
 
-@pytest.mark.parametrize("compression,expected_calls", [(None, [False, False]), ("csf", [True, False])])
+@pytest.mark.parametrize("compression,expected_calls", [(None, [False, False]), ("csf", [False, False])])
 def test_minimax_m3_model_weights_load_derives_allow_pinned_from_compression(
     monkeypatch, compression, expected_calls
 ):
@@ -367,7 +367,7 @@ def test_step5_and_muse_spark_immutable_weights_use_persistent_storage_while_sca
         expert_scale_compression="csf",
         core_storage=s_storage,
     )
-    assert s_storage.calls == [True]
+    assert s_storage.calls == [False]
     assert len(s_loaded.scale_scratch) == 1 and int(s_loaded.scale_scratch[0].sum()) == 16
 
     # 2. Step-5 VisionWeights QKV weight and bias use persistent_empty
@@ -537,12 +537,11 @@ def test_deepseek41_assemble_reference_binds_draft_heads_under_strict_transient(
         )
 
     # Production _assemble_reference_prepared_model must enter & exit strict transient(allow_pinned=False)
-    # around _bind_reference_draft_heads BEFORE entering permissive transient(allow_pinned=True) for serving setup.
-    assert events[:4] == [
+    # around _bind_reference_draft_heads without wrapping serving setup in transient(allow_pinned=True).
+    assert events == [
         ("enter_transient", False),
         ("bind_draft_heads", True),
         ("exit_transient", False),
-        ("enter_transient", True),
     ]
     assert torch.equal(model.draft_head, model.lm_head.weight * 2)
     assert model.target_head is model.draft_head

@@ -184,10 +184,6 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     del manifest
     release_unused()
 
-    transient = contextlib.ExitStack()
-    if core_storage is not None:
-        transient.enter_context(core_storage.transient(allow_pinned=True))
-
     effective_context = min(config.context, weights.config.text["max_position_embeddings"])
     effective_context = (effective_context // PAGE_TOKENS) * PAGE_TOKENS
     if config.prefill_chunk_size > effective_context:
@@ -534,7 +530,8 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
     if speculation is not None:
         speculation.release_examples()
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    transient_tune = contextlib.nullcontext() if core_storage is None else core_storage.transient()
+    with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.synchronize(device)
     arena.release_preparation()

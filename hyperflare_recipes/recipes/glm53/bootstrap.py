@@ -345,11 +345,6 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
     expert_activation = config.expert_activation
     if expert_activation == "auto":
         expert_activation = "a4" if is_sm103(device) else "a16"
-    # Loading, construction and tuning free most of what they allocate; a transient core pool returns
-    # that memory to the device once tuning completes, before graph measurement sizes the KV pages.
-    transient = contextlib.ExitStack()
-    if core_storage is not None:
-        transient.enter_context(core_storage.transient(allow_pinned=True))
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
 
     tiered = TieredMoeAttachment.configure(
@@ -364,13 +359,14 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         is_sigmoid_router=True, k_dma=1, k_nvme=4,
         rank=shard.rank, world_size=shard.world_size,
     )
-    weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
-                                expert_activation=expert_activation,
-                                expand_expert_scales=config.expand_expert_scales,
-                                draft_head_quantization=config.draft_head_quantization,
-                                draft_projection_quantization=config.draft_projection_quantization,
-                                language_model_only=config.language_model_only,
-                                tiered_packer=tiered.packer)
+    with (contextlib.nullcontext() if core_storage is None else core_storage.transient()):
+        weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, mtp=config.mtp,
+                                    expert_activation=expert_activation,
+                                    expand_expert_scales=config.expand_expert_scales,
+                                    draft_head_quantization=config.draft_head_quantization,
+                                    draft_projection_quantization=config.draft_projection_quantization,
+                                    language_model_only=config.language_model_only,
+                                    tiered_packer=tiered.packer)
     tiered.bind_weights(weights, device=device, core_storage=core_storage)
     torch.cuda.empty_cache()
     if torch.cuda.get_device_properties(device).is_integrated:
@@ -697,7 +693,8 @@ def prepare_rank(snapshot: Path, config: PreparationConfig, *, rank, group, prog
         speculation.release_examples()
     torch.cuda.empty_cache()
     memory(f"after graph catalog (operator scratch {arena.nbytes >> 20} MiB)")
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    transient_tune = contextlib.nullcontext() if core_storage is None else core_storage.transient()
+    with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.empty_cache()
     if context is not None and context.selection_tuning is not None:

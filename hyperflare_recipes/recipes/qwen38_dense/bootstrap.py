@@ -321,12 +321,11 @@ def prepare(snapshot, config, *, progress=None, core_storage):
             validate_max_position_embeddings(config.draft_snapshot, config.context, recipe="Qwen3.8 Dense DFlash2")
         draft_headers = ([s.header_sha256 for s in inspect_indexed_checkpoint(config.draft_snapshot).shards]
                          if config.mtp else [])
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient(allow_pinned=True))
-    weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
-        draft_snapshot=config.draft_snapshot, online_mxfp8=config.online_mxfp8,
-        draft_head_quantization=config.draft_head_quantization,
-        vision=config.image_concurrency > 0)
+    with core_storage.transient():
+        weights = ModelWeights.load(manifest, device, progress=progress, mtp=config.mtp,
+            draft_snapshot=config.draft_snapshot, online_mxfp8=config.online_mxfp8,
+            draft_head_quantization=config.draft_head_quantization,
+            vision=config.image_concurrency > 0)
     release_unused()
     study_widths = (() if config.benchmark_selection is None
                     else config.benchmark_selection.selected_study_widths)
@@ -655,7 +654,7 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     for owner in (() if speculation is None else (speculation,)) + tuple(study_owners.values()):
         owner.release_examples()
     del prefill_storage, decode_storage, m, scratch
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
     arena.release_preparation()
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id

@@ -220,17 +220,15 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     torch.cuda.set_device(device)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_nemotron_checkpoint(snapshot)
-    transient = contextlib.ExitStack()
-    # Model state construction retains serving buffers while retiring construction temporaries.
-    transient.enter_context(core_storage.transient(allow_pinned=True))
     draft_checkpoint = config.draft_checkpoint
     if draft_checkpoint is not None and not (Path(draft_checkpoint) / "config.json").is_file():
         from .draft_config import download_draft_checkpoint
 
         draft_checkpoint = download_draft_checkpoint("", snapshot=snapshot, cache_dir=config.hub_cache)
-    weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
-                                draft_checkpoint=draft_checkpoint, nrv2_mock_mode=config.nrv2_mock_mode,
-                                draft_body_quantization=config.draft_body_quantization)
+    with core_storage.transient():
+        weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
+                                    draft_checkpoint=draft_checkpoint, nrv2_mock_mode=config.nrv2_mock_mode,
+                                    draft_body_quantization=config.draft_body_quantization)
     if config.context > weights.config.text["max_position_embeddings"]:
         raise ValueError(
             f"Nemotron-H context {config.context} exceeds checkpoint limit {weights.config.text['max_position_embeddings']}"
@@ -441,7 +439,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         admission_buffers=admission, draft_state=enabled)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     if speculation is not None:

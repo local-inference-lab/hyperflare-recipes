@@ -99,11 +99,21 @@ def allocate_expert_scale_scratch(
     device = torch.device(device)
     if device.type != "cuda":
         raise ValueError("expert scale scratch requires a CUDA device")
+    from contextlib import nullcontext
+    from ignition.preparation.persistent import active_core_storage
+
     (w13_rows, w13_cols), (w2_rows, w2_cols) = geometry.expert_scale_scratch_shapes(shard.world_size)
-    return (
-        torch.empty((expert_count, w13_rows, w13_cols), dtype=torch.float8_e4m3fn, device=device),
-        torch.empty((expert_count, w2_rows, w2_cols), dtype=torch.float8_e4m3fn, device=device),
+    storage = active_core_storage()
+    pool_ctx = (
+        nullcontext()
+        if storage is None
+        else storage.retained_storage()
     )
+    with pool_ctx:
+        return (
+            torch.empty((expert_count, w13_rows, w13_cols), dtype=torch.float8_e4m3fn, device=device),
+            torch.empty((expert_count, w2_rows, w2_cols), dtype=torch.float8_e4m3fn, device=device),
+        )
 
 
 def _require_equal_fc1_global_scales(

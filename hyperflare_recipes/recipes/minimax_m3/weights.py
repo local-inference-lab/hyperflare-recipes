@@ -5,12 +5,17 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-from functools import cached_property, partial
+from functools import cached_property
 
 import torch
 
 from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
-from ignition.preparation.persistent import persistent_empty, persistent_zeros, allocated_tensor_bytes
+from ignition.preparation.persistent import (
+    active_core_storage,
+    allocated_tensor_bytes,
+    persistent_empty,
+    persistent_zeros,
+)
 
 from .config import ModelConfig, TEXT_PREFIX
 from ignition.preparation.rebuild_manifest import weight_container
@@ -49,10 +54,9 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, core_storage=None,
              expert_scale_compression=None, dspark=False, vision=True):
         before = allocated_tensor_bytes(device)
-        target_loading = nullcontext if core_storage is None else partial(core_storage.transient, allow_pinned=expert_scale_compression is not None)
         loading = nullcontext if core_storage is None else core_storage.transient
-        with target_loading(), MiniMaxWeightLoader(manifest, device, shard=shard, progress=progress,
-                                                   expert_scale_compression=expert_scale_compression) as loader:
+        with loading(), MiniMaxWeightLoader(manifest, device, shard=shard, progress=progress,
+                                            expert_scale_compression=expert_scale_compression) as loader:
             config = loader.config
             embedding = loader.load_tensor(TEXT_PREFIX + ".embed_tokens.weight",
                 extent=(slice(None), slice(*shard.partition(config.hidden, alignment=64))))
@@ -182,9 +186,12 @@ class MiniMaxWeightLoader(DirectWeightLoader):
                 key = len(names), c["hidden_size"], local
                 if key not in self.expert_scale_scratch:
                     e, h, n = key
-                    self.expert_scale_scratch[key] = tuple(
-                        torch.empty(shape, dtype=torch.uint8, device=self.device)
-                        for shape in ((e, 2 * n, h // 16), (e, h, n // 16)))
+                    storage = active_core_storage()
+                    pool_ctx = nullcontext() if storage is None else storage.retained_storage()
+                    with pool_ctx:
+                        self.expert_scale_scratch[key] = tuple(
+                            torch.empty(shape, dtype=torch.uint8, device=self.device)
+                            for shape in ((e, 2 * n, h // 16), (e, h, n // 16)))
                 scale_scratch = self.expert_scale_scratch[key]
             experts = self.load_fp4_experts(names, hidden_size=c["hidden_size"],
                 intermediate_size=c["intermediate_size"], intermediate_range=extent,
