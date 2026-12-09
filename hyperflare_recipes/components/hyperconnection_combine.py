@@ -369,8 +369,13 @@ def launch_combine_norm(
             raise ValueError(
                 f"fused MLP combine_norm requires contiguous BF16 [{expected_tokens}, {hidden}] shared_projected"
             )
-        if shared_gate.shape != (expected_tokens, 1) or shared_gate.dtype != torch.bfloat16:
-            raise ValueError("fused MLP combine_norm requires BF16 [tokens, 1] shared_gate")
+        if (
+            shared_gate.ndim != 2
+            or shared_gate.shape != (expected_tokens, 1)
+            or shared_gate.dtype != torch.bfloat16
+            or shared_gate.stride(1) != 1
+        ):
+            raise ValueError("fused MLP combine_norm requires row-contiguous BF16 [tokens, 1] shared_gate")
     combined = torch.empty_like(state) if out_combined is None else out_combined
     normalized = torch.empty_like(state) if out_normalized is None else out_normalized
     proj = block_output if shared_projected is None else shared_projected

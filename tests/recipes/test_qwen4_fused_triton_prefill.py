@@ -36,6 +36,17 @@ def _require_sm120() -> torch.device:
     return device
 
 
+def _require_sm12x() -> torch.device:
+    if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
+        pytest.skip("requires FLARE_RUN_CUDA_TESTS=1")
+    if not torch.cuda.is_available():
+        pytest.skip("requires a CUDA device")
+    device = torch.device("cuda", 0)
+    if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        pytest.skip("requires SM120 or SM121 GPU")
+    return device
+
+
 # ---------------------------------------------------------------------------
 # Pure-PyTorch FP32 references
 # ---------------------------------------------------------------------------
@@ -226,7 +237,7 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
     cpu_dev = torch.device("cpu")
 
     # Non-SM12x GPUs opt out across every kernel; SM121 opts into the Triton gate
-    # (through rank=320), rank=256 tiled_combine_down, and fused PLE while keeping
+    # (through rank=320), fused PLE, and rank=256 tiled_combine_down while keeping
     # standalone combine_norm SM120-only.
     for cap in ((10, 3), (12, 1)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
@@ -887,7 +898,7 @@ def test_qwen4_prepared_hyperconnection_cuda(
 )
 @pytest.mark.parametrize("tokens,sequences", [(1, 1), (37, 3), (128, 16), (2053, 1)])
 def test_ple_fused_triton_cuda_parity(hidden: int, weight_dtype: torch.dtype, tokens: int, sequences: int):
-    device = _require_sm120()
+    device = _require_sm12x()
     import triton
     from hyperflare_recipes.recipes.qwen38.ple import (
         _PLE_KERNEL_CONFIG,
@@ -999,7 +1010,7 @@ def test_ple_fused_triton_cuda_parity(hidden: int, weight_dtype: torch.dtype, to
 @torch.no_grad()
 def test_qwen4_prepared_ple_fused_cuda():
     """Exercise PreparedPLE._run_fused, add_to_residual, __call__, and prepare_residual_norm at H=2048."""
-    device = _require_sm120()
+    device = _require_sm12x()
     import triton
     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
     from hyperflare_recipes.recipes.qwen38.ple import (

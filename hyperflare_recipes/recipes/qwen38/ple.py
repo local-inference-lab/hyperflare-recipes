@@ -755,7 +755,7 @@ class PLETable:
             hashes[target] = list(getattr(self.layout.geometry, name))
         weight_shape = getattr(self.layout, "weight_shape", None)
         caps = self.layout.caps
-        fp8 = self.scales is None
+        fp8 = self.scales is None and len(self.sources) == 1
         if weight_shape is not None:
             table_rows = weight_shape[0] * getattr(caps, "tp_size", 1)
             embedding_width = caps.embedding_dim // caps.head_count

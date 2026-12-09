@@ -24,7 +24,21 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   rings); rejects `--mixed-prefill` and YaRN contexts `> 262,144`.
   `--online-mxfp8` and `--draft-head-quantization nvfp4|mxfp8` require
   `--speculative-method dflash2`; `--mtp-expert-quantization nvfp4` requires
-  `--speculative-method mtp`.
+  `--speculative-method mtp`. `--online-mxfp8` defaults to
+  `--online-mxfp8-scope draft` (converting eligible BF16 DFlash2 draft
+  projections while leaving target and `lm_head` weights at checkpoint
+  precision); pass `--online-mxfp8-scope all` to also convert eligible BF16
+  target projections (`in_proj_b`/`in_proj_a` packed into `in_proj_qkvzba` with
+  32-row alignment padding, `indexer.index_qk_proj`, `shared_expert`
+  `gate_up`/`down_proj`, and `lm_head`; `lm_head` uses `activation_mode="auto"`
+  so b12x may select A16 or quantized activations automatically unless
+  `--native-dense-activations` forces quantized W8A8, and `shared_expert`
+  `down_proj` can also use fused MXFP8 activation quantization from 29 rows on
+  eligible shapes; replicated row-shard copies for `shared_expert` and
+  `in_proj_ba` remain SM120-only). Independently of
+  `--online-mxfp8`, BF16 MoE `gate.weight` and `shared_expert_gate.weight` pack
+  with 15 zero pad rows into one `[E + 16, H]` `router_and_gate` projection per
+  layer.
 - **Recipe-specific options (`Qwen38Parameters`):**
   - `--mixed-prefill`: captures mixed prompt/decode graphs (disabled by default;
     incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
@@ -56,7 +70,10 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   projection/selection with QKV/norm/RoPE/KV-write; multi-host RoCE TP2 and TP4
   run group-split sharded QSA serially on the single captured stream.
 - **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
-  TP4 and `qwen4-35b-a3b` RoCE sharded QSA remain open in
+  `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
+  opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
+  exported-core serving + `--reuse-weights` reload are verified on GB10; TP4,
+  `qwen4-35b-a3b` RoCE sharded QSA, and SM120 TP2 A4 prefill remain open in
   [docs/TODO.txt](../TODO.txt).
 
 ## `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`)
