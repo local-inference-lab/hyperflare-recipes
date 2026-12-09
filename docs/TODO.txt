@@ -1,3 +1,8 @@
+[ ] Qualify the SDXL four/thirty-step and PixArt-Alpha twenty-step module
+    commands with the packaged dependency environment, including Transformers
+    5.23.0. Require exact eager composition and canonical/captured/native
+    comparisons for both declared prompt/seed pairs, including saved repeats.
+
 [ ] Qualify packed persistent weight routing and retired loading-pool lifetimes
     on GPU against the locked Ignition revision for Step-5 (uncompressed strict
     and compressed scale_scratch decoder layers), Muse Spark (BF16 residual
