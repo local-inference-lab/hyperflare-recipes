@@ -653,7 +653,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
     # Loading, construction and tuning free most of what they allocate; a transient core pool returns
     # that memory to the device once tuning completes, before compiled forwards are bound.
     if core_storage is not None:
-        transient.enter_context(core_storage.transient())
+        transient.enter_context(core_storage.transient(allow_pinned=True))
     if config.tiered_moe_offload.uses_shared_extents:
         from .weights import require_uniform_decoder_routed_experts
 
