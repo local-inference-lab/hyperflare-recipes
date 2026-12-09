@@ -167,8 +167,13 @@ class ModelWeights:
                                    tuple(extents.get(f"{name}.weight") for name in selected), temporary=temporary)
                 packed_down_projection(tree.get_submodule(prefix))
 
+            vocab_range = shard.partition(g.vocab_size)
             parameters((f"{TEXT_PREFIX}.embed_tokens.weight",))
-            parameters(("lm_head.weight",), (slice(*shard.partition(g.vocab_size)),), temporary=online_mxfp8)
+            if loader.linear_format("lm_head") == "bfloat16":
+                parameters(("lm_head.weight",), (slice(*vocab_range),), temporary=online_mxfp8)
+                lm_head = None
+            else:
+                lm_head = loader.load_linear("lm_head", rows=vocab_range)
             hyperconnection(f"{TEXT_PREFIX}.hyper_connection_mixer")
             for layer in range(g.num_hidden_layers):
                 prefix = f"{TEXT_PREFIX}.layers.{layer}"
@@ -227,7 +232,7 @@ class ModelWeights:
             steering_sidecar, device, hidden_size=g.hidden_size, layer_count=len(layers)
         )
         return cls(tree, tuple(layers), vision,
-                   allocated_tensor_bytes(device) - before, shard, g, steering)
+                   allocated_tensor_bytes(device) - before, shard, g, steering, lm_head)
 
 
 @dataclass(frozen=True)

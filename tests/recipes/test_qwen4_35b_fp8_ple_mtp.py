@@ -673,3 +673,160 @@ def test_fp8_ple_table_layout_accepts_scalar_scale_shape_and_rejects_block_scale
     with patch.object(ple, "_caps", return_value=SimpleNamespace()),          patch.object(ple, "_read_small", return_value=torch.ones(1)),          patch.object(ple.ple_embedding, "compute_geometry", return_value=SimpleNamespace()),          patch.object(ple.ple_embedding, "storage_layout", return_value=bad_layout):
         with pytest.raises(ValueError, match="scale plane"):
             ple.table_layout(manifest, "cpu")
+
+
+def test_qwen4_35b_mxfp8_lm_head_validation_and_schema():
+    from hyperflare_recipes.recipes.qwen38.checkpoint import _validate_config_and_quantization
+    from hyperflare_recipes.recipes.qwen38.checkpoint_schema import expected_quantization, expected_tensors
+
+    g = QWEN4_35B_GEOMETRY
+    config = {
+        "architectures": [g.architecture],
+        "model_type": g.model_type,
+        "text_config": {
+            **g.text_geometry,
+            "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(g.num_hidden_layers)],
+            "max_position_embeddings": g.max_position_embeddings,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25,
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+            },
+        },
+        "vision_config": dict(g.vision_geometry),
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                **expected_quantization(g),
+                "lm_head": {"quant_algo": "MXFP8", "group_size": 32},
+            },
+        },
+    }
+    geometry, validated = _validate_config_and_quantization(config)
+    assert geometry is g
+    assert validated["lm_head"] == {"quant_algo": "MXFP8", "group_size": 32}
+
+    expected = {name: (dtype, shape) for name, dtype, shape in expected_tensors(validated, geometry=g)}
+    assert expected["lm_head.weight"] == ("F8_E4M3", (g.vocab_size, g.hidden_size))
+    assert expected["lm_head.weight_scale"] == ("U8", (g.vocab_size, g.hidden_size // 32))
+
+    # Unsupported vocabulary-head quantization is rejected.
+    bad_config = json.loads(json.dumps(config))
+    bad_config["quantization_config"]["quantized_layers"]["lm_head"] = {"quant_algo": "FP8"}
+    with pytest.raises(CheckpointError, match="lm_head"):
+        _validate_config_and_quantization(bad_config)
+
+    # Strict Qwen3.8 geometry continues to reject extra quantized lm_head entries.
+    q38 = QWEN38_GEOMETRY
+    strict_config = {
+        "architectures": [q38.architecture],
+        "model_type": q38.model_type,
+        "text_config": {
+            **q38.text_geometry,
+            "layer_types": ["full_attention" if i % 4 == 3 else "linear_attention" for i in range(q38.num_hidden_layers)],
+            "max_position_embeddings": q38.max_position_embeddings,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25,
+                "mrope_interleaved": True,
+                "mrope_section": [11, 11, 10],
+            },
+        },
+        "vision_config": dict(q38.vision_geometry),
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                **expected_quantization(q38),
+                "lm_head": {"quant_algo": "MXFP8", "group_size": 32},
+            },
+        },
+    }
+    with pytest.raises(CheckpointError, match="unmapped quantization entry: lm_head"):
+        _validate_config_and_quantization(strict_config)
+
+    # Unquantized lm_head retains BF16 schema.
+    bf16_expected = {name: (dtype, shape) for name, dtype, shape in expected_tensors(expected_quantization(g), geometry=g)}
+    assert bf16_expected["lm_head.weight"] == ("BF16", (g.vocab_size, g.hidden_size))
+    assert "lm_head.weight_scale" not in bf16_expected
+
+
+def test_qwen4_35b_mxfp8_lm_head_dispatch_and_vocabulary_property():
+    from unittest.mock import patch
+    from hyperflare_recipes.recipes.qwen38 import decoder_state
+    from hyperflare_recipes.recipes.qwen38.decoder import ModelWeights
+
+    bf16_head = torch.zeros(64, 128, dtype=torch.bfloat16)
+    fake_quant_head = SimpleNamespace(out_features=64, in_features=128)
+    tree = SimpleNamespace(lm_head=SimpleNamespace(weight=bf16_head))
+
+    w_bf16 = ModelWeights(tree, (), None, 0, None, QWEN4_35B_GEOMETRY)
+    assert w_bf16.target_lm_head is bf16_head
+    w_quant = ModelWeights(tree, (), None, 0, None, QWEN4_35B_GEOMETRY, lm_head=fake_quant_head)
+    assert w_quant.target_lm_head is fake_quant_head
+
+    # PreparedResume routes quantized lm_head through QuantizedProjection (TP1) and
+    # PreparedVocabularyProjection (TP>1) with activation_mode="auto" and workspace.
+    seen = []
+
+    class _FakeProj:
+        def __init__(self, kind, kwargs):
+            seen.append((kind, kwargs))
+
+    class _FakeSampler:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def prepare(self):
+            pass
+
+    inputs = SimpleNamespace(
+        row_slot_ids=torch.zeros(4, dtype=torch.int32),
+        row_generations=torch.zeros(4, dtype=torch.int32),
+        live_rows=torch.ones(1, dtype=torch.int32),
+        sample_enabled=torch.ones(4, dtype=torch.bool),
+        request_state_rows=torch.zeros(4, dtype=torch.int32),
+    )
+    requests = SimpleNamespace(
+        state_rows=torch.zeros(4, dtype=torch.int32),
+        generation=torch.zeros(4, dtype=torch.int32),
+        status=torch.zeros(4, dtype=torch.int32),
+        error_code=torch.zeros(4, dtype=torch.int32),
+        consumed_tokens=torch.zeros((4, 1), dtype=torch.int32),
+        pending_token=torch.zeros(4, dtype=torch.int32),
+        capacity=4,
+        vocab_size=64,
+    )
+    pool = SimpleNamespace(
+        layout=SimpleNamespace(geometry=SimpleNamespace(hidden_size=128)),
+        last_hidden=torch.zeros((4, 128), dtype=torch.bfloat16),
+    )
+    sample_hidden = torch.zeros(2, 128, dtype=torch.bfloat16)
+    logits = torch.zeros(2, 64, dtype=torch.bfloat16)
+    sentinel_ws = object()
+
+    with patch.object(decoder_state, "compile_kernel", return_value=None), \
+         patch("hyperflare_recipes.components.linear.QuantizedProjection", side_effect=lambda *a, **kw: _FakeProj("tp1", kw)), \
+         patch("hyperflare_recipes.components.vocabulary.PreparedVocabularyProjection", side_effect=lambda *a, **kw: _FakeProj("tp", kw)), \
+         patch("ignition.components.sampling.PreparedSampling", _FakeSampler), \
+         patch("hyperflare_recipes.components.collectives.prepare_sampling_broadcast"):
+        decoder_state.PreparedResume(
+            inputs, requests, pool, sample_hidden, logits, fake_quant_head,
+            None, None, None, session=None, name="r1", workspace=sentinel_ws,
+        )
+        decoder_state.PreparedResume(
+            inputs, requests, pool, sample_hidden, logits, fake_quant_head,
+            None, None, None, session=None, name="r2",
+            vocabulary_runtime=object(), local_logits=logits, workspace=sentinel_ws,
+        )
+
+    assert seen[0][0] == "tp1"
+    assert seen[0][1]["activation_mode"] == "auto"
+    assert seen[0][1]["workspace"] is sentinel_ws
+    assert seen[1][0] == "tp"
+    assert seen[1][1]["activation_mode"] == "auto"
+    assert seen[1][1]["workspace"] is sentinel_ws

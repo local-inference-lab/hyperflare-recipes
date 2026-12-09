@@ -529,9 +529,16 @@ def _validate_config_and_quantization(config: dict) -> tuple[QwenGeometry, dict[
                     raise CheckpointError(
                         f"{name}: Qwen dense projections do not support {storage} storage"
                     )
+        extra = actual.keys() - expected.keys()
+        if allow_flexible_quant and "lm_head" in extra:
+            storage = linear_format(actual, "lm_head")
+            if storage not in ("mxfp8", "mxfp4", "nvfp4"):
+                raise CheckpointError(
+                    f"lm_head: Qwen vocabulary head does not support {storage} storage"
+                )
+            extra = extra - {"lm_head"}
     except ValueError as exc:
         raise CheckpointError(str(exc)) from exc
-    extra = actual.keys() - expected.keys()
     if extra:
         raise CheckpointError(f"unmapped quantization entry: {min(extra)}")
     return geometry, actual

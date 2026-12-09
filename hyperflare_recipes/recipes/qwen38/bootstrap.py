@@ -729,7 +729,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
 
         mtp_weights = MTPWeights.load(manifest, device,
             embedding_weight=weights.tree.model.language_model.embed_tokens.weight,
-            lm_head_weight=weights.tree.lm_head.weight, progress=progress, shard=shard,
+            lm_head_weight=weights.target_lm_head, progress=progress, shard=shard,
             shard_hyperconnections=config.shard_hyperconnections,
             expert_quantization=config.mtp_expert_quantization)
     if has_dflash:
@@ -744,15 +744,20 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
 
         draft_embedding = rank_draft_embedding(weights.tree.model.language_model.embed_tokens.weight, shard)
         if config.draft_head_quantization is not None:
-            from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_head
+            from b12x.gemm.blockscaled import MXFP8LinearWeight
+            from hyperflare_recipes.components.vocabulary import mxfp8_draft_head, nvfp4_draft_projection
 
-            head = weights.tree.lm_head.weight
-            if head.dtype != torch.bfloat16:
-                raise ValueError("draft head conversion requires BF16 checkpoint vocabulary weights")
-            converters = {"mxfp8": mxfp8_draft_head, "nvfp4": nvfp4_draft_head}
-            draft_head = converters[config.draft_head_quantization](head)
+            head = weights.target_lm_head
+            if config.draft_head_quantization == "nvfp4":
+                draft_head = nvfp4_draft_projection(head)
+            elif isinstance(head, MXFP8LinearWeight):
+                draft_head = head
+            else:
+                if not isinstance(head, torch.Tensor) or head.dtype != torch.bfloat16:
+                    raise ValueError("MXFP8 draft head conversion requires BF16 checkpoint vocabulary weights")
+                draft_head = mxfp8_draft_head(head)
             del head
-    if target_online_mxfp8 and weights.tree.lm_head.weight.dtype == torch.bfloat16:
+    if target_online_mxfp8 and weights.lm_head is None and weights.tree.lm_head.weight.dtype == torch.bfloat16:
         from hyperflare_recipes.components.vocabulary import mxfp8_draft_head
 
         bf16_head = weights.tree.lm_head.weight
@@ -1254,6 +1259,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
         'tree.model.language_model.embed_tokens': 'embedding',
         'tree.model.language_model.hyper_connection_mixer': 'hyper-connection',
         'tree.lm_head': 'head',
+        'lm_head': 'head',
         'lm_head': 'head',
         'vision': 'vision',
         'mtp': 'mtp',
