@@ -103,7 +103,8 @@ class ModelWeights:
              expert_scale_compression: str | None = None,
              tiered_packer=None, include_replicated_row_shard: bool | None = None,
              steering_sidecar: str | None = None,
-             online_mxfp8: bool = False) -> ModelWeights:
+             online_mxfp8: bool = False,
+             target_head_quantization: str | None = None) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
@@ -188,7 +189,7 @@ class ModelWeights:
             head = loader.load_linear(
                 "lm_head",
                 rows=shard.partition(g.vocab_size),
-                temporary=online_mxfp8 and not lm_head_is_quantized,
+                temporary=(online_mxfp8 or target_head_quantization is not None) and not lm_head_is_quantized,
             )
             if isinstance(head, torch.Tensor):
                 tree.get_submodule("lm_head").weight = torch.nn.Parameter(head, requires_grad=False)

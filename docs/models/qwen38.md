@@ -103,6 +103,22 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
 - **RoCE overlap note:** Single-host PCIe paths overlap QSA index
   projection/selection with QKV/norm/RoPE/KV-write; multi-host RoCE TP2 and TP4
   run group-split sharded QSA serially on the single captured stream.
+- **Opt-in target vocabulary head quantization:** `--target-head-quantization mxfp8`
+  converts a BF16 `lm_head` to block-scaled MXFP8 while loading without enabling
+  full `--online-mxfp8 --online-mxfp8-scope all`, saving 595,968,000 bytes
+  divided by `world_size` on `qwen3.8-flash` and 476,774,400 bytes divided by
+  `world_size` on `qwen4-35b-a3b` (E4M3 values plus row-major and MMA-swizzled
+  UE8M0 scales). Checkpoints whose `lm_head` is already checkpoint-native MXFP8
+  reject `--target-head-quantization`. Target projections and shared DFlash2
+  heads without `--draft-head-quantization` use `activation_mode="auto"`, while
+  classic MTP continues drafting through its NVFP4 proposal head at `"a16"` and
+  uses the MXFP8 target head for verification; a separate
+  `--draft-head-quantization` head retains A16 execution and is reused when both
+  flags select `mxfp8`. Pre-`#211` end-to-end GPU qualification covered
+  `qwen3.8-flash` with DFlash2 on SM121; post-`#211` SM121 end-to-end
+  export/serving re-verification and remaining targets (`qwen4-35b-a3b`, classic
+  MTP, `--prompt-logprobs`, SM120/SM103) are tracked in
+  [docs/TODO.txt](../TODO.txt).
 - **Qualification:** `qwen3.8-flash` is qualified end to end at TP1 and TP2;
   `qwen4-35b-a3b` SM121 TP1 default-on fused PLE + packed `router_and_gate` and
   opt-in `--speculative-method dflash2 --online-mxfp8 --online-mxfp8-scope all`
