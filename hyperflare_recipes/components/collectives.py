@@ -5,8 +5,9 @@
 """Prepared b12x reductions and gathers embedded in compiled CUDA graphs.
 
 Ranks on one host communicate through b12x PCIe runtimes; ranks on separate
-DGX Sparks through RoCEnante (b12x.comm.roce), whose one-shot all-reduce and
-all-gather are captured in the same graphs. A component given no runtime serves
+DGX Sparks through RoCEnante (`ignition.components.roce`), whose one-shot
+all-reduce and all-gather are captured in the same graphs. A component given
+no runtime serves
 one rank: the reduction or gather is the rank's own values, copied into the
 output its consumers read.
 """
@@ -230,7 +231,7 @@ def packed_broadcast_layout(fields):
 
 def _roce(runtime):
     """True for a RoCEnante runtime joining ranks on separate hosts."""
-    from b12x.comm import roce
+    from ignition.components import roce
 
     return isinstance(runtime, roce.AllReduce)
 
@@ -305,7 +306,7 @@ def _roce_supports_reduce_scatter_addend(runtime, source) -> bool:
 
 def _roce_plan(runtime, coordinator, surface):
     """One fixed RoCEnante plan; every operation's geometry is validated by the runtime at launch."""
-    from b12x.comm import roce
+    from ignition.components import roce
 
     query = roce.query_from_runtime(runtime, surface=surface, call={"dtypes": ("bfloat16",)},
                                     topology="roce_rdma", peer_hosts=coordinator.hosts)
@@ -696,7 +697,7 @@ def row_shard_surfaces(runtime):
         return True
     if not _roce(runtime):
         return False
-    from b12x.comm.roce import PROXY_ABI_VERSION
+    from ignition.components.roce import PROXY_ABI_VERSION
 
     return (PROXY_ABI_VERSION >= 11
             and hasattr(runtime, "should_reduce_scatter") and hasattr(runtime, "should_gather_shards"))

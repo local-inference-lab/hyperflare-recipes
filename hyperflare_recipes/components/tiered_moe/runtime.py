@@ -255,7 +255,7 @@ class TieredMoeRuntime:
             self.control_tensor = self.control_region.device_view
             self._owns_control_region = False  # Owned by core_storage.host_regions.
         else:
-            from b12x.sequence import MappedHostAllocation
+            from ignition.preparation.storage_views import MappedHostAllocation
 
             self.device_pool = persistent_zeros(pool_shape, dtype=torch.uint8, device=self.device)
             self.control_region = MappedHostAllocation((self.control_bytes,), torch.uint8, self.device)

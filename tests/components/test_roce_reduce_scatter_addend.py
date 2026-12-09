@@ -49,7 +49,7 @@ def _roce_runtime(*, world=2, supports_addend=True, pipe_bytes=1 << 26):
 
 @pytest.fixture
 def patched_roce(monkeypatch):
-    from b12x.comm import roce as roce_mod
+    from ignition.components import roce as roce_mod
 
     monkeypatch.setattr(roce_mod, "PROXY_ABI_VERSION", 11)
     monkeypatch.setattr(collectives, "_roce", lambda runtime: True)
@@ -474,8 +474,8 @@ def test_roce_reduce_scatter_addend_capability_gating(patched_roce, case, expect
 def test_roce_supports_reduce_scatter_addend_matches_live_b12x_contract(
     world_size, ring, ring_open, ring_rs_ag, shape, expect_fused
 ):
-    from b12x.comm.roce import _preparation as roce_prep
-    from b12x.comm.roce.roce_oneshot import RoceOneshotAllReduce
+    from ignition.components.roce import _preparation as roce_prep
+    from ignition.components.roce.roce_oneshot import RoceOneshotAllReduce
 
     runtime = object.__new__(RoceOneshotAllReduce)
     runtime.world_size = world_size

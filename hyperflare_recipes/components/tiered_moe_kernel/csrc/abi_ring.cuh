@@ -5,6 +5,7 @@
 // parallel SMEM reductions, and persistent directory metadata layout.
 #pragma once
 
+#include <async_transfer_abi.h>
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
@@ -16,85 +17,11 @@
 
 namespace tiered_moe {
 
-// ==================== Helios AsyncTransfer ABI v1 (matches helios/src/async_transfer/ring.rs) ====================
-
-constexpr uint32_t ABI_VERSION = 1;
-constexpr uint32_t OPCODE_DISK_TO_HOST = 1;
-constexpr uint32_t OPCODE_HOST_TO_DEV = 2;
-constexpr uint32_t OPCODE_DISK_TO_DEV = 3;
-constexpr uint32_t OPCODE_CANCEL_EPOCH = 4;
-constexpr uint32_t OPCODE_DEV_TO_HOST = 5;
-
-constexpr uint32_t PRIO_DEMAND = 0;
-constexpr uint32_t PRIO_PREFETCH = 1;
-constexpr uint32_t PRIO_WARM = 2;
-
-constexpr uint32_t STATE_RUNNING = 1;
-constexpr uint32_t FLAG_DEVICE_COMPLETIONS = 1u << 0;
-constexpr uint64_t BOUNCE_HOST_OFFSET = 0xffffffffffffffffULL;
-constexpr uint64_t COMPLETION_ERROR_BIT = 1ULL << 63;
+using namespace flare::async_transfer;
 
 constexpr int SMEM_CAP = 1024;
 constexpr int MAX_STAGING_SLOTS = 256;
 constexpr int MAX_DEPTH_SLOTS = 136;
-
-struct alignas(64) ControlHeader {
-    // Cache line 0 (0..64): startup geometry populated by Helios before tuning graphs run.
-    uint32_t abi_version;
-    uint32_t flags;
-    uint32_t ring_capacity;
-    uint32_t completion_slots;
-    uint32_t extent_count;
-    uint32_t alignment;
-    uint64_t device_pool_base;
-    uint64_t device_pool_bytes;
-    uint64_t host_pool_bytes;
-    uint64_t device_completions_base;
-    uint64_t _pad0;
-    // Cache line 1 (64..128): GPU producer doorbells.
-    uint64_t cmd_tail;
-    uint64_t active_epoch;
-    uint64_t _pad1[6];
-    // Cache line 2 (128..192): host consumer progress and status.
-    uint64_t cmd_head;
-    uint32_t worker_state;
-    uint32_t last_error;
-    uint64_t _pad2[6];
-    // Cache line 3 (192..256): host telemetry counters.
-    uint64_t submitted_cmds;
-    uint64_t completed_cmds;
-    uint64_t canceled_cmds;
-    uint64_t rejected_cmds;
-    uint64_t bytes_disk_to_host;
-    uint64_t bytes_host_to_dev;
-    uint64_t bytes_disk_to_dev;
-    uint64_t active_inflight;
-};
-static_assert(sizeof(ControlHeader) == 256, "ControlHeader ABI size mismatch");
-
-struct alignas(64) TransferCommand {
-    uint32_t opcode;
-    uint32_t priority;
-    uint32_t extent_id;
-    uint32_t completion_slot;
-    uint64_t host_offset;
-    uint64_t device_offset;
-    uint64_t nbytes;
-    uint64_t epoch;
-    uint64_t signal_value;
-    uint64_t _reserved;
-};
-static_assert(sizeof(TransferCommand) == 64, "TransferCommand ABI size mismatch");
-static_assert(offsetof(TransferCommand, opcode) == 0, "TransferCommand::opcode offset mismatch");
-static_assert(offsetof(TransferCommand, priority) == 4, "TransferCommand::priority offset mismatch");
-static_assert(offsetof(TransferCommand, extent_id) == 8, "TransferCommand::extent_id offset mismatch");
-static_assert(offsetof(TransferCommand, completion_slot) == 12, "TransferCommand::completion_slot offset mismatch");
-static_assert(offsetof(TransferCommand, host_offset) == 16, "TransferCommand::host_offset offset mismatch");
-static_assert(offsetof(TransferCommand, device_offset) == 24, "TransferCommand::device_offset offset mismatch");
-static_assert(offsetof(TransferCommand, nbytes) == 32, "TransferCommand::nbytes offset mismatch");
-static_assert(offsetof(TransferCommand, epoch) == 40, "TransferCommand::epoch offset mismatch");
-static_assert(offsetof(TransferCommand, signal_value) == 48, "TransferCommand::signal_value offset mismatch");
-static_assert(offsetof(TransferCommand, _reserved) == 56, "TransferCommand::_reserved offset mismatch");
 
 __device__ __forceinline__ uint64_t ld_acquire_sys_u64(const uint64_t* ptr) {
     uint64_t v;

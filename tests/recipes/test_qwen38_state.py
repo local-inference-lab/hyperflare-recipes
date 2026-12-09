@@ -116,7 +116,7 @@ def test_hybrid_state_pool_uses_explicit_maximum_rows_when_provided(monkeypatch)
     monkeypatch.setattr("torch.cuda.mem_get_info", fail_mem_get_info)
     monkeypatch.setitem(
         sys.modules,
-        "b12x.sequence",
+        "ignition.preparation.storage_views",
         SimpleNamespace(tensor_from_pointer=fake_tensor_from_pointer),
     )
 
@@ -173,13 +173,13 @@ def test_partial_state_backing_initializes_and_resets_only_mapped_rows(monkeypat
             return self.reserved[:4]
 
     storage = Storage()
-    from b12x.sequence._shared import disk_table
+    from ignition.preparation import storage_views
     def tensor_from_pointer(address, *, shape, dtype, device, nbytes):
         assert address == storage.reserved.data_ptr()
         assert shape == storage.reserved.shape and dtype == storage.reserved.dtype
         assert nbytes == storage.reserved.nbytes
         return storage.reserved
-    monkeypatch.setattr(disk_table, "_tensor_from_pointer", tensor_from_pointer)
+    monkeypatch.setattr(storage_views, "tensor_from_pointer", tensor_from_pointer)
     pool = HybridStatePool.allocate(4, "cpu", storage=storage, backed_slots=2)
     assert pool.reserved_backing.data_ptr() == pool.backing.data_ptr()
     assert pool.backing.shape == (4, layout.row_bytes)
