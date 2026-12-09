@@ -70,7 +70,15 @@ class MTPWeightLoader(QwenWeightLoader):
         ids = _expert_ids(0, expert_ids, geometry=g)
         prefix = "mtp.layers.0.mlp.experts"
         if f"{prefix}.gate_up_proj" in self._sources and f"{prefix}.down_proj" in self._sources:
-            if self.expert_quantization is None:
+            if self.expert_quantization != "nvfp4":
+                from .geometry import QWEN4_35B_GEOMETRY
+
+                if (self.expert_quantization is not None or g is not QWEN4_35B_GEOMETRY
+                        or torch.device(self.device).type != "cuda" or torch.cuda.get_device_capability(self.device) != (8, 9)):
+                    raise CheckpointError(
+                        "checkpoint stores fused BF16 MTP routed experts; pass "
+                        "--mtp-expert-quantization nvfp4 to quantize them online to NVFP4 W4A16"
+                    )
                 inter = g.moe_intermediate_size
                 first, last = self.shard.partition(inter)
 
@@ -177,7 +185,7 @@ class MTPWeights:
     attention: dict[str, torch.Tensor]
     moe: QwenMoeWeights
     embedding: torch.Tensor
-    lm_head: torch.Tensor
+    lm_head: object
     stored_bytes: int
     allocated_bytes: int
     shard: TensorParallelShard = TensorParallelShard(0, 1)
@@ -193,11 +201,29 @@ class MTPWeights:
             raise ValueError("MTP weights require a CUDA device")
         device = torch.device("cuda", torch.cuda.current_device() if device.index is None else device.index)
         g = manifest.geometry
-        for label, tensor in (("embedding", embedding_weight), ("lm_head", lm_head_weight)):
-            rows = g.vocab_size if label == "embedding" else g.vocab_size // shard.world_size
-            if (tensor.shape != (rows, g.hidden_size) or tensor.dtype != torch.bfloat16
-                    or tensor.device != device or not tensor.is_contiguous()):
-                raise ValueError(f"shared MTP {label} must be contiguous BF16 [{rows},{g.hidden_size}] on {device}")
+        if (not isinstance(embedding_weight, torch.Tensor)
+                or embedding_weight.shape != (g.vocab_size, g.hidden_size)
+                or embedding_weight.dtype != torch.bfloat16
+                or embedding_weight.device != device or not embedding_weight.is_contiguous()):
+            raise ValueError(f"shared MTP embedding must be contiguous BF16 [{g.vocab_size},{g.hidden_size}] on {device}")
+        local_vocab = g.vocab_size // shard.world_size
+        if isinstance(lm_head_weight, torch.Tensor):
+            if (lm_head_weight.shape != (local_vocab, g.hidden_size)
+                    or lm_head_weight.dtype != torch.bfloat16
+                    or lm_head_weight.device != device or not lm_head_weight.is_contiguous()):
+                raise ValueError(
+                    f"shared MTP lm_head must be contiguous BF16 [{local_vocab},{g.hidden_size}] on {device}"
+                )
+        else:
+            from b12x.gemm.blockscaled import MXFP8LinearWeight
+
+            if (not isinstance(lm_head_weight, MXFP8LinearWeight)
+                    or lm_head_weight.out_features != local_vocab
+                    or lm_head_weight.in_features != g.hidden_size
+                    or lm_head_weight.weight.values.device != device):
+                raise ValueError(
+                    f"shared MTP lm_head must be contiguous BF16 or MXFP8 [{local_vocab},{g.hidden_size}] on {device}"
+                )
         stored = sum(t.nbytes for t in manifest.tensors.values() if t.component == "mtp")
         module = create_mtp_modules(manifest)
         before = allocated_tensor_bytes(device)
@@ -243,9 +269,9 @@ class MTPWeights:
         attention_module.register_buffer("packed_qkv", qkv, persistent=False)
         attention = {"qkv_proj": qkv, **{name: attention_module.get_submodule(name).weight
                      for name in ("o_proj", "indexer.index_qk_proj")}}
-        # Drafts read the vocabulary through an NVFP4 copy of the BF16 head: a proposal
-        # distribution only has to be the q that generated it; verification keeps BF16.
-        draft_head = nvfp4_draft_head(lm_head_weight)
+        # BF16 checkpoints build an NVFP4 proposal copy while keeping BF16 verification;
+        # native MXFP8 heads are shared directly without double quantization.
+        draft_head = nvfp4_draft_head(lm_head_weight) if isinstance(lm_head_weight, torch.Tensor) else None
         torch.cuda.synchronize(device)
         return cls(module, attention, moe, embedding_weight, lm_head_weight,
                    stored, allocated_tensor_bytes(device) - before, shard, draft_head)

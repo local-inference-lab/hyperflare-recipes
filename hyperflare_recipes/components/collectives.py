@@ -53,6 +53,17 @@ def _register_zero_addend(scope, source: torch.Tensor) -> None:
     if sizes is None:
         sizes = {}
         _ZERO_ADDEND_MAX[scope] = sizes
+        register = getattr(scope, "register_finalizer", None)
+        if callable(register):
+            scope_ref = weakref.ref(scope)
+
+            def _release_zero_addend():
+                target_scope = scope_ref()
+                if target_scope is not None:
+                    _ZERO_ADDENDS.pop(target_scope, None)
+                    _ZERO_ADDEND_MAX.pop(target_scope, None)
+
+            register(_release_zero_addend)
     key = (source.device, source.dtype)
     sizes[key] = max(sizes.get(key, 0), source.numel())
 
@@ -177,6 +188,34 @@ def create_dma_all_reduce_runtime(group, device, *, max_tokens, hidden_size, ipc
     return DmaAllReduce(exchange_group=group, device=device, max_bytes=max_tokens * hidden_size * element_bytes, ipc=ipc)
 
 
+def create_prefill_dma_all_reduce_runtime(
+    group,
+    device,
+    *,
+    max_tokens,
+    hidden_size,
+    ipc=None,
+    element_bytes=2,
+    async_transfer_enabled: bool = False,
+):
+    """Allocate a copy-engine prefill all-reduce runtime, or return None when AsyncTransfer is active.
+
+    Helios rejects combining peer DMA copy nodes with AsyncTransfer channels, so recipes using
+    tiered MoE offloading or other AsyncTransfer channels omit the DMA ring and route prefill
+    reductions through the SM AllReduce runtime.
+    """
+    if async_transfer_enabled:
+        return None
+    return create_dma_all_reduce_runtime(
+        group,
+        device,
+        max_tokens=max_tokens,
+        hidden_size=hidden_size,
+        ipc=ipc,
+        element_bytes=element_bytes,
+    )
+
+
 def packed_broadcast_layout(fields):
     """Return byte offsets and extent for eight-byte-aligned typed fields."""
     offsets, size = [], 0
@@ -243,6 +282,23 @@ def _roce_supports_addend(runtime, source) -> bool:
     if callable(uses_pipe) and uses_pipe(source.numel() * source.element_size()):
         launch_twoshot = getattr(runtime, "_launch_twoshot", None)
         if callable(launch_twoshot) and not _accepts_keyword(launch_twoshot, "addend"):
+            return False
+    return True
+
+
+def _roce_supports_reduce_scatter_addend(runtime, source) -> bool:
+    """True when this RoCE runtime fuses ``addend`` in-kernel for ``reduce_scatter(source)``."""
+    if not _accepts_keyword(getattr(runtime, "reduce_scatter", None), "addend"):
+        return False
+    uses_ring_rs = getattr(runtime, "_uses_ring_rs_ag", None)
+    if callable(uses_ring_rs):
+        nbytes = source.numel() * source.element_size()
+        in_ring_rs = (
+            uses_ring_rs(nbytes, operation="ring_rs")
+            if _accepts_keyword(uses_ring_rs, "operation")
+            else uses_ring_rs(nbytes)
+        )
+        if in_ring_rs:
             return False
     return True
 
@@ -670,6 +726,19 @@ def _fake_reduce_scatter_dep(source, output, dependencies, handle):
     pass
 
 
+# `dependencies` is an unread graph-ordering operand that orders preceding writes before the collective.
+@torch.library.custom_op("flare::roce_reduce_scatter_addend", mutates_args=("output",))
+def _reduce_scatter_addend(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                           dependencies: list[torch.Tensor], handle: int) -> None:
+    owner = _OWNERS[handle]
+    owner.runtime.reduce_scatter(source, out=output, addend=addend, plan=owner.plan)
+
+
+@_reduce_scatter_addend.register_fake
+def _fake_reduce_scatter_addend(source, addend, output, dependencies, handle):
+    pass
+
+
 def _dma_reduce_scatter_exec(owner, source, output):
     owner.runtime.reduce_scatter(source, out=output, plan=owner.plan)
 
@@ -777,10 +846,11 @@ class PreparedReduceScatter:
     the same operation name and enters preparation together.
     """
 
-    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False):
+    def __init__(self, source, output, *, runtime, session, coordinator, name, concurrent=False, has_addend=False):
         import torch.distributed as dist
 
         self.runtime, self.output = runtime, output
+        self.fused_addend = False
         self.dma = False
         self.pcie = False
         self.concurrent_input = None
@@ -821,10 +891,24 @@ class PreparedReduceScatter:
             def prepare(state):
                 return pcie.owner_prepared_call(state, inp=source, out=output)
         else:
+            self.fused_addend = bool(
+                has_addend and _roce_supports_reduce_scatter_addend(runtime, source)
+            )
             self.plan = _roce_plan(runtime, coordinator, "AllReduce.reduce_scatter")
             ranks = tuple(dist.get_process_group_ranks(runtime.group))
+            fused_addend = self.fused_addend
+            zero_scope = _zero_addend_scope(session, runtime)
+            if fused_addend:
+                _register_zero_addend(zero_scope, source)
 
             def prepare(state):
+                if fused_addend and _accepts_keyword(getattr(state, "reduce_scatter", None), "addend"):
+                    zero_addend = _shared_zero_addend(zero_scope, source)
+                    return PreparedCall(
+                        run=lambda: state.reduce_scatter(source, out=output, addend=zero_addend),
+                        output=output,
+                        owners=(runtime, source, output, zero_addend),
+                    )
                 return PreparedCall(run=lambda: state.reduce_scatter(source, out=output), output=output,
                                     owners=(runtime, source, output))
         declare(session, (self.plan.request(name=name, prepare_call=prepare,
@@ -854,20 +938,36 @@ class PreparedReduceScatter:
             self.output = None
         return self
 
-    def __call__(self, source, output=None, *, dependencies=()):
+    def __call__(self, source, output=None, *, addend=None, dependencies=()):
+        if addend is not None and (
+            addend.shape != source.shape
+            or addend.dtype != source.dtype
+            or addend.device != source.device
+            or not addend.is_contiguous()
+        ):
+            raise ValueError("reduce-scatter addend must be contiguous and match source shape, dtype, and device")
         if output is None:
             output = self.output
         if output is None:
             shape, stride, dtype = self.output_layout
             output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
         if self.single:
-            output.copy_(source)
+            if addend is not None:
+                torch.add(source, addend, out=output)
+            else:
+                output.copy_(source)
+        elif addend is not None and self.fused_addend:
+            _reduce_scatter_addend(source, addend, output, list(dependencies), self.handle)
         elif self.pcie:
+            if addend is not None:
+                source = source + addend
             if dependencies:
                 _pcie_reduce_scatter_dep(source, output, list(dependencies), self.handle)
             else:
                 _pcie_reduce_scatter(source, output, self.handle)
         else:
+            if addend is not None:
+                source = source + addend
             if dependencies:
                 _reduce_scatter_dep(source, output, list(dependencies), self.handle)
             else:
@@ -2451,6 +2551,23 @@ def ordered_reduce_scatter(source: torch.Tensor, output: torch.Tensor, channel_t
 
 @ordered_reduce_scatter.register_fake
 def _fake_ordered_reduce_scatter(source, output, channel_token, dependencies, handle):
+    pass
+
+
+@torch.library.custom_op("flare::ordered_reduce_scatter_addend", mutates_args=("output", "channel_token"))
+def ordered_reduce_scatter_addend(source: torch.Tensor, addend: torch.Tensor, output: torch.Tensor,
+                                  channel_token: torch.Tensor, dependencies: list[torch.Tensor], handle: int) -> None:
+    op = _OWNERS[handle]
+    if op.single:
+        torch.add(source, addend, out=output)
+    elif getattr(op, "fused_addend", False):
+        op.runtime.reduce_scatter(source, out=output, addend=addend, plan=op.plan)
+    else:
+        raise ValueError("ordered_reduce_scatter_addend requires fused_addend or a single-rank op")
+
+
+@ordered_reduce_scatter_addend.register_fake
+def _fake_ordered_reduce_scatter_addend(source, addend, output, channel_token, dependencies, handle):
     pass
 
 

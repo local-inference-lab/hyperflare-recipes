@@ -89,6 +89,11 @@ class ModelWeights:
     shard: TensorParallelShard = TensorParallelShard(0, 1)
     geometry: QwenGeometry = QWEN38_GEOMETRY
     steering: SteeringSidecar | None = None
+    lm_head: object | None = None
+
+    @property
+    def target_lm_head(self):
+        return self.tree.lm_head.weight if self.lm_head is None else self.lm_head
 
     @classmethod
     def load(cls, manifest: CheckpointManifest, device: torch.device,
@@ -97,7 +102,9 @@ class ModelWeights:
              shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
              expert_scale_compression: str | None = None,
              tiered_packer=None, include_replicated_row_shard: bool | None = None,
-             steering_sidecar: str | None = None, core_storage=None) -> ModelWeights:
+             steering_sidecar: str | None = None, core_storage=None,
+             online_mxfp8: bool = False,
+             target_head_quantization: str | None = None) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
@@ -112,8 +119,8 @@ class ModelWeights:
         if expert_scale_compression is not None:
             if capability not in ((12, 0), (12, 1)):
                 raise ValueError("expert_scale_compression requires SM120/121 GPUs")
-            if tiered_packer is not None:
-                raise ValueError("expert_scale_compression cannot accompany tiered MoE offload")
+            if tiered_packer is not None and force_moe_decode_a16:
+                raise ValueError("expert_scale_compression cannot accompany force_moe_decode_a16 with tiered MoE offload")
         free_bytes, _ = device_memory_info(device)
         stored = sum(tensor.nbytes for tensor in manifest.tensors.values()
                      if tensor.component not in ("mtp", "ple_tables"))
@@ -142,7 +149,8 @@ class ModelWeights:
         )
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
                               force_moe_decode_a16=force_moe_decode_a16,
-                              expert_scale_compression=expert_scale_compression) as loader:
+                              expert_scale_compression=expert_scale_compression,
+                              online_mxfp8=online_mxfp8) as loader:
             def parameters(paths, extents=None, *, temporary=False):
                 for path, value in zip(paths, loader.load_tensors(paths, extents=extents, temporary=temporary), strict=True):
                     parent, _, attribute = path.rpartition(".")
@@ -180,9 +188,19 @@ class ModelWeights:
                 provenance.record(embedding, tensor_name=embedding_name,
                                   ranges=provenance.ranges_of(None, entry.shape), packing="bfloat16")
                 tree.model.language_model.embed_tokens.weight = torch.nn.Parameter(embedding, requires_grad=False)
-                parameters(("lm_head.weight",), (slice(*shard.partition(g.vocab_size)),))
             else:
-                parameters((embedding_name, "lm_head.weight"), (None, slice(*shard.partition(g.vocab_size))))
+                parameters((embedding_name,))
+            lm_head_is_quantized = "lm_head" in (getattr(manifest, "quantized_layers", None) or ())
+            head = loader.load_linear(
+                "lm_head",
+                rows=shard.partition(g.vocab_size),
+                temporary=(online_mxfp8 or target_head_quantization is not None) and not lm_head_is_quantized,
+            )
+            if isinstance(head, torch.Tensor):
+                tree.get_submodule("lm_head").weight = torch.nn.Parameter(head, requires_grad=False)
+                packed_head = None
+            else:
+                packed_head = head
             hyperconnection(f"{TEXT_PREFIX}.hyper_connection_mixer")
             for layer in range(g.num_hidden_layers):
                 prefix = f"{TEXT_PREFIX}.layers.{layer}"
@@ -241,7 +259,7 @@ class ModelWeights:
             steering_sidecar, device, hidden_size=g.hidden_size, layer_count=len(layers)
         )
         return cls(tree, tuple(layers), vision,
-                   allocated_tensor_bytes(device) - before, shard, g, steering)
+                   allocated_tensor_bytes(device) - before, shard, g, steering, packed_head)
 
 
 @dataclass(frozen=True)
@@ -264,7 +282,7 @@ class DecoderScratch:
     def allocate(cls, tokens: int, device, *, sample_rows: int = 4, world_size: int = 1,
                  hyperconnection_lowrank: int | None = None,
                  geometry: QwenGeometry = QWEN38_GEOMETRY,
-                 pack_gdn_ba: bool = False):
+                 pack_gdn_ba: bool = False, pack_router_and_gate: bool = False):
         if type(tokens) is not int or tokens <= 0:
             raise ValueError("decoder token capacity must be a positive integer")
         if type(sample_rows) is not int or sample_rows <= 0:
@@ -302,6 +320,7 @@ class DecoderScratch:
             tokens, device, intermediate=g.moe_intermediate_size // world_size,
             output=block_output, hidden_size=g.hidden_size,
             num_experts=g.num_experts, top_k=g.num_experts_per_tok,
+            pack_router_and_gate=pack_router_and_gate,
         )
         hc = HyperconnectionScratch.allocate(
             tokens, device, projected=projected, block_input=block_input,
@@ -402,7 +421,7 @@ def _moe_shard_plans(moe) -> tuple:
     return _non_none(
         moe.router_projection.plan,
         moe.routing.plan,
-        moe.shared.gate_projection.plan,
+        getattr(moe.shared.gate_projection, "plan", None),
     )
 
 
@@ -415,7 +434,7 @@ def _shared_expert_plans(shared, *, include_gate: bool = False) -> tuple:
         shared.activation_plan,
         shared.down_projection.plan,
         getattr(shared.down_projection, "quantizer_plan", None),
-        shared.gate_projection.plan if include_gate else None,
+        getattr(shared.gate_projection, "plan", None) if include_gate else None,
     )
 
 
@@ -1321,23 +1340,32 @@ class PreparedDecoder:
             raise ValueError("vocabulary-parallel Qwen decoder requires verification mode")
         self.vocabulary_parallel = bool(vocabulary_parallel)
         self.local_logits = None
+        lm_head_weight = getattr(weights, "target_lm_head", weights.tree.lm_head.weight)
         if not self.sample:
             self.lm_head = None
         elif vocabulary_runtime is None:
             local_out = scratch.local_logits if (self.vocabulary_parallel and scratch.local_logits is not None) else scratch.logits
-            self.lm_head = UnquantizedProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
-                local_out, session=session, name=f"{name}.lm_head")
+            if lm_head_weight is None or isinstance(lm_head_weight, torch.Tensor):
+                self.lm_head = UnquantizedProjection(scratch.sample_hidden, lm_head_weight,
+                    local_out, session=session, name=f"{name}.lm_head")
+            else:
+                from hyperflare_recipes.components.linear import QuantizedProjection
+
+                self.lm_head = QuantizedProjection(scratch.sample_hidden, lm_head_weight,
+                    local_out, session=session, name=f"{name}.lm_head",
+                    activation_mode="auto", workspace=workspaces)
             self.local_logits = local_out
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
-            self.lm_head = PreparedVocabularyProjection(scratch.sample_hidden, weights.tree.lm_head.weight,
+            self.lm_head = PreparedVocabularyProjection(scratch.sample_hidden, lm_head_weight,
                 scratch.local_logits, scratch.local_logits if self.vocabulary_parallel else scratch.logits,
                 runtime=vocabulary_runtime, session=session,
                 coordinator=coordinator, name=f"{name}.lm_head",
-                gather=not self.vocabulary_parallel)
+                gather=not self.vocabulary_parallel,
+                activation_mode="auto", workspace=workspaces)
             self.local_logits = scratch.local_logits
-        self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, weights.tree.lm_head.weight,
+        self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, lm_head_weight,
             vocabulary=g.vocab_size, session=session, coordinator=coordinator, name=name + ".prompt")
         self.sampler = None
         self.completion_recorder = None
@@ -1608,14 +1636,28 @@ class PreparedDecoder:
 
     def _prepare_layer_ffn_shard(
         self, layer_index: int, moe, mixed_shard: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor | None] | None]:
         if self.row_shard_ffn_pack[layer_index] == "a4_routes":
             from hyperflare_recipes.components.row_shard_pack import pack_a4_routes
 
-            route_ids, route_weights, _ = moe.route_shard_runtime(mixed_shard, include_shared_gate=False)
+            packed_gate = bool(getattr(moe, "_packed_router_gate", False))
+            route_ids, route_weights, shared_gate = moe.route_shard_runtime(
+                mixed_shard, include_shared_gate=packed_gate
+            )
             x_q, x_sf = moe.a4_quant_shard_runtime(mixed_shard)
-            return pack_a4_routes(x_q, x_sf, route_ids, route_weights), mixed_shard
+            return pack_a4_routes(x_q, x_sf, route_ids, route_weights), (mixed_shard, shared_gate)
         return self._prepare_ffn_shard(moe, mixed_shard), None
+
+    @staticmethod
+    def _run_local_shared(
+        moe, shared_arg: tuple[torch.Tensor, torch.Tensor | None] | None
+    ) -> torch.Tensor | None:
+        if shared_arg is None:
+            return None
+        shared_src, shared_gate = shared_arg
+        if shared_gate is not None:
+            return moe.local_shared_runtime(shared_src, gate=shared_gate)
+        return moe.local_shared_runtime(shared_src)
 
     def _run_layer_ffn_gathered(self, layer_index: int, moe, packed_full: torch.Tensor) -> torch.Tensor:
         if self.row_shard_ffn_pack[layer_index] == "a4_routes":
@@ -1923,7 +1965,7 @@ class PreparedDecoder:
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
                 p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(att_a, ffn_a_send))
-                shared_a_sh = None if shared_src_a is None else moe.local_shared_runtime(shared_src_a)
+                shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 out_b = attention.finish_sequence_runtime(
                     *proj_b[:4], qkvz=proj_b[4], ba=proj_b[5], metadata=gdn_b,
                 )
@@ -1969,7 +2011,7 @@ class PreparedDecoder:
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
                 p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(gathered_b, ffn_a_send))
-                shared_a_sh = None if shared_src_a is None else moe.local_shared_runtime(shared_src_a)
+                shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 out_b = attention.attend_project_runtime(stage_b, gathered_b)
                 ffn_a_full = cr_ffn_0.finish(
                     p_ffn_a, out_b, dependencies=() if shared_a_sh is None else (shared_a_sh,)
@@ -2004,7 +2046,7 @@ class PreparedDecoder:
                 mixed_a_sh, mlp_inj_a = mlp_hc.mix_runtime(res_a, norm_a)
                 ffn_a_send, shared_src_a = self._prepare_layer_ffn_shard(index, moe, mixed_a_sh)
                 p_ffn_a = cr_ffn_0.start(ffn_a_send, dependencies=(att_a, ffn_a_send))
-                shared_a_sh = None if shared_src_a is None else moe.local_shared_runtime(shared_src_a)
+                shared_a_sh = self._run_local_shared(moe, shared_src_a)
                 ffn_a_full = cr_ffn_0.finish(p_ffn_a, ffn_a_send if shared_a_sh is None else shared_a_sh)
 
             # Step 5: overlap half-B attention RS with half-A MoE.
@@ -2026,7 +2068,7 @@ class PreparedDecoder:
                 p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,))
                 if shared_a_sh is not None:
                     mlp_a = mlp_a + shared_a_sh
-                shared_b_sh = None if shared_src_b is None else moe.local_shared_runtime(shared_src_b)
+                shared_b_sh = self._run_local_shared(moe, shared_src_b)
                 res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
                 next_mixed_a_sh, next_attn_inj_a, next_ctx_a_sh = self._mix_att_shard(index + 1, res_a, norm_a)
                 ffn_b_full = cr_ffn_1.finish(
@@ -2046,7 +2088,7 @@ class PreparedDecoder:
                 p_ffn_b = cr_ffn_1.start(ffn_b_send, dependencies=(mlp_a,))
                 if shared_a_sh is not None:
                     mlp_a = mlp_a + shared_a_sh
-                shared_b_sh = None if shared_src_b is None else moe.local_shared_runtime(shared_src_b)
+                shared_b_sh = self._run_local_shared(moe, shared_src_b)
                 if self.sample and not self._single_row_final_mixer:
                     res_a, norm_a = mlp_hc.combine_norm_runtime(res_a, mlp_a, mlp_inj_a)
                 else:

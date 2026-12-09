@@ -125,7 +125,14 @@ alongside universal `ignition` flags (`--max-concurrency`,
   auto|learned|direct|none`, `--offload-predictor-weights PATH|hf://...`
   (defaulting to pinned `local-inference-lab/hyperflare-offload-predictors` when
   available), and `--offload-extents-dir DIR`. Incompatible with
-  `--mixed-prefill`, `--row-shard-prefill`, and `--expert-scale-compression csf`.
+  `--mixed-prefill` and `--row-shard-prefill`. On `qwen38` and `qwen4_35b`
+  W4A4 NVFP4 paths, `--expert-scale-compression csf` works alongside
+  `--enable-offload` by keeping compressed CSF scales resident in VRAM while
+  offloading 2-tensor FP4 expert slabs (incompatible with
+  `--force-moe-decode-a16`); other offload recipes (`deepseek41`, `kimi3`,
+  `kimi31`, `glm53`) bypass or unpack scale compression into 4-tensor slabs
+  rather than keeping compressed MXFP4 scales resident (pre-encoded `mxfp4_csf`
+  checkpoints cannot be packed into offload slabs).
 - **`--expert-scale-compression native|csf`:** Losslessly compresses FP4
   routed-expert block scales on SM120/SM121, keeping compressed scales resident
   with shared per-rank expansion scratch (`deepseek41`, `kimi3`, `kimi31`
@@ -156,7 +163,7 @@ architecture, quirks, and qualification status):
 
 | Family doc | Recipe (`aliases`) | TP | Context (page) | Defaults (`conc / chunk / spec`) | Vision / LP / Bench | Key recipe-specific flags |
 | --- | --- | --- | --- | --- | --- | --- |
-| [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8` |
+| [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38` (`qwen3.8-flash`) | 1, 2, 4 | 262,144 (64; YaRN to 1M) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | `--mixed-prefill`, `--enable-offload`, `--force-moe-decode-a16`, `--shard-hyperconnections`, `--mtp-expert-quantization`, `--steering-sidecar`, `--expert-scale-compression`, `--online-mxfp8`, `--online-mxfp8-scope` |
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen4_35b` (`qwen4-35b-a3b`) | 1, 2, 4 | 1,048,576 (64) | 32 / 4096 / 5 packed (128, `dflash2`) | Y / Y / N | Same `Qwen38Parameters` as `qwen38` |
 | [Qwen3.8 / Qwen4](models/qwen38.md) | `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`) | 1 | 262,144 (128) | 32 / 4096 / 7 packed (128, b=64) | Y / Y / Y | `--packed-prefill`, `--mixed-prefill` (with `--no-mtp`), `--online-mxfp8`, `--draft-head-quantization` |
 | [DeepSeek](models/deepseek.md) | `deepseek41` (`deepseek-v4.1-flash`) | 2*, 3, 4, 6 | 1,048,576 (128) | 32 / 4096 / 7 packed (128, `dspark`/`dfly2`) | Y / Y / N | `--enable-offload`, `--packed-prefill`, `--mla-compute-mode`, `--vocabulary-parallel-sampling`, `--row-shard-prefill`, `--row-shard-attention`, `--steering-sidecar`, `--expert-scale-compression`, `--draft-*-quantization` |

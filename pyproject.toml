@@ -44,13 +44,14 @@ override-dependencies = [
 [tool.uv.sources]
 torch = { index = "pytorch-cu132" }
 torchvision = { index = "pytorch-cu132" }
-ignition = { git = "https://github.com/NVIDIA/hyperflare-inference.git", branch = "main" }
-flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.git", branch = "main" }
+ignition = { git = "https://github.com/NVIDIA/hyperflare-inference.git", branch = "eugr/sm89-qwen4" }
+flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.git", branch = "eugr/sm89-qwen4" }
 
 [tool.setuptools.packages.find]
 include = ["hyperflare_recipes*"]
 
 [tool.setuptools.package-data]
+"hyperflare_recipes.components" = ["ada_graph_memory.cu"]
 "hyperflare_recipes.components.mega_attention_kernel" = [
     "LICENSE.ds41",
     "NOTICE",
