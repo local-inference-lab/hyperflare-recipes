@@ -139,7 +139,7 @@ class PreparedTieredRoutedExperts:
             reserve_sms = workspace.resolve_reserve_sms(reserve_sms)
         self.preparation_arena = workspace
         self.scratch: torch.Tensor | None = None
-        self.workspace_nbytes: int = 0
+        self.workspace_nbytes: int | None = None
         self.runtime = runtime
         self.stream_handle = runtime.stream_handle
         self.layer = layer
@@ -267,9 +267,7 @@ class PreparedTieredRoutedExperts:
         self._direct_pool_prefill_wave_cap = 0
         self._direct_pool_prefill_k_max = 0
 
-        allow_direct_pool = bool(
-            getattr(runtime, "direct_pool_nvfp4", not self._csf_resident)
-        )
+        allow_direct_pool = bool(getattr(runtime, "direct_pool_nvfp4", False))
         base_direct_pool_ok = (
             not self._is_trellis_p8
             and not a4_prefill
@@ -579,6 +577,8 @@ class PreparedTieredRoutedExperts:
     def _direct_pool_scratch(self, device: torch.device) -> torch.Tensor:
         if self.scratch is not None:
             return self.scratch
+        if self.workspace_nbytes is None:
+            raise RuntimeError("direct-pool experts must be finalized before execution")
         return torch.empty((self.workspace_nbytes,), dtype=torch.uint8, device=device)
 
     def _expand_staged_csf_scales(self, rt: TieredMoeRuntime) -> None:

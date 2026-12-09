@@ -3075,6 +3075,16 @@ def test_prepared_tiered_experts_rejects_csf_layout_mismatch_and_forwards_decode
     )
     assert probe_kwargs and "csf_inline_scales" not in probe_kwargs[-1]
 
+    # A runtime stub omitting direct_pool_nvfp4 fails closed instead of probing direct-pool.
+    probe_kwargs.clear()
+    rt_no_attr = _make_rt(layout_csf=False, layer_csf=False)
+    delattr(rt_no_attr, "direct_pool_nvfp4")
+    p_no_attr = PreparedTieredRoutedExperts(
+        src, rt_no_attr, 0, ids, wts, out, session=None, name="l0_no_attr"
+    )
+    assert p_no_attr._use_direct_pool_decode is False
+    assert probe_kwargs == []
+
     # _is_layer_zero is a boolean so Dynamo/AOT staged compilation groups non-zero layers
     # without emitting a strict layer-index guard.
     from hyperflare_recipes.recipes.qwen38.staged import _moe_structural_tag
@@ -3334,6 +3344,7 @@ def test_direct_pool_scratch_nbytes_requires_single_uint8_spec():
 
     good = (SimpleNamespace(dtype=torch.uint8, nbytes=4096),)
     assert _direct_pool_scratch_nbytes(good) == 4096
+    assert _direct_pool_scratch_nbytes((SimpleNamespace(dtype=torch.uint8, nbytes=0),)) == 0
     for bad in (
         (),
         (SimpleNamespace(dtype=torch.uint8, nbytes=16), SimpleNamespace(dtype=torch.uint8, nbytes=16)),
@@ -3341,6 +3352,36 @@ def test_direct_pool_scratch_nbytes_requires_single_uint8_spec():
     ):
         with pytest.raises(ValueError, match="one prepared byte workspace"):
             _direct_pool_scratch_nbytes(bad)
+
+
+def test_direct_pool_scratch_requires_finalization_before_execution():
+    experts = PreparedTieredRoutedExperts.__new__(PreparedTieredRoutedExperts)
+    experts.scratch = None
+    experts.workspace_nbytes = None
+    experts.preparation_arena = object()
+
+    with pytest.raises(RuntimeError, match="must be finalized before execution"):
+        experts._direct_pool_scratch(torch.device("cpu"))
+
+    # Functional finalization allows a legitimately 0-byte uint8 scratch spec.
+    experts.plan = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=0),))
+    experts._finalize_direct_pool_functional()
+    assert experts.workspace_nbytes == 0
+    assert experts.scratch is None
+    assert experts.preparation_arena is None
+    zero_buf = experts._direct_pool_scratch(torch.device("cpu"))
+    assert zero_buf.dtype == torch.uint8 and zero_buf.shape == (0,)
+
+    # Functional finalization with non-zero bytes allocates the planned size.
+    experts.plan = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=64),))
+    experts._finalize_direct_pool_functional()
+    sized_buf = experts._direct_pool_scratch(torch.device("cpu"))
+    assert sized_buf.dtype == torch.uint8 and sized_buf.shape == (64,)
+
+    # Bound mode returns the pre-allocated ScratchArena tensor directly.
+    bound = torch.empty((64,), dtype=torch.uint8)
+    experts.scratch = bound
+    assert experts._direct_pool_scratch(torch.device("cpu")) is bound
 
 
 def test_prepared_tiered_routed_experts_rejects_invalid_reserve_sms(tmp_path):
