@@ -580,9 +580,10 @@ class QuantizedProjection:
             torch.ops.flare.sm103_packed_out(source, values, scales, gain, output, workspace,
                                              self.plan.handle)
         else:
+            activation_scale = getattr(self, "activation_scale", None)
             blockscaled.mm(source, self.weight if weight is None else weight,
                            out=output, plan=self.plan, workspace=workspace,
-                           **({} if self.activation_scale is None else {"activation_global_scale": self.activation_scale}))
+                           **({} if activation_scale is None else {"activation_global_scale": activation_scale}))
         if self.bias is not None:
             output.add_(self.bias)
         return output
