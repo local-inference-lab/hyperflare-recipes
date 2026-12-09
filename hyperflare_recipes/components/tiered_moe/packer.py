@@ -22,6 +22,7 @@ import torch
 
 from b12x.moe import fused_moe
 from hyperflare_recipes.components.tiered_moe.ops import temporary_expert_loading
+from hyperflare_recipes.components.weights import retained_storage_context
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
 from ignition.preparation.tensor_metadata import record_numeric_tensor
@@ -2727,7 +2728,7 @@ class TieredExpertExtentPacker:
         # Share one temporary placeholder external pool across all layers until TieredMoeRuntime binds device_pool.
         if self._trellis_dummy_pool is None:
             dummy_min_bytes = trellis_min_dummy_pool_bytes(E, H, inter)
-            with temporary_expert_loading():
+            with retained_storage_context(), temporary_expert_loading():
                 self._trellis_dummy_pool = torch.empty((dummy_min_bytes,), dtype=torch.uint8, device=device)
         with layer_transient_scope():
             p8_rt = P8NativeTPMoE(

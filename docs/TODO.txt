@@ -1,11 +1,12 @@
 [ ] Qualify strict CoreStorage.transient() and CoreStorage.retained_storage()
-    exports against locked uv.lock pins once Ignition CoreStorage.retained_storage()
-    and b12x persistent device-constant routing (including paged attention scratch
-    and metadata caches in b12x/attention/paged) land: run full GPU core export
-    and native flare run replay for Step-5 (uncompressed and CSF scale_scratch),
-    Muse Spark, MiniMax M3 (uncompressed and CSF), MiMo V2 (text, vision, and
-    DFlash), Gemma 4 (paged attention), Kimi K3, and Qwen3.8 Flash (CSF and
-    online MXFP8 all-scope).
+    exports against locked uv.lock pins once b12x/attention/paged routes
+    plan_paged_attention_scratch, prepare_graph_replay_state, and
+    materialize_paged_resources allocations out of active transient pools:
+    run full GPU core export and native flare run replay for Step-5
+    (uncompressed and CSF scale_scratch), Muse Spark, MiniMax M3 (uncompressed
+    and CSF), MiMo V2 (text, vision, and DFlash), Gemma 4 (paged attention),
+    Kimi K3, DeepSeek V4.1 (TrellisMX tiered MoE offload), and Qwen3.8 Flash
+    (CSF and online MXFP8 all-scope).
 
 [ ] Compare Inkling 2 effort-zero generation with the canonical target using
     the static NVFP4 checkpoint. Native TP4 emits analysis in content_text and

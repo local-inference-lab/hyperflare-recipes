@@ -3,7 +3,6 @@
 
 """Direct Step-5 transfers, packed projections, and load-time weight conversion."""
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -20,6 +19,7 @@ from hyperflare_recipes.components.weights import (
     _aligned_range,
     quantize_bf16_linear_as_mxfp8,
     retained_storage_context,
+    transient_storage_context,
 )
 
 from .config import ModelConfig
@@ -59,9 +59,8 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, mtp=True,
              expert_scale_compression=None, core_storage=None):
         before = allocated_tensor_bytes(device)
-        loading = nullcontext if core_storage is None else core_storage.transient
         # Reuse conversion buffers across layers before retiring the loading pool.
-        with loading(), Step5WeightLoader(manifest, device, shard=shard, progress=progress, mtp=mtp,
+        with transient_storage_context(core_storage), Step5WeightLoader(manifest, device, shard=shard, progress=progress, mtp=mtp,
                                          expert_scale_compression=expert_scale_compression) as loader:
             config = loader.config
             scale_scratch = loader.scale_scratch

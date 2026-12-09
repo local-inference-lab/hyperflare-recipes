@@ -3,13 +3,17 @@
 
 """Direct MiniMax M3 transfers preserving MXFP8 and NVFP4 checkpoint scales."""
 
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from functools import cached_property
 
 import torch
 
-from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights, retained_storage_context
+from hyperflare_recipes.components.weights import (
+    DirectWeightLoader,
+    MLPWeights,
+    retained_storage_context,
+    transient_storage_context,
+)
 from ignition.preparation.persistent import (
     allocated_tensor_bytes,
     persistent_empty,
@@ -53,8 +57,7 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, core_storage=None,
              expert_scale_compression=None, dspark=False, vision=True):
         before = allocated_tensor_bytes(device)
-        loading = nullcontext if core_storage is None else core_storage.transient
-        with loading(), MiniMaxWeightLoader(manifest, device, shard=shard, progress=progress,
+        with transient_storage_context(core_storage), MiniMaxWeightLoader(manifest, device, shard=shard, progress=progress,
                                             expert_scale_compression=expert_scale_compression) as loader:
             config = loader.config
             embedding = loader.load_tensor(TEXT_PREFIX + ".embed_tokens.weight",
@@ -69,7 +72,7 @@ class ModelWeights:
             loader._session.flush()
             layers = tuple(loader.load_layer(index) for index in range(config.layers))
         draft_weights = vision_weights = None
-        with loading():
+        with transient_storage_context(core_storage):
             if dspark:
                 from .draft import DraftConfig, DraftWeights
 

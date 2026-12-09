@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -34,6 +33,7 @@ from ignition.preparation.tuning import with_autotune_effort
 
 from hyperflare_recipes.components import sm103
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from hyperflare_recipes.components.collectives import (
     create_all_gather_runtime,
@@ -717,7 +717,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     target_online_mxfp8 = config.online_mxfp8 and config.online_mxfp8_scope == "all"
     mtp_weights = None
     draft_config = draft_weights = draft_head = draft_embedding = None
-    with (contextlib.nullcontext() if core_storage is None else core_storage.transient()):
+    with transient_storage_context(core_storage):
         weights = ModelWeights.load(manifest, device, progress=progress, shard=shard,
             shard_hyperconnections=config.shard_hyperconnections,
             force_moe_decode_a16=config.force_moe_decode_a16,
@@ -798,7 +798,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
 
         draft_config = load_draft_config(config.draft_snapshot, geometry=g)
         draft_config.validate_context(config.context)
-        with (contextlib.nullcontext() if core_storage is None else core_storage.transient()):
+        with transient_storage_context(core_storage):
             draft_weights = DraftWeights.load(config.draft_snapshot, draft_config, device, shard,
                                               progress=progress, online_mxfp8=config.online_mxfp8)
         from .dflash import draft_embedding as rank_draft_embedding
@@ -1142,7 +1142,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         if config.mixed_shapes and speculation is None:
             mixed_owner.scratch = mixed_owner.sampling_workspace = None
         session.register_scratch(workspaces)
-        transient_tune = contextlib.nullcontext() if core_storage is None else core_storage.transient()
+        transient_tune = transient_storage_context(core_storage)
         with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
         workspaces.release_preparation()

@@ -29,6 +29,11 @@ def retained_storage_context():
     storage = active_core_storage()
     return nullcontext() if storage is None else storage.retained_storage()
 
+
+def transient_storage_context(core_storage):
+    """Return a strict CoreStorage.transient() context when core_storage is present."""
+    return nullcontext() if core_storage is None else core_storage.transient()
+
 # Weight-bearing fields of external b12x containers. Every other field of these
 # types is runtime state: scale-expansion scratch buffers, planner representations,
 # cached plans, and mutability counters, whose bytes are never stored as weights.

@@ -14,10 +14,10 @@ import torch
 
 RECIPES_ROOT = Path(__file__).resolve().parents[2] / "hyperflare_recipes" / "recipes"
 
-# DeepSeek V4.1 retains three narrow allow_pinned=True scopes wrapping third-party
-# deepinfer parameter loading (load_ordinary, ReferenceExpertPreparation.load) and
-# DeepGEMM stream seeding.
-_ALLOWED_BOOTSTRAP_ALLOW_PINNED_COUNTS = {
+# DeepSeek V4.1 retains at most three narrow allow_pinned=True scopes wrapping
+# third-party deepinfer parameter loading (load_ordinary,
+# ReferenceExpertPreparation.load) and DeepGEMM stream seeding.
+_ALLOWED_BOOTSTRAP_ALLOW_PINNED_CAPS = {
     "deepseek41/bootstrap.py": 3,
 }
 
@@ -58,15 +58,81 @@ def test_recipe_bootstraps_disallow_direct_allow_pinned_true_outside_allowlist()
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr == "transient"
             ):
+                if node.args:
+                    lines.append(node.lineno)
+                    continue
                 for kw in node.keywords:
-                    if kw.arg == "allow_pinned" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    if kw.arg is None:
                         lines.append(node.lineno)
+                        break
+                    if kw.arg == "allow_pinned" and not (
+                        isinstance(kw.value, ast.Constant) and kw.value.value is False
+                    ):
+                        lines.append(node.lineno)
+                        break
         if lines:
             observed[rel] = sorted(lines)
-    counts = {rel: len(lines) for rel, lines in observed.items()}
-    assert counts == _ALLOWED_BOOTSTRAP_ALLOW_PINNED_COUNTS, (
-        f"Unexpected allow_pinned=True transient() scopes in recipe bootstraps: {observed}"
+    unexpected = {rel: lines for rel, lines in observed.items() if rel not in _ALLOWED_BOOTSTRAP_ALLOW_PINNED_CAPS}
+    assert unexpected == {}, (
+        f"Unexpected non-strict transient() scopes in recipe bootstraps: {unexpected}"
     )
+    exceeded = {
+        rel: (len(lines), _ALLOWED_BOOTSTRAP_ALLOW_PINNED_CAPS[rel])
+        for rel, lines in observed.items()
+        if len(lines) > _ALLOWED_BOOTSTRAP_ALLOW_PINNED_CAPS[rel]
+    }
+    assert exceeded == {}, (
+        f"Allowlisted non-strict transient() cap exceeded in recipe bootstraps: {exceeded} ({observed})"
+    )
+
+
+def test_transient_and_retained_storage_context_helpers():
+    """Shared context helpers delegate to CoreStorage when active and fall back to nullcontext."""
+    from contextlib import contextmanager
+    from unittest.mock import patch
+
+    from hyperflare_recipes.components.weights import retained_storage_context, transient_storage_context
+
+    events: list[str] = []
+
+    class _FakeStorage:
+        @contextmanager
+        def transient(self):
+            events.append("enter_transient")
+            try:
+                yield
+            finally:
+                events.append("exit_transient")
+
+        @contextmanager
+        def retained_storage(self):
+            events.append("enter_retained")
+            try:
+                yield
+            finally:
+                events.append("exit_retained")
+
+    with transient_storage_context(None):
+        events.append("none_transient")
+    fake = _FakeStorage()
+    with transient_storage_context(fake):
+        events.append("body_transient")
+    with patch("hyperflare_recipes.components.weights.active_core_storage", return_value=None):
+        with retained_storage_context():
+            events.append("none_retained")
+    with patch("hyperflare_recipes.components.weights.active_core_storage", return_value=fake):
+        with retained_storage_context():
+            events.append("body_retained")
+    assert events == [
+        "none_transient",
+        "enter_transient",
+        "body_transient",
+        "exit_transient",
+        "none_retained",
+        "enter_retained",
+        "body_retained",
+        "exit_retained",
+    ]
 
 
 @pytest.mark.skipif(
@@ -266,6 +332,243 @@ try:
             dw = DraftWeights.load(draft_dir, draft_cfg, device, shard)
         assert vw.layers[0].qkv.is_cuda and vw.layers[0].sink.dtype == torch.float32
         assert dw.context_kv.is_cuda and float(dw.mask_embedding.sum().item()) == 128.0
+finally:
+    storage.close()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=60)
+
+
+def test_trellismx_dummy_pool_enters_retained_storage_before_detaching_core_storage(tmp_path, monkeypatch):
+    """TieredExpertExtentPacker allocates _trellis_dummy_pool inside retained_storage() before temporary_expert_loading()."""
+    from contextlib import contextmanager
+    from dataclasses import dataclass as _dataclass
+    import sys
+    from types import SimpleNamespace
+
+    from hyperflare_recipes.components.tiered_moe.packer import (
+        TRELLIS_RATE_CODE,
+        TRELLIS_RATE_TILE_U32,
+        TieredExpertExtentPacker,
+        TieredMoeConfig,
+    )
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+    from ignition.preparation.persistent import _ACTIVE_STORAGE
+
+    events: list[str] = []
+
+    class _FakeStorage:
+        _retention_scope = True
+
+        @contextmanager
+        def retained_storage(self):
+            events.append("enter_retained")
+            try:
+                yield
+            finally:
+                events.append("exit_retained")
+
+    @_dataclass(frozen=True)
+    class _StubCsfPayload:
+        storage: torch.Tensor
+
+    class _StubP8NativeTPMoE:
+        def __init__(self, source, *, layer, tp_rank, world_size, device, topk, hidden, intermediate, swiglu_limit, options, external_stream_pool=None):
+            E = int(source.metadata["num_experts"])
+            self.experts = E
+            self.hidden = hidden
+            self.intermediate = intermediate
+            self.external_stream_pool = external_stream_pool
+            self.w13_csf_payload = _StubCsfPayload(storage=torch.zeros((E * 16,), dtype=torch.uint8))
+            self.w2_csf_payload = _StubCsfPayload(storage=torch.zeros((E * 16,), dtype=torch.uint8))
+            self.w13_sfb = self.w13_csf_payload.storage.view(torch.int32)
+            self.w2_sfb = self.w2_csf_payload.storage.view(torch.int32)
+            self.w13_scale_mx = self.w13_sfb
+            self.w2_scale_mx = self.w2_sfb
+            self.scale_component_packed = torch.zeros((E * 16,), dtype=torch.uint8)
+            self.ones = torch.ones((8,), dtype=torch.float32)
+            self.expert_rate = source.tensors["expert_rate_u8"].to(torch.int32).contiguous()
+            self.w13_expert_base = torch.zeros((E,), dtype=torch.int64)
+            self.w2_expert_base = torch.zeros((E,), dtype=torch.int64)
+            self.w13_expert_base_upload = torch.zeros((E,), dtype=torch.int64)
+            self.sentinel = torch.zeros((4,), dtype=torch.int32)
+            self.zero_lut = torch.zeros((4,), dtype=torch.int32)
+            self.zero_rotation = torch.zeros((4,), dtype=torch.float16)
+
+    class _StubP8TensorSource:
+        def __init__(self, tensors, metadata):
+            self.tensors = tensors
+            self.metadata = metadata
+
+    monkeypatch.setitem(
+        sys.modules,
+        "b12x.moe.fused_moe.trellismx_p8_runtime",
+        SimpleNamespace(P8NativeTPMoE=_StubP8NativeTPMoE, P8TensorSource=_StubP8TensorSource),
+    )
+    monkeypatch.setattr(packer_mod, "trellis_min_dummy_pool_bytes", lambda E, H, inter: 1024)
+    monkeypatch.setattr(packer_mod, "persist_p8_runtime_fields", lambda p8_rt, include_streams=False: None)
+
+    orig_temp = packer_mod.temporary_expert_loading
+
+    @contextmanager
+    def _tracking_temp():
+        events.append("enter_temp")
+        with orig_temp():
+            assert _ACTIVE_STORAGE.get() is None
+            yield
+        events.append("exit_temp")
+
+    monkeypatch.setattr(packer_mod, "temporary_expert_loading", _tracking_temp)
+
+    E, H, inter = 2, 128, 128
+    tile_u32 = TRELLIS_RATE_TILE_U32["k4"]
+    w13_bank = torch.zeros((2, E, (H // 16) * (inter // 16), tile_u32), dtype=torch.int32)
+    w2_bank = torch.zeros((E, (H // 16) * (inter // 16), tile_u32), dtype=torch.int32)
+    tensors = {
+        "expert_rate_u8": torch.full((E,), TRELLIS_RATE_CODE["k4"], dtype=torch.uint8),
+        "expert_slot_u16": torch.arange(E, dtype=torch.int16),
+        "w13_trellis_k4": w13_bank,
+        "w2_trellis_k4": w2_bank,
+    }
+    metadata = {"num_experts": str(E), "rate_set": "k4"}
+    cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=E,
+        hidden_size=H,
+        intermediate_size=inter,
+        top_k=1,
+        extents_dir=tmp_path / "extents",
+        predictor_mode="none",
+        rank=0,
+        world_size=1,
+    )
+    packer = TieredExpertExtentPacker(cfg)
+    token = _ACTIVE_STORAGE.set(_FakeStorage())
+    try:
+        layer_obj = packer.ingest_trellismx_layer(
+            0,
+            lambda _idx, _load_streams=True: (dict(tensors), dict(metadata)),
+            global_intermediate_size=inter,
+            swiglu_limit=10.0,
+            device=torch.device("cpu"),
+            manifest_sha256="deadbeef",
+            options=None,
+        )
+    finally:
+        _ACTIVE_STORAGE.reset(token)
+
+    assert layer_obj.p8_runtime.external_stream_pool is packer._trellis_dummy_pool
+    assert events == ["enter_retained", "enter_temp", "exit_temp", "exit_retained"]
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="explicit CUDA assignment required",
+)
+def test_trellismx_ingest_exits_strict_transient_cleanly_before_bind_weights(tmp_path):
+    """TieredExpertExtentPacker.ingest_trellismx_layer exits strict CoreStorage.transient() before finalize()."""
+    import subprocess
+    import sys
+
+    script = f"""
+from dataclasses import dataclass as _dataclass
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+import torch
+from ignition.preparation.core_storage import CoreStorage
+from hyperflare_recipes.components.tiered_moe.packer import (
+    TRELLIS_RATE_CODE,
+    TRELLIS_RATE_TILE_U32,
+    TieredExpertExtentPacker,
+    TieredMoeConfig,
+)
+import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+
+@_dataclass(frozen=True)
+class _StubCsfPayload:
+    storage: torch.Tensor
+
+class _StubP8NativeTPMoE:
+    def __init__(self, source, *, layer, tp_rank, world_size, device, topk, hidden, intermediate, swiglu_limit, options, external_stream_pool=None):
+        E = int(source.metadata["num_experts"])
+        self.experts = E
+        self.hidden = hidden
+        self.intermediate = intermediate
+        self.external_stream_pool = external_stream_pool
+        self.w13_csf_payload = _StubCsfPayload(storage=torch.zeros((E * 16,), dtype=torch.uint8, device=device))
+        self.w2_csf_payload = _StubCsfPayload(storage=torch.zeros((E * 16,), dtype=torch.uint8, device=device))
+        self.w13_sfb = self.w13_csf_payload.storage.view(torch.int32)
+        self.w2_sfb = self.w2_csf_payload.storage.view(torch.int32)
+        self.w13_scale_mx = self.w13_sfb
+        self.w2_scale_mx = self.w2_sfb
+        self.scale_component_packed = torch.zeros((E * 16,), dtype=torch.uint8, device=device)
+        self.ones = torch.ones((8,), dtype=torch.float32, device=device)
+        self.expert_rate = source.tensors["expert_rate_u8"].to(device=device, dtype=torch.int32).contiguous()
+        self.w13_expert_base = torch.zeros((E,), dtype=torch.int64, device=device)
+        self.w2_expert_base = torch.zeros((E,), dtype=torch.int64, device=device)
+        self.w13_expert_base_upload = torch.zeros((E,), dtype=torch.int64, device=device)
+        self.sentinel = torch.zeros((4,), dtype=torch.int32, device=device)
+        self.zero_lut = torch.zeros((4,), dtype=torch.int32, device=device)
+        self.zero_rotation = torch.zeros((4,), dtype=torch.float16, device=device)
+
+    def bind_external_stream_pool(self, pool):
+        self.external_stream_pool = pool
+
+class _StubP8TensorSource:
+    def __init__(self, tensors, metadata):
+        self.tensors = tensors
+        self.metadata = metadata
+
+sys.modules["b12x.moe.fused_moe.trellismx_p8_runtime"] = SimpleNamespace(
+    P8NativeTPMoE=_StubP8NativeTPMoE,
+    P8TensorSource=_StubP8TensorSource,
+)
+packer_mod.trellis_min_dummy_pool_bytes = lambda E, H, inter: 1 << 20
+
+E, H, inter = 2, 128, 128
+tile_u32 = TRELLIS_RATE_TILE_U32["k4"]
+w13_bank = torch.zeros((2, E, (H // 16) * (inter // 16), tile_u32), dtype=torch.int32)
+w2_bank = torch.zeros((E, (H // 16) * (inter // 16), tile_u32), dtype=torch.int32)
+tensors = {{
+    "expert_rate_u8": torch.full((E,), TRELLIS_RATE_CODE["k4"], dtype=torch.uint8),
+    "expert_slot_u16": torch.arange(E, dtype=torch.int16),
+    "w13_trellis_k4": w13_bank,
+    "w2_trellis_k4": w2_bank,
+}}
+metadata = {{"num_experts": str(E), "rate_set": "k4"}}
+cfg = TieredMoeConfig(
+    num_layers=1,
+    num_experts=E,
+    hidden_size=H,
+    intermediate_size=inter,
+    top_k=1,
+    extents_dir=Path({str(tmp_path / "extents")!r}),
+    predictor_mode="none",
+    rank=0,
+    world_size=1,
+)
+packer = TieredExpertExtentPacker(cfg)
+device = torch.device("cuda", 0)
+storage = CoreStorage(device=0)
+try:
+    with storage:
+        with storage.transient():
+            layer_obj = packer.ingest_trellismx_layer(
+                0,
+                lambda _idx, _load_streams=True: (dict(tensors), dict(metadata)),
+                global_intermediate_size=inter,
+                swiglu_limit=10.0,
+                device=device,
+                manifest_sha256="deadbeef",
+                options=None,
+            )
+        assert packer._trellis_dummy_pool is not None and packer._trellis_dummy_pool.is_cuda
+        assert layer_obj.p8_runtime.external_stream_pool is packer._trellis_dummy_pool
+        packer.finalize()
+        assert packer._trellis_dummy_pool is None
+        real_pool = torch.empty((1 << 20,), dtype=torch.uint8, device=device)
+        layer_obj.p8_runtime.bind_external_stream_pool(real_pool)
+        torch.cuda.empty_cache()
 finally:
     storage.close()
 """

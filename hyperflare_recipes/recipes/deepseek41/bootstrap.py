@@ -29,6 +29,7 @@ from ignition.components.capacity import (
     request_capacity, serving_modes,
 )
 from hyperflare_recipes.components.parallel import TensorParallelShard
+from hyperflare_recipes.components.weights import transient_storage_context
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
 from ignition.parameters import (
@@ -1488,7 +1489,7 @@ def _capture_w4a8_resident_repack(
 
     # Materialize every kernel before graph capture while repack_needed == 0 so live prepared GPU
     # weights stay untouched and stream capture never triggers lazy module loading.
-    transient_ctx = contextlib.nullcontext() if core_storage is None else core_storage.transient()
+    transient_ctx = transient_storage_context(core_storage)
     with torch.cuda.device(device), transient_ctx:
         caller_stream = torch.cuda.current_stream(device)
         stream.wait_stream(caller_stream)
