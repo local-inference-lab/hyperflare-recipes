@@ -5,7 +5,6 @@
 
 from dataclasses import dataclass
 import json
-import math
 
 import torch
 from torch import nn
@@ -15,7 +14,7 @@ from transformers.models.radio.modeling_radio import RadioLayer
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.varlen_attention import PreparedVarlenAttention
 from ignition.preparation.examples import declaration_tensor
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import persistent_empty
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from hyperflare_recipes.components.weights import DirectWeightLoader
 from ignition.preparation.rebuild_manifest import weight_container
@@ -98,13 +97,26 @@ class VisionWeights:
             tensors = dict(zip(plain_names, loader.load_tensors(plain_names), strict=True))
             for weight_name in fp8_weights:
                 scale_value = float(loader._sources[scale_names[weight_name]].item())
-                if not (math.isfinite(scale_value) and scale_value > 0.0):
-                    raise ValueError(f"{scale_names[weight_name]}: expected a positive finite FP32 scalar")
-                weight_fp8 = loader.load_tensor(weight_name, temporary=True)
-                dequantized = persistent_copy((weight_fp8.to(torch.float32) * scale_value).to(torch.bfloat16))
+                source = loader._sources[weight_name]
+                dequantized = persistent_empty(source.shape, dtype=torch.bfloat16, device=device)
+                if source.ndim == 0 or source.shape[0] <= 2048:
+                    weight_fp8 = loader.load_tensor(weight_name, temporary=True)
+                    dequantized.copy_((weight_fp8.to(torch.float32) * scale_value).to(torch.bfloat16))
+                    del weight_fp8
+                else:
+                    chunk_rows = 2048
+                    chunk_buf = torch.empty((chunk_rows, *source.shape[1:]), dtype=torch.float8_e4m3fn, device=device)
+                    for start in range(0, source.shape[0], chunk_rows):
+                        rows = min(chunk_rows, source.shape[0] - start)
+                        chunk = chunk_buf[:rows]
+                        loader._copy(chunk, source[start:start + rows], numeric=False)
+                        loader._session.flush()
+                        dequantized[start:start + rows].copy_(
+                            (chunk.to(torch.float32) * scale_value).to(torch.bfloat16)
+                        )
+                    del chunk_buf
                 record_numeric_tensor(dequantized)
                 tensors[weight_name] = dequantized
-                del weight_fp8
         stem = PREFIX + "patch_generator."
         patch = tensors.pop(stem + "embedder.weight")
         if patch.shape != (VISION_HIDDEN, PIXEL_WIDTH):

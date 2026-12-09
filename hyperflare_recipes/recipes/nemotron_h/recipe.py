@@ -4,8 +4,7 @@
 
 """Nemotron-H Bolt and Super VL preparation capacities and serving defaults."""
 
-from dataclasses import dataclass, replace
-from functools import partial
+from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
@@ -143,15 +142,4 @@ RECIPE = Recipe(
         1: RankCosts(86_876_416, 524_288, 4 << 30),
         2: RankCosts(43_442_432, 262_144, 6 << 30),
     }),
-)
-
-# Synthetic NRV2 engineering-benchmark recipe: replaces IQ2_XXS routed and shared experts
-# with deterministic seeded NRV2 tensors of matching geometry. Output text is non-semantic;
-# use only to benchmark loading, kernels, latency, throughput, and memory.
-NRV2_MOCK_RECIPE = replace(
-    RECIPE,
-    name="nemotron_h_nrv2_mock",
-    prepare=partial(prepare, nrv2_mock_mode="hybrid"),
-    served_model_name="NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB-NRV2-Mock",
-    checkpoints=(replace(RECIPE.checkpoints[0], alias="nemotron-bolt-24gb-nrv2-mock"),),
 )

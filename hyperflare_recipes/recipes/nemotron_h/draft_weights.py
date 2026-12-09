@@ -131,7 +131,7 @@ class DraftWeights:
 
             projection = body_projection("fc")
             hidden_norm, norm = loader.tensor("hidden_norm.weight"), loader.tensor("norm.weight")
-            head = (body_projection("lm_head", rows=shard.partition(c["vocab_size"]))
+            head = (loader.projection("lm_head", rows=shard.partition(c["vocab_size"]))
                     if config.has_own_lm_head else None)
             layers = []
             for index in range(config.layers):

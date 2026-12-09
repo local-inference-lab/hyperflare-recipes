@@ -41,11 +41,6 @@ def download_draft_checkpoint(
     from huggingface_hub import snapshot_download
 
     repo, rev, subdir = draft_source(repository, snapshot)
-    cache_root = Path(cache_dir) if cache_dir is not None else Path.home() / ".cache" / "huggingface" / "hub"
-    cached_root = cache_root / f"models--{repo.replace('/', '--')}" / "snapshots" / rev
-    cached = cached_root / subdir if subdir is not None else cached_root
-    if (cached / "config.json").is_file() and (cached / "model.safetensors").is_file():
-        return cached
     patterns = (
         (f"{subdir}/config.json", f"{subdir}/model.safetensors")
         if subdir is not None

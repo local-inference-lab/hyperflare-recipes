@@ -349,6 +349,21 @@ class NemotronWeightLoader(DirectWeightLoader):
             )
         return moe.prepare_weights(plan=plan, weights=weights, allocate=persistent_empty)
 
+    def _optional_input_scale_reciprocal(self, prefix):
+        name = f"{prefix}.input_scale"
+        if name not in self._sources:
+            return None
+        val = self._sources[name]
+        if (val.device.type != "cpu" or val.dtype != torch.float32 or val.numel() != 1
+                or not bool((torch.isfinite(val) & (val > 0)).all())):
+            raise ValueError(f"{name}: expected a finite positive FP32 scalar")
+        reciprocal = val.reshape(1).reciprocal()
+        if not bool((torch.isfinite(reciprocal) & (reciprocal > 0)).all()):
+            raise ValueError(f"{name}: reciprocal must remain finite and positive")
+        tensor = persistent_copy(reciprocal.to(self.device))
+        record_numeric_tensor(tensor)
+        return tensor
+
     def _load_mock_nrv2_linear(self, prefix, *, rows, cols):
         from b12x.gemm.blockscaled import pack_weight
 
@@ -426,9 +441,6 @@ class NemotronWeightLoader(DirectWeightLoader):
                     f"{p}.weight" not in self._sources for p in xbc_dt_prefixes
                 ):
                     raise ValueError(f"{mixer}: split Mamba input requires z_proj, x_proj, B_proj, C_proj, and dt_proj")
-                calibrations = [self._nvfp4_calibration(p) for p in xbc_dt_prefixes]
-                if any(cal != calibrations[0] for cal in calibrations[1:]):
-                    raise ValueError(f"{mixer}: split Mamba x/B/C/dt projections require identical weight_scale_2")
             if shard.world_size == 1:
                 convolution, conv_bias = self.load_tensors((mixer + ".conv1d.weight", mixer + ".conv1d.bias"))
                 convolution = convolution.squeeze(1)
@@ -483,6 +495,7 @@ class NemotronWeightLoader(DirectWeightLoader):
                 raise ValueError(f"{mixer}: router geometry differs from block configuration")
             shared_range = shard.partition(c["moe_shared_expert_intermediate_size"], alignment=16)
             prefixes = tuple(f"{mixer}.experts.{i}" for i in range(count))
+            shared_up_scale = shared_down_scale = None
             if self.nrv2_mock_mode is not None:
                 if shard.world_size != 1:
                     raise ValueError("NRV2 mock mode supports single-GPU preparation only")
@@ -491,6 +504,11 @@ class NemotronWeightLoader(DirectWeightLoader):
                     mixer + ".shared_experts.up_proj", rows=shared_width, cols=self.config.hidden)
                 shared_down = self._load_mock_nrv2_linear(
                     mixer + ".shared_experts.down_proj", rows=self.config.hidden, cols=shared_width)
+                if self.nrv2_mock_mode != "a16":
+                    shared_up_scale = persistent_copy(torch.ones(1, dtype=torch.float32, device=self.device))
+                    shared_down_scale = persistent_copy(torch.ones(1, dtype=torch.float32, device=self.device))
+                    record_numeric_tensor(shared_up_scale)
+                    record_numeric_tensor(shared_down_scale)
                 experts = self._load_mock_nrv2_experts(
                     prefixes, hidden_size=latent, intermediate_size=inter, mixer=mixer)
             else:
@@ -517,10 +535,19 @@ class NemotronWeightLoader(DirectWeightLoader):
                             format=fmt, activation_mode=mode, projection_names=("up_proj", "down_proj"),
                             activation="relu2", scale_vectors=scales,
                         )
-                shared_up = self.load_linear(mixer + ".shared_experts.up_proj", rows=shared_range)
-                shared_down = self.load_linear(mixer + ".shared_experts.down_proj", columns=shared_range)
+                shared_up_prefix = mixer + ".shared_experts.up_proj"
+                shared_down_prefix = mixer + ".shared_experts.down_proj"
+                shared_up = self.load_linear(shared_up_prefix, rows=shared_range)
+                shared_down = self.load_linear(shared_down_prefix, columns=shared_range)
+                if (getattr(shared_up, "codec", None) == "nrv2" and getattr(shared_up, "group_size", None) == 128
+                        and getattr(shared_down, "codec", None) == "nrv2" and getattr(shared_down, "group_size", None) == 128):
+                    shared_up_scale = self._optional_input_scale_reciprocal(shared_up_prefix)
+                    shared_down_scale = self._optional_input_scale_reciprocal(shared_down_prefix)
             result.update(router=router, correction=correction,
                 latent_down=self.load_linear(mixer + ".fc1_latent_proj"),
                 latent_up=self.load_linear(mixer + ".fc2_latent_proj"),
                 shared_up=shared_up, shared_down=shared_down, experts=experts)
+            if shared_up_scale is not None and shared_down_scale is not None:
+                result["shared_up_activation_scale"] = shared_up_scale
+                result["shared_down_activation_scale"] = shared_down_scale
         return result

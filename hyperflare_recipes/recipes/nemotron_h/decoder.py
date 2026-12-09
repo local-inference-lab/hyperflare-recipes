@@ -164,10 +164,15 @@ class PreparedDecoder:
         )
         self.layers = []
         previous = None
+        previous_returns_pair = False
         for index, w in enumerate(weights.layers):
             prefix, kind = f"{name}.layer{index}", config.layers[index]
-            norm = PreparedRMSNorm(scratch.activations, w["norm"], source,
-                eps=config.text["layer_norm_epsilon"], residual=previous, session=session, name=prefix + ".norm")
+            norm = (
+                None
+                if previous_returns_pair
+                else PreparedRMSNorm(scratch.activations, w["norm"], source,
+                    eps=config.text["layer_norm_epsilon"], residual=previous, session=session, name=prefix + ".norm")
+            )
             kwargs = dict(session=session, name=prefix, workspace=workspace, shard=shard,
                 runtime=runtime, coordinator=coordinator, examples=examples)
             records = pool.replay_records(index) if mode == "verify" and kind == "mamba" else None
@@ -184,11 +189,17 @@ class PreparedDecoder:
                 block = PreparedLatentMoE(w, source, config, index,
                     num_valid_tokens=metadata.live_counts[:1],
                     return_pair=(runtime is None), **kwargs)
-            # Every mixer returns a contiguous hidden-width matrix consumed by the following norm.
+            # Every mixer returns a contiguous hidden-width matrix consumed by the following norm,
+            # except TP1 unfused MoE blocks which return (routed, shared) for _residual_add2_rmsnorm.
             previous = source
+            previous_returns_pair = isinstance(block, PreparedLatentMoE) and block.return_pair and not block.fuse_up_add
             self.layers.append((norm, w["norm"], block, index, kind, records))
-        self.final = PreparedRMSNorm(scratch.activations, weights.norm, source,
-            eps=config.text["layer_norm_epsilon"], residual=previous, session=session, name=name + ".norm_f")
+        self.final = (
+            None
+            if previous_returns_pair
+            else PreparedRMSNorm(scratch.activations, weights.norm, source,
+                eps=config.text["layer_norm_epsilon"], residual=previous, session=session, name=name + ".norm_f")
+        )
         self.final_norm_weight = weights.norm
         self.scoring = None if scoring is None else scoring.prepare(scratch.normalized, weights.head,
             vocabulary=weights.config.text["vocab_size"], session=session, coordinator=coordinator,
@@ -202,9 +213,9 @@ class PreparedDecoder:
 
     def release_outputs(self):
         self.embedding.functional(session=self.session, dynamic_inputs=True)
-        self.layers = tuple((norm.functional(), norm_weight, block.functional(session=self.session), index, kind, records)
+        self.layers = tuple((None if norm is None else norm.functional(), norm_weight, block.functional(session=self.session), index, kind, records)
                             for norm, norm_weight, block, index, kind, records in self.layers)
-        self.final = self.final.functional()
+        self.final = None if self.final is None else self.final.functional()
         if self.head is not None:
             self.head.functional(session=self.session)
         self.scratch = None

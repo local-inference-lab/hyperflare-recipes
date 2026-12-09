@@ -126,20 +126,56 @@ def test_host_ragged_rounds_separate_target_rows_from_sample_rows():
     assert plain.decode_tokens == plain.decode_samples == 4
 
 
-def test_nrv2_mock_recipe_resolution_and_validation(checkpoint):
-    from hyperflare_recipes.recipes import resolve
+def test_nrv2_mock_mode_validation_and_catalog_isolation():
+    from hyperflare_recipes.recipes import aliases, resolve
     from hyperflare_recipes.recipes.nemotron_h.bootstrap import PreparationConfig
-    from hyperflare_recipes.recipes.nemotron_h.recipe import NRV2_MOCK_RECIPE, RECIPE
+    from hyperflare_recipes.recipes.nemotron_h.recipe import RECIPE
 
     assert resolve("nemotron-bolt-24gb").recipe == RECIPE
-    assert resolve(str(checkpoint)).recipe == RECIPE
-    resolved = resolve("nemotron-bolt-24gb-nrv2-mock")
-    assert resolved.recipe == NRV2_MOCK_RECIPE
-    assert resolved.checkpoint.repository == RECIPE.checkpoints[0].repository
-    assert resolved.checkpoint.revision == RECIPE.checkpoints[0].revision
-    assert PreparationConfig(nrv2_mock_mode="hybrid").nrv2_mock_mode == "hybrid"
+    assert "nemotron-bolt-24gb-nrv2-mock" not in aliases()
+    for mode in ("hybrid", "a16", "a4"):
+        assert PreparationConfig(nrv2_mock_mode=mode).nrv2_mock_mode == mode
     with pytest.raises(ValueError, match="NRV2 mock mode"):
         PreparationConfig(nrv2_mock_mode="invalid")
+
+
+def test_download_draft_checkpoint_uses_snapshot_download_and_subdir(monkeypatch, tmp_path):
+    import huggingface_hub
+    from hyperflare_recipes.recipes.nemotron_h import draft_config
+
+    calls = []
+
+    def fake_download(repo, *, revision, cache_dir, allow_patterns):
+        calls.append((repo, revision, cache_dir, allow_patterns))
+        root = tmp_path / "snap"
+        (root / "sub").mkdir(parents=True, exist_ok=True)
+        return str(root)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_download)
+    monkeypatch.setitem(draft_config.DRAFT_SOURCES, "org/model", ("org/draft", "a" * 40, "sub"))
+    resolved = draft_config.download_draft_checkpoint("org/model", cache_dir=tmp_path / "cache")
+    assert resolved == tmp_path / "snap" / "sub"
+    assert calls == [(
+        "org/draft",
+        "a" * 40,
+        tmp_path / "cache",
+        ("sub/config.json", "sub/model.safetensors"),
+    )]
+
+
+def test_inspect_nemotron_checkpoint_tolerates_missing_total_size(tmp_path):
+    from safetensors.torch import save_file
+    import torch
+    from hyperflare_recipes.recipes.nemotron_h.weights import inspect_nemotron_checkpoint
+
+    save_file({"w": torch.zeros((2, 2), dtype=torch.bfloat16)}, tmp_path / "model-00001-of-00001.safetensors")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({
+        "metadata": {},
+        "weight_map": {"w": "model-00001-of-00001.safetensors"},
+    }))
+    manifest = inspect_nemotron_checkpoint(tmp_path)
+    assert set(manifest.tensors) == {"w"}
+    assert len(manifest.shards) == 1
 
 
 def test_draft_quantization_parameters_and_full_attention_config():

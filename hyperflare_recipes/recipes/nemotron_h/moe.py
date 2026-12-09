@@ -11,7 +11,6 @@ from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_
 from hyperflare_recipes.components.mlp import PreparedUngatedMLP
 from hyperflare_recipes.components.moe import PreparedRouter, PreparedRoutedExperts, RouterScratch
 from hyperflare_recipes.components.collectives import PreparedAllReduce
-from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.examples import declaration_tensor
@@ -77,19 +76,25 @@ class PreparedLatentMoE:
             session=session, name=name + ".reduce", has_addend=True)
         shared_width = config.local_shared_intermediate(shard)
         shared_nrv2 = _is_dense_nrv2_g128(weights["shared_up"]) and _is_dense_nrv2_g128(weights["shared_down"])
-        # Dense NRV2 G128 uses A16 for decode and A4 (NVFP4 activations) for prefill chunks;
-        # NRV2 G16 and NRV3 G* dense projections stay on A16 ("auto") for decode and prefill.
-        shared_mode = "quantized" if (shared_nrv2 and tokens >= 128) else "auto"
-        shared_scale = (
-            persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
-            if shared_mode == "quantized"
-            else None
+        shared_up_scale = weights.get("shared_up_activation_scale")
+        shared_down_scale = weights.get("shared_down_activation_scale")
+        # Dense NRV2 G128 uses A4 (NVFP4 activations) for prefill chunks only when calibrated
+        # activation scales (or synthetic mock scales) are present; uncalibrated dense NRV2
+        # projections stay on A16 ("auto") for decode and prefill.
+        shared_quantized = (
+            shared_nrv2
+            and tokens >= 128
+            and shared_up_scale is not None
+            and shared_down_scale is not None
         )
+        shared_mode = "quantized" if shared_quantized else "auto"
         self.shared = PreparedUngatedMLP(source, weights["shared_up"], weights["shared_down"],
             empty("shared_projected", shared_width), empty("shared_intermediate", shared_width),
             empty("shared_output", config.hidden), activation="relu2",
             session=session, name=name + ".shared", workspace=workspace,
-            activation_mode=shared_mode, activation_scale=shared_scale)
+            activation_mode=shared_mode,
+            up_activation_scale=shared_up_scale if shared_quantized else None,
+            down_activation_scale=shared_down_scale if shared_quantized else None)
         self.concurrent_shared = None
         self.fuse_up_add = (
             tokens >= _FUSED_UP_ADD_MIN_TOKENS
