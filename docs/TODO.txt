@@ -26,6 +26,12 @@
     12.4 GiB; correct the declared rank costs from a measured GB10 memory
     report.
 
+[ ] Validate the unverified Inkling 2 Mini tensor-parallel combinations:
+    end-to-end TP4 export and native serving, SM120 TP2 preparation and
+    serving, tml-d24-varloop-research at TP2 and TP4, and post-split GPU
+    re-verification of GB10 SM121 TP2 export/serving and
+    FLARE_RUN_CUDA_TESTS=1 pytest tests/recipes/test_inkling2_mini.py.
+
 [ ] Reconcile device-counted record gathers across context-parallel prefill paths
     with the PCIe byte gather in local-inference-lab/flashinfer#114. Check the
     shared RoCEnante gather contract and the GLM-5.3 and Kimi K3 peer-cache

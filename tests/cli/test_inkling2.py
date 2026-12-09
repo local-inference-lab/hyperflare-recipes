@@ -22,7 +22,7 @@ def test_mini_directory_resolves_loop_architecture(tmp_path):
         "metadata": {"total_size": MINI_RECIPE.checkpoints[0].stored_bytes}}))
     model = resolve(str(tmp_path))
     assert model.recipe is MINI_RECIPE
-    assert model.recipe.tensor_parallel == (1,)
+    assert model.recipe.tensor_parallel == (1, 2, 4)
     assert model.recipe.speculation.draft_tokens == 7
     assert model.recipe.max_images == 4
     assert (model.recipe.concurrency, model.recipe.max_concurrency, model.recipe.prefill_chunk,
@@ -404,3 +404,29 @@ def test_mini_dflash2_codec_layout_covers_fp8_draft_rings():
             entry = by_offset[region.offset]
             assert entry.length == region.nbytes == 2048 * 8 * 128
             assert entry.encoding == c.CodecEncoding.BYTES
+
+
+@pytest.mark.parametrize("world_size,gib", [(2, 16), (4, 12)])
+def test_mini_plans_tensor_parallel(world_size, gib):
+    devices = tuple(gpu(i, gib) for i in range(world_size))
+    plan = derive(model=MINI_RECIPE, gpus=devices, concurrency=8, reserve=0)
+    assert plan.fits and plan.world_size == world_size
+
+
+def test_mini_dflash2_stays_tp1_only(tmp_path):
+    from ignition.errors import CapacityError, UsageError
+    from hyperflare_recipes.recipes.inkling2.bootstrap import PreparationConfig
+
+    dflash_params = replace(
+        MINI_RECIPE.parameters,
+        max_concurrency=8,
+        speculation=replace(MINI_RECIPE.parameters.speculation, method="dflash2"),
+    )
+    auto_plan = derive(model=MINI_RECIPE, gpus=(gpu(0, 95), gpu(1, 95)), parameters=dflash_params)
+    assert auto_plan.fits and auto_plan.world_size == 1
+    with pytest.raises(CapacityError):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 16), gpu(1, 16)), parameters=dflash_params)
+    with pytest.raises(UsageError, match="single-GPU"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 95), gpu(1, 95)), selected=(0, 1), parameters=dflash_params)
+    with pytest.raises(ValueError, match="single-GPU"):
+        PreparationConfig(devices=(0, 1), parameters=dflash_params, draft_snapshot=tmp_path)

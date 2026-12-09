@@ -42,7 +42,9 @@ def snapshot():
 
 
 def test_mini_visits_and_cache_storage(mini_config_dir):
+    from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.recipes.inkling2.pool import continuation_layout, RankGeometry, page_specs
+    from hyperflare_recipes.recipes.inkling2.recipe import MINI_RECIPE
     config = ModelConfig.load(mini_config_dir)
     t = config.text
     assert len(t.visits) == 48
@@ -66,6 +68,17 @@ def test_mini_visits_and_cache_storage(mini_config_dir):
             region = draft_layout.region(f"draft{layer}.{kind}")
             assert region.shape == (config.draft.window, geometry.kv_heads, geometry.head_dim)
             assert region.dtype == torch.float8_e4m3fn
+    for world_size in (1, 2, 4):
+        for rank in range(world_size):
+            config.validate_shard(TensorParallelShard(rank, world_size))
+        rank_geometry = RankGeometry.of(cache, world_size)
+        for speculation, draft in ((MINI_RECIPE.speculation, config.draft), (None, None)):
+            costs = MINI_RECIPE.costs(world_size, speculation)
+            assert costs.state_row_bytes == continuation_layout(cache, rank_geometry, draft).row_bytes
+            assert costs.page_bytes == sum(s[0] for _, s in page_specs(cache, rank_geometry, draft))
+    for bad_world in (3, 8):
+        with pytest.raises(ValueError, match="1, 2, or 4"):
+            config.validate_shard(TensorParallelShard(0, bad_world))
 
 
 def test_public_release_configuration(mini_config_dir):
@@ -508,3 +521,172 @@ def test_prepared_ring_window_tracks_stage_prepared_boolean(monkeypatch):
     assert out_l.shape == staged_lengths.shape
     assert len(launched) == 1
     assert launched[0][0] is attention._stage_kv_kernel
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned CUDA device")
+@pytest.mark.parametrize("layer", [0, 20])
+@pytest.mark.parametrize("world_size", [2, 4])
+@torch.no_grad()
+def test_expert_tp_sharding_matches_tp1(snapshot, layer, world_size):
+    from ignition import runtime_patches
+    runtime_patches.apply()
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.components.situ_experts import PreparedSiTUExperts
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from hyperflare_recipes.recipes.inkling2.mini_weights import MiniWeightLoader
+    from hyperflare_recipes.recipes.inkling2.mini_experts import load_experts
+
+    manifest = inspect_indexed_checkpoint(snapshot)
+    with MiniWeightLoader(manifest, "cuda:0", shard=TensorParallelShard(0, 1), vision=False) as loader:
+        reference_weights = load_experts(loader, layer, shard=loader.shard)
+    assert reference_weights.expert_offset is None
+    sharded_weights = []
+    per_rank = 128 // world_size
+    for rank in range(world_size):
+        with MiniWeightLoader(manifest, "cuda:0", shard=TensorParallelShard(rank, world_size), vision=False) as loader:
+            experts = load_experts(loader, layer, shard=loader.shard)
+        assert experts.expert_offset is not None and int(experts.expert_offset.item()) == rank * per_rank
+        sharded_weights.append(experts)
+    for tokens in (1, 4, 64):
+        torch.manual_seed(420 + layer + world_size + tokens)
+        x = torch.randn(tokens, 2304, device="cuda", dtype=torch.bfloat16)
+        ids = torch.randint(0, 128, (tokens, 8), device="cuda", dtype=torch.int32)
+        # Ensure one token routes exclusively to rank 0 and another is inactive when tokens >= 4.
+        ids[0] = torch.arange(8, device="cuda", dtype=torch.int32)
+        if tokens >= 4:
+            ids[1] = torch.tensor([(k * per_rank + k) % 128 for k in range(8)], device="cuda", dtype=torch.int32)
+            ids[-1] = -1
+        routes = torch.softmax(torch.randn(tokens, 8, device="cuda"), -1) * 8
+        expected = PreparedSiTUExperts(reference_weights, tokens=tokens, top_k=8)(x, ids, routes)
+        partials = [PreparedSiTUExperts(w, tokens=tokens, top_k=8, output_dtype=torch.float32)(x, ids, routes)
+                    for w in sharded_weights]
+        reduced = sum(partials).to(torch.bfloat16)
+        assert torch.isfinite(reduced).all()
+        if tokens >= 4:
+            assert torch.count_nonzero(reduced[-1]) == 0
+        error = (reduced.float() - expected.float()).norm() / expected.float().norm()
+        assert error <= 1e-6
+
+
+@pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1", reason="requires assigned CUDA device")
+@pytest.mark.parametrize("layer", [0, 20])
+@torch.no_grad()
+def test_expert_tp_compiled_single_artifact_across_ranks(snapshot, tmp_path, layer):
+    from ignition import runtime_patches
+    runtime_patches.apply()
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.components.situ_experts import PreparedSiTUExperts
+    from ignition.preparation.aot import ForwardCache
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from ignition.preparation.execution import GraphSignature
+    from hyperflare_recipes.recipes.inkling2.mini_weights import MiniWeightLoader
+    from hyperflare_recipes.recipes.inkling2.mini_experts import load_experts
+
+    manifest = inspect_indexed_checkpoint(snapshot)
+    with MiniWeightLoader(manifest, "cuda:0", shard=TensorParallelShard(0, 1), vision=False) as loader:
+        reference_weights = load_experts(loader, layer, shard=loader.shard)
+    torch.manual_seed(777 + layer)
+    source = torch.randn(4, 2304, dtype=torch.bfloat16, device="cuda")
+    ids = torch.tensor([
+        [0, 1, 2, 3, 64, 65, 66, 67],
+        [4, 5, 6, 7, 8, 9, 10, 11],
+        [70, 71, 72, 73, 74, 75, 76, 77],
+        [-1, -1, -1, -1, -1, -1, -1, -1],
+    ], dtype=torch.int32, device="cuda")
+    routes = torch.softmax(torch.randn(4, 8, device="cuda"), -1) * 8
+    expected = PreparedSiTUExperts(reference_weights, tokens=4, top_k=8)(source, ids, routes)
+
+    cache = ForwardCache(namespace={"model": "mini-experts-tp2", "layer": layer}, device="cuda:0",
+                         root=tmp_path, compile_workers=1)
+    signature = {"decode": GraphSignature("decode", 4, 1)}
+    partials = []
+    for rank in range(2):
+        with MiniWeightLoader(manifest, "cuda:0", shard=TensorParallelShard(rank, 2), vision=False) as loader:
+            weights = load_experts(loader, layer, shard=loader.shard)
+        operation = PreparedSiTUExperts(weights, tokens=4, top_k=8, output_dtype=torch.float32)
+        forward = ExpertForward(operation, source, ids, routes)
+        forward.output = torch.empty((4, 2304), dtype=torch.float32, device="cuda")
+        compiled = cache.prepare_many({"decode": forward}, signature, materialize=lambda: None)["decode"]
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            compiled()
+        graph.replay()
+        torch.cuda.synchronize()
+        partials.append(forward.output.clone())
+        graph.reset()
+    reduced = (partials[0] + partials[1]).to(torch.bfloat16)
+    assert torch.isfinite(reduced).all() and torch.count_nonzero(reduced[-1]) == 0
+    error = (reduced.float() - expected.float()).norm() / expected.float().norm()
+    assert error <= 1e-6
+
+
+def test_mini_experts_weight_declaration_expert_offset():
+    from ignition.preparation.rebuild_manifest import declare_weights, declared_views
+    from hyperflare_recipes.recipes.inkling2.mini_experts import MiniExperts
+
+    base = dict(
+        w13=torch.zeros((2, 4, 4), dtype=torch.uint8),
+        s13=torch.zeros((2, 4, 2), dtype=torch.float8_e4m3fn),
+        g13=torch.ones((2, 2), dtype=torch.float32),
+        w2=torch.zeros((2, 4, 2), dtype=torch.uint8),
+        s2=torch.zeros((2, 4, 1), dtype=torch.float8_e4m3fn),
+        g2=torch.ones((2, 2), dtype=torch.float32),
+        nvfp4=True,
+    )
+    tp1_names = [
+        name for name, *_ in declared_views(
+            declare_weights({"experts": MiniExperts(**base)}, components=("experts",), layers=())
+        )
+    ]
+    assert tp1_names == [
+        "experts.w13", "experts.s13", "experts.g13",
+        "experts.w2", "experts.s2", "experts.g2",
+    ]
+
+    offset = torch.tensor([64], dtype=torch.int32)
+    tp_views = {
+        name: tensor for name, _owner, tensor, _group, _storage in declared_views(
+            declare_weights({"experts": MiniExperts(**base, expert_offset=offset)}, components=("experts",), layers=())
+        )
+    }
+    assert len(tp_views) == 7
+    assert tp_views["experts.expert_offset"] is offset
+
+
+@pytest.mark.parametrize("world_size,expected_kv_heads,expected_layer_encoding", [
+    (1, 8, "BYTES"),
+    (2, 4, "FP8_PAGE_512"),
+    (4, 2, "BYTES"),
+])
+def test_mini_codec_layout_across_world_sizes(mini_config_dir, world_size, expected_kv_heads, expected_layer_encoding):
+    from types import SimpleNamespace
+    from ignition.preparation import contract as contract_lib
+    from hyperflare_recipes.recipes.inkling2 import contract as inkling2_contract
+    from hyperflare_recipes.recipes.inkling2.pool import RankGeometry, continuation_layout, page_specs
+    from tests.recipes.test_fleet_codec_layout import _assert_selene_plan_invariants
+
+    config = ModelConfig.load(mini_config_dir)
+    cache = config.text.cache_config
+    geometry = RankGeometry.of(cache, world_size)
+    assert geometry.kv_heads == expected_kv_heads
+    layout = continuation_layout(cache, geometry, config.draft)
+    pages = {name: torch.zeros((2, *shape), dtype=torch.uint8) for name, shape in page_specs(cache, geometry, config.draft)}
+    pool = SimpleNamespace(layout=layout, pages=pages)
+    buffers = {}
+
+    prepared = inkling2_contract.prepare({}, buffers, pool, vocabulary=config.text.vocabulary, vision=True, drafting=True)
+    parsed = _assert_selene_plan_invariants(prepared, pool, buffers)
+
+    encodings = {(entry.buffer, entry.offset): contract_lib.CodecEncoding(entry.encoding)
+                 for entry in parsed.cache.codec_layout.fields}
+    expected_enc = getattr(contract_lib.CodecEncoding, expected_layer_encoding)
+    assert encodings[("state_pool", layout.region("layer0.key").offset)] == expected_enc
+    assert encodings[("state_pool", layout.region("layer0.value").offset)] == expected_enc
+    assert encodings[("state_pool", layout.region("layer5.key").offset)] == expected_enc
+    assert encodings[("cache.layer5.key", 0)] == expected_enc
+    assert encodings[("cache.layer5.value", 0)] == expected_enc
+    assert encodings[("state_pool", layout.region("draft1.key").offset)] == expected_enc
+    assert encodings[("cache.draft1.key", 0)] == expected_enc
+    assert encodings[("cache.draft1.value", 0)] == expected_enc
+    assert encodings[("state_pool", layout.region("last_hidden").offset)] == contract_lib.CodecEncoding.BFLOAT16
+    assert encodings[("state_pool", layout.region("consumed_tokens").offset)] == contract_lib.CodecEncoding.BYTES

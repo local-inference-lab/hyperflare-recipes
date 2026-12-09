@@ -45,7 +45,7 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
 
 ## `inkling2_mini` (`inkling-2-mini`, `tml-d24-varloop-research`)
 
-- **Checkpoints (TP1 SM120/SM121, 128-token pages, default concurrency 8 /
+- **Checkpoints (TP1/TP2/TP4 SM120/SM121 via whole-expert sharding, 128-token pages, default concurrency 8 /
   chunk 8192 / 64 packed target rows):**
   - `inkling-2-mini`: `thinkingmachines/Inkling-2-Mini@ed40e7da` (18.2 GiB
     stored / 18.9 GiB device).
@@ -68,9 +68,18 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   touching DSpark), `--expert-scale-compression`. Matched throughput/accuracy
   qualification for `--online-mxfp8`, `--draft-body-quantization mxfp8`, and
   `--markov-head-quantization fp8` is tracked in [docs/TODO.txt](../TODO.txt).
-- **Qualification and harnesses:** `inkling-2-mini` is qualified on GB10 (SM121)
-  and RTX PRO 6000 Blackwell (SM120) across plain, fixed-draft, and adaptive
-  serving, multi-image/branch-restore tests, and vLLM logit/expert/vision parity;
+- **Tensor-parallel sharding (TP2/TP4):** At TP2 and TP4, Mini partitions whole
+  routed experts across ranks (64 or 32 experts per rank) rather than
+  intermediate channels so each owned expert keeps its complete 1,152-channel
+  intermediate vector and exact NVFP4/MXFP8 block scales. Attention heads,
+  vocabulary rows, KV caches, and DSpark dense layers shard with the shared
+  Inkling 2 collectives (`--speculative-method dflash2` remains TP1-only).
+- **Qualification and harnesses:** `inkling-2-mini` is qualified at TP1 on GB10
+  (SM121) and RTX PRO 6000 Blackwell (SM120) across plain, fixed-draft, and
+  adaptive serving, multi-image/branch-restore tests, and vLLM logit/expert/
+  vision parity; TP2 was qualified pre-split on GB10 (SM121), with post-split
+  GB10 TP2 re-verification, SM120 TP2, `tml-d24-varloop-research` TP2/TP4, and
+  end-to-end TP4 export/serving tracked in [docs/TODO.txt](../TODO.txt);
   `tml-d24-varloop-research` is qualified on SM120 only (untested on GB10).
   Generate vLLM reference fixtures with `qualify/inkling2_mini_reference.py` and
   `qualify/inkling2_mini_vision_reference.py`, compare logits with

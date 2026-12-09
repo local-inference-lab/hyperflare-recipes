@@ -90,12 +90,23 @@ class Inkling2Parameters(RecipeParameters):
         sizes = super().filter_world_sizes(world_sizes, context)
         if self.row_shard_prefill:
             sizes = tuple(size for size in sizes if size in self.row_shard_prefill_world_sizes)
+        if self.speculation is not None and resolve_speculative_method(self.speculation) == "dflash2":
+            sizes = tuple(size for size in sizes if size == 1)
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
         spec = self.speculation
         method = resolve_speculative_method(spec)
+        if (
+            spec is not None
+            and method == "dflash2"
+            and context.world_size is not None
+            and context.world_size != 1
+        ):
+            raise UsageError(
+                "--speculative-method dflash2: Inkling 2 DFlash2 preparation supports single-GPU (TP1) only"
+            )
         if (
             spec is not None
             and method == "dflash2"
@@ -138,7 +149,7 @@ class Inkling2Parameters(RecipeParameters):
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
             core_storage=None, ranks=None):
-    """Prepare Mini on one GPU or Small on four GPUs.
+    """Prepare Mini on 1, 2, or 4 GPUs or Small on four GPUs.
 
     With `ranks`, rank zero's multi-host rendezvous, each rank uses its own host's GPU 0.
     """
@@ -226,11 +237,25 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
         revision="657b53ba5da7baefe9ff15dca5cd25f5bd3dbaa2", architecture="Inkling2LoopForConditionalGeneration",
         served_model_name="TML-d24-varloop-research",
         stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),),
-    ranks=MappingProxyType({1: RankCosts(102_891_520, 2_359_296, 3 << 30)}),
-    plain_ranks=MappingProxyType({1: RankCosts(98_435_072, 2_097_152, 3 << 30)}),
+    ranks=MappingProxyType({
+        1: RankCosts(102_891_520, 2_359_296, 3 << 30),
+        2: RankCosts(52_101_120, 1_179_648, 3 << 30),
+        4: RankCosts(26_738_688, 589_824, 3 << 30),
+    }),
+    plain_ranks=MappingProxyType({
+        1: RankCosts(98_435_072, 2_097_152, 3 << 30),
+        2: RankCosts(49_872_896, 1_048_576, 3 << 30),
+        4: RankCosts(25_624_576, 524_288, 3 << 30),
+    }),
+    # Recipe requires speculative_methods to list every declared world size; TP2/TP4 DFlash2
+    # remains gated to TP1 by filter_world_sizes, validate, PreparationConfig, and dflash.py.
     speculative_methods=MappingProxyType({
         "dflash2": SpeculativeMethod(
-            MappingProxyType({1: RankCosts(119_406_592, 2_097_152, 4 << 30)}),
+            MappingProxyType({
+                1: RankCosts(119_406_592, 2_097_152, 4 << 30),
+                2: RankCosts(60_358_656, 1_048_576, 4 << 30),
+                4: RankCosts(30_867_456, 524_288, 4 << 30),
+            }),
             draft_bytes=_DFLASH_WEIGHT_BYTES,
             label="DFlash2",
             mixed_prefill=False,

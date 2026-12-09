@@ -45,7 +45,7 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
-from .config import ModelConfig
+from .config import MINI_WORLD_SIZES, ModelConfig
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .vocabulary import head_rows
@@ -158,11 +158,11 @@ class PreparationConfig(BasePreparationConfig):
         if not isinstance(self.parameters, Inkling2Parameters):
             raise TypeError("Inkling 2 PreparationConfig requires Inkling2Parameters")
         placements = tuple(zip(self.hosts or ("",) * len(self.devices), self.devices))
-        if (not isinstance(self.devices, tuple) or len(self.devices) not in (1, 4)
+        if (not isinstance(self.devices, tuple) or len(self.devices) not in MINI_WORLD_SIZES
                 or len(set(placements)) != len(self.devices)
                 or self.hosts is not None and (not isinstance(self.hosts, tuple) or len(self.hosts) != len(self.devices))
                 or any(type(d) is not int or d < 0 for d in self.devices)):
-            raise ValueError("Inkling 2 preparation requires 1 or 4 distinct GPUs")
+            raise ValueError("Inkling 2 preparation requires 1, 2, or 4 distinct GPUs")
         validate_host_topology(self.roce_ring, self.roce_chain, self.hosts)
         request_capacity(self.max_active)
         if not 1 <= self.max_active <= 32:
@@ -180,8 +180,11 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("the bundled DSpark drafter requires all target layers")
         if self.speculative_method not in ("dspark", "dflash2"):
             raise ValueError(f"unsupported Inkling 2 speculative method: {self.speculative_method!r}")
-        if self.drafting and self.speculative_method == "dflash2" and self.draft_snapshot is None:
-            raise ValueError("Inkling 2 DFlash2 preparation requires a draft checkpoint")
+        if self.drafting and self.speculative_method == "dflash2":
+            if len(self.devices) != 1:
+                raise ValueError("Inkling 2 DFlash2 preparation supports single-GPU (TP1) only")
+            if self.draft_snapshot is None:
+                raise ValueError("Inkling 2 DFlash2 preparation requires a draft checkpoint")
         if self.mtp_only and (not self.drafting or max(self.speculative_widths, default=1) <= 1
                               or self.speculative_fixed_width == 1):
             raise ValueError("--mtp-only requires enabled learned speculation with positive draft depth")
