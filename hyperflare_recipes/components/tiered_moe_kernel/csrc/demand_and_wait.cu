@@ -508,6 +508,14 @@ __global__ void tiered_moe_demand_and_remap_kernel(
                     if (r_inf >= rbase && r_inf < rbase + rcap) {
                         s_rscore[r_inf - rbase] = UINT64_MAX;
                     }
+                } else {
+                    if (ram_owner[r_inf] == e) ram_owner[r_inf] = -1;
+                    if (ram_slot_comp[r_inf] == ram_inflight_comp[idx]) {
+                        ram_slot_comp[r_inf] = -1;
+                        if (ram_slot_n_cmds != nullptr) ram_slot_n_cmds[r_inf] = 0;
+                    }
+                    ram_inflight_slot[idx] = -1;
+                    if (ram_inflight_n_cmds != nullptr) ram_inflight_n_cmds[idx] = 0;
                 }
             }
             s_need_ram = (tile_start < 0 && rr_cap > 0 && (use_excl_d2h || (ram_slot[idx] < 0 && ram_inflight_slot[idx] < 0))) ? 1 : 0;

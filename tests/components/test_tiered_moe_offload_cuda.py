@@ -4335,3 +4335,234 @@ def test_tiered_moe_cuda_trellis_wave_prepare_failed_slot_and_abort_protects_slo
     finally:
         worker.stop()
         control.close()
+
+
+def test_tiered_moe_cuda_completion_error_bit_aborts_wait_done_and_acquire(kernel_mod):
+    """Verify bit-63 COMPLETION_ERROR_BIT fault sentinels (even with worker_state == STATE_RUNNING)
+    cause wait_cookie, slot_group_done, and acquire_cookie_group to return false rather than
+    satisfying unsigned `<` polls, promoting corrupted slots, or reusing poisoned completion slots."""
+    device = torch.device("cuda:0")
+    mod = kernel_mod
+    compute_stream = torch.cuda.Stream(device=device)
+
+    L, E = 1, 4
+    C = 2
+    H = 32
+    k_tiles = H // 16
+    atom_r0 = 4096 * 3 * k_tiles
+    atom_r1 = 8192 * 3 * k_tiles
+    rate_list = [C * atom_r0, C * atom_r1]
+    num_rates = 2
+    expert_rates = [0, 0, 1, 1]
+
+    gen = torch.Generator().manual_seed(9090)
+    disk_extents: list[torch.Tensor] = []
+    for e in range(E):
+        ab = rate_list[expert_rates[e]] // C
+        disk_extents.extend(
+            torch.randint(1, 255, (ab,), dtype=torch.uint8, generator=gen) for _ in range(C)
+        )
+
+    total_model_bytes = sum(rate_list[r] for r in expert_rates)
+    max_slab = max(rate_list)
+    s_active = 4
+    dev_pool_bytes = total_model_bytes + 2 * max_slab
+
+    (
+        control,
+        device_pool,
+        status_out,
+        layer_weights,
+        priority_order,
+        vram_slot_byte_off,
+        ram_slot_byte_off,
+        state,
+        canon_meta,
+        active,
+    ) = _alloc_varrate_harness(
+        device=device,
+        L=L,
+        E=E,
+        num_rates=num_rates,
+        device_pool_bytes=dev_pool_bytes,
+        s_active=s_active,
+    )
+    expert_rate_all = torch.tensor(expert_rates, dtype=torch.int32, device=device)
+    rate_bytes_t = torch.tensor(rate_list, dtype=torch.int64, device=device)
+    unpack_scratch = torch.zeros((2, max_slab), dtype=torch.uint8, device=device)
+    layer_w13_base = torch.zeros((2 * E,), dtype=torch.int64, device=device)
+    layer_w2_base = torch.zeros((E,), dtype=torch.int64, device=device)
+    dev_comp = state[1]
+    comp_slots = int(dev_comp.numel())
+
+    worker = _VarRateHostTransferWorker(
+        control=control,
+        device_pool=device_pool,
+        device_completions=dev_comp,
+        disk_extents=disk_extents,
+        host_pool_bytes=total_model_bytes,
+    )
+    worker.start()
+
+    try:
+        # Signed int64 bit-pattern of (1ULL << 63) | ErrorCode::IoFailure(9).
+        err_io = -((1 << 63) - 9)
+        assert (err_io & ((1 << 64) - 1)) == ((1 << 63) | 9)
+
+        # Run clean init so directory metadata is valid for wait/done/acquire checks.
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_init_varrate(
+                state[0], state[1], state[2],
+                layer_weights, priority_order,
+                expert_rate_all, rate_bytes_t,
+                vram_slot_byte_off, ram_slot_byte_off,
+                *state[3:],
+                status_out,
+                L, E, num_rates, L * E, L * E, 2, s_active,
+                *canon_meta,
+                device_pool, unpack_scratch, C, H, 0,
+            )
+        compute_stream.synchronize()
+        worker.wait_idle()
+        assert int(status_out.item()) == 0
+        state[2][12] = 0  # disable full_res fast path so wait/slot_group_done/acquire paths execute
+
+        # Sub-case 1: acquire_cookie_group rejects a poisoned demand completion slot (bit 63 set)
+        # while worker_state remains STATE_RUNNING -> demand_and_remap refuses to submit on it.
+        half_comp = comp_slots >> 1
+        dem_cur = int(state[2][11].item()) & 0xFFFFFFFF
+        next_dem_slot = dem_cur % half_comp
+        dev_comp[next_dem_slot] = err_io
+        e_acq = 1
+        s_acq = int(state[3][e_acq].item())
+        assert s_acq >= 0
+        state[3][e_acq] = -1   # force demand miss on e_acq
+        state[4][e_acq] = -1   # no RAM copy
+        state[13][s_acq] = -1  # free VRAM slot so victim selection succeeds
+        tail_before = struct.unpack_from("<Q", control.host_view.numpy(), 64)[0]
+        route_ids = torch.tensor([[e_acq]], dtype=torch.int32, device=device)
+        route_wts = torch.tensor([[1.0]], dtype=torch.float32, device=device)
+        out_local_ids = torch.full((1, 1), -1, dtype=torch.int32, device=device)
+        out_wts = torch.zeros((1, 1), dtype=torch.float32, device=device)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                state[0], state[1], state[2],
+                *state[3:],
+                route_ids, route_wts, None,
+                out_local_ids, out_wts,
+                *active[:5],
+                0, E, s_active, -1, -1,
+                canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
+                canon_meta[4], canon_meta[5], active[5],
+                C, 0, 0,
+                None,
+                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                num_rates, 0,
+            )
+        compute_stream.synchronize()
+        tail_after = struct.unpack_from("<Q", control.host_view.numpy(), 64)[0]
+        assert tail_after == tail_before, (
+            "acquire_cookie_group must reject completion slot with bit-63 error sentinel without staging commands"
+        )
+        assert int(active[2][0].item()) == -1
+        assert int(active[3][0].item()) == -1
+        dev_comp[next_dem_slot] = 0
+
+        # Sub-case 2: wait_cookie / wait_cookie_group with bit-63 error sentinel and worker_state == STATE_RUNNING.
+        s_err = int(state[3][2].item())
+        assert s_err >= 0
+        off_err = int(vram_slot_byte_off[s_err].item())
+        nb_err = rate_list[expert_rates[2]]
+        poison = torch.full((nb_err,), 0xCC, dtype=torch.uint8)
+        device_pool[off_err : off_err + nb_err].copy_(poison.to(device))
+        canon_meta[5][s_err] = 1
+        err_cs = 2
+        dev_comp[err_cs] = err_io
+
+        state[5][2] = s_err            # inflight_slot[2]
+        state[6][2] = 0                # inflight_is_bypass[2]
+        state[13][s_err] = 2           # vram_owner[s_err]
+        state[16][s_err] = err_cs      # vram_slot_comp[s_err]
+        canon_meta[0][s_err] = 1       # vram_slot_n_cmds[s_err]
+        canon_meta[2][2] = 1           # inflight_n_cmds[2]
+
+        layer_w13_base[2 * 2 + 0] = 0x77777
+        layer_w13_base[2 * 2 + 1] = 0x88888
+        layer_w2_base[2] = 0x99999
+
+        active[0].fill_(1)
+        active[1][0] = 2
+        active[2][0] = s_err
+        active[3][0] = err_cs
+        active[4][0] = 5  # expected cookie < err_io (unsigned!), must still fail on bit 63
+        active[5][0] = 1
+
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_wait_and_bind_p8(
+                state[0], state[1], state[2],
+                state[3], state[4], state[5], state[6], state[9], state[10],
+                state[13], state[16], state[18], state[20],
+                active[0], active[1], active[2], active[3], active[4],
+                vram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                layer_w13_base, layer_w2_base,
+                0, E,
+                canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
+                canon_meta[4], canon_meta[5], active[5],
+                device_pool, unpack_scratch, state[17], ram_slot_byte_off, state[21],
+                C, H, 0,
+            )
+        compute_stream.synchronize()
+
+        assert int(active[2][0].item()) == -1, "wait_cookie must fail on bit-63 error sentinel"
+        assert int(state[5][2].item()) == -1
+        assert int(state[3][2].item()) == -1
+        assert int(state[13][s_err].item()) == -1
+        assert int(canon_meta[5][s_err].item()) == 1
+        assert torch.equal(device_pool[off_err : off_err + nb_err].cpu(), poison)
+        assert int(layer_w13_base[2 * 2 + 0].item()) == 0x77777
+        assert int(layer_w13_base[2 * 2 + 1].item()) == 0x88888
+        assert int(layer_w2_base[2].item()) == 0x99999
+
+        # Sub-case 3: slot_group_done in tiered_moe_demand_and_remap must NOT promote an in-flight
+        # background prefetch whose completion slot holds bit-63 error sentinel.
+        bg_cs = (comp_slots >> 1) + 1
+        dev_comp[bg_cs] = err_io
+        e_bg = 3
+        s_bg = int(state[3][e_bg].item())
+        assert s_bg >= 0
+        state[3][e_bg] = -1             # vram_slot[e_bg] = not yet resident
+        state[5][e_bg] = s_bg           # inflight_slot[e_bg]
+        state[6][e_bg] = 0              # inflight_is_bypass[e_bg]
+        state[7][e_bg] = bg_cs          # inflight_comp[e_bg]
+        state[8][e_bg] = 3              # inflight_cookie[e_bg]
+        canon_meta[2][e_bg] = 1         # inflight_n_cmds[e_bg]
+        state[16][s_bg] = bg_cs
+        state[17][s_bg] = 3
+        canon_meta[0][s_bg] = 1
+
+        route_ids_bg = torch.tensor([[e_bg]], dtype=torch.int32, device=device)
+        with torch.cuda.stream(compute_stream):
+            mod.tiered_moe_demand_and_remap(
+                state[0], state[1], state[2],
+                *state[3:],
+                route_ids_bg, route_wts, None,
+                out_local_ids, out_wts,
+                *active[:5],
+                0, E, s_active, -1, -1,
+                canon_meta[0], canon_meta[1], canon_meta[2], canon_meta[3],
+                canon_meta[4], canon_meta[5], active[5],
+                C, 0, 0,
+                None,
+                vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes_t,
+                num_rates, 0,
+            )
+        compute_stream.synchronize()
+        # Because slot_group_done returned false on bit 63, expert e_bg was NOT silently promoted to
+        # vram_slot[e_bg]; instead it remained in wait_comp_slots pointing at bg_cs so wait_cookie catches it.
+        assert int(state[3][e_bg].item()) == -1, (
+            "slot_group_done must not promote a faulted prefetch into vram_slot"
+        )
+        assert int(active[3][0].item()) == bg_cs
+    finally:
+        worker.stop()
+        control.close()
