@@ -17,7 +17,11 @@ from b12x.preparation import PreparedCall
 
 from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.collectives import ConcurrentGatherShards, PreparedGatherShards
-from hyperflare_recipes.components.compressed_mla import PreparedCompressedCacheWriter, PreparedCompressedMLA
+from hyperflare_recipes.components.compressed_mla import (
+    PreparedCompressedCacheWriter,
+    PreparedCompressedMLA,
+    supports_fused_mxfp8_wo,
+)
 from hyperflare_recipes.components.attention_output import PreparedGroupedOutputProjection
 from hyperflare_recipes.components.dense_epilogues import (
     register_dense_gemm_rope,
@@ -723,10 +727,8 @@ def _supports_fused_mxfp8_wo(*, mode, mla_tokens, heads, output_weight, angles, 
         and output_weight.group_width % 512 == 0
         and output_weight.groups * (output_weight.group_width // 512) == heads
         and device.type == "cuda"
-        and not sm103_projection.is_sm103(device)
         and torch.cuda.get_device_capability(device) in ((12, 0), (12, 1))
-        and hasattr(wo_projection, "run_prequantized_out")
-        and PreparedCompressedMLA.supports_fused_mxfp8_wo()
+        and supports_fused_mxfp8_wo()
     )
 
 
@@ -736,6 +738,7 @@ class PreparedAttention:
     index_query_fused_rope = False
     index_query_dense_rope = False
     use_request_page_table = False
+    fused_mxfp8_wo = False
 
     def __init__(self, layer, weights, source, scratch, metadata, pool, rotary, *, mode,
                  world, session, name, workspace, replay_start=None, window_staging=None,
@@ -1340,7 +1343,7 @@ class PreparedAttention:
     def _attend_and_project(self, query, window_indices, window_lengths, *,
                             indexed_indices, indexed_lengths, page_table, window,
                             positions, layer_angles):
-        if getattr(self, "fused_mxfp8_wo", False):
+        if self.fused_mxfp8_wo:
             attended = self.attention(
                 query, window_indices, window_lengths,
                 indexed_indices=indexed_indices, indexed_lengths=indexed_lengths,

@@ -463,3 +463,12 @@
     `--no-compile`, as compiled export is blocked by pre-existing
     `inkling2/attention.py:261`). Close when TP4/SM103/SM121 runs and
     acceptance-rate comparisons are recorded.
+
+[ ] Qualify the fused inv-RoPE MXFP8 WO prefill MLA epilogue in DeepSeek V4.1
+    after advancing the FlashInfer pin in uv.lock past
+    local-inference-lab/flashinfer#324. Run matched TP4 SM120 ignition export
+    and native flare run parity, latency, and fixed-VRAM comparisons against
+    unfused prefill, run SM121 hardware qualification, and document the
+    qualified path in docs/models/deepseek.md. Close once the advanced
+    FlashInfer pin, matched TP4 SM120 export and serving runs, and SM121
+    qualification pass.

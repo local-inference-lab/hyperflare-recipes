@@ -27,6 +27,8 @@ def supports_fused_mxfp8_wo() -> bool:
             "fused_mxfp8_wo" in caps_params
             and "mxfp8_wo_out" in inv_params
             and hasattr(wo_projection, "input_rows_from_bases")
+            and hasattr(wo_projection, "input_storage_shapes")
+            and hasattr(wo_projection, "run_prequantized_out")
         )
     except (TypeError, ValueError):
         return False
@@ -149,10 +151,6 @@ def _attend_mxfp8_fake(q, swa, indices, lengths, indexed, indexed_indices, index
 
 
 class PreparedCompressedMLA:
-    @staticmethod
-    def supports_fused_mxfp8_wo() -> bool:
-        return supports_fused_mxfp8_wo()
-
     def __init__(self, query, window, indices, lengths, sink, output, *, indexed=None,
                  indexed_indices=None, indexed_lengths=None, page_table=None,
                  window_page_size=128, indexed_page_size=64, mode="decode", session, name, workspace,
@@ -176,8 +174,59 @@ class PreparedCompressedMLA:
                 raise ValueError("fused MXFP8 WO compressed MLA requires output=None")
             if positions is None or cos_sin_cache is None or mxfp8_heads_per_group is None:
                 raise ValueError("fused MXFP8 WO compressed MLA requires positions, cos_sin_cache, and mxfp8_heads_per_group")
+            if not isinstance(mxfp8_wo_bases, (tuple, list)) or len(mxfp8_wo_bases) != 3:
+                raise ValueError(
+                    "fused MXFP8 WO compressed MLA requires a 3-tuple of (values, scale_rows, scale_mma) bases"
+                )
             hpg = int(mxfp8_heads_per_group)
-            groups = int(query.shape[1]) // hpg
+            num_heads = int(query.shape[1])
+            if hpg <= 0 or num_heads % hpg != 0:
+                raise ValueError(
+                    f"mxfp8_heads_per_group ({hpg}) must be positive and evenly divide query heads ({num_heads})"
+                )
+            groups = num_heads // hpg
+            expected_shapes = wo_projection.input_storage_shapes(
+                int(query.shape[0]), groups, hpg * int(query.shape[2])
+            )
+            for base_name, tensor, expected_shape, expected_dtype in zip(
+                ("values", "scale_rows", "scale_mma"),
+                mxfp8_wo_bases,
+                expected_shapes,
+                (torch.float8_e4m3fn, torch.uint8, torch.uint8),
+                strict=True,
+            ):
+                if (
+                    not isinstance(tensor, torch.Tensor)
+                    or tuple(tensor.shape) != expected_shape
+                    or tensor.dtype != expected_dtype
+                    or tensor.device != query.device
+                    or not tensor.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"fused MXFP8 WO {base_name} base must be contiguous {expected_shape} "
+                        f"({expected_dtype}) on {query.device}"
+                    )
+            if positions.dtype not in (torch.int32, torch.int64):
+                raise ValueError(f"fused MXFP8 WO positions must be int32 or int64, got {positions.dtype}")
+            if positions.device != query.device:
+                raise ValueError(f"fused MXFP8 WO positions must be on {query.device}, got {positions.device}")
+            if (
+                cos_sin_cache.ndim != 2
+                or int(cos_sin_cache.shape[1]) < 64
+                or cos_sin_cache.stride(1) != 1
+                or int(cos_sin_cache.stride(0)) < 64
+            ):
+                raise ValueError(
+                    "fused MXFP8 WO cos_sin_cache must be 2D with width >= 64, row stride >= 64, and unit inner stride"
+                )
+            if cos_sin_cache.dtype not in (torch.float32, torch.bfloat16):
+                raise ValueError(
+                    f"fused MXFP8 WO cos_sin_cache must be float32 or bfloat16, got {cos_sin_cache.dtype}"
+                )
+            if cos_sin_cache.device != query.device:
+                raise ValueError(
+                    f"fused MXFP8 WO cos_sin_cache must be on {query.device}, got {cos_sin_cache.device}"
+                )
             mxfp8_wo_out = wo_projection.input_rows_from_bases(*mxfp8_wo_bases, groups=groups)
             caps_kwargs["fused_mxfp8_wo"] = True
             invocation = mla.invocation_from_tensors(
@@ -188,8 +237,8 @@ class PreparedCompressedMLA:
             fixture_kwargs = dict(
                 fused_mxfp8_wo=True,
                 mxfp8_heads_per_group=hpg,
-                positions_dtype=str(positions.dtype).removeprefix("torch."),
-                cos_sin_dtype=str(cos_sin_cache.dtype).removeprefix("torch."),
+                positions_dtype=positions.dtype,
+                cos_sin_dtype=cos_sin_cache.dtype,
                 cos_sin_stride=int(cos_sin_cache.stride(0)),
             )
         else:

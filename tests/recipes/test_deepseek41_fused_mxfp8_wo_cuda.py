@@ -15,7 +15,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession
 
 from hyperflare_recipes.components.attention_output import PreparedGroupedOutputProjection
-from hyperflare_recipes.components.compressed_mla import PreparedCompressedMLA
+from hyperflare_recipes.components.compressed_mla import PreparedCompressedMLA, supports_fused_mxfp8_wo
 from hyperflare_recipes.components.paged_batch import Metadata
 from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
 from hyperflare_recipes.recipes.deepseek41 import attention as ds_attention
@@ -31,6 +31,12 @@ pytestmark = pytest.mark.skipif(
 def _require_sm12x(device: torch.device) -> None:
     if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
         pytest.skip("fused inv-RoPE MXFP8 WO MLA epilogue requires SM120/SM121")
+
+
+def _require_fused_mxfp8_wo(device: torch.device) -> None:
+    _require_sm12x(device)
+    if not supports_fused_mxfp8_wo():
+        pytest.skip("installed b12x does not support fused MLA->MXFP8 WO")
 
 
 def _pack_wo_weights(
@@ -91,7 +97,7 @@ def test_fused_mxfp8_wo_components_compile_replay_0ulp(
     tmp_path, monkeypatch, heads, groups, m_rows, dual, ratio, compute_mode
 ):
     device = torch.device("cuda:0")
-    _require_sm12x(device)
+    _require_fused_mxfp8_wo(device)
     monkeypatch.setattr("ignition.preparation.compilation.DEFAULT_CACHE_ROOT", tmp_path)
 
     hpg = heads // groups
@@ -228,7 +234,7 @@ def test_deepseek41_prepared_attention_fused_mxfp8_wo_prefill_parity_and_graph(
     tmp_path, monkeypatch, tokens, pipelined_mode
 ):
     device = torch.device("cuda:0")
-    _require_sm12x(device)
+    _require_fused_mxfp8_wo(device)
     monkeypatch.setattr("ignition.preparation.compilation.DEFAULT_CACHE_ROOT", tmp_path)
 
     config = _qualified_model_config()
@@ -259,7 +265,7 @@ def test_deepseek41_prepared_attention_fused_mxfp8_wo_prefill_parity_and_graph(
     pool_fused = ContinuationPool.allocate(config, batch + 1, 8, device)
     metadata = Metadata.allocate(tokens, batch, 2, device, max_query_tokens=per_req)
     counts = torch.full((batch,), per_req, dtype=torch.int32, device=device)
-    starts = torch.zeros((batch,), dtype=torch.int64, device=device)
+    starts = torch.tensor([0, 37], dtype=torch.int64, device=device)
     states = torch.arange(1, batch + 1, dtype=torch.int64, device=device)
     pages = torch.arange(1, batch * 2 + 1, dtype=torch.int32, device=device).view(batch, 2)
     metadata.set(

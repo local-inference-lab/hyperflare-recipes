@@ -23,8 +23,14 @@ class PreparedGroupedOutputProjection:
             raise ValueError("prequantized grouped output projection cannot combine with inv_rope=True")
         self._fused_inv_rope = self.inv_rope and hasattr(wo_projection, "run_inv_rope_out")
         if self.prequantized:
-            if not hasattr(wo_projection, "run_prequantized_out"):
-                raise ValueError("installed b12x wo_projection does not support run_prequantized_out")
+            if not (
+                hasattr(wo_projection, "run_prequantized_out")
+                and hasattr(wo_projection, "input_rows_from_bases")
+                and hasattr(wo_projection, "input_storage_shapes")
+            ):
+                raise ValueError(
+                    "installed b12x wo_projection does not support prequantized grouped output projection"
+                )
             if isinstance(source, tuple):
                 x_q = wo_projection.input_rows_from_bases(*source, groups=weights.groups)
             else:
@@ -79,12 +85,12 @@ class PreparedGroupedOutputProjection:
             record_numeric_tensor(tensor)
 
         if self.prequantized:
-            def call(state, rows, out, *, produce=None, owners=()):
+            def call(state, rows, out, *, produce=None, owners=(), prime=()):
                 scratch = planned_scratch(state.scratch_specs(), workspace)
                 return PreparedCall(
                     run=lambda: state.run_prequantized(x_q=rows, weights=weights, scratch=scratch, out=out),
                     output=out, produce=produce,
-                    owners=(*owners, weights, *prime_owners(workspace, scratch)))
+                    owners=(*owners, weights, *prime_owners(workspace, scratch, *prime)))
 
             def benchmark(state):
                 generator = torch.Generator(device=device).manual_seed(4121)
@@ -100,7 +106,7 @@ class PreparedGroupedOutputProjection:
                     owners=(vals, sr, sm, seed_vals, rows, out))
 
             declare(session, (self.plan.request(name=name,
-                prepare_call=lambda state: call(state, x_q, output, owners=(x_q,)),
+                prepare_call=lambda state: call(state, x_q, output, prime=(x_q,)),
                 benchmark_call=benchmark),))
         elif self._fused_inv_rope:
             def call(state, values, pos, cs, out, *, produce=None, owners=()):

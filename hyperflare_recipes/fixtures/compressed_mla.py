@@ -16,8 +16,8 @@ from ignition.preparation.scratch import planned_scratch
 
 class Inputs:
     def __init__(self, query, window, indexed, binding, cache_format, window_page_size, indexed_page_size,
-                 *, fused_mxfp8_wo=False, mxfp8_heads_per_group=None, positions_dtype="int64",
-                 cos_sin_dtype="float32", cos_sin_stride=64):
+                 *, fused_mxfp8_wo=False, mxfp8_heads_per_group=None, positions_dtype=torch.int64,
+                 cos_sin_dtype=torch.float32, cos_sin_stride=64):
         device = query.device
         generator = torch.Generator(device=device).manual_seed(410528)
         self.binding = {name: None if value is None else torch.empty_like(value) for name, value in binding.items()}
@@ -31,10 +31,21 @@ class Inputs:
         self.cos_sin_cache = None
         self.mxfp8_heads_per_group = None
         if self.fused_mxfp8_wo:
+            if mxfp8_heads_per_group is None:
+                raise ValueError("fused MXFP8 WO fixture inputs require mxfp8_heads_per_group")
             rows, heads = int(q.shape[0]), int(q.shape[1])
             hpg = int(mxfp8_heads_per_group)
+            if hpg <= 0 or heads % hpg != 0:
+                raise ValueError(f"mxfp8_heads_per_group ({hpg}) must be positive and divide query heads ({heads})")
+            if positions_dtype not in (torch.int32, torch.int64):
+                raise ValueError(f"fused MXFP8 WO positions_dtype must be int32 or int64, got {positions_dtype}")
+            if cos_sin_dtype not in (torch.float32, torch.bfloat16):
+                raise ValueError(f"fused MXFP8 WO cos_sin_dtype must be float32 or bfloat16, got {cos_sin_dtype}")
+            stride = int(cos_sin_stride)
+            if stride < 64:
+                raise ValueError(f"fused MXFP8 WO cos_sin_stride must be >= 64, got {stride}")
             groups = heads // hpg
-            group_width = hpg * 512
+            group_width = hpg * int(q.shape[2])
             val_shape, sr_shape, sm_shape = wo_projection.input_storage_shapes(rows, groups, group_width)
             self.mxfp8_wo_bases = (
                 torch.empty(val_shape, dtype=torch.float8_e4m3fn, device=device),
@@ -42,10 +53,8 @@ class Inputs:
                 torch.empty(sm_shape, dtype=torch.uint8, device=device),
             )
             self.mxfp8_wo_out = wo_projection.input_rows_from_bases(*self.mxfp8_wo_bases, groups=groups)
-            pos_dt = torch.int64 if str(positions_dtype) == "int64" else torch.int32
-            cs_dt = torch.bfloat16 if str(cos_sin_dtype) == "bfloat16" else torch.float32
-            self.positions = torch.arange(rows, dtype=pos_dt, device=device)
-            self.cos_sin_cache = torch.zeros((rows, int(cos_sin_stride)), dtype=cs_dt, device=device)
+            self.positions = torch.arange(rows, dtype=positions_dtype, device=device)
+            self.cos_sin_cache = torch.zeros((rows, stride), dtype=cos_sin_dtype, device=device)
             self.cos_sin_cache[:, :32].fill_(1.0)
             self.mxfp8_heads_per_group = hpg
             self.out = None
