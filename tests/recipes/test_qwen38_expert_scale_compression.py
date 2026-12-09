@@ -308,6 +308,9 @@ def test_model_weights_load_allocates_and_shares_one_scale_scratch(monkeypatch):
         def load_tensors(self, paths, extents=None, *, temporary=False):
             return [torch.zeros(1) for _ in paths]
 
+        def load_linear(self, prefix, *, rows=None, columns=None, temporary=False):
+            return torch.zeros(1)
+
         def load_gdn_projections(self, prefix, **kwargs):
             return {"gdn": prefix}
 
