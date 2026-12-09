@@ -13,7 +13,7 @@ from b12x.preparation import PreparedCall
 from b12x.sequence import mtp_feedback
 
 from hyperflare_recipes.components.embedding import PreparedEmbedding
-from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
+from hyperflare_recipes.components.linear import QuantizedProjection, prepare_projection
 from hyperflare_recipes.fixtures import mtp_feedback as feedback_fixtures
 from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_owners
 from ignition.preparation.tuning import declare, register_finalizer
@@ -234,8 +234,8 @@ class PreparedMTP:
             self.lm_head = QuantizedProjection(scratch.selected_hidden, weights.draft_head, scratch.logits,
                                                session=session, name=f"{name}.lm_head", activation_mode="a16", workspace=workspace)
         elif vocabulary_runtime is None:
-            self.lm_head = UnquantizedProjection(scratch.selected_hidden, weights.lm_head, scratch.logits,
-                                         session=session, name=f"{name}.lm_head")
+            self.lm_head = prepare_projection(scratch.selected_hidden, weights.lm_head, scratch.logits,
+                                         session=session, name=f"{name}.lm_head", activation_mode="auto", workspace=workspace)
         else:
             from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 
