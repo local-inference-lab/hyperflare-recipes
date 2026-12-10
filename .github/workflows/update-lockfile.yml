@@ -4,8 +4,6 @@ on:
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
-  repository_dispatch:
-    types: [flashinfer-main-updated, hyperflare-inference-main-updated]
 
 permissions:
   contents: write
@@ -179,10 +177,23 @@ jobs:
           subprocess.run(["git", "checkout", "-B", BRANCH], check=True)
           subprocess.run(["git", "add", "uv.lock"], check=True)
           subprocess.run(
-              ["git", "commit", "-m", summary, "-m", "\n".join(detail_lines)],
+              ["git", "commit", "--no-verify", "-s", "-m", summary, "-m", "\n".join(detail_lines)],
               check=True,
           )
-          subprocess.run(["git", "push", "--force-with-lease", "origin", f"HEAD:{BRANCH}"], check=True)
+          ls_remote = subprocess.check_output(
+              ["git", "ls-remote", "--heads", "origin", BRANCH], text=True
+          )
+          remote_sha = ""
+          for line in ls_remote.splitlines():
+              parts = line.split()
+              if len(parts) >= 2 and parts[1] == f"refs/heads/{BRANCH}":
+                  remote_sha = parts[0]
+                  break
+          lease = f"--force-with-lease=refs/heads/{BRANCH}:{remote_sha}"
+          subprocess.run(
+              ["git", "push", lease, "origin", f"HEAD:refs/heads/{BRANCH}"],
+              check=True,
+          )
 
           emit("needs_update", "true")
           emit("summary", summary)
@@ -192,6 +203,7 @@ jobs:
         if: steps.update.outputs.needs_update == 'true'
         env:
           GH_TOKEN: ${{ secrets.LOCKFILE_BOT_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
           BRANCH: ${{ env.LOCK_BRANCH }}
           TITLE: ${{ steps.update.outputs.summary }}
         run: |
@@ -233,20 +245,30 @@ jobs:
 
   finalize:
     needs: [prepare-lock, test]
-    if: always() && needs.prepare-lock.outputs.needs_update == 'true'
+    if: ${{ !cancelled() && needs.prepare-lock.result == 'success' && needs.prepare-lock.outputs.needs_update == 'true' && needs.prepare-lock.outputs.pr_number != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Merge rolling PR when CPU tests pass (or leave open on failure)
         env:
           GH_TOKEN: ${{ secrets.LOCKFILE_BOT_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          HAS_BOT_TOKEN: ${{ secrets.LOCKFILE_BOT_TOKEN != '' }}
           PR_NUMBER: ${{ needs.prepare-lock.outputs.pr_number }}
           TEST_RESULT: ${{ needs.test.result }}
         run: |
           set -euo pipefail
           if [[ "$TEST_RESULT" == "success" ]]; then
-            gh pr merge "$PR_NUMBER" --squash --delete-branch=false || \
-              echo "Rolling PR #$PR_NUMBER passed Python CPU tests and is ready for maintainer merge."
+            if merge_out="$(gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --squash --delete-branch=false 2>&1)"; then
+              echo "$merge_out"
+            else
+              rc=$?
+              echo "::warning::gh pr merge failed for rolling PR #$PR_NUMBER (exit $rc): $merge_out"
+              if [[ "$HAS_BOT_TOKEN" == "true" ]]; then
+                exit "$rc"
+              fi
+              echo "Rolling PR #$PR_NUMBER passed Python CPU tests; leaving open for maintainer merge (configure LOCKFILE_BOT_TOKEN or repository merge policy to auto-merge)."
+            fi
           else
             echo "Rolling PR #$PR_NUMBER failed Python CPU tests (result=$TEST_RESULT); leaving open for fixes."
             exit 1

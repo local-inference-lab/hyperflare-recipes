@@ -79,17 +79,28 @@ def _cmd_upgrade(*, flashinfer: bool, flare: bool, sync_after: bool) -> None:
 
 
 def _git_summary(path: Path) -> str:
-    if not (path / ".git").exists():
-        return ""
     try:
+        inside = subprocess.check_output(
+            ["git", "-C", str(path), "rev-parse", "--is-inside-work-tree"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if inside != "true":
+            return ""
         head = subprocess.check_output(
-            ["git", "-C", str(path), "rev-parse", "--short=12", "HEAD"], text=True
+            ["git", "-C", str(path), "rev-parse", "--short=12", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
         ).strip()
         branch = subprocess.check_output(
-            ["git", "-C", str(path), "rev-parse", "--abbrev-ref", "HEAD"], text=True
+            ["git", "-C", str(path), "rev-parse", "--abbrev-ref", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
         ).strip()
         dirty = subprocess.check_output(
-            ["git", "-C", str(path), "status", "--porcelain"], text=True
+            ["git", "-C", str(path), "status", "--porcelain"],
+            text=True,
+            stderr=subprocess.DEVNULL,
         ).strip()
         return f" [{branch}@{head}{'*' if dirty else ''}]"
     except subprocess.CalledProcessError:

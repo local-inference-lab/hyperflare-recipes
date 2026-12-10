@@ -73,14 +73,21 @@ def parse_depends_on(body: str) -> list[DependsOnRef]:
 
 def locked_sha_for_url(lock_path: Path, git_url: str, primary_pkg: str) -> str:
     lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    found: list[tuple[str, str]] = []
     for pkg in lock.get("package", []):
-        if pkg.get("name") != primary_pkg:
-            continue
         url = pkg.get("source", {}).get("git", "")
+        if not url or "#" not in url:
+            continue
         base = url.split("#", 1)[0].split("?", 1)[0]
-        if base == git_url and "#" in url:
-            return url.rsplit("#", 1)[1]
-    raise RuntimeError(f"{primary_pkg} is not locked to {git_url} in {lock_path}")
+        if base == git_url:
+            found.append((str(pkg.get("name", "")), url.rsplit("#", 1)[1]))
+    if not any(name == primary_pkg for name, _ in found):
+        raise RuntimeError(f"{primary_pkg} is not locked to {git_url} in {lock_path}")
+    shas = {sha for _, sha in found}
+    if len(shas) != 1:
+        desc = ", ".join(f"{name}={sha}" for name, sha in sorted(found))
+        raise RuntimeError(f"split Git revisions in {lock_path} for {git_url}: {desc}")
+    return next(iter(shas))
 
 
 def _gh_api_json(path: str, token: str | None) -> dict:
@@ -314,8 +321,6 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_res = sub.add_parser("resolve")
-    p_res.add_argument("--repo", default="")
-    p_res.add_argument("--pr-number", type=int, default=0)
     p_res.add_argument("--body-file", type=Path, default=None)
     p_res.add_argument("--lock-file", type=Path, default=Path("uv.lock"))
     p_res.add_argument("--output", type=Path, required=True)
@@ -335,9 +340,6 @@ def main(argv: list[str] | None = None) -> int:
         body = ""
         if args.body_file is not None and args.body_file.is_file():
             body = args.body_file.read_text(encoding="utf-8")
-        elif args.repo and args.pr_number > 0:
-            pr = _gh_api_json(f"repos/{args.repo}/pulls/{args.pr_number}", token)
-            body = str(pr.get("body") or "")
         resolved = resolve_dependencies(body, lock_path=args.lock_file, token=token)
         payload = [asdict(item) for item in resolved]
         args.output.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

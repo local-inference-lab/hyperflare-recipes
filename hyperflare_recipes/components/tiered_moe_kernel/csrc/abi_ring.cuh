@@ -19,6 +19,21 @@ namespace tiered_moe {
 
 using namespace flare::async_transfer;
 
+// Consumer-side ABI layout guards: stage_cmd serializes TransferCommand as eight raw u64 words,
+// and ring_ptr / completions_ptr / runtime.py assume fixed header and command byte strides.
+static_assert(sizeof(ControlHeader) == 256, "ControlHeader ABI size mismatch");
+static_assert(sizeof(TransferCommand) == 64, "TransferCommand ABI size mismatch");
+static_assert(offsetof(TransferCommand, opcode) == 0, "TransferCommand::opcode offset mismatch");
+static_assert(offsetof(TransferCommand, priority) == 4, "TransferCommand::priority offset mismatch");
+static_assert(offsetof(TransferCommand, extent_id) == 8, "TransferCommand::extent_id offset mismatch");
+static_assert(offsetof(TransferCommand, completion_slot) == 12, "TransferCommand::completion_slot offset mismatch");
+static_assert(offsetof(TransferCommand, host_offset) == 16, "TransferCommand::host_offset offset mismatch");
+static_assert(offsetof(TransferCommand, device_offset) == 24, "TransferCommand::device_offset offset mismatch");
+static_assert(offsetof(TransferCommand, nbytes) == 32, "TransferCommand::nbytes offset mismatch");
+static_assert(offsetof(TransferCommand, epoch) == 40, "TransferCommand::epoch offset mismatch");
+static_assert(offsetof(TransferCommand, signal_value) == 48, "TransferCommand::signal_value offset mismatch");
+static_assert(offsetof(TransferCommand, _reserved) == 56, "TransferCommand::_reserved offset mismatch");
+
 constexpr int SMEM_CAP = 1024;
 constexpr int MAX_STAGING_SLOTS = 256;
 constexpr int MAX_DEPTH_SLOTS = 136;
@@ -71,11 +86,13 @@ __device__ __forceinline__ uint64_t* completions_ptr(ControlHeader* hdr, uint64_
         return dev_comp;
     }
     return reinterpret_cast<uint64_t*>(
-        reinterpret_cast<uint8_t*>(hdr) + 256 + static_cast<size_t>(hdr->ring_capacity) * 64);
+        reinterpret_cast<uint8_t*>(hdr) + sizeof(ControlHeader)
+        + static_cast<size_t>(hdr->ring_capacity) * sizeof(TransferCommand));
 }
 
 __device__ __forceinline__ TransferCommand* ring_ptr(ControlHeader* hdr) {
-    return reinterpret_cast<TransferCommand*>(reinterpret_cast<uint8_t*>(hdr) + 256);
+    return reinterpret_cast<TransferCommand*>(
+        reinterpret_cast<uint8_t*>(hdr) + sizeof(ControlHeader));
 }
 
 __device__ __forceinline__ void commit_ring_tail(ControlHeader* hdr, uint64_t ring_cap, uint64_t new_tail);

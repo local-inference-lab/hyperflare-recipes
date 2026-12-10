@@ -252,3 +252,210 @@ def test_dev_env_link_installs_heliopause_before_editable_flare(monkeypatch, tmp
     assert "build-args=--features=qualification" in calls[0]
     assert calls[0][-1] == str(flare_dir / "heliopause")
     assert calls[1][-2:] == ["-e", str(flare_dir)]
+
+
+def _init_local_git_repo(repo_dir: Path, *, subdirs: tuple[str, ...] = ()) -> str:
+    import subprocess
+
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    for sub in subdirs:
+        (repo_dir / sub).mkdir(parents=True, exist_ok=True)
+        (repo_dir / sub / "README.txt").write_text(f"{sub}\n", encoding="utf-8")
+    (repo_dir / "README.txt").write_text("root\n", encoding="utf-8")
+    git_env = {
+        "GIT_AUTHOR_NAME": "Test",
+        "GIT_AUTHOR_EMAIL": "test@example.com",
+        "GIT_COMMITTER_NAME": "Test",
+        "GIT_COMMITTER_EMAIL": "test@example.com",
+    }
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo_dir, env=git_env, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_dir, text=True).strip()
+
+
+def test_apply_overrides_fetches_verifies_sha_and_orders_installs(monkeypatch, tmp_path):
+    import subprocess
+
+    fi_repo = tmp_path / "fi-upstream"
+    flare_repo = tmp_path / "flare-upstream"
+    fi_sha = _init_local_git_repo(fi_repo)
+    flare_sha = _init_local_git_repo(flare_repo, subdirs=("heliopause",))
+
+    monkeypatch.setattr(
+        depends_on,
+        "ALLOWED_REPOS",
+        {
+            "local-inference-lab/flashinfer": {
+                "git_url": str(fi_repo),
+                "primary_pkg": "flashinfer-python",
+                "install_order": ("",),
+            },
+            "NVIDIA/hyperflare-inference": {
+                "git_url": str(flare_repo),
+                "primary_pkg": "ignition",
+                "install_order": ("heliopause", ""),
+            },
+        },
+    )
+
+    uv_calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def intercept_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "uv":
+            uv_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(depends_on.subprocess, "run", intercept_run)
+
+    # Pass NVIDIA/hyperflare-inference first in the plan to verify apply_overrides sorts FlashInfer first.
+    plan = [
+        {
+            "repo": "NVIDIA/hyperflare-inference",
+            "number": 911,
+            "status": "needs_override",
+            "fetch_ref": "refs/heads/main",
+            "expected_sha": flare_sha,
+        },
+        {
+            "repo": "local-inference-lab/flashinfer",
+            "number": 301,
+            "status": "needs_override",
+            "fetch_ref": "refs/heads/main",
+            "expected_sha": fi_sha,
+        },
+        {
+            "repo": "local-inference-lab/flashinfer",
+            "number": 299,
+            "status": "satisfied",
+            "fetch_ref": "",
+            "expected_sha": fi_sha,
+        },
+    ]
+
+    workdir = tmp_path / "work"
+    py_exe = tmp_path / "python"
+    depends_on.apply_overrides(plan, python_exe=py_exe, workdir=workdir)
+
+    assert len(uv_calls) == 3
+    assert uv_calls[0] == [
+        "uv",
+        "pip",
+        "install",
+        "--python",
+        str(py_exe),
+        "--no-deps",
+        str(workdir / "local-inference-lab__flashinfer"),
+    ]
+    assert uv_calls[1] == [
+        "uv",
+        "pip",
+        "install",
+        "--python",
+        str(py_exe),
+        "--no-deps",
+        str(workdir / "NVIDIA__hyperflare-inference" / "heliopause"),
+    ]
+    assert uv_calls[2] == [
+        "uv",
+        "pip",
+        "install",
+        "--python",
+        str(py_exe),
+        "--no-deps",
+        str(workdir / "NVIDIA__hyperflare-inference"),
+    ]
+
+
+def test_apply_overrides_rejects_toctou_sha_mismatch(monkeypatch, tmp_path):
+    import subprocess
+
+    flare_repo = tmp_path / "flare-upstream"
+    actual_sha = _init_local_git_repo(flare_repo, subdirs=("heliopause",))
+
+    monkeypatch.setattr(
+        depends_on,
+        "ALLOWED_REPOS",
+        {
+            "NVIDIA/hyperflare-inference": {
+                "git_url": str(flare_repo),
+                "primary_pkg": "ignition",
+                "install_order": ("heliopause", ""),
+            },
+        },
+    )
+
+    uv_calls: list[list[str]] = []
+    real_run = subprocess.run
+
+    def intercept_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "uv":
+            uv_calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(depends_on.subprocess, "run", intercept_run)
+
+    plan = [
+        {
+            "repo": "NVIDIA/hyperflare-inference",
+            "number": 911,
+            "status": "needs_override",
+            "fetch_ref": "refs/heads/main",
+            "expected_sha": OTHER_SHA,
+        },
+    ]
+
+    with pytest.raises(RuntimeError, match="TOCTOU mismatch") as exc_info:
+        depends_on.apply_overrides(plan, python_exe=tmp_path / "python", workdir=tmp_path / "work")
+    assert actual_sha in str(exc_info.value)
+    assert uv_calls == []
+
+
+def test_locked_sha_for_url_rejects_split_revisions(tmp_path):
+    _write_fixture_repo(
+        tmp_path,
+        hp_url=(
+            f"https://github.com/NVIDIA/hyperflare-inference.git"
+            f"?subdirectory=heliopause&branch=main#{OTHER_SHA}"
+        ),
+    )
+    with pytest.raises(RuntimeError, match="split Git revisions"):
+        depends_on.locked_sha_for_url(
+            tmp_path / "uv.lock",
+            "https://github.com/NVIDIA/hyperflare-inference.git",
+            "ignition",
+        )
+
+
+def test_check_lockfile_rejects_duplicate_package_split_and_non_main_branch(tmp_path):
+    _write_fixture_repo(
+        tmp_path,
+        fi_url=f"https://github.com/local-inference-lab/flashinfer.git?branch=maintenance#{FI_SHA}",
+    )
+    lock_path = tmp_path / "uv.lock"
+    lock_path.write_text(
+        lock_path.read_text(encoding="utf-8")
+        + f"""
+[[package]]
+name = "ignition"
+version = "0.1.0"
+source = {{ git = "https://github.com/NVIDIA/hyperflare-inference.git?branch=main#{OTHER_SHA}" }}
+""",
+        encoding="utf-8",
+    )
+    errors = check_lockfile.validate_repo(tmp_path, check_uv=False)
+    assert any("must track branch=main" in err for err in errors)
+    assert any("split Git revisions" in err for err in errors)
+
+
+def test_dev_env_git_summary_handles_subdirectories_and_non_repos(tmp_path):
+    repo_dir = tmp_path / "flare"
+    sha = _init_local_git_repo(repo_dir, subdirs=("heliopause",))
+    summary = dev_env._git_summary(repo_dir / "heliopause")
+    assert summary == f" [main@{sha[:12]}]"
+    non_repo = tmp_path / "plain"
+    non_repo.mkdir()
+    assert dev_env._git_summary(non_repo) == ""

@@ -45,8 +45,10 @@ python3 scripts/dev_env.py upgrade --flare
 
 `scripts/dev_env.py upgrade --flare` always upgrades `ignition` and
 `flare-heliopause` together so `uv` advances their shared Git revision, then
-runs `tools/check_lockfile.py`. For local co-development against sibling
-checkouts or worktrees (without modifying `pyproject.toml` or `uv.lock`):
+runs `tools/check_lockfile.py` (intentional `nvidia-cutlass-dsl` version bumps
+also require updating `EXPECTED_CUTLASS_DSL` in `tools/check_lockfile.py`). For
+local co-development against sibling checkouts or worktrees (without modifying
+`pyproject.toml` or `uv.lock`):
 
 ```sh
 python3 scripts/dev_env.py link --flashinfer ../flashinfer --flare ../flare

@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from urllib.parse import parse_qs, urlsplit
 
 TRACKED_REPOS = (
     ("flashinfer-python", "https://github.com/local-inference-lab/flashinfer.git"),
@@ -31,16 +32,16 @@ def _version_tuple(version: str) -> tuple[int, ...]:
     return tuple(parts)
 
 
-def locked_packages_for_repo(lock: dict, url: str) -> dict[str, tuple[str, str]]:
-    """Return `{pkg_name: (git_url, sha)}` for every locked package sourced from `url`."""
-    found: dict[str, tuple[str, str]] = {}
+def locked_packages_for_repo(lock: dict, url: str) -> list[tuple[str, str, str]]:
+    """Return `[(pkg_name, git_url, sha), ...]` for every locked package sourced from `url`."""
+    found: list[tuple[str, str, str]] = []
     for pkg in lock.get("package", []):
         git_url = pkg.get("source", {}).get("git", "")
         if not git_url or "#" not in git_url:
             continue
         base = git_url.split("#", 1)[0].split("?", 1)[0]
         if base == url:
-            found[pkg["name"]] = (git_url, git_url.rsplit("#", 1)[1])
+            found.append((str(pkg.get("name", "")), git_url, git_url.rsplit("#", 1)[1]))
     return found
 
 
@@ -72,29 +73,31 @@ def validate_repo(root: Path, *, check_uv: bool = True) -> list[str]:
                 )
 
         locked = locked_packages_for_repo(lock, url)
-        if pkg_name not in locked:
+        if not any(name == pkg_name for name, _, _ in locked):
             errors.append(f"uv.lock is missing {pkg_name} sourced from {url}")
             continue
 
-        shas = {sha for _, sha in locked.values()}
+        shas = {sha for _, _, sha in locked}
         if len(shas) != 1:
-            desc = ", ".join(f"{name}={sha}" for name, (_, sha) in sorted(locked.items()))
+            desc = ", ".join(f"{name}={sha}" for name, _, sha in sorted(locked))
             errors.append(f"split Git revisions in uv.lock for {url}: {desc}")
         else:
             sha = next(iter(shas))
             if not HEX40_RE.match(sha):
                 errors.append(f"uv.lock commit for {pkg_name} is not a 40-hex SHA: {sha!r}")
 
-        for name, (git_url, _) in sorted(locked.items()):
-            if "branch=main" not in git_url.split("#", 1)[0]:
+        for name, git_url, _ in sorted(locked):
+            qs = parse_qs(urlsplit(git_url).query)
+            if qs.get("branch") != ["main"] or "rev" in qs or "tag" in qs:
                 errors.append(
                     f"uv.lock entry {name} must track branch=main (not a transitive rev= pin): "
                     f"{git_url!r}"
                 )
 
     flare_locked = locked_packages_for_repo(lock, "https://github.com/NVIDIA/hyperflare-inference.git")
+    flare_names = {name for name, _, _ in flare_locked}
     for required_pkg in ("ignition", "flare-heliopause"):
-        if required_pkg not in flare_locked:
+        if required_pkg not in flare_names:
             errors.append(
                 f"uv.lock must lock {required_pkg} from NVIDIA/hyperflare-inference.git"
             )
