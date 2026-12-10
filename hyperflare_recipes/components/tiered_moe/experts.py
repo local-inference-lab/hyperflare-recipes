@@ -837,13 +837,20 @@ class PreparedTieredRoutedExperts:
                 assert self._layer_w13_base_upload is not None and self._layer_w2_base is not None
                 assert rt.vram_slot_byte_off is not None and rt.expert_rate_all is not None and rt.rate_bytes is not None
                 # 3. Wait for any Layer l misses and bind zero-copy P8 pointers into device_pool.
+                #    Disable lazy RAM writeback here because the lookahead predictor stream
+                #    (issue_prefetch_kernel) is concurrently mutating the AsyncTransfer ring
+                #    (hdr->cmd_tail / dir_meta[9,11]); startup canonicalization and non-overlapped
+                #    prefill/decode paths handle canonical RAM population without ring contention.
+                overlapped_p8_unpack_args = (
+                    (*p8_unpack_args[:-1], 0) if p8_unpack_args else p8_unpack_args
+                )
                 _op_wait_and_bind_p8(
                     rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
                     rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,
                     self._layer_w13_base_upload, self._layer_w2_base,
                     local_ids, rt.feat_scratch,
                     self._layer_handle, E, rt.cache_dir,
-                    *p8_unpack_args,
+                    *overlapped_p8_unpack_args,
                 )
                 # 4. Run unmodified b12x TrellisMX P8 Routed Experts directly over device_pool.
                 out = self.staged(
