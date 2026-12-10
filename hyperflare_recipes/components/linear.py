@@ -329,6 +329,17 @@ def mxfp8_dense_bases(layout, device):
     )
 
 
+def _same_declaration_except_override(plan, override) -> bool:
+    """Return True when two Plans share the same operator declaration modulo launch-config override."""
+    if type(plan) is not type(override) or plan.contract != override.contract:
+        return False
+    return (
+        plan.contract.encode_query(plan.query) == override.contract.encode_query(override.query)
+        and plan.invocation == override.invocation
+        and plan._device == override._device
+    )
+
+
 def _overridden(factory, query, payload):
     """Return ``factory(query)``, optionally applying an explicit launch-config override."""
     plan = factory(query)
@@ -339,7 +350,7 @@ def _overridden(factory, query, payload):
     if not isinstance(payload, Mapping):
         raise TypeError("a projection plan override is a launch-config mapping")
     override = factory(query, override=plan.contract.decode_config(dict(payload)))
-    if not plan.same_declaration_except_override(override):
+    if not _same_declaration_except_override(plan, override):
         raise ValueError("a projection plan override must not change the operator declaration")
     return override
 
