@@ -288,15 +288,13 @@ class PreparedPagedAttention:
                 if selected_blocks is not None and caps_mode in ("decode", "verify")
                 else capacity.max_work_items
             )
-            max_partial_rows = (
-                0
-                if selected_blocks is not None and caps_mode == "extend"
-                else (
-                    max(getattr(capacity, "max_partial_rows", 0), schedule_rows * 32)
-                    if selected_blocks is not None and caps_mode in ("decode", "verify")
-                    else getattr(capacity, "max_partial_rows", 0)
-                )
-            )
+            base_partial_rows = getattr(capacity, "max_partial_rows", 0)
+            if selected_blocks is None:
+                max_partial_rows = base_partial_rows
+            elif caps_mode == "extend":
+                max_partial_rows = 0
+            else:
+                max_partial_rows = max(base_partial_rows, schedule_rows * 32)
             caps = paged.Caps(device=q.device, mode=caps_mode,
                 dtype=q.dtype, kv_dtype=key.dtype,
                 num_q_heads=q.shape[1], num_kv_heads=key.shape[2], head_dim_qk=q.shape[2],

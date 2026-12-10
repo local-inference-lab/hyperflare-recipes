@@ -213,10 +213,22 @@ def test_ordered_verification_and_prefill_graphs_rebuild_aliased_schedules(
             schedules.storage = schedule_backing[:schedules.storage.numel()].view_as(schedules.storage)
             operation.schedule_storage = schedules.storage
         session.tune()
+        from b12x.preparation.types import require_prepared
+
         assert (
             len({item[1].storage.untyped_storage().data_ptr() for item in variants})
             == 1
         )
+        for operation, *_ in variants[:2]:
+            scratch_plan = require_prepared(operation.plan, "attention.gqa").scratch_plan
+            assert scratch_plan.caps.mode == "extend"
+            assert scratch_plan.caps.max_partial_rows == 0
+            assert scratch_plan.plan.split_kv is False
+            assert operation.schedule_slot == -1
+        verify_scratch = require_prepared(variants[-1][0].plan, "attention.gqa").scratch_plan
+        assert verify_scratch.caps.mode == "verify"
+        assert verify_scratch.caps.max_partial_rows >= 6 * 32
+        assert verify_scratch.plan.split_kv is True
         assert variants[-1][0].schedule_slot == 0
         compiled, graphs, controls = [], [], []
         for operation, schedules, *_ in variants:
@@ -404,6 +416,7 @@ def test_prefill_split_kv_graph_replay_with_and_without_shared_schedules(
             q_pos = torch.arange(live_ctx - live_q, live_ctx, device=device)[:, None]
             causal_mask = pos[None, :] > q_pos
             for q, out in zip(queries, outputs, strict=True):
+                assert torch.isnan(out[live_q:]).all()
                 scores = torch.einsum("qhd,khd->qhk", q[:live_q].float(), k_seq) / (dim**0.5)
                 scores = scores.masked_fill(causal_mask[:, None, :], float("-inf"))
                 ref = torch.einsum("qhk,khd->qhd", scores.softmax(-1), v_seq)
