@@ -3020,7 +3020,7 @@ def test_prepared_tiered_experts_rejects_csf_layout_mismatch_and_forwards_decode
         return False
 
     monkeypatch.setattr(experts_mod, "direct_pool_nvfp4_slab_compatible", lambda *a, **kw: True)
-    monkeypatch.setattr(experts_mod, "nvfp4_decode_tc_supported", _fake_decode_probe)
+    monkeypatch.setattr(experts_mod.fused_moe, "nvfp4_decode_tc_direct_pool_supported", _fake_decode_probe)
     monkeypatch.setattr(
         experts_mod,
         "PreparedRoutedExperts",
@@ -3057,7 +3057,7 @@ def test_prepared_tiered_experts_rejects_csf_layout_mismatch_and_forwards_decode
     prefill_probe_kwargs: list[dict] = []
     monkeypatch.setattr(runtime_mod, "direct_pool_nvfp4_slab_compatible", lambda *a, **kw: True)
     monkeypatch.setattr(
-        runtime_mod,
+        runtime_mod.fused_moe,
         "nvfp4_prefill_direct_pool_supported",
         lambda **kw: (prefill_probe_kwargs.append(kw), True)[1],
     )
@@ -3074,6 +3074,16 @@ def test_prepared_tiered_experts_rejects_csf_layout_mismatch_and_forwards_decode
         src, rt_plain, 0, ids, wts, out, session=None, name="l0_plain"
     )
     assert probe_kwargs and "csf_inline_scales" not in probe_kwargs[-1]
+
+    # A runtime stub omitting direct_pool_nvfp4 fails closed instead of probing direct-pool.
+    probe_kwargs.clear()
+    rt_no_attr = _make_rt(layout_csf=False, layer_csf=False)
+    delattr(rt_no_attr, "direct_pool_nvfp4")
+    p_no_attr = PreparedTieredRoutedExperts(
+        src, rt_no_attr, 0, ids, wts, out, session=None, name="l0_no_attr"
+    )
+    assert p_no_attr._use_direct_pool_decode is False
+    assert probe_kwargs == []
 
     # _is_layer_zero is a boolean so Dynamo/AOT staged compilation groups non-zero layers
     # without emitting a strict layer-index guard.
@@ -3195,3 +3205,211 @@ def test_create_prefill_dma_all_reduce_runtime_helper(monkeypatch):
         == "dma-rt"
     )
     assert len(calls) == 1
+
+
+def test_tiered_moe_direct_pool_uses_only_public_b12x_preparation_apis():
+    import ast
+
+    def _private_b12x_targets(node: ast.AST) -> list[str]:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            targets = [node.module]
+        elif isinstance(node, ast.Import):
+            targets = [alias.name for alias in node.names]
+        else:
+            return []
+        return [
+            t
+            for t in targets
+            if t.startswith("b12x.moe._shared") or t.startswith("b12x._lib")
+        ]
+
+    def _parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
+        parents: dict[ast.AST, ast.AST] = {}
+        for parent in ast.walk(tree):
+            for child in ast.iter_child_nodes(parent):
+                parents[child] = parent
+        return parents
+
+    def _enclosing_names(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> list[str]:
+        names: list[str] = []
+        cur = parents.get(node)
+        while cur is not None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.append(cur.name)
+            cur = parents.get(cur)
+        return names
+
+    root = Path(__file__).resolve().parents[2] / "hyperflare_recipes" / "components" / "tiered_moe"
+    for name in ("experts.py", "runtime.py"):
+        src = (root / name).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=name)
+        parents = _parent_map(tree)
+        for node in ast.walk(tree):
+            private = _private_b12x_targets(node)
+            assert not private, f"{name} must not import private b12x modules: {private}"
+            if isinstance(node, ast.ClassDef):
+                assert node.name not in {"_DirectPoolPlan", "_DirectPoolMemoryRequirements"}
+            elif isinstance(node, ast.FunctionDef) and node.name == "__getstate__":
+                assert name == "runtime.py" and _enclosing_names(node, parents) == ["TieredMoeRuntime"], (
+                    f"unexpected __getstate__ in {name}: {_enclosing_names(node, parents)}"
+                )
+
+    # ops.py hosts the resident/staged CSF helpers whose b12x storage/decompression
+    # primitives do not yet have public fused_moe wrappers. Keep that surface
+    # explicitly bounded so no other helper in ops.py introduces private b12x imports
+    # or custom pickling hooks.
+    ops_allowed_private_import_scopes = {
+        "_op_expand_csf_scales",
+        "validate_and_slice_resident_csf",
+        "precompile_staged_csf_scales",
+    }
+    ops_tree = ast.parse((root / "ops.py").read_text(encoding="utf-8"), filename="ops.py")
+    ops_parents = _parent_map(ops_tree)
+    for node in ast.walk(ops_tree):
+        private = _private_b12x_targets(node)
+        if private:
+            scopes = _enclosing_names(node, ops_parents)
+            assert any(s in ops_allowed_private_import_scopes for s in scopes), (
+                f"ops.py private b12x import {private} outside allowlisted CSF helpers: {scopes}"
+            )
+        if isinstance(node, ast.FunctionDef) and node.name == "__getstate__":
+            assert _enclosing_names(node, ops_parents) == ["_RetainedProgramHandle"], (
+                f"unexpected __getstate__ in ops.py: {_enclosing_names(node, ops_parents)}"
+            )
+
+
+def test_qwen38_offload_restores_prefill128_and_rectangular_low_concurrency_spec():
+    from dataclasses import replace
+
+    from ignition.cli import parse_args, preparation
+    from ignition.registry import ResolvedModel
+
+    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
+    from hyperflare_recipes.recipes import recipes
+    from hyperflare_recipes.recipes.qwen38.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.qwen38.recipe import QWEN4_35B_RECIPE
+
+    base = PreparationConfig(parameters=QWEN4_35B_RECIPE.parameters)
+    assert base.prefill_capacities[0] == 256
+    assert base.packed_verification is True
+
+    # End-to-end CLI resolution verifies TieredMoeOffloadParameters.adjust_resolved
+    # clears speculation.graph_budget to None and disables packed verification for
+    # low-concurrency offload without manual parameter overrides.
+    model = ResolvedModel(QWEN4_35B_RECIPE, QWEN4_35B_RECIPE.checkpoints[0], None)
+    args_offload = parse_args(
+        ["export", "qwen4-35b-a3b", "--enable-offload", "--offload-only"],
+        recipes=recipes(),
+    )
+    resolved_offload = preparation.resolve_parameters(model, args_offload, None)
+    assert resolved_offload.speculation.graph_budget is None
+    offload_cli = PreparationConfig(parameters=resolved_offload)
+    assert offload_cli.prefill_capacities[0] == 128
+    assert offload_cli.packed_verification is False
+    assert (1, 2, 2) in offload_cli.speculative_round_shapes
+    assert (2, 3, 6) in offload_cli.speculative_round_shapes
+    assert (4, 2, 8) in offload_cli.speculative_round_shapes
+
+    # Explicit --speculative-graph-budget preserves packed verification.
+    args_budget = parse_args(
+        [
+            "export",
+            "qwen4-35b-a3b",
+            "--enable-offload",
+            "--offload-only",
+            "--speculative-graph-budget",
+            "16",
+        ],
+        recipes=recipes(),
+    )
+    resolved_budget = preparation.resolve_parameters(model, args_budget, None)
+    assert resolved_budget.speculation.graph_budget == 16
+    assert PreparationConfig(parameters=resolved_budget).packed_verification is True
+
+    # High-concurrency offload keeps packed verification when max_active > 4.
+    offload_c8 = PreparationConfig(
+        parameters=replace(
+            base.parameters,
+            max_concurrency=8,
+            tiered_moe_offload=TieredMoeOffloadParameters(enabled=True, offload_only=True),
+            speculation=replace(base.parameters.speculation, graph_budget=None),
+        )
+    )
+    assert offload_c8.prefill_capacities[0] == 128
+    assert offload_c8.packed_verification is True
+
+
+def test_direct_pool_scratch_nbytes_requires_single_uint8_spec():
+    from hyperflare_recipes.components.tiered_moe.experts import _direct_pool_scratch_nbytes
+
+    good = (SimpleNamespace(dtype=torch.uint8, nbytes=4096),)
+    assert _direct_pool_scratch_nbytes(good) == 4096
+    assert _direct_pool_scratch_nbytes((SimpleNamespace(dtype=torch.uint8, nbytes=0),)) == 0
+    for bad in (
+        (),
+        (SimpleNamespace(dtype=torch.uint8, nbytes=16), SimpleNamespace(dtype=torch.uint8, nbytes=16)),
+        (SimpleNamespace(dtype=torch.int32, nbytes=16),),
+    ):
+        with pytest.raises(ValueError, match="one prepared byte workspace"):
+            _direct_pool_scratch_nbytes(bad)
+
+
+def test_direct_pool_scratch_requires_finalization_before_execution():
+    experts = PreparedTieredRoutedExperts.__new__(PreparedTieredRoutedExperts)
+    experts.scratch = None
+    experts.workspace_nbytes = None
+    experts.preparation_arena = object()
+
+    with pytest.raises(RuntimeError, match="must be finalized before execution"):
+        experts._direct_pool_scratch(torch.device("cpu"))
+
+    # Functional finalization allows a legitimately 0-byte uint8 scratch spec.
+    experts.plan = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=0),))
+    experts._finalize_direct_pool_functional()
+    assert experts.workspace_nbytes == 0
+    assert experts.scratch is None
+    assert experts.preparation_arena is None
+    zero_buf = experts._direct_pool_scratch(torch.device("cpu"))
+    assert zero_buf.dtype == torch.uint8 and zero_buf.shape == (0,)
+
+    # Functional finalization with non-zero bytes allocates the planned size.
+    experts.plan = SimpleNamespace(scratch_specs=lambda: (SimpleNamespace(dtype=torch.uint8, nbytes=64),))
+    experts._finalize_direct_pool_functional()
+    sized_buf = experts._direct_pool_scratch(torch.device("cpu"))
+    assert sized_buf.dtype == torch.uint8 and sized_buf.shape == (64,)
+
+    # Bound mode returns the pre-allocated ScratchArena tensor directly.
+    bound = torch.empty((64,), dtype=torch.uint8)
+    experts.scratch = bound
+    assert experts._direct_pool_scratch(torch.device("cpu")) is bound
+
+
+def test_prepared_tiered_routed_experts_rejects_invalid_reserve_sms(tmp_path):
+    cfg = TieredMoeConfig(
+        num_layers=1,
+        num_experts=8,
+        hidden_size=64,
+        intermediate_size=64,
+        top_k=2,
+        extents_dir=tmp_path / "ext",
+        predictor_mode="none",
+    )
+    rt = SimpleNamespace(
+        stream_handle=0,
+        is_trellis_p8=False,
+        layout=SimpleNamespace(slab_bytes=256, b_w1=64, b_w2=64, b_w1s=16, b_w2s=16),
+        config=cfg,
+        layer_scales=(_dummy_scales(layer=0),),
+        horizons_for_layer=lambda _layer: (-1, -1),
+        router_weights=(),
+        router_biases=(),
+    )
+    src = torch.zeros((2, 64), dtype=torch.bfloat16)
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    wts = torch.full((2, 2), 0.5, dtype=torch.float32)
+    out = torch.zeros((2, 64), dtype=torch.bfloat16)
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="reserve_sms"):
+            PreparedTieredRoutedExperts(
+                src, rt, 0, ids, wts, out, session=None, name="l0.experts", reserve_sms=bad
+            )

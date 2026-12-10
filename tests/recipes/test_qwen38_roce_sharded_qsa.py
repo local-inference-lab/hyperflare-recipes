@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from b12x.comm import roce
+from ignition.components import roce
 
 from hyperflare_recipes.components.parallel import TensorParallelShard
 from hyperflare_recipes.recipes.qwen38 import (

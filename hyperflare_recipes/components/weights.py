@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import cached_property
 from math import prod
@@ -18,10 +18,21 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from ignition.preparation.checkpoint import IndexedCheckpoint
-from ignition.preparation.persistent import persistent_empty, persistent_zeros, persistent_copy
+from ignition.preparation.persistent import active_core_storage, persistent_empty, persistent_zeros, persistent_copy
 from ignition.preparation.rebuild_manifest import declare_container_fields, weight_container
 from ignition.progress import phase
 from ignition.preparation.quantization import linear_format, projection_group_format, quantized_layers
+
+
+def retained_storage_context():
+    """Return a context routing retained mutable allocations outside any active transient pool."""
+    storage = active_core_storage()
+    return nullcontext() if storage is None else storage.retained_storage()
+
+
+def transient_storage_context(core_storage):
+    """Return a strict CoreStorage.transient() context when core_storage is present."""
+    return nullcontext() if core_storage is None else core_storage.transient()
 
 # Weight-bearing fields of external b12x containers. Every other field of these
 # types is runtime state: scale-expansion scratch buffers, planner representations,
@@ -1807,8 +1818,11 @@ class DirectWeightLoader:
         local, count = last - first, len(prefixes)
         key = count, hidden_size, local
         if key not in scale_scratch:
-            scale_scratch[key] = tuple(torch.empty(shape, dtype=torch.uint8, device=self.device)
-                for shape in ((count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size)))
+            with retained_storage_context():
+                scale_scratch[key] = tuple(
+                    torch.empty(shape, dtype=torch.uint8, device=self.device)
+                    for shape in ((count, hidden_size // 32, 2 * local), (count, local // 32, hidden_size))
+                )
         if not any(encoded):
             return self.load_fp4_experts(prefixes, **geometry, format="mxfp4", activation_mode="a8",
                 projection_names=projection_names, scale_compression=scale_compression,
