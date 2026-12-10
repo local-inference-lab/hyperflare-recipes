@@ -521,18 +521,19 @@ class DeepSeek41Parameters(RecipeParameters):
         if self.speculation is None:
             entries = [item for item in entries if item[0] != "speculation.vocabulary_parallel_sampling"]
         policy = self.resolve_policy(context)
-        entries.append((
-            "deepseek41.target_weight_layout_fingerprint",
-            ParameterScope.TARGET_WEIGHT,
-            policy.target_weight_layout_fingerprint(
-                steering_sidecar_sha256=_steering_sidecar_fingerprint(self.steering_sidecar),
-            ),
-        ))
-        entries.append((
-            "deepseek41.draft_weight_layout_fingerprint",
-            ParameterScope.DRAFT_WEIGHT,
-            policy.draft_weight_layout_fingerprint(),
-        ))
+        steering_sha = _steering_sidecar_fingerprint(self.steering_sidecar)
+        if policy.has_non_legacy_target_weight_layout(steering_sidecar_sha256=steering_sha):
+            entries.append((
+                "deepseek41.target_weight_layout_fingerprint",
+                ParameterScope.TARGET_WEIGHT,
+                policy.target_weight_layout_fingerprint(steering_sidecar_sha256=steering_sha),
+            ))
+        if policy.has_non_legacy_draft_weight_layout():
+            entries.append((
+                "deepseek41.draft_weight_layout_fingerprint",
+                ParameterScope.DRAFT_WEIGHT,
+                policy.draft_weight_layout_fingerprint(),
+            ))
         return entries
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
@@ -582,14 +583,11 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         if tmx_source is not None
         else {}
     )
-    import inspect as _inspect
     policy = plan.parameters.resolve_policy(
         getattr(plan, "parameter_context", None),
         world_size=plan.world_size,
         trellismx=(tmx_source is not None),
     )
-    if "policy" in _inspect.signature(PreparationConfig).parameters:
-        extra_config["policy"] = policy
     config = PreparationConfig(
         **prep_kwargs,
         devices=tuple(range(plan.world_size)) if ranks is None else (0,) * plan.world_size,
@@ -598,6 +596,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         draft_checkpoint=draft_checkpoint,
         sm103=getattr(plan, "sm103", None),
         lcm_shards=getattr(getattr(plan, "parameter_context", None), "lcm_shards", None),
+        policy=policy,
         **extra_config,
     )
     if plan.world_size == 1:

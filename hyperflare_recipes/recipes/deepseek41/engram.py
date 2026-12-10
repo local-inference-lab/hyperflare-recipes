@@ -5,7 +5,7 @@
 """File-backed FP8 n-gram tables, streamed sharded prefill projection, and residual injection.
 
 Preserves upstream canonical LCM shard partitioning (``EmbeddingHeadPartition`` / ``lcm_shards``)
-while cleanly integrating Wave 31.5's streamed sharded ``wkv`` projection, zero-copy ``views3``
+while cleanly integrating streamed sharded ``wkv`` projection, zero-copy ``views3``
 and 2-segment DMA gather, fused permute3+MXFP8 quantization, direct vectorized A2A chunk lookup,
 native ``b12x`` CuTe ``engram_mix_blocks4`` / ``fused_post_engram_mix_blocks4``, split L1/L14
 request publication, and decode side-stream overlap — all driven by ``DeepSeek41TP3Policy``.
@@ -28,7 +28,6 @@ from b12x.sequence import engram
 
 from hyperflare_recipes.components.collectives import (
     ConcurrentAllGather,
-    ConcurrentAllReduce,
     PreparedAllGather,
     PreparedAllToAll,
     PreparedChunkedAllReduce,

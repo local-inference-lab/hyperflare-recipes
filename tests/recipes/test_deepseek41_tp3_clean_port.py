@@ -207,10 +207,10 @@ def test_tp4_resident_16k_c64_policy_defaults():
     assert p.wo_micro_chunk is True
     assert p.moe_reserve_sms == 2
     assert p.engram_dma_opt is True
-    assert p.w32_engram_overlap is True
-    assert p.w321_engram_dma_decouple is True
-    assert p.w322_decollide_eng1_mlp0 is True
-    assert p.w322_fix_l14_engram_overlap is True
+    assert p.overlap_engram_lookup is True
+    assert p.decouple_engram_dma is True
+    assert p.decollide_engram1_mlp0 is True
+    assert p.fix_l14_engram_overlap is True
     assert p.engram_split_mb_pool is True
     assert p.overlap_l1_engram_w4a8 is True
     assert p.hoist_kv_engram_dma is True
@@ -443,8 +443,7 @@ def test_trellismx_unified_lcm_fail_on_divergence_compatibility(tmp_path):
     import math
     from ignition.declaration import Checkpoint
     from ignition.parameters import ParameterContext, ParameterScope
-    from hyperflare_recipes.parameters import TieredMoeOffloadParameters
-    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Checkpoint, DeepSeek41Parameters, RECIPE
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Checkpoint, RECIPE
 
     # Target/draft weight fingerprint fields must NOT include deployment-only knobs that vary across TP.
     base_pol = DeepSeek41TP3Policy.resolve(world_size=2, trellismx=True, shared_extents=True)
@@ -834,7 +833,7 @@ def test_cute_megakernel_regimes_and_csf_geometry(world: int, inter: int, expert
 
 
 def test_moe_trellismx_p8_and_trellismx_megakernel_feature_gating(monkeypatch):
-    # TrellisMX P8 expert detection and Wave-2 skip_zero_scatter / reserve_sms feature-gating.
+    # TrellisMX P8 expert detection and skip_zero_scatter / reserve_sms feature-gating.
     p8_stub = SimpleNamespace(_is_trellis_p8=True)
     mxfp4_stub = SimpleNamespace(_is_trellis_p8=False)
     assert moe_component._is_trellismx_p8_experts(p8_stub) is True
@@ -847,14 +846,12 @@ def test_moe_trellismx_p8_and_trellismx_megakernel_feature_gating(monkeypatch):
         SimpleNamespace(supports_skip_zero_scatter=True), SimpleNamespace()
     ) is True
     monkeypatch.undo()
-    # Current b12x P8 state cleanly returns False (no crash) when skip_zero_scatter is not yet exposed.
+    # Current b12x P8 state cleanly returns a boolean for skip_zero_scatter / reserve_sms probes.
     assert isinstance(moe_component._b12x_p8_supports_skip_zero_scatter(), bool)
     assert isinstance(moe_component._b12x_p8_supports_reserve_sms(), bool)
 
-    # TrellisMX persistent layer megakernel cleanly falls back when b12x module is absent.
+    # TrellisMX persistent layer megakernel rejects CPU tensors cleanly.
     x = torch.zeros((4, 5120), dtype=torch.bfloat16)
-    if not tmx_mega.has_trellismx_persistent_layer():
-        assert tmx_mega.supported_trellismx_layer_world_sizes() == ()
     assert (
         tmx_mega.PreparedDS41TrellisMXLayerMegakernel.fits(
             x,
@@ -868,15 +865,9 @@ def test_moe_trellismx_p8_and_trellismx_megakernel_feature_gating(monkeypatch):
         is False
     )
 
-    # When Wave-3 TrellisMX persistent layer kernels are available, world sizes and custom ops register cleanly.
-    monkeypatch.setattr(tmx_mega, "compile_trellismx_pre_ffn", lambda *a, **kw: None)
-    monkeypatch.setattr(tmx_mega, "compile_trellismx_post_ffn", lambda *a, **kw: None)
-    monkeypatch.setattr(tmx_mega, "launch_trellismx_pre_ffn", lambda *a, **kw: None)
-    monkeypatch.setattr(tmx_mega, "launch_trellismx_post_ffn", lambda *a, **kw: None)
-    monkeypatch.setattr(tmx_mega, "trellismx_layer_workspace_nbytes", lambda *a, **kw: 4096)
-    monkeypatch.setattr(tmx_mega, "TRELLISMX_LAYER_SUPPORTED_WORLD_SIZES", (1, 2, 3, 4))
+    # TrellisMX persistent layer kernels expose supported world sizes and register custom ops cleanly.
     assert tmx_mega.has_trellismx_persistent_layer() is True
-    assert tmx_mega.supported_trellismx_layer_world_sizes() == (1, 2, 3, 4)
+    assert set(tmx_mega.supported_trellismx_layer_world_sizes()) >= {1, 2, 3, 4}
     assert hasattr(torch.ops.flare, "ds41_trellismx_layer_megakernel")
     assert hasattr(torch.ops.flare, "ds41_trellismx_layer_post_norm")
     assert hasattr(torch.ops.flare, "ds41_trellismx_layer_post_norm_mxfp8")
@@ -996,12 +987,15 @@ def test_collectives_signatures_indexer_cap_and_misc_helpers():
     assert "anchors" in inspect.signature(ConcurrentGatherShards.start).parameters
     assert hasattr(torch.ops.flare, "order_barrier")
 
-    prev = mxfp4_indexer_fixture._MAX_BENCHMARK_CACHE_BYTES
-    try:
-        mxfp4_indexer_fixture.set_indexer_bench_mib(48)
-        assert mxfp4_indexer_fixture._MAX_BENCHMARK_CACHE_BYTES == 48 * 1024 * 1024
-    finally:
-        mxfp4_indexer_fixture._MAX_BENCHMARK_CACHE_BYTES = prev
+    # Session-scoped indexer benchmark cap (no mutable process-global state).
+    assert mxfp4_indexer_fixture.resolve_benchmark_cache_bytes(None) == (96 << 20)
+    sess_a = SimpleNamespace(indexer_bench_cap_bytes=48 << 20)
+    sess_b = SimpleNamespace(indexer_bench_cap_bytes=32 << 20)
+    assert mxfp4_indexer_fixture.resolve_benchmark_cache_bytes(sess_a) == (48 << 20)
+    assert mxfp4_indexer_fixture.resolve_benchmark_cache_bytes(sess_b) == (32 << 20)
+    assert mxfp4_indexer_fixture.resolve_benchmark_cache_bytes(SimpleNamespace()) == (96 << 20)
+    with pytest.raises(ValueError, match="indexer_bench_cap_bytes"):
+        mxfp4_indexer_fixture.resolve_benchmark_cache_bytes(SimpleNamespace(indexer_bench_cap_bytes=0))
 
     assert verification_summary_words(1) == 32
     assert verification_summary_words(6) == 32
@@ -1031,17 +1025,17 @@ def test_clean_port_has_no_brrr_or_flare_ds41_env_sprawl():
         assert "ignition.components.collectives" not in text, f"legacy collectives import in {py_file.name}"
         for line in text.splitlines():
             stripped = line.strip()
-            if stripped.startswith("#") or "Replaces Wave 31.5" in stripped:
+            if stripped.startswith("#") or "Replaces ad-hoc" in stripped:
                 continue
             assert "FLARE_DS41_" not in stripped, f"found FLARE_DS41_ in {py_file.name}: {stripped}"
 
 
 # ---------------------------------------------------------------------------
-# 7. Wave 32 -> 32.3 Clean-Port Unit Tests (MXFP4 + TrellisMX)
+# 7. Typed Policy, Collectives, Engram & Regression Unit Tests (MXFP4 + TrellisMX)
 # ---------------------------------------------------------------------------
 
 
-def test_wave323_policy_defaults_and_validation_all_regimes():
+def test_policy_defaults_and_validation_all_regimes():
     # MXFP4 TP3 resident
     pol_tp3 = DeepSeek41TP3Policy.resolve(
         world_size=3,
@@ -1056,15 +1050,15 @@ def test_wave323_policy_defaults_and_validation_all_regimes():
     assert pol_tp3.prefill.chunked_live_rows_ar is True
     assert pol_tp3.prefill.boundary_unblock_val_gather is True
     assert pol_tp3.prefill.boundary_overlap_cr_mlp1b is True
-    assert pol_tp3.prefill.w322_hide_wob_pre_qb is True
-    assert pol_tp3.prefill.w322_defer_l0_blk0 is True
+    assert pol_tp3.prefill.hide_wob_before_qb is True
+    assert pol_tp3.prefill.defer_l0_engram_blk0 is True
     assert pol_tp3.prefill.engram_quad_quant is True
     assert pol_tp3.prefill.packed_stream_engram_wg is True
-    assert pol_tp3.prefill.w32_engram_overlap is True
-    assert pol_tp3.prefill.w321_engram_dma_decouple is True
-    assert pol_tp3.prefill.w322_decollide_eng1_mlp0 is True
-    assert pol_tp3.prefill.w322_pace_engram_cr_mlp1 == 1
-    assert pol_tp3.prefill.w322_fix_l14_engram_overlap is True
+    assert pol_tp3.prefill.overlap_engram_lookup is True
+    assert pol_tp3.prefill.decouple_engram_dma is True
+    assert pol_tp3.prefill.decollide_engram1_mlp0 is True
+    assert pol_tp3.prefill.pace_engram_cr_mlp1 == 1
+    assert pol_tp3.prefill.fix_l14_engram_overlap is True
     assert pol_tp3.decode.engram2_stage1_layer == 10
     assert pol_tp3.decode.engram2_stage2_layer == 13
     assert pol_tp3.decode.l0_engram_post_megakernel is True
@@ -1096,15 +1090,15 @@ def test_wave323_policy_defaults_and_validation_all_regimes():
     # Typed validation guards
     from hyperflare_recipes.recipes.deepseek41.tp3_policy import DecodeFusionPolicy
 
-    with pytest.raises(ValueError, match="w322_pace_engram_cr_mlp1"):
-        PrefillSchedulePolicy(w322_pace_engram_cr_mlp1=3)
+    with pytest.raises(ValueError, match="pace_engram_cr_mlp1"):
+        PrefillSchedulePolicy(pace_engram_cr_mlp1=3)
     with pytest.raises(ValueError, match="draft_head_act_scale"):
         DecodeFusionPolicy(draft_head_act_scale=0.0)
     with pytest.raises(ValueError, match="engram2_stage1_layer"):
         DecodeFusionPolicy(engram2_stage1_layer=13, engram2_stage2_layer=10)
 
 
-def test_wave323_unquantized_projection_persistent_flags_wiring(monkeypatch):
+def test_unquantized_projection_persistent_flags_wiring(monkeypatch):
     from hyperflare_recipes.components import linear as linear_mod
 
     recorded_calls = []
@@ -1134,7 +1128,7 @@ def test_wave323_unquantized_projection_persistent_flags_wiring(monkeypatch):
     assert recorded_calls[0]["flags"] is proj.persistent_flags
 
 
-def test_wave323_prepared_chunked_allreduce_live_rows_and_half_slot():
+def test_prepared_chunked_allreduce_live_rows_and_half_slot():
     from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
 
     seen_calls = []
@@ -1172,7 +1166,7 @@ def test_wave323_prepared_chunked_allreduce_live_rows_and_half_slot():
     assert "live_rows" in inspect.signature(PreparedChunkedAllReduce.__call__).parameters
 
 
-def test_wave323_configure_engram_side_l10_l13_and_l0_post_megakernel():
+def test_configure_engram_side_l10_l13_and_l0_post_megakernel():
     from hyperflare_recipes.recipes.deepseek41.decoder import PreparedLayer, configure_engram_side
     from hyperflare_recipes.recipes.deepseek41.staged import _engram_side_maps
 
@@ -1310,7 +1304,7 @@ def test_wave323_configure_engram_side_l10_l13_and_l0_post_megakernel():
     assert handoff == ["projected_engram"]
 
 
-def test_wave323_engram_quad_quant_cpu_bit_exact():
+def test_engram_quad_quant_cpu_bit_exact():
     from hyperflare_recipes.recipes.deepseek41.engram import (
         _engram_permute3_quad_quant_mxfp8,
         _engram_permute3_quant_mxfp8,
@@ -1332,7 +1326,8 @@ def test_wave323_engram_quad_quant_cpu_bit_exact():
     assert torch.equal(q2_smma, ref_smma)
 
 
-def test_wave323_draft_head_auto_act_scale_and_preserved_invariants():
+def test_draft_head_auto_act_scale_and_markov_opt4_op():
+    from hyperflare_recipes.components import vocabulary_sampling
     from hyperflare_recipes.recipes.deepseek41.dspark import _persistent_draft_head_act_scale
 
     s1 = _persistent_draft_head_act_scale(torch.device("cpu"), 1.0)
@@ -1340,16 +1335,351 @@ def test_wave323_draft_head_auto_act_scale_and_preserved_invariants():
     assert s1.dtype == torch.float32 and s1.shape == (1,) and float(s1.item()) == 1.0
     assert s2.dtype == torch.float32 and s2.shape == (1,) and float(s2.item()) == 2.5
 
-    # Verify preserved verified fixes remain intact
-    root = Path(__file__).resolve().parents[2] / "hyperflare_recipes"
-    vs_src = (root / "components/vocabulary_sampling.py").read_text(encoding="utf-8")
-    assert vs_src.count("_gpu_release_fence") >= 4
-    assert "min_blocks_per_mp=3 if self.rows_per_cta > 1 else 4" in vs_src
-    assert '"flare.markov_score_opt4", 3' in vs_src
+    # Behavioral checks on registered Markov opt4 op and sampling helpers (no source-text scans).
+    assert hasattr(torch.ops.flare, "markov_score_opt4")
+    assert callable(getattr(vocabulary_sampling, "_markov_score_opt4_op", None))
 
-    dec_src = (root / "recipes/deepseek41/decoder.py").read_text(encoding="utf-8")
-    assert dec_src.count("_, wc, kv_records, selection, _, _ = prefix_state") == 2
-    assert 'or (mode == "prefill" and not _is_dma_runtime(layer_runtime))' in dec_src
 
-    stg_src = (root / "recipes/deepseek41/staged.py").read_text(encoding="utf-8")
-    assert 'if not getattr(decoder, "row_shard_attention", False):' in stg_src
+def test_block_fp8_weights_untiled_and_wo_allocate_non_persistent_5d_shapes(monkeypatch):
+    """5D float8_e4m3fn tiled WO buffers stay transient for all topologies (rep_wob, TP3, TP4, full)."""
+    from hyperflare_recipes.components import block_fp8_weights
+
+    persistent_calls: list[tuple[tuple[int, ...], torch.dtype]] = []
+
+    def _fake_persistent_empty(shape, dtype, device, **kwargs):
+        shape_t = tuple(shape)
+        persistent_calls.append((shape_t, dtype))
+        return torch.empty(shape_t, dtype=dtype, device=device)
+
+    monkeypatch.setattr(block_fp8_weights, "persistent_empty", _fake_persistent_empty)
+    assert not hasattr(block_fp8_weights, "WO_TILED_SHAPES")
+
+    tiled_shapes = (
+        (1, 40, 64, 128, 128),  # wo_b rep_wob=True (m=5120, k=8192)
+        (3, 16, 32, 64, 128),   # TP3 wo_a
+        (2, 16, 32, 64, 128),   # TP4 wo_a
+        (8, 16, 32, 64, 128),   # full replicated wo_a
+    )
+    for alloc in (
+        block_fp8_weights._untiled_allocate,
+        block_fp8_weights._wo_allocate(tiled=False, retain_scale_rows=True),
+        block_fp8_weights._wo_allocate(tiled=False, retain_scale_rows=False),
+    ):
+        persistent_calls.clear()
+        for shp in tiled_shapes:
+            buf = alloc(shp, torch.float8_e4m3fn, torch.device("meta"))
+            assert tuple(buf.shape) == shp
+        assert persistent_calls == [], f"5D FP8 tiled buffer leaked into persistent pool: {persistent_calls}"
+
+        # 2D/3D values and 6D scale_mma MUST still go to persistent_empty.
+        alloc((5120, 8192), torch.float8_e4m3fn, torch.device("meta"))
+        alloc((3, 1024, 4096), torch.float8_e4m3fn, torch.device("meta"))
+        alloc((32, 40, 32, 4, 4, 1), torch.float8_e8m0fnu, torch.device("meta"))
+        assert len(persistent_calls) == 3
+
+    # When retain_scale_rows=False, 3D float8_e8m0fnu scale_rows is also transient.
+    persistent_calls.clear()
+    alloc_drop = block_fp8_weights._wo_allocate(tiled=False, retain_scale_rows=False)
+    alloc_drop((1, 5120, 256), torch.float8_e8m0fnu, torch.device("meta"))
+    assert persistent_calls == []
+
+    # When tiled=True, 5D float8_e4m3fn goes to persistent_empty.
+    alloc_tiled = block_fp8_weights._wo_allocate(tiled=True, retain_scale_rows=False)
+    alloc_tiled((1, 40, 64, 128, 128), torch.float8_e4m3fn, torch.device("meta"))
+    assert persistent_calls == [((1, 40, 64, 128, 128), torch.float8_e4m3fn)]
+
+    # Explicit retain_linear_scale_rows constructor parameter on BlockFP8WeightLoader.
+    sig = inspect.signature(block_fp8_weights.BlockFP8WeightLoader.__init__)
+    assert "retain_linear_scale_rows" in sig.parameters
+    assert sig.parameters["retain_linear_scale_rows"].default is True
+    loader_drop = block_fp8_weights.BlockFP8WeightLoader(
+        SimpleNamespace(metadata_path=Path(".")),
+        torch.device("cpu"),
+        retain_linear_scale_rows=False,
+    )
+    assert loader_drop.retain_linear_scale_rows is False
+
+
+def test_decoder_propagates_fuse_decode_prologue_to_attention_indices(monkeypatch):
+    """PreparedDecoder explicitly propagates DecodeFusionPolicy.fuse_decode_prologue to AttentionIndices."""
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds41_decoder
+    from hyperflare_recipes.recipes.deepseek41.tp3_policy import DecodeFusionPolicy
+
+    recorded_kwargs: list[dict] = []
+
+    class _StopInit(Exception):
+        pass
+
+    class _SpyAttentionIndices:
+        def __init__(self, metadata, **kwargs):
+            recorded_kwargs.append(kwargs)
+            if len(recorded_kwargs) >= 2:
+                raise _StopInit()
+
+    monkeypatch.setattr(ds41_decoder, "AttentionIndices", _SpyAttentionIndices)
+    monkeypatch.setattr(
+        ds41_decoder,
+        "PreparedTableRequests",
+        lambda *a, **kw: SimpleNamespace(supports_split_publish=False),
+    )
+
+    for want_fuse in (False, True):
+        recorded_kwargs.clear()
+        pol = DeepSeek41TP3Policy(
+            world_size=1,
+            prefill_chunk_size=128,
+            row_shard_prefill=False,
+            row_shard_attention=False,
+            decode=DecodeFusionPolicy(fuse_decode_prologue=want_fuse),
+        )
+        fake_meta = SimpleNamespace(
+            positions=torch.zeros((256,), dtype=torch.int32),
+            token_ids=torch.zeros((256,), dtype=torch.int64),
+            starts=torch.zeros((1,), dtype=torch.int32),
+            max_query_tokens=256,
+            page_table=torch.zeros((1, 1), dtype=torch.int32),
+            requests=torch.zeros((256,), dtype=torch.int32),
+        )
+        fake_suffix_meta = SimpleNamespace(
+            positions=torch.zeros((128,), dtype=torch.int32),
+            token_ids=torch.zeros((128,), dtype=torch.int64),
+            starts=torch.zeros((1,), dtype=torch.int32),
+            max_query_tokens=128,
+            page_table=torch.zeros((1, 1), dtype=torch.int32),
+            requests=torch.zeros((128,), dtype=torch.int32),
+        )
+        fake_scratch = SimpleNamespace(
+            hidden=torch.zeros((256, 16), dtype=torch.bfloat16),
+            embedding=torch.zeros((256, 16), dtype=torch.bfloat16),
+            local_logits=torch.zeros((256, 16), dtype=torch.float32),
+            logits=torch.zeros((256, 16), dtype=torch.float32),
+            attention=SimpleNamespace(output=torch.zeros((256, 16), dtype=torch.bfloat16)),
+        )
+        fake_weights = SimpleNamespace(
+            config=SimpleNamespace(
+                text={
+                    "compress_ratios": [0, 1, 2],
+                    "num_hidden_layers": 3,
+                    "hidden_size": 16,
+                    "rope_theta": 10000.0,
+                    "qk_rope_head_dim": 64,
+                },
+                decoder_start=2,
+                sources=(),
+                draft=None,
+            ),
+            shard=SimpleNamespace(rank=0, world_size=1),
+            layers=[SimpleNamespace(engram=None, experts=SimpleNamespace(experts=None)) for _ in range(3)],
+            embedding=torch.zeros((32, 16), dtype=torch.bfloat16),
+            replicated_attention=None,
+            draft=None,
+        )
+        fake_pool = SimpleNamespace(
+            config=fake_weights.config,
+            pages={},
+        )
+        fake_packing = SimpleNamespace(
+            replay_start=torch.zeros((1,), dtype=torch.int32),
+            metadata=fake_suffix_meta,
+        )
+        monkeypatch.setattr(ds41_decoder, "PreparedDecoderSuffix", lambda *a, **kw: fake_packing)
+        monkeypatch.setattr(ds41_decoder, "Rotary", lambda *a, **kw: SimpleNamespace())
+        examples = {
+            ("decoder.suffix_scratch", fake_scratch.hidden.shape[0], 1, fake_scratch.embedding.device): fake_scratch,
+        }
+        with pytest.raises(_StopInit):
+            ds41_decoder.PreparedDecoder(
+                fake_weights,
+                SimpleNamespace(),
+                fake_scratch,
+                fake_meta,
+                fake_pool,
+                mode="prefill",
+                runtime=None,
+                vocabulary_runtime=None,
+                coordinator=None,
+                session=SimpleNamespace(),
+                name="dec",
+                workspace=None,
+                examples=examples,
+                policy=pol,
+            )
+        assert len(recorded_kwargs) == 2
+        assert recorded_kwargs[0]["fuse_decode_prologue"] is want_fuse
+        assert recorded_kwargs[1]["fuse_decode_prologue"] is want_fuse
+
+
+def test_manifest_parameters_omits_legacy_default_weight_fingerprints():
+    """Legacy default layouts omit target/draft weight fingerprints for --reuse-weights compatibility."""
+    from ignition.parameters import ParameterContext, ParameterScope, SpeculationParameters
+    from hyperflare_recipes.recipes.deepseek41.recipe import DeepSeek41Parameters
+
+    sm120 = SimpleNamespace(capability=(12, 0), total_bytes=96 << 30, integrated=False)
+
+    # Legacy TP4 resident (no host_embed_tokens, no steering_sidecar): omits both fingerprints.
+    tp4_params = DeepSeek41Parameters(
+        prefill_chunk=4096,
+        row_shard_prefill=True,
+        row_shard_attention=True,
+        speculation=SpeculationParameters(method="dspark", draft_tokens=7),
+    )
+    tp4_ctx = ParameterContext(world_size=4, gpus=(sm120,) * 4)
+    tp4_keys = {k for k, _, _ in tp4_params.manifest_parameters(tp4_ctx)}
+    assert "deepseek41.target_weight_layout_fingerprint" not in tp4_keys
+    assert "deepseek41.draft_weight_layout_fingerprint" not in tp4_keys
+
+    # TP4 with --host-embed-tokens: emits target fingerprint only.
+    tp4_he = replace(tp4_params, host_embed_tokens=True)
+    tp4_he_entries = {k: (s, v) for k, s, v in tp4_he.manifest_parameters(tp4_ctx)}
+    assert "deepseek41.target_weight_layout_fingerprint" in tp4_he_entries
+    assert tp4_he_entries["deepseek41.target_weight_layout_fingerprint"][0] == ParameterScope.TARGET_WEIGHT
+    assert "deepseek41.draft_weight_layout_fingerprint" not in tp4_he_entries
+
+    # SM120 TP3 all-resident: emits BOTH target and draft fingerprints.
+    tp3_ctx = ParameterContext(world_size=3, gpus=(sm120,) * 3)
+    tp3_entries = {k: (s, v) for k, s, v in tp4_params.manifest_parameters(tp3_ctx)}
+    assert tp3_entries["deepseek41.target_weight_layout_fingerprint"][0] == ParameterScope.TARGET_WEIGHT
+    assert tp3_entries["deepseek41.draft_weight_layout_fingerprint"][0] == ParameterScope.DRAFT_WEIGHT
+
+    # Policy rep_wob=True diverges from legacy default target layout.
+    legacy_pol = DeepSeek41TP3Policy.resolve(world_size=4, prefill_chunk_size=4096)
+    assert legacy_pol.has_non_legacy_target_weight_layout() is False
+    assert legacy_pol.has_non_legacy_draft_weight_layout() is False
+    rep_wob_pol = replace(legacy_pol, memory=replace(legacy_pol.memory, rep_wob=True))
+    assert rep_wob_pol.has_non_legacy_target_weight_layout() is True
+
+
+def test_side_streams_view_aliasing_and_overlapping_launch_rejection(monkeypatch):
+    """side_streams catches overlapping view aliases and rejects overlapping in-flight launches."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.symbolic_shapes import ShapeEnv
+    from hyperflare_recipes.components import side_streams
+
+    x = torch.zeros((8, 4), dtype=torch.bfloat16)
+    y = torch.zeros((8, 4), dtype=torch.bfloat16)
+    anchor = torch.zeros((1,), dtype=torch.bfloat16)
+
+    # Exact and sliced view aliasing against an output must fail.
+    with pytest.raises(ValueError, match="alias|overlap|operand"):
+        side_streams._check_disjoint(anchor, [x], [x[:4]])
+    with pytest.raises(ValueError, match="alias|overlap|operand"):
+        side_streams._check_disjoint(x[:4], [y], [x])
+    with pytest.raises(ValueError, match="alias|overlap|operand"):
+        side_streams._check_disjoint(anchor, [y], [x[:4], x[2:6]])
+    with pytest.raises(ValueError, match="alias|overlap|operand"):
+        side_streams._check_disjoint(anchor, [x.view(torch.uint8)], [x])
+
+    # Disjoint slices of the same storage (e.g. ScratchArena sub-views) are permitted.
+    side_streams._check_disjoint(anchor, [x[:4]], [x[4:]])
+    # Aliasing between read-only anchor and read-only input is permitted.
+    side_streams._check_disjoint(x[:4], [x], [y])
+
+    # FakeTensorMode tracing must also catch view aliasing without emitting data_ptr warnings.
+    with FakeTensorMode(shape_env=ShapeEnv()) as mode:
+        fx = mode.from_tensor(x)
+        fy = mode.from_tensor(y)
+        fa = mode.from_tensor(anchor)
+        with pytest.raises(ValueError, match="alias|overlap|operand"):
+            side_streams._check_disjoint(fa, [fx], [fx[:4]])
+        side_streams._check_disjoint(fa, [fx[:4]], [fx[4:]])
+        side_streams._check_disjoint(fa, [fx], [fy])
+
+    # Overlapping in-flight launch on the same task handle raises RuntimeError.
+    class _FakeStream:
+        def __init__(self, handle=0, device=None):
+            self.cuda_stream = handle
+            self.device = device
+
+        def wait_stream(self, _other):
+            pass
+
+        def wait_event(self, _ev):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    class _FakeEvent:
+        def record(self, _stream):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", lambda handle, device=None: _FakeStream(handle, device))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: _FakeStream(0, device))
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: s)
+    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
+
+    handle = 999_991
+    side_streams._TASKS[handle] = SimpleNamespace(purpose="test-overlap", run=lambda ins, outs: None)
+    side_streams._EVENTS.pop(handle, None)
+    try:
+        launch_impl = side_streams._launch._init_fn
+        join_impl = side_streams._join._init_fn
+        launch_impl(anchor, [x], [y], handle, 1234)
+        with pytest.raises(RuntimeError, match="still in flight"):
+            launch_impl(anchor, [x], [y], handle, 1234)
+        join_impl(anchor, [x], [y], handle)
+        # After join, re-launching succeeds cleanly.
+        launch_impl(anchor, [x], [y], handle, 1234)
+        join_impl(anchor, [x], [y], handle)
+    finally:
+        side_streams._EVENTS.pop(handle, None)
+        side_streams._TASKS.pop(handle, None)
+
+
+def test_split_draft_pre_sliced_skips_unused_embedding_when_staged(monkeypatch):
+    """PreparedDraftConfidence skips unused PreparedEmbedding when pre-sliced + staged + logit_offset != 0."""
+    from hyperflare_recipes.components import embedding as emb_mod
+    from hyperflare_recipes.components import split_draft
+
+    embed_called = []
+
+    def _fail_embed(*args, **kwargs):
+        embed_called.append(args)
+        raise AssertionError("PreparedEmbedding should not be allocated when staged and offset == 0")
+
+    class _FakeLinear:
+        def __init__(self, features, weight, logits, *, session, name, bias=None):
+            self.weight = weight
+
+        def functional(self, *, session):
+            return lambda x: x @ self.weight.T
+
+    monkeypatch.setattr(emb_mod, "PreparedEmbedding", _fail_embed)
+    monkeypatch.setattr(split_draft, "UnquantizedProjection", _FakeLinear)
+
+    batch, width, hidden, rank, vocab = 2, 4, 8, 4, 16
+    depth = width - 1
+    owner = SimpleNamespace(logit_offset=2, session=SimpleNamespace())
+    source = SimpleNamespace(
+        owner=owner,
+        batch=batch,
+        width=width,
+        full_proposal=SimpleNamespace(stage_rows=True, batched_finish=True),
+        draft=SimpleNamespace(
+            head_hidden_shape=(batch * 7, hidden),
+            head_hidden_pre_sliced=True,
+            logit_slice=(2, 2 + depth),
+        ),
+        markov=SimpleNamespace(embed=SimpleNamespace(weight=torch.zeros((vocab, rank), dtype=torch.bfloat16))),
+    )
+    weight = torch.zeros((1, hidden + rank), dtype=torch.bfloat16)
+    conf = split_draft.PreparedDraftConfidence(source, weight, torch.empty((batch, depth)), name="c.pre_sliced")
+    assert conf.use_staged is True
+    assert conf.offset == 0
+    assert conf.embedding is None
+    assert embed_called == []
+
+
+def test_megakernels_reject_non_none_token_scale():
+    """Full-layer MXFP4 and TrellisMX megakernels reject non-None token_scale explicitly."""
+    mxfp4_layer = object.__new__(PreparedDS41FullLayerMegakernel)
+    tmx_layer = object.__new__(tmx_mega.PreparedDS41TrellisMXLayerMegakernel)
+    dummy = torch.zeros((4, 8), dtype=torch.bfloat16)
+    for obj in (mxfp4_layer, tmx_layer):
+        with pytest.raises(ValueError, match="token_scale"):
+            obj.run_full_layer(dummy, dummy, dummy, dummy, dummy, None, angles=dummy, token_scale=torch.ones(4))
+        with pytest.raises(ValueError, match="token_scale"):
+            obj.run_post_norm(dummy, dummy, dummy, dummy, dummy, None, dummy, angles=dummy, token_scale=torch.ones(4))

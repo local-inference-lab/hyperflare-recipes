@@ -33,59 +33,28 @@ import weakref
 import torch
 
 from b12x.gemm.blockscaled import MXFP8LinearWeight
+from b12x.moe.persistent import (
+    LAYER_MAX_ROWS,
+    LAYER_SUPPORTED_INTERS,
+    LAYER_SUPPORTED_OA,
+    PERSISTENT_FFN_HIDDEN,
+    PERSISTENT_FFN_MAX_ROWS,
+    PERSISTENT_FFN_SUPPORTED_INTERS,
+    PUSH_V2_SUPPORTED_WORLD_SIZES,
+    compile_w4a8_persistent_ffn,
+    compile_w4a8_persistent_layer,
+    default_oa_for_intermediate,
+    launch_w4a8_persistent_ffn,
+    launch_w4a8_persistent_layer,
+    pack_peer_ptrs_tensor,
+    persistent_ffn_workspace_nbytes,
+    persistent_layer_workspace_nbytes,
+    resolve_layer_max_rows,
+    resolve_regime_max_rows,
+)
 from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
-
-try:
-    from b12x.moe._shared.kernels.w4a8_persistent_ffn import (
-        PERSISTENT_FFN_HIDDEN,
-        PERSISTENT_FFN_MAX_ROWS,
-        PERSISTENT_FFN_SUPPORTED_INTERS,
-        _resolve_regime_max_rows,
-        compile_w4a8_persistent_ffn,
-        launch_w4a8_persistent_ffn,
-        persistent_ffn_workspace_nbytes,
-    )
-except ImportError:  # pragma: no cover - older b12x without native CuTe megakernel
-    PERSISTENT_FFN_HIDDEN = 5120
-    PERSISTENT_FFN_MAX_ROWS = 96
-    PERSISTENT_FFN_SUPPORTED_INTERS = (576, 768)
-    _resolve_regime_max_rows = None
-    compile_w4a8_persistent_ffn = None
-    launch_w4a8_persistent_ffn = None
-    persistent_ffn_workspace_nbytes = None
-
-try:
-    from b12x.moe._shared.kernels.w4a8_persistent_layer import (
-        LAYER_HIDDEN,
-        LAYER_MAX_ROWS,
-        LAYER_ROPE_DIM,
-        LAYER_SUPPORTED_INTERS,
-        LAYER_SUPPORTED_OA,
-        PUSH_V2_SUPPORTED_WORLD_SIZES,
-        allocate_persistent_layer_inbox,
-        compile_w4a8_persistent_layer,
-        default_oa_for_intermediate,
-        launch_w4a8_persistent_layer,
-        pack_peer_ptrs_tensor,
-        persistent_layer_workspace_nbytes,
-        resolve_layer_max_rows,
-    )
-except ImportError:  # pragma: no cover - older b12x without full-layer CuTe megakernel
-    LAYER_HIDDEN = 5120
-    LAYER_MAX_ROWS = 96
-    LAYER_ROPE_DIM = 64
-    LAYER_SUPPORTED_INTERS = (576, 768)
-    LAYER_SUPPORTED_OA = (2048, 3072)
-    PUSH_V2_SUPPORTED_WORLD_SIZES = (1, 3, 4)
-    allocate_persistent_layer_inbox = None
-    compile_w4a8_persistent_layer = None
-    default_oa_for_intermediate = None
-    launch_w4a8_persistent_layer = None
-    pack_peer_ptrs_tensor = None
-    persistent_layer_workspace_nbytes = None
-    resolve_layer_max_rows = None
 
 
 _HANDLES = itertools.count(1)
@@ -95,13 +64,7 @@ _LOGGED_ACTIVATIONS: set[tuple] = set()
 
 
 def _resolve_ffn_regime(tokens: int) -> int:
-    if _resolve_regime_max_rows is not None:
-        return int(_resolve_regime_max_rows(int(tokens)))
-    if tokens <= 8:
-        return 8
-    if tokens <= 16:
-        return 16
-    return PERSISTENT_FFN_MAX_ROWS
+    return int(resolve_regime_max_rows(int(tokens)))
 
 
 def _shared_ffn_workspace(
@@ -539,12 +502,7 @@ class PreparedDS41Mxfp4Megakernel:
         enabled: bool = True,
         max_rows: int = PERSISTENT_FFN_MAX_ROWS,
     ) -> bool:
-        if (
-            not enabled
-            or compile_w4a8_persistent_ffn is None
-            or launch_w4a8_persistent_ffn is None
-            or persistent_ffn_workspace_nbytes is None
-        ):
+        if not enabled:
             return False
         ok, _ = _validate_ffn_weights(
             source,
@@ -1268,12 +1226,7 @@ class PreparedDS41FullLayerMegakernel:
         enabled: bool = True,
         max_rows: int = LAYER_MAX_ROWS,
     ) -> bool:
-        if (
-            not enabled
-            or compile_w4a8_persistent_layer is None
-            or launch_w4a8_persistent_layer is None
-            or persistent_layer_workspace_nbytes is None
-        ):
+        if not enabled:
             return False
         if int(world_size) not in PUSH_V2_SUPPORTED_WORLD_SIZES:
             return _reject(source.device, int(source.shape[0]), f"unsupported world_size={world_size}", tag="DS41-LAYER-MEGA")
@@ -1582,7 +1535,8 @@ class PreparedDS41FullLayerMegakernel:
         token_scale=None,
     ):
         """Run full-layer tail + fused Post-FFN mHC + next-layer Pre-Attn RMSNorm (+ optional MXFP8 quant)."""
-        del token_scale
+        if token_scale is not None:
+            raise ValueError("W4A8 persistent layer megakernel does not support non-None token_scale")
         o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device
@@ -1715,7 +1669,8 @@ class PreparedDS41FullLayerMegakernel:
         out=None,
         token_scale=None,
     ):
-        del token_scale
+        if token_scale is not None:
+            raise ValueError("W4A8 persistent layer megakernel does not support non-None token_scale")
         o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device

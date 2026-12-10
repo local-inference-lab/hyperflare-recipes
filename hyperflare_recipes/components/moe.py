@@ -67,10 +67,10 @@ def _exec_async_csf_w1(op: _AsyncCsfDecodeOp, scale_storage: list[torch.Tensor])
     decoder = None if impl is None else getattr(impl, "nvfp4_csf", None)
     if decoder is None or not scale_storage:
         return
-    from b12x.moe.fused_moe._binding_ops import _resolve_scale_buffers, _scale_templates
+    from b12x.moe.fused_moe import resolve_scale_buffers, scale_templates
 
-    metadata = _scale_templates(impl)
-    resolved = _resolve_scale_buffers(impl, scale_storage)
+    metadata = scale_templates(op.experts)
+    resolved = resolve_scale_buffers(op.experts, scale_storage)
     w1_plane = resolved[0].view(metadata.planes[0].dtype).as_strided(
         metadata.planes[0].shape, metadata.planes[0].stride
     )
@@ -274,12 +274,12 @@ def release_unused_csf_scale_templates(experts) -> None:
     if impl is None or getattr(impl, "nvfp4_csf", None) is None:
         return
     from copy import copy
-    from b12x.moe.fused_moe._binding_ops import _scale_templates, release_weight_views
+    from b12x.moe.fused_moe import release_weight_views, scale_templates
 
     release_weight_views(impl)
     if impl.w1_blockscale.is_meta:
         return
-    metadata = _scale_templates(impl)
+    metadata = scale_templates(impl)
     object.__setattr__(impl, "_csf_scale_templates", metadata)
     planes = tuple(layout.placeholder() for layout in metadata.planes)
     object.__setattr__(impl, "w1_blockscale", planes[0])

@@ -77,12 +77,12 @@ def vec_unpack_views3_enabled() -> bool:
 
 
 def _runtime_supports_all_gather_to_dst(runtime) -> bool:
-    """Return True if ``runtime`` exposes zero-CopyLaunch direct-dst ``all_gather_to_dst`` (Wave 29 PF29-1)."""
+    """Return True if ``runtime`` exposes zero-CopyLaunch direct-dst ``all_gather_to_dst``."""
     return bool(runtime is not None and callable(getattr(runtime, "all_gather_to_dst", None)))
 
 
 def _runtime_supports_segmented_all_gather(runtime) -> bool:
-    """Return True if ``runtime`` supports multi-segment zero-copy PCIe DMA AllGather (Wave 28 PF28-4)."""
+    """Return True if ``runtime`` supports multi-segment zero-copy PCIe DMA AllGather."""
     if runtime is None:
         return False
     probe = getattr(runtime, "supports_segmented_all_gather", None)
@@ -292,7 +292,7 @@ def _slice_dst_for_op(op: _WeightGatherOp, dst: torch.Tensor) -> torch.Tensor:
 
 
 def _pair_prefix_segments(source: torch.Tensor, compact_spec: tuple) -> tuple[torch.Tensor, ...]:
-    """Build disjoint contiguous ``(vals_prefix, scales_prefix)`` byte segments for segmented PCIe DMA (PF28-4)."""
+    """Build disjoint contiguous ``(vals_prefix, scales_prefix)`` byte segments for segmented PCIe DMA."""
     _, last_v_bytes, full_v_bytes, last_s_bytes = compact_spec
     src_u8 = source.contiguous().view(torch.uint8).reshape(-1)
     segs: list[torch.Tensor] = []
@@ -439,7 +439,7 @@ def _weight_dma_gather_slice_compact(
     handoff_ev: int,
     done_ev: int,
 ) -> None:
-    """Async weight gather using a caller-owned forward-local ``compact_buf`` on Rank (W-1) (Wave 21 V4)."""
+    """Async weight gather using a caller-owned forward-local ``compact_buf`` on Rank (W-1)."""
     op = _WEIGHT_OPS[op_handle]
     if not source.is_cuda or stream_handle == 0:
         _exec_gather_with_compact(op, source, output, compact_buf)
@@ -804,7 +804,7 @@ def _fused_unpack_qb_views3_kernel(
     ROWS_PER_CTA: tl.constexpr,
     BLOCK_I32: tl.constexpr,
 ):
-    """Unpack ``wq_b`` directly from 3 non-adjacent DMA scratch views (Wave 23 P5 + Wave 30.8 PF30.8-2E)."""
+    """Unpack ``wq_b`` directly from 3 non-adjacent DMA scratch views."""
     pid = tl.program_id(0).to(tl.int64)
     vals_ctas: tl.constexpr = FULL_Q_ROWS // ROWS_PER_CTA
     if pid < vals_ctas:
@@ -929,7 +929,7 @@ def _fused_unpack_woa_views3_kernel(
     ROWS_PER_CTA: tl.constexpr,
     BLOCK_I32: tl.constexpr,
 ):
-    """Unpack full packed ``wo_a`` directly from 3 non-adjacent DMA scratch views (Wave 23 P5 + Wave 30.8 PF30.8-2E)."""
+    """Unpack full packed ``wo_a`` directly from 3 non-adjacent DMA scratch views."""
     pid = tl.program_id(0).to(tl.int64)
     vals_ctas_per_group: tl.constexpr = O_RANK // ROWS_PER_CTA
     vals_ctas: tl.constexpr = O_GROUPS * vals_ctas_per_group
@@ -1023,7 +1023,7 @@ def _fused_unpack_wob_views3_kernel(
     LAST_VALS_I32: tl.constexpr,
     BLOCK_I32: tl.constexpr,
 ):
-    """Transpose-unpack ``wo_b`` directly from 3 non-adjacent DMA scratch views (Wave 23 P5)."""
+    """Transpose-unpack ``wo_b`` directly from 3 non-adjacent DMA scratch views."""
     pid = tl.program_id(0).to(tl.int64)
     if pid < HIDDEN:
         row = pid
@@ -2964,7 +2964,7 @@ def reconstruct_ds41_attention_asymmetric_packed(
     split_woa: bool = True,
     poison_byte: int = 0xA5,
 ) -> tuple[GatheredDS41AttentionWeights, dict[str, tuple[int, ...]]]:
-    """Simulate Wave 20 P1 asymmetric packed DMA AllGather across ranks with tail poisoning.
+    """Simulate asymmetric packed DMA AllGather across ranks with tail poisoning.
 
     Compacts the last rank's live prefix, copies ONLY ``shard_bytes_per_rank[r]`` bytes per rank
     into a poisoned (``poison_byte``) output buffer, and runs ``_copy_unpack_{qb_packed,wo_a,wob}``
@@ -3130,7 +3130,7 @@ def reconstruct_ds41_attention_scratch_views(
     asym: bool = True,
     poison_byte: int = 0x5A,
 ) -> GatheredDS41AttentionWeights:
-    """Pure tensor simulation of Wave 23 P5 zero-copy DMA scratch-views unpack with disjoint rank buffers."""
+    """Pure tensor simulation of zero-copy DMA scratch-views unpack with disjoint rank buffers."""
     from b12x.gemm._shared.wo_mxfp8 import MXFP8Rows, WOProjectionMXFP8Weights
 
     world = len(rank_sharded_attns)
@@ -3760,7 +3760,7 @@ class DS41AttentionWeightGatherer:
 
         self._asym_packed_keys: set[str] = set(self._asym_specs)
         is_last_rank = getattr(runtime, "rank", -1) == (self.world - 1)
-        # Wave 28 PF28-4: When runtime supports segmented PCIe DMA AllGather, pair_prefix keys
+        # When runtime supports segmented PCIe DMA AllGather, pair_prefix keys
         # (`qb`, `woa`, `woa_w2_all_sc`) transmit `(vals[:last_v], sc[:last_s])` directly with
         # 0 B compact_buf and 0 `_pack_pair_u32_kernel` launches.
         self.segmented_dma_enabled = bool(
@@ -3837,7 +3837,7 @@ class DS41AttentionWeightGatherer:
             else:
                 op = self._ops[sh]
             self._packed_ops[pkey] = (v_idx, v_r0, v_r1, s_idx, s_r0, s_r1, op)
-        # Wave 30.8 PF30.8-2E: Zero-SM direct-dst ``wo_a`` gather (all_gather_to_dst) allows
+        # Zero-SM direct-dst ``wo_a`` gather (all_gather_to_dst) allows
         # launching ``wo_a`` ahead of ``cr_mlp_0`` during saturated MoE_W4A8 without SM stalls.
         self.supports_zero_sm_wo_a = bool(
             self._use_all_gather_to_dst
@@ -4300,7 +4300,7 @@ class DS41AttentionWeightGatherer:
     ) -> PendingDS41WoaGather:
         """Launch ``wo_a`` on ``aux`` (L0 cold-start Phase 2a, or FFN-B early ``wo_a``).
 
-        When ``zero_sm_dst=True`` and the runtime supports ``all_gather_to_dst`` (PF30.8-2E),
+        When ``zero_sm_dst=True`` and the runtime supports ``all_gather_to_dst``,
         uses Copy-Engine-only ``all_gather_to_dst`` (0 SMs) into a forward-local raw buffer so
         saturated 376-CTA ``MoE_W4A8`` never starves ``wo_a`` unpack; caller unpacks on free
         main SMs via :meth:`unpack_waited_wo_a` after :meth:`wait_wo_a`.
@@ -4415,7 +4415,7 @@ class DS41AttentionWeightGatherer:
         *,
         out_woa: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> PendingDS41WoaGather:
-        """Unpack a waited zero-SM ``wo_a`` raw buffer on main SMs and release raw storage (PF30.8-2E)."""
+        """Unpack a waited zero-SM ``wo_a`` raw buffer on main SMs and release raw storage."""
         if pending.woa_vals_out is not None and pending.woa_sc_out is not None:
             return pending
         if not pending.woa_vals_bufs:
@@ -4473,7 +4473,7 @@ class DS41AttentionWeightGatherer:
     ) -> PendingDS41WobGather:
         """Launch ``wo_b`` DMA on ``aux`` (unpack directly from scratch views when enabled).
 
-        Used for both Layer 0 cold-start Phase 2b (``phased=False``) and Wave 30.7 PF30.7-2
+        Used for both Layer 0 cold-start Phase 2b (``phased=False``) and
         phased ``MLA Half-A`` when ``wo_a`` was already gathered in Layer ``L-1`` ``FFN B``
         (``phased=True``, matching ``start_wo``'s ``_phased_wob_asym`` and per-layer op).
         """
@@ -4650,7 +4650,7 @@ class DS41AttentionWeightGatherer:
         channel_token: torch.Tensor,
         out_woa: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> PendingDS41WobGather:
-        """Phased L1-L19 Phase 2 (Wave 23 P5 + Wave 26 PF26-1): direct scratch-views unpack with split wo_a/wo_b events."""
+        """Phased L1-L19 Phase 2: direct scratch-views unpack with split wo_a/wo_b events."""
         slot = self._layer_slot(layer_index)
         woa_done_ev = slot.ev_woa_done
         done_ev = slot.ev_wob_done
@@ -4669,7 +4669,7 @@ class DS41AttentionWeightGatherer:
         wob_pre = slot.prepacked.get("wob") if "wob" in self._packed_ops else None
         static_wob = slot.static_wob
         if static_wob is not None and self.scratch_views_enabled and "woa" in self._packed_ops and woa_pre is not None:
-            # Wave 30.6 PF30.6-1: Replicated static wo_b skips all wo_b P2P DMA, Rank-2 compaction,
+            # Replicated static wo_b skips all wo_b P2P DMA, Rank-2 compaction,
             # wo_b unpack, and transient wo_b pool0 allocations; gather only wo_a!
             _, _, _, _, _, _, woa_op = self._packed_ops["woa"]
             woa_pack_bufs: list[torch.Tensor] = []
@@ -4788,7 +4788,7 @@ class DS41AttentionWeightGatherer:
             )
             woa_views3 = bool(decouple_wob and self._woa_views3_static)
             if woa_views3:
-                # Wave 28 PF28-4: Restore zero-copy views3 direct unpack for wo_a on the dedicated
+                # Restore zero-copy views3 direct unpack for wo_a on the dedicated
                 # ds41-wgather-unpack side stream (constant sentinel -2 -> cross-rank AOT identical),
                 # eliminating 5x _CopyLaunch (37.1 MiB round-trip through wob_vals_out) per layer.
                 woa_dma_done_handle = slot.ev_woa_dma_done.handle
@@ -4815,7 +4815,7 @@ class DS41AttentionWeightGatherer:
                     )
                 wob_pre_unpack_wait = -1
             elif decouple_wob:
-                # Wave 27 PF27-2: Gather wo_a into disjoint wob_vals_out (0 B extra pool0; 37.1 MiB <= 40.0 MiB),
+                # Gather wo_a into disjoint wob_vals_out (0 B extra pool0; 37.1 MiB <= 40.0 MiB),
                 # immediately free the DMA channel for wo_b P2P on aux, and overlap _weight_dma_unpack_wo_a
                 # on the dedicated ds41-wgather-unpack side stream. Step 3 waits woa_done_ev ONLY after
                 # wo_b's all_gather_to_scratch finishes (~540 us after wo_a unpack completed -> 0 us wait!).
@@ -5168,7 +5168,7 @@ class DS41AttentionWeightGatherer:
         pending: PendingDS41WobGather,
         dependencies: list[torch.Tensor],
     ):
-        """Wave 26 PF26-1: Join ONLY ``wo_a`` on ``main`` before ``wo_a`` GEMM while ``wo_b`` continues on ``aux``."""
+        """Join ONLY ``wo_a`` on ``main`` before ``wo_a`` GEMM while ``wo_b`` continues on ``aux``."""
         from b12x.gemm._shared.wo_mxfp8 import MXFP8Rows
 
         woa_bufs = pending.woa_buffers
@@ -5193,7 +5193,7 @@ class DS41AttentionWeightGatherer:
         pending: PendingDS41WobGather,
         dependencies: list[torch.Tensor],
     ):
-        """Wave 26 PF26-1: Join ONLY ``wo_b`` on ``main`` AFTER ``wo_a`` GEMM (ordered via ``wo_a_dep``)."""
+        """Join ONLY ``wo_b`` on ``main`` AFTER ``wo_a`` GEMM (ordered via ``wo_a_dep``)."""
         from b12x.gemm._shared.wo_mxfp8 import MXFP8Rows
 
         if pending.static_wob is not None:

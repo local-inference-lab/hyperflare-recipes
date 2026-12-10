@@ -90,17 +90,6 @@ class PreparedDraftConfidence:
         features = torch.empty((tokens.numel(), weight.shape[1]), dtype=weight.dtype, device=embedding.device)
         logits = torch.empty((tokens.numel(), 1), dtype=torch.float32, device=embedding.device)
         full_proposal = getattr(source, "full_proposal", None)
-        self.use_staged = (
-            full_proposal is not None
-            and getattr(full_proposal, "stage_rows", False)
-            and getattr(full_proposal, "batched_finish", False)
-            and owner.logit_offset == 0
-        )
-        self.embedding = None if self.use_staged else PreparedEmbedding(
-            embedding, tokens, markov, session=owner.session,
-            name=name + ".canonical_predecessors").functional(session=owner.session, dynamic_inputs=True)
-        self.projection = UnquantizedProjection(features, weight, logits,
-            session=owner.session, name=name, bias=bias).functional(session=owner.session)
         head_hidden_pre_sliced = bool(getattr(source.draft, "head_hidden_pre_sliced", False))
         if head_hidden_pre_sliced:
             expected_slice = (owner.logit_offset, owner.logit_offset + width - 1)
@@ -112,6 +101,17 @@ class PreparedDraftConfidence:
             offset = 0
         else:
             offset = owner.logit_offset
+        self.use_staged = (
+            full_proposal is not None
+            and getattr(full_proposal, "stage_rows", False)
+            and getattr(full_proposal, "batched_finish", False)
+            and offset == 0
+        )
+        self.embedding = None if self.use_staged else PreparedEmbedding(
+            embedding, tokens, markov, session=owner.session,
+            name=name + ".canonical_predecessors").functional(session=owner.session, dynamic_inputs=True)
+        self.projection = UnquantizedProjection(features, weight, logits,
+            session=owner.session, name=name, bias=bias).functional(session=owner.session)
         self.batch, self.depth, self.offset = batch, width - 1, offset
         self.feature_dtype = weight.dtype
 

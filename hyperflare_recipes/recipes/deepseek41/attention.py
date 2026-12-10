@@ -38,7 +38,6 @@ from hyperflare_recipes.components.dense_epilogues import (
     run_encoded_dense_rope,
     run_encoded_projection_rope,
 )
-from hyperflare_recipes.components.index_row_split import PreparedIndexExchange
 from hyperflare_recipes.components.linear import (
     BatchedUnquantizedProjection,
     QuantizedProjection,
@@ -64,7 +63,7 @@ from hyperflare_recipes.components.projection_overlap import (
     run_mxfp8_projection_rope,
 )
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
-from hyperflare_recipes.components.rotary import CompressedRotary as Rotary, PreparedRotaryAngles
+from hyperflare_recipes.components.rotary import CompressedRotary as Rotary, PreparedRotaryAngles  # noqa: F401
 from hyperflare_recipes.components.window_indices import PreparedWindowIndices, WindowIndices
 from ignition.components.state import gather_rows, gather_rows_three, save_hidden
 from ignition.preparation.aot import rebase_view
@@ -2209,7 +2208,6 @@ class IndexSideChain:
             and attention.selectors
             and attention.layer > attention.candidate_source
             and attention.global_kv is None
-            and attention.index_exchange is None
             and attention.concurrent_query is None
             and not getattr(attention, "row_shard_attention", False)
             and getattr(attention, "shard_rows", None) is None
@@ -2229,13 +2227,6 @@ class IndexSideChain:
     ):
         attention = self.attention
         single_quant = q_mxfp4_all is not None and q_scales_all is not None
-        exchange = attention.index_exchange
-        if exchange is not None:
-            query_low = exchange.window_slice(query_low)
-            source = exchange.window_slice(source)
-            angles = exchange.window_slice(angles)
-            if shared_bases:
-                shared_bases = list(exchange.window_encoded_bases_slice(shared_bases))
         iq_rows = query_low.shape[0]
         fuse_rope_quant = False
         if attention.index_query_fused_rope or (
@@ -2564,7 +2555,6 @@ class PreparedAttention:
     fuse_window_writer = False
     pinned_qproj = False
     pinned_mid_qkv = False
-    index_exchange = None
     dedup_map_indexed = False
     dsa_mhc_early_start = True
     swa_pre_ag_mxfp8 = True
@@ -2586,7 +2576,7 @@ class PreparedAttention:
                  rank_row_splits=None, runtime_weights=False, policy: DeepSeek41TP3Policy | None = None,
                  index_side_stream=None, index_side_prefill=None, row_shard_index_overlap=None,
                  glue_pass2=None, pin_small_qproj=None, pin_mid_qkv_norm=None, a16_qkv=None,
-                 index_split=None, external_tail=False, staged_rebase_window=None):
+                 external_tail=False, staged_rebase_window=None):
         self.layer, self.weights, self.scratch, self.metadata = layer, weights, scratch, metadata
         self.pool, self.rotary, self.mode = pool, rotary, mode
         self.replay_start = replay_start
@@ -3038,18 +3028,11 @@ class PreparedAttention:
         )
         self.use_request_page_table = False
         self.index_query_uses_norm_quant = False
-        self.index_exchange = None
         if "index_q" in weights:
             candidate_source = self.candidate_source
             if layer >= candidate_source and scratch.candidates.shape[0] < idx_tokens:
                 raise ValueError("hierarchical selection exceeds candidate row capacity")
-            split_here = (
-                not self.row_shard_attention and not sharded and index_split is not None
-                and mode == "prefill" and layer < candidate_source
-            )
-            if split_here and index_split.split.capacity != tokens:
-                raise ValueError("an indexer row split must cover this graph's rows")
-            selector_rows = index_split.split.window_rows_count if split_here else idx_tokens
+            selector_rows = idx_tokens
             index_page_size = 128 // self.ratio
             width_cap = metadata.page_table.shape[1] * index_page_size
             num_requests = metadata.page_table.shape[0]
@@ -3069,17 +3052,7 @@ class PreparedAttention:
                 and isinstance(getattr(weights["index_q"], "weight", None), mxfp8.MXFP8Rows)
                 and idx_tokens > 28
             )
-            iq_encoded = None
-            if self.index_query_uses_norm_quant:
-                if split_here:
-                    v_b, r_b, m_b = self.norm_quant.encoded_bases
-                    iq_encoded = mxfp8.dense_rows_from_bases(
-                        v_b[:selector_rows],
-                        r_b[0, :selector_rows].unsqueeze(0),
-                        m_b[0, : index_split.split.window_blocks].unsqueeze(0),
-                    )
-                else:
-                    iq_encoded = self.norm_quant.encoded
+            iq_encoded = self.norm_quant.encoded if self.index_query_uses_norm_quant else None
             self.index_query = QuantizedProjection(
                 scratch.query_low[:selector_rows], weights["index_q"],
                 scratch.index_query[:selector_rows].view(selector_rows, -1),
@@ -3126,10 +3099,6 @@ class PreparedAttention:
                     **candidates,
                 )
                 self.selectors.append(selector)
-            if split_here:
-                self.index_exchange = PreparedIndexExchange(
-                    index_split, device, session=session, name=f"{name}.index_exchange", layer=layer,
-                )
 
         self.mla_uses_request_page_table = bool(
             self.ratio
@@ -3291,8 +3260,6 @@ class PreparedAttention:
             self.index_weight.functional(session=session)
             for selector in self.selectors:
                 selector.functional(session=session)
-            if self.index_exchange is not None:
-                self.index_exchange.functional(session=session)
         if self.owns_window_metadata:
             self.window_metadata.functional()
         if (self.pinned_qproj or self.pinned_mid_qkv) and mode in ("decode", "verify", "draft"):
@@ -3533,10 +3500,13 @@ class PreparedAttention:
                 projected, cos=layer_angles[:, :32], sin=layer_angles[:, 32:],
             )
         else:
-            query_low, window_values, encoded_bases = self.norm_quant(
-                projected, angles=layer_angles if self.norm_quant.fuse_kv_rope else None,
+            fuse_kv = bool(getattr(self.norm_quant, "fuse_kv_rope", False))
+            query_low, window_values, encoded_bases = (
+                self.norm_quant(projected, angles=layer_angles)
+                if fuse_kv
+                else self.norm_quant(projected)
             )
-            if not self.norm_quant.fuse_kv_rope:
+            if not fuse_kv:
                 self.angles.apply(window_values, layer_angles)
         return query_low, window_values, layer_angles, encoded_bases
 
@@ -4091,10 +4061,13 @@ class PreparedAttention:
                 projected, cos=layer_angles[:, :32], sin=layer_angles[:, 32:],
             )
         else:
-            query_low, window_values, encoded_bases = self.norm_quant(
-                projected, angles=layer_angles if self.norm_quant.fuse_kv_rope else None,
+            fuse_kv = bool(getattr(self.norm_quant, "fuse_kv_rope", False))
+            query_low, window_values, encoded_bases = (
+                self.norm_quant(projected, angles=layer_angles)
+                if fuse_kv
+                else self.norm_quant(projected)
             )
-            if not self.norm_quant.fuse_kv_rope:
+            if not fuse_kv:
                 self.angles.apply(window_values, layer_angles)
         query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
         self.window_writer(window_values, indices.window_slots[sl], cache=window_cache)
@@ -4172,10 +4145,13 @@ class PreparedAttention:
                 projected, cos=layer_angles[:, :32], sin=layer_angles[:, 32:],
             )
         else:
-            query_low, window_values, encoded_bases = self.norm_quant(
-                projected, angles=layer_angles if self.norm_quant.fuse_kv_rope else None,
+            fuse_kv = bool(getattr(self.norm_quant, "fuse_kv_rope", False))
+            query_low, window_values, encoded_bases = (
+                self.norm_quant(projected, angles=layer_angles)
+                if fuse_kv
+                else self.norm_quant(projected)
             )
-            if not self.norm_quant.fuse_kv_rope:
+            if not fuse_kv:
                 self.angles.apply(window_values, layer_angles)
         side = None if self.index_side is None else self.index_side.start(
             source, query_low, indices.angles[(True, 0)], encoded_bases=encoded_bases,
@@ -4198,36 +4174,17 @@ class PreparedAttention:
                 )
             if self.selectors:
                 quantized_list = None
-                snapshot = getattr(torch.ops.flare, "snapshot", None)
-                snap = snapshot if snapshot is not None else (lambda t: t)
                 if side is None:
-                    if self.index_exchange is not None:
-                        exchange = self.index_exchange
-                        q_low_in = snap(exchange.window(query_low))
-                        src_in = snap(exchange.window(source))
-                        ang_in = snap(exchange.window(indices.angles[(True, 0)]))
-                        iq_bases = (
-                            tuple(snap(t) for t in exchange.window_encoded_bases(encoded_bases))
-                            if self.index_query_uses_norm_quant else None
-                        )
-                    else:
-                        q_low_in, src_in, ang_in = query_low, source, indices.angles[(True, 0)]
-                        iq_bases = encoded_bases if self.index_query_uses_norm_quant else None
+                    iq_bases = encoded_bases if self.index_query_uses_norm_quant else None
                     index_query = self._project_index_q_with_rope(
-                        q_low_in, ang_in, q_low_in.shape[0], encoded_bases=iq_bases,
+                        query_low, indices.angles[(True, 0)], query_low.shape[0], encoded_bases=iq_bases,
                     )
-                    index_weights = self.index_weight(src_in)
+                    index_weights = self.index_weight(source)
                 else:
                     index_dep = query if records is None else (records[1] if records[1] is not None else records[0])
                     index_query, index_weights, quantized_list = self.index_side.finish(side, index_dep)
                 candidate_outputs, count_outputs = [], []
                 pages, lengths = m.token_page_table, geometry.lengths
-                if self.index_exchange is not None:
-                    exchange = self.index_exchange
-                    pages = exchange.window(pages)
-                    if pages.stride(0) != 0:
-                        pages = snap(pages)
-                    lengths = snap(exchange.window(lengths))
                 step = self.indexer_query_rows
                 if quantized_list is None and len(self.selectors) > 1 and index_query.is_cuda:
                     iq_rows = index_query.shape[0]
@@ -4271,8 +4228,6 @@ class PreparedAttention:
                         result, next_candidates, next_counts = result
                         candidate_outputs.append(next_candidates)
                         count_outputs.append(next_counts)
-                if self.index_exchange is not None:
-                    selected = self.index_exchange(selected, lengths=geometry.lengths)
                 if is_producer:
                     candidates = candidate_outputs[0] if len(candidate_outputs) == 1 else torch.cat(candidate_outputs, dim=0)
                     candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)
@@ -4457,13 +4412,20 @@ class PreparedAttention:
                 )
                 kv_rotated = True
             else:
-                norm_angles = layer_angles if self.norm_quant.fuse_kv_rope else None
-                query_low, window_values, encoded_bases = (
-                    self.norm_quant(projected, angles=norm_angles)
-                    if mma_pads is None
-                    else self.norm_quant(projected, mma_pads=mma_pads, angles=norm_angles)
-                )
-                kv_rotated = self.norm_quant.fuse_kv_rope
+                fuse_kv = bool(getattr(self.norm_quant, "fuse_kv_rope", False))
+                if fuse_kv:
+                    query_low, window_values, encoded_bases = (
+                        self.norm_quant(projected, angles=layer_angles)
+                        if mma_pads is None
+                        else self.norm_quant(projected, mma_pads=mma_pads, angles=layer_angles)
+                    )
+                else:
+                    query_low, window_values, encoded_bases = (
+                        self.norm_quant(projected)
+                        if mma_pads is None
+                        else self.norm_quant(projected, mma_pads=mma_pads)
+                    )
+                kv_rotated = fuse_kv
 
         pending = None
         if self.concurrent_query is not None:
@@ -4506,7 +4468,8 @@ class PreparedAttention:
 
         cr_window_gather = getattr(self, "cr_window_gather", None)
         if cr_window_gather is not None:
-            pending_window = cr_window_gather.start(window_values, anchors=(query_low,))
+            win_anchors = (encoded_bases[0],) if encoded_bases is not None else (query_low,)
+            pending_window = cr_window_gather.start(window_values, anchors=win_anchors)
             query = self._project_q_b_with_rope(query_low, layer_angles, encoded_bases=encoded_bases)
             window_values_full = cr_window_gather.finish(pending_window, query)
             if after_q_b is not None:
@@ -4587,8 +4550,6 @@ class PreparedAttention:
                     dependency = selected
                 else:
                     quantized_list = None
-                    snapshot = getattr(torch.ops.flare, "snapshot", None)
-                    snap = snapshot if snapshot is not None else (lambda t: t)
                     if self.concurrent_query is not None and self.concurrent_query.has_indexer:
                         iq_flat, index_weights, quantized_list = self.concurrent_query.finish_indexer(
                             pending, window_cache, global_dependency=global_dep,
@@ -4607,23 +4568,12 @@ class PreparedAttention:
                             if shard_inputs is not None and (True, 0) in shard_inputs.angles
                             else rank_rows(indices.angles[(True, 0)])
                         )
-                        if self.index_exchange is not None:
-                            exchange = self.index_exchange
-                            q_low_in = snap(exchange.window(query_low))
-                            src_in = snap(exchange.window(source))
-                            ang_in = snap(exchange.window(index_layer_angles))
-                            iq_bases = (
-                                tuple(snap(t) for t in exchange.window_encoded_bases(encoded_bases))
-                                if self.index_query_uses_norm_quant else None
-                            )
-                        else:
-                            q_low_in, src_in, ang_in = query_low, source, index_layer_angles
-                            iq_bases = encoded_bases if self.index_query_uses_norm_quant else None
+                        iq_bases = encoded_bases if self.index_query_uses_norm_quant else None
                         index_query = self._project_index_q_with_rope(
-                            q_low_in, ang_in, q_low_in.shape[0],
+                            query_low, index_layer_angles, query_low.shape[0],
                             **({} if iq_bases is None else {"encoded_bases": iq_bases}),
                         )
-                        index_weights = self.index_weight(src_in)
+                        index_weights = self.index_weight(source)
 
                     use_req_table = getattr(self, "use_request_page_table", False)
                     use_req_any = use_req_table and any(
@@ -4638,12 +4588,6 @@ class PreparedAttention:
                         if use_req_any else None
                     )
                     pages_sel, lengths_sel = page_table, lengths
-                    if self.index_exchange is not None:
-                        exchange = self.index_exchange
-                        pages_sel = exchange.window(pages_sel)
-                        if pages_sel.stride(0) != 0:
-                            pages_sel = snap(pages_sel)
-                        lengths_sel = snap(exchange.window(lengths_sel))
                     step = self.indexer_query_rows
                     if quantized_list is None and len(self.selectors) > 1 and index_query.is_cuda:
                         iq_rows = index_query.shape[0]
@@ -4663,9 +4607,7 @@ class PreparedAttention:
                         and getattr(self, "dsa_mhc_early_start", False)
                         and getattr(after_q_b, "__name__", "") != "_finish_attn_hc_before_mla"
                     ):
-                        early_anchor = query if joined_query else (
-                            index_query if self.index_exchange is None else query_low
-                        )
+                        early_anchor = query if joined_query else index_query
                         after_q_b(early_anchor)
                         after_q_b = None
 
@@ -4699,8 +4641,6 @@ class PreparedAttention:
                             count_outputs.append(next_counts)
                         outputs.append(result)
                     selected = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
-                    if self.index_exchange is not None:
-                        selected = self.index_exchange(selected, lengths=geometry.lengths)
                     if is_producer:
                         candidates = candidate_outputs[0] if len(candidate_outputs) == 1 else torch.cat(candidate_outputs, dim=0)
                         candidate_counts = count_outputs[0] if len(count_outputs) == 1 else torch.cat(count_outputs, dim=0)

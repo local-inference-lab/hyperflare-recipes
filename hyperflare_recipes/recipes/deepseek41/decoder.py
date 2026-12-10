@@ -6,13 +6,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from functools import partial
 import inspect
 import itertools
 import math
-import os
 import weakref
 
 import torch
@@ -41,8 +39,11 @@ from hyperflare_recipes.components.collectives import (
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
-from hyperflare_recipes.components.host_embedding import HostRowGather, PreparedHostEmbedStage
-from hyperflare_recipes.components.index_row_split import prefill_split_context
+from hyperflare_recipes.components.host_embedding import (
+    HostRowGather,
+    PreparedHostEmbedStage,
+    _dispatch_host_embed_h2d_copy,
+)
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mhc import (
     MHCScratch,
@@ -58,7 +59,6 @@ from hyperflare_recipes.components.mhc_overlap import (
     link_fused_mhc_layers as _link_fused_mhc_layers,
     pack_mxfp8_scale_mma,
 )
-_mxfp8_scale_mma = pack_mxfp8_scale_mma
 from hyperflare_recipes.components.ds41_mxfp4_megakernel import (
     PreparedDS41FullLayerMegakernel,
     PreparedDS41Mxfp4Megakernel,
@@ -91,7 +91,6 @@ from hyperflare_recipes.components.weight_gather import (
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.scratch import ScratchArena
-from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention import (
@@ -121,6 +120,8 @@ from .engram import (
 from .steering import LayerSteering, steer_attention, steer_shared_expert
 from .tp3_policy import DeepSeek41TP3Policy, compute_row_shard_splits
 from .trellismx import has_trellismx_p8_attachment
+
+_mxfp8_scale_mma = pack_mxfp8_scale_mma
 
 
 def _default_policy(
@@ -510,6 +511,7 @@ def _start_host_embed_half_copy(
     event_handle: int,
     stream_handle: int,
     wait_ready: bool,
+    host_vmm: bool = False,
 ) -> None:
     """Launch Half-A (with ready wait) or Half-B (no wait) H2D DMA copy on the dedicated copy stream."""
     del anchor
@@ -519,43 +521,30 @@ def _start_host_embed_half_copy(
     from cuda.bindings import driver
 
     main = torch.cuda.current_stream(dst.device)
-    flags = int(torch.cuda.is_current_stream_capturing())
     if stream_handle != 0:
         copy_stream = torch.cuda.ExternalStream(stream_handle, device=dst.device)
         copy_stream.wait_stream(main)
         target_stream = copy_stream
     else:
         target_stream = main
-    if wait_ready:
-        (status,) = driver.cuStreamWaitEvent(
-            driver.CUstream(target_stream.cuda_stream),
-            driver.CUevent(event_handle),
-            flags,
-        )
-        if int(status):
-            raise RuntimeError(f"host embedding readiness wait failed: {status}")
-    nbytes = dst.numel() * dst.element_size()
-    if nbytes:
-        if os.name == "nt":
-            (status,) = driver.cuMemcpyAsync(
-                driver.CUdeviceptr(dst.data_ptr()),
-                driver.CUdeviceptr(stage_slice.data_ptr()),
-                nbytes,
-                driver.CUstream(target_stream.cuda_stream),
-            )
-        else:
-            (status,) = driver.cuMemcpyHtoDAsync(
-                driver.CUdeviceptr(dst.data_ptr()),
-                int(stage_slice.data_ptr()),
-                nbytes,
-                driver.CUstream(target_stream.cuda_stream),
-            )
-        if int(status):
-            raise RuntimeError(f"host embedding H2D copy failed: {status}")
+    _dispatch_host_embed_h2d_copy(
+        driver,
+        target_stream.cuda_stream,
+        stage_slice.data_ptr(),
+        dst.data_ptr(),
+        dst.numel() * dst.element_size(),
+        event_handle,
+        wait_ready=wait_ready,
+        is_capturing=torch.cuda.is_current_stream_capturing(),
+        host_vmm=host_vmm,
+        copy_error_label="host embedding H2D copy",
+    )
 
 
 @_start_host_embed_half_copy.register_fake
-def _fake_start_host_embed_half_copy(stage_slice, dst, anchor, event_handle, stream_handle, wait_ready):
+def _fake_start_host_embed_half_copy(
+    stage_slice, dst, anchor, event_handle, stream_handle, wait_ready, host_vmm=False
+):
     pass
 
 
@@ -3353,7 +3342,7 @@ class PreparedLayer:
     _mlp1_event_slot = None
     _ffn_a_event_slot = None
     _eng1_done_event_slot = None
-    # Policy-driven Wave 31.5 / 32.3 defaults so tests using PreparedLayer.__new__ work cleanly.
+    # Policy-driven defaults so tests using PreparedLayer.__new__ work cleanly.
     defer_qb_half_b = False
     engram_prefetch_blk0_mode_val = 0
     wg_decouple_wob = False
@@ -3384,15 +3373,15 @@ class PreparedLayer:
     kv_split_gather = False
     dsa_r2_hoist_kva = False
     engram_low_prio_mode = "off"
-    w32_engram_overlap = False
-    w321_engram_dma_decouple = False
+    overlap_engram_lookup = False
+    decouple_engram_dma = False
     packed_stream_engram_wg = False
-    w322_decollide_eng1_mlp0 = False
-    w322_pace_engram_cr_mlp1 = 0
-    w322_fix_l14_engram_overlap = False
-    w322_decollide_l0_qb_h2d = False
-    w322_hide_wob_pre_qb = False
-    w322_defer_l0_blk0 = False
+    decollide_engram1_mlp0 = False
+    pace_engram_cr_mlp1 = 0
+    fix_l14_engram_overlap = False
+    decollide_l0_qb_h2d = False
+    hide_wob_before_qb = False
+    defer_l0_engram_blk0 = False
     _rs_supports_p2p_done_event = False
     _engram_wg_disjoint_from_prev_mlp = False
     _prev_mlp_rs_handle = -1
@@ -3445,7 +3434,6 @@ class PreparedLayer:
         window_target=None,
         steering: LayerSteering | None = None,
         policy: DeepSeek41TP3Policy | None = None,
-        index_split=None,
         engram_gather_runtime=None,
         pace_mlp_b=False,
         encoder_only=False,
@@ -3494,15 +3482,15 @@ class PreparedLayer:
         self.engram_overlap_cr_mlp1 = bool(prefill_pol.engram_overlap_cr_mlp1)
         self.dsa_r2_hoist_kva_opt = bool(decode_pol.dsa_r2_hoist_kva)
         self.dsa_r2_hoist_kva = False
-        self.w32_engram_overlap = bool(prefill_pol.w32_engram_overlap)
-        self.w321_engram_dma_decouple = bool(prefill_pol.w321_engram_dma_decouple)
+        self.overlap_engram_lookup = bool(prefill_pol.overlap_engram_lookup)
+        self.decouple_engram_dma = bool(prefill_pol.decouple_engram_dma)
         self.packed_stream_engram_wg = bool(prefill_pol.packed_stream_engram_wg)
-        self.w322_decollide_eng1_mlp0 = bool(prefill_pol.w322_decollide_eng1_mlp0)
-        self.w322_pace_engram_cr_mlp1 = int(prefill_pol.w322_pace_engram_cr_mlp1)
-        self.w322_fix_l14_engram_overlap = bool(prefill_pol.w322_fix_l14_engram_overlap)
-        self.w322_decollide_l0_qb_h2d = bool(prefill_pol.w322_decollide_l0_qb_h2d)
-        self.w322_hide_wob_pre_qb = bool(prefill_pol.w322_hide_wob_pre_qb)
-        self.w322_defer_l0_blk0 = bool(prefill_pol.w322_defer_l0_blk0 and index == 0)
+        self.decollide_engram1_mlp0 = bool(prefill_pol.decollide_engram1_mlp0)
+        self.pace_engram_cr_mlp1 = int(prefill_pol.pace_engram_cr_mlp1)
+        self.fix_l14_engram_overlap = bool(prefill_pol.fix_l14_engram_overlap)
+        self.decollide_l0_qb_h2d = bool(prefill_pol.decollide_l0_qb_h2d)
+        self.hide_wob_before_qb = bool(prefill_pol.hide_wob_before_qb)
+        self.defer_l0_engram_blk0 = bool(prefill_pol.defer_l0_engram_blk0 and index == 0)
         try:
             from b12x.comm.pcie.pcie_dma import PCIE_DMA_RS_SUPPORTS_P2P_DONE_EVENT as _rs_p2p_ev_ok
         except ImportError:
@@ -3513,24 +3501,24 @@ class PreparedLayer:
             and (
                 index == 0
                 or (
-                    self.w32_engram_overlap
+                    self.overlap_engram_lookup
                     and (
                         (next_is_engram or index == 14)
-                        if self.w322_fix_l14_engram_overlap
+                        if self.fix_l14_engram_overlap
                         else (index == 13)
                     )
                 )
             )
         )
-        if self.w32_engram_overlap and row_shard_dma and s.residual.device.type == "cuda":
+        if self.overlap_engram_lookup and row_shard_dma and s.residual.device.type == "cuda":
             self._eng1_lookup_stream_holder = _EngramLookup1Stream(s.residual.device)
         else:
             self._eng1_lookup_stream_holder = None
-        if self.w322_decollide_eng1_mlp0 and row_shard_dma and s.residual.device.type == "cuda":
+        if self.decollide_engram1_mlp0 and row_shard_dma and s.residual.device.type == "cuda":
             self._eng1_a2a_stream_holder = _EngramA2A1Stream(s.residual.device)
         else:
             self._eng1_a2a_stream_holder = None
-        if self.w321_engram_dma_decouple and row_shard_dma and weights.engram is not None and s.residual.device.type == "cuda":
+        if self.decouple_engram_dma and row_shard_dma and weights.engram is not None and s.residual.device.type == "cuda":
             self._eng_blk2_stream_holder = _EngramBlk2Stream(s.residual.device)
         else:
             self._eng_blk2_stream_holder = None
@@ -4014,7 +4002,6 @@ class PreparedLayer:
             pin_small_qproj=bool(decode_pol.pin_small_qproj and mode != "prefill"),
             pin_mid_qkv_norm=bool(decode_pol.pin_mid_qkv_norm and mode != "prefill"),
             a16_qkv=bool(decode_pol.a16_qkv),
-            index_split=index_split,
             external_tail=bool(_mega_fits_full_layer or _mega_fits_trellis_layer),
         )
         if self.split_mhc and hasattr(self.attention, "projections") and "qkv_a" in self.attention.projections:
@@ -6485,7 +6472,7 @@ class PreparedLayer:
                                 dual_prefetched = engram_prefetched_blk1 is not None
 
                                 decouple_dma = bool(
-                                    getattr(self, "w321_engram_dma_decouple", False)
+                                    getattr(self, "decouple_engram_dma", False)
                                     and getattr(self.engram, "has_stream_dual_k6144_seg", False)
                                 )
                                 blk2_disjoint = bool(
@@ -6503,7 +6490,7 @@ class PreparedLayer:
                                     and not paced_eng_mlp
                                     and not blk2_disjoint
                                 )
-                                pace_engram_mode = int(getattr(self, "w322_pace_engram_cr_mlp1", 0))
+                                pace_engram_mode = int(getattr(self, "pace_engram_cr_mlp1", 0))
                                 paced_dual_active = bool(
                                     dual_prefetched
                                     and paced_eng_mlp
@@ -7312,7 +7299,6 @@ class PreparedLayer:
                 vals_a_full, meta_a_full, ffn_a_dep = _finish_ffn_gather(0, p_ffn_a, _ffn_shard_dep(ffn_b_sh))
                 ffn_a_dep = _maybe_finish_blk0_mla(ffn_a_dep)
                 ffn_a_sh = p_ffn_a = None
-                attention_normalized = norm_a_sh
             elif self.pipelined_attn == "mla_wo":
                 has_index_side = getattr(self.attention, "index_side", None) is not None
                 kv_views3 = bool(getattr(self, "kv_comp_views3", False))
@@ -7853,7 +7839,6 @@ class PreparedLayer:
                 vals_a_full, meta_a_full, ffn_a_dep = _finish_ffn_gather(0, p_ffn_a, _ffn_shard_dep(ffn_b_sh))
                 ffn_a_dep = _maybe_finish_blk0_mla(ffn_a_dep)
                 ffn_a_sh = p_ffn_a = None
-                attention_normalized = norm_a_sh
             elif getattr(self, "p2p_kv_gather", False):
                 attn_mix_a = torch.empty_like(pre_mix_a)
                 has_p_mlp_b = deferred_engram or len(incoming) > 2
@@ -7977,7 +7962,7 @@ class PreparedLayer:
                     )
                     hide_wob_pre_qb = bool(
                         not hide_wob_8k
-                        and getattr(self, "w322_hide_wob_pre_qb", False)
+                        and getattr(self, "hide_wob_before_qb", False)
                         and use_split_wo_base
                         and not is_static_wob
                         and not getattr(self.attention, "use_attn_micro_tiling", False)
@@ -8333,7 +8318,6 @@ class PreparedLayer:
                 vals_a_full, meta_a_full, ffn_a_dep = _finish_ffn_gather(0, p_ffn_a, _ffn_shard_dep(ffn_b_sh))
                 ffn_a_dep = _maybe_finish_blk0_mla(ffn_a_dep)
                 ffn_a_sh = p_ffn_a = None
-                attention_normalized = norm_a_sh
             else:
                 split_l0_wo = None
                 defer_qb = getattr(self, "defer_qb_half_b", False)
@@ -8387,7 +8371,7 @@ class PreparedLayer:
                         and weight_channel_token is not None
                     ):
                         if (
-                            getattr(self, "w322_decollide_l0_qb_h2d", False)
+                            getattr(self, "decollide_l0_qb_h2d", False)
                             and not getattr(self.attention, "use_attn_micro_tiling", False)
                             and hasattr(self.attention, "_run_shard_qkv_norm")
                             and hasattr(self.attention, "_project_q_b_with_rope")
@@ -8882,7 +8866,7 @@ class PreparedLayer:
                     wv_b_full = self.cr_kv_gather_1.finish(p_kv_b, _ffn_shard_dep(ffn_a_sh))
                 p_ffn_a = _start_ffn_gather(0, ffn_a_sh, dep=wv_b_full)
                 defer_l0_blk0_active = bool(
-                    getattr(self, "w322_defer_l0_blk0", False)
+                    getattr(self, "defer_l0_engram_blk0", False)
                     and blk0_in_mla_b
                     and ffn_views3
                 )
@@ -8930,7 +8914,6 @@ class PreparedLayer:
                     vals_a_full, meta_a_full, ffn_a_dep = _finish_ffn_gather(0, p_ffn_a, _ffn_shard_dep(ffn_b_sh))
                     ffn_a_dep = _maybe_finish_blk0_mla(ffn_a_dep)
                 ffn_a_sh = p_ffn_a = None
-                attention_normalized = norm_a_sh
         else:
             if deferred_engram or (self.pipelined_attn_hc and incoming_post is None):
                 attn_mix_a = torch.empty_like(pre_mix_a)
@@ -8978,11 +8961,9 @@ class PreparedLayer:
                 if self.attention.mode == "prefill":
                     self.attention.commit(metadata.lengths, records, metadata)
                 att_a = self.cr_att_0.finish(p_att_a, out_b)
-                attention_normalized = src_a_att
             else:
                 norm_b = self.attn_gather_1(attn_b_sh, dependencies=(norm_a,))
                 normalized = torch.cat((norm_a, norm_b), dim=0)
-                attention_normalized = normalized
                 pending_engram = None
                 if engram_overlap is not None:
                     prepare_engram, cr_engram, bounds, engram_state, use_gather = engram_overlap
@@ -9330,12 +9311,12 @@ class PreparedLayer:
             mlp0_deps.append(eng_b0.proj_block_dep(blk0))
         pending_blk0_early = None
 
-        w322_decollide_eng1 = bool(getattr(self, "w322_decollide_eng1_mlp0", False))
-        w321_decouple_eng1 = bool(getattr(self, "w321_engram_dma_decouple", False))
+        decollide_eng1 = bool(getattr(self, "decollide_engram1_mlp0", False))
+        decouple_eng1 = bool(getattr(self, "decouple_engram_dma", False))
         overlap_eng1_w4a8 = bool(
-            not w321_decouple_eng1
-            and not w322_decollide_eng1
-            and getattr(self, "w32_engram_overlap", False)
+            not decouple_eng1
+            and not decollide_eng1
+            and getattr(self, "overlap_engram_lookup", False)
             and eng_half1
             and all(
                 use_g
@@ -9346,7 +9327,7 @@ class PreparedLayer:
                 for prep_e, _cr_e, _b, st_e, use_g in eng_half1
             )
         )
-        if w322_decollide_eng1 or (not overlap_eng1_w4a8 and not w321_decouple_eng1):
+        if decollide_eng1 or (not overlap_eng1_w4a8 and not decouple_eng1):
             eng_srcs_1 = _prepare_eng_srcs(eng_half1, mlp0_deps[-1])
             if eng_srcs_1:
                 mlp0_deps.append(eng_srcs_1[-1][1])
@@ -9412,7 +9393,7 @@ class PreparedLayer:
             and all(getattr(item[1], "_separate_from_mlp_rt", False) for item in eng_half1)
         )
         hoist_blk1_first = bool(
-            w321_decouple_eng1
+            decouple_eng1
             and blk1_in_ffnb
             and (not blk0_dma_only or eng1_all_sep_rt or not has_eng_half1)
         )
@@ -9426,7 +9407,7 @@ class PreparedLayer:
                     if p_b1 is not None:
                         pending_blk1.append((eng_b0, p_b1, st_b0))
                         eng1_dep = eng_b0.pending_proj_block_dep(p_b1)
-        if w321_decouple_eng1 and not w322_decollide_eng1 and has_eng_half1:
+        if decouple_eng1 and not decollide_eng1 and has_eng_half1:
             eng_srcs_1 = _prepare_eng_srcs(eng_half1, mlp0_deps[-1])
         elif overlap_eng1_w4a8:
             eng1_cr = eng_half1[0][1]
@@ -9456,7 +9437,7 @@ class PreparedLayer:
         eng1_shares_mlp_rt = False
         a2a1_holder = getattr(self, "_eng1_a2a_stream_holder", None)
         can_a2a1_p2p = bool(
-            w322_decollide_eng1
+            decollide_eng1
             and getattr(self, "_rs_supports_p2p_done_event", False)
             and a2a1_holder is not None
             and a2a1_holder.active
@@ -10625,7 +10606,6 @@ class PreparedDecoder:
         encoder_only=False,
         row_shard_prefill=False,
         row_shard_attention=False,
-        index_split_variant=None,
         lookahead_inputs=None,
         compact_logits=False,
         engram_gather_runtime=None,
@@ -10688,7 +10668,7 @@ class PreparedDecoder:
             )
         )
         self.decollide_l0_h2d = bool(prefill_pol.decollide_l0_h2d)
-        self.w322_decollide_l0_qb_h2d = bool(prefill_pol.w322_decollide_l0_qb_h2d)
+        self.decollide_l0_qb_h2d = bool(prefill_pol.decollide_l0_qb_h2d)
         self.l0_decouple_qb = bool(prefill_pol.l0_decouple_qb)
         self.hoist_decode_l1_engram = bool(decode_pol.hoist_decode_l1_engram)
         self.host_embed_split_h2d = bool(mem_pol.host_embed_split_h2d)
@@ -10830,11 +10810,6 @@ class PreparedDecoder:
             )
         ratios = weights.config.text["compress_ratios"][: len(weights.layers)]
         prefix_ratios = ratios if (self.packing is None and not self.encoder_only) else ratios[: decoder_start + 1]
-        _ai_policy_kw = (
-            {"policy": self.policy}
-            if isinstance(AttentionIndices, type) and "policy" in inspect.signature(AttentionIndices.__init__).parameters
-            else {}
-        )
         self.window_metadata = AttentionIndices(
             metadata,
             mode=mode,
@@ -10842,7 +10817,7 @@ class PreparedDecoder:
             page_size=128 if mode == "decode" else 128 + metadata.max_query_tokens,
             width=128,
             ratios=set(prefix_ratios) - {0},
-            **_ai_policy_kw,
+            fuse_decode_prologue=decode_pol.fuse_decode_prologue,
         )
         self.suffix_window_metadata = None
         if self.packing is not None:
@@ -10854,21 +10829,8 @@ class PreparedDecoder:
                 width=128,
                 replay_start=self.packing.replay_start,
                 ratios=set(ratios[decoder_start:]) - {0},
-                **_ai_policy_kw,
+                fuse_decode_prologue=decode_pol.fuse_decode_prologue,
             )
-
-        index_split = prefill_split_context(
-            mode=mode,
-            capacity=metadata.positions.numel(),
-            scoring=scoring,
-            index_row_split=getattr(prefill_pol, "index_row_split", ()),
-            shard=weights.shard,
-            runtime=vocabulary_runtime,
-            coordinator=coordinator,
-            examples=examples,
-            variant=index_split_variant,
-        )
-        self.index_split = index_split
 
         def _layer_runtime(index):
             if self.packing is not None and index >= decoder_start and suffix_runtime is not None:
@@ -11423,7 +11385,7 @@ class PreparedDecoder:
                     not next_is_engram
                     or (
                         prefill_pol.engram_overlap_cr_mlp1
-                        and (not prefill_pol.engram_dma_opt or prefill_pol.w322_pace_engram_cr_mlp1 > 0)
+                        and (not prefill_pol.engram_dma_opt or prefill_pol.pace_engram_cr_mlp1 > 0)
                     )
                 )
                 and (
@@ -11479,9 +11441,6 @@ class PreparedDecoder:
                 window_target=roce_window_target if layer_row_shard_roce_attn else None,
                 steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index),
                 policy=self.policy,
-                index_split=(
-                    None if (self.row_shard_attention and layer_row_shard_dma) else (index_split if layer_metadata is metadata else None)
-                ),
                 engram_gather_runtime=(
                     engram_gather_runtime
                     if (
@@ -11605,15 +11564,15 @@ class PreparedDecoder:
                             chosen_slots = None
                         if chosen_slots is not None:
                             split_eng_parts = len(parts) // 2 if len(parts) > 1 else len(parts)
-                            use_w322_kv_a2a = bool(
-                                prefill_pol.w322_decollide_eng1_mlp0
+                            use_decollided_kv_a2a = bool(
+                                prefill_pol.decollide_engram1_mlp0
                                 and cr_engram_cls is ConcurrentAllToAll
                                 and PreparedAllToAll is not None
                                 and kv_is_separate_dma
                             )
                             for ordinal, ((target,), part, bound) in enumerate(zip(chosen_slots, parts, bounds, strict=True)):
                                 use_part = part
-                                if use_w322_kv_a2a and ordinal >= split_eng_parts and part.output is not None:
+                                if use_decollided_kv_a2a and ordinal >= split_eng_parts and part.output is not None:
                                     kv_src_ex = declaration_tensor(
                                         examples, f"engram.kv_a2a_src.{index}.{ordinal}",
                                         tuple(part.output.shape), part.output.dtype, part.output.device,
@@ -12180,7 +12139,13 @@ class PreparedDecoder:
             if use_async_copy_stream:
                 raw_a = torch.empty((s_tok, staged_host_rows.stage.shape[1]), dtype=staged_host_rows.stage.dtype, device=dev)
                 _start_host_embed_half_copy(
-                    staged_host_rows.stage[:s_tok], raw_a, metadata.token_ids, staged_host_rows.handle, copy_stream_h, True
+                    staged_host_rows.stage[:s_tok],
+                    raw_a,
+                    metadata.token_ids,
+                    staged_host_rows.handle,
+                    copy_stream_h,
+                    True,
+                    bool(staged_host_rows.host_vmm),
                 )
             else:
                 raw_a = staged_host_rows.copy_half_a(s_tok, device=dev)
@@ -12265,7 +12230,7 @@ class PreparedDecoder:
             and use_async_copy_stream
             and weight_gather is not None
             and self.decollide_l0_h2d
-            and (not self.l0_decouple_qb or getattr(self, "w322_decollide_l0_qb_h2d", False))
+            and (not self.l0_decouple_qb or getattr(self, "decollide_l0_qb_h2d", False))
             and len(self.layers) > 0
             and getattr(self.layers[0], "row_shard_dma", False)
         )
@@ -12312,7 +12277,6 @@ class PreparedDecoder:
                 self.vision.inject(metadata, host_embed_out)
             residual = host_embed_out[:, None, :].expand(-1, 4, -1).contiguous()
             incoming = (residual,)
-            embedding_ref = host_embed_out
         shard_inputs = None
         if getattr(self, "row_shard_attention", False) and isinstance(indices, AttentionGeometry):
             ra, rb = self.shard_rows_a, self.shard_rows_b
@@ -12437,6 +12401,7 @@ class PreparedDecoder:
                         staged_host_rows.handle,
                         copy_stream_h,
                         False,
+                        bool(staged_host_rows.host_vmm),
                     )
 
                 if not decollide_l0:
@@ -12485,18 +12450,14 @@ class PreparedDecoder:
         staging = self.allocate_staging(dev)
         if self.encoder_only:
             auxiliary = None
-            aux_inputs = None
         elif self.dfly2_indices:
             auxiliary = torch.empty(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=dev)
-            aux_inputs = None
         elif self.concatenated_feedback:
             auxiliary = None
-            aux_inputs = None
         else:
             auxiliary = (
                 torch.empty if all(layer < len(self.layers) for layer in self.aux_layers) else torch.zeros
             )(self.auxiliary_shape, dtype=self.auxiliary_dtype, device=dev)
-            aux_inputs = None
         feedbacks = {}
         suffix, records = None, []
         image_mask = (

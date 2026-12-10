@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import torch
 from b12x.gemm import wo_projection
-from b12x.preparation import PreparedCall
+from b12x.preparation import PreparedCall, plan_from_handle
 
 from hyperflare_recipes.fixtures.resources import candidate_inputs, restore_seed
 from ignition.preparation.scratch import planned_scratch, prime_owners
@@ -51,6 +51,7 @@ def supports_wo_prequantized_out() -> bool:
     return bool(
         getattr(wo_projection, "WO_PROJECTION_SUPPORTS_PREQUANTIZED_OUT", False)
         and hasattr(wo_projection, "run_prequantized_out")
+        and hasattr(wo_projection, "run_prequantized_out_op")
         and hasattr(wo_projection, "prequantized_x_q_views")
         and hasattr(wo_projection, "supports_prequantized")
     )
@@ -62,6 +63,40 @@ def supports_wo_split_ab() -> bool:
         hasattr(wo_projection, "run_prequantized_wo_a")
         and hasattr(wo_projection, "run_prequantized_wo_b")
         and hasattr(wo_projection, "prequantized_x_q_views")
+    )
+
+
+def _wo_matrix_from_parts(
+    values: torch.Tensor,
+    scale_mma: torch.Tensor,
+    scale_rows: torch.Tensor | None,
+    tiled: torch.Tensor | None,
+) -> wo_projection.MXFP8Rows:
+    return wo_projection.MXFP8Rows(
+        values,
+        None if scale_rows is None else scale_rows.view(torch.float8_e8m0fnu),
+        scale_mma.view(torch.float8_e8m0fnu),
+        tiled,
+    )
+
+
+def _wo_weights_from_parts(
+    weights: list[torch.Tensor],
+    scale_rows_a: torch.Tensor | None,
+    scale_rows_b: torch.Tensor | None,
+    tiled_a: torch.Tensor | None,
+    tiled_b: torch.Tensor | None,
+    plan,
+) -> wo_projection.Weights:
+    q = plan.query
+    return wo_projection.Weights(
+        _wo_matrix_from_parts(weights[0], weights[1], scale_rows_a, tiled_a),
+        _wo_matrix_from_parts(weights[2], weights[3], scale_rows_b, tiled_b),
+        q.groups,
+        q.group_width,
+        q.rank,
+        q.hidden,
+        q.sfb_k_replicated,
     )
 
 
@@ -79,21 +114,17 @@ def _wo_inv_rope_padded_out(
     scratch: torch.Tensor,
     handle: int,
 ) -> None:
-    from b12x.gemm.wo_projection.api import _run_inv_rope_out
-
+    plan = plan_from_handle(handle)
+    packed = _wo_weights_from_parts(weights, scale_rows_a, scale_rows_b, tiled_a, tiled_b, plan)
     rows = o.shape[0]
-    _run_inv_rope_out(
+    wo_projection.run_inv_rope_out(
         o,
         positions,
         cos_sin_cache,
-        weights,
-        scale_rows_a,
-        scale_rows_b,
-        tiled_a,
-        tiled_b,
-        out[:rows],
-        scratch,
-        handle,
+        packed,
+        out=out[:rows],
+        scratch=scratch,
+        plan=plan,
     )
 
 
@@ -140,13 +171,10 @@ def _wo_prequantized_scratch_out(
     rows: int,
     handle: int,
 ) -> None:
-    from b12x.gemm.wo_projection.api import _run_prequantized_out
-    from b12x.preparation.types import plan_from_handle
-
     plan = plan_from_handle(handle)
     x_q_values, x_q_scale_mma = wo_projection.prequantized_x_q_views(plan, scratch=scratch, tokens=int(rows))
     dst = out[:rows] if out.shape[0] > rows else out
-    _run_prequantized_out(
+    wo_projection.run_prequantized_out_op(
         x_q_values,
         None,
         x_q_scale_mma.view(torch.uint8),
@@ -158,6 +186,7 @@ def _wo_prequantized_scratch_out(
         dst,
         scratch,
         handle,
+        False,
     )
 
 
@@ -200,20 +229,15 @@ def _wo_prequantized_scratch_wo_a(
     rows: int,
     handle: int,
 ) -> None:
-    from b12x.gemm.wo_projection.api import _run_prequantized_wo_a
-    from b12x.preparation.types import plan_from_handle
-
     plan = plan_from_handle(handle)
     x_q_values, x_q_scale_mma = wo_projection.prequantized_x_q_views(plan, scratch=scratch, tokens=int(rows))
-    _run_prequantized_wo_a(
+    wo_a = _wo_matrix_from_parts(wo_a_values, wo_a_scale_mma, scale_rows_a, tiled_a)
+    wo_projection.run_prequantized_wo_a(
         x_q_values,
-        x_q_scale_mma.view(torch.uint8),
-        wo_a_values,
-        wo_a_scale_mma,
-        scale_rows_a,
-        tiled_a,
-        scratch,
-        handle,
+        x_q_scale_mma,
+        wo_a,
+        scratch=scratch,
+        plan=plan,
     )
 
 
@@ -250,18 +274,15 @@ def _wo_prequantized_scratch_wo_b(
     rows: int,
     handle: int,
 ) -> None:
-    from b12x.gemm.wo_projection.api import _run_prequantized_wo_b
-
+    plan = plan_from_handle(handle)
+    wo_b = _wo_matrix_from_parts(wo_b_values, wo_b_scale_mma, scale_rows_b, tiled_b)
     dst = out[:rows] if out.shape[0] > rows else out
-    _run_prequantized_wo_b(
+    wo_projection.run_prequantized_wo_b(
         wo_a_dep,
-        wo_b_values,
-        wo_b_scale_mma,
-        scale_rows_b,
-        tiled_b,
-        dst,
-        scratch,
-        handle,
+        wo_b,
+        out=dst,
+        scratch=scratch,
+        plan=plan,
     )
 
 

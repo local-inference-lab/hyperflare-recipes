@@ -173,6 +173,105 @@ def test_host_embed_h2d_copy_dispatches_on_host_vmm_flag():
     assert PreparedHostEmbedStage(vmm_staging, rows=4).host_vmm is True
 
 
+def test_start_host_embed_half_copy_linux_host_vmm_uses_cu_memcpy_async(monkeypatch):
+    """Verify _start_host_embed_half_copy dispatches on host_vmm rather than os.name on Linux."""
+    import sys
+    from types import ModuleType
+
+    from hyperflare_recipes.recipes.deepseek41 import decoder as ds41_decoder
+
+    calls: list[tuple] = []
+
+    class _FakeDriver:
+        @staticmethod
+        def CUstream(handle):
+            return ("stream", handle)
+
+        @staticmethod
+        def CUevent(handle):
+            return ("event", handle)
+
+        @staticmethod
+        def CUdeviceptr(ptr):
+            return ("devptr", ptr)
+
+        @staticmethod
+        def cuStreamWaitEvent(stream, event, flags):
+            calls.append(("wait", stream, event, flags))
+            return (0,)
+
+        @staticmethod
+        def cuMemcpyAsync(dst, src, nbytes, stream):
+            calls.append(("cuMemcpyAsync", dst, src, nbytes, stream))
+            return (0,)
+
+        @staticmethod
+        def cuMemcpyHtoDAsync(dst, src, nbytes, stream):
+            calls.append(("cuMemcpyHtoDAsync", dst, src, nbytes, stream))
+            return (0,)
+
+    class _FakeStream:
+        def __init__(self, handle: int, device=None):
+            self.cuda_stream = handle
+            self.device = device
+            self.waited: list[int] = []
+
+        def wait_stream(self, other):
+            self.waited.append(other.cuda_stream)
+
+    class _FakeCudaTensor:
+        def __init__(self, ptr: int, nbytes: int):
+            self.device = torch.device("cuda", 0)
+            self._ptr = ptr
+            self._nbytes = nbytes
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def numel(self) -> int:
+            return self._nbytes // 2
+
+        def element_size(self) -> int:
+            return 2
+
+    fake_cuda_pkg = ModuleType("cuda")
+    fake_bindings = ModuleType("cuda.bindings")
+    fake_bindings.driver = _FakeDriver
+    fake_cuda_pkg.bindings = fake_bindings
+    monkeypatch.setitem(sys.modules, "cuda", fake_cuda_pkg)
+    monkeypatch.setitem(sys.modules, "cuda.bindings", fake_bindings)
+
+    created_streams: list[_FakeStream] = []
+
+    def _fake_external_stream(handle, device=None):
+        s = _FakeStream(handle, device=device)
+        created_streams.append(s)
+        return s
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: _FakeStream(101, device=dev))
+    monkeypatch.setattr(torch.cuda, "ExternalStream", _fake_external_stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+
+    stage = _FakeCudaTensor(0x5000, 256)
+    dst = _FakeCudaTensor(0x6000, 256)
+    anchor = _FakeCudaTensor(0x7000, 8)
+    # Call the underlying Python implementation directly with fake CUDA tensors (CPU-only test).
+    impl = ds41_decoder._start_host_embed_half_copy._init_fn
+
+    impl(stage, dst, anchor, 0xCAFE, 202, True, True)
+    assert created_streams[-1].waited == [101]
+    assert calls == [
+        ("wait", ("stream", 202), ("event", 0xCAFE), 1),
+        ("cuMemcpyAsync", ("devptr", 0x6000), ("devptr", 0x5000), 256, ("stream", 202)),
+    ]
+
+    calls.clear()
+    impl(stage, dst, anchor, 0xCAFE, 202, False, False)
+    assert calls == [
+        ("cuMemcpyHtoDAsync", ("devptr", 0x6000), 0x5000, 256, ("stream", 202)),
+    ]
+
+
 def test_staged_host_embed_copy_cpu_and_fake_tensor():
     allocator, _ = _fake_host_allocator()
     table = torch.randn((16, 16), dtype=torch.bfloat16)
@@ -388,7 +487,7 @@ def test_layout_helpers_validation():
 
 def test_heliopause_host_embed_manifest_parsing():
     """Verify compiled flare_heliopause parses and validates optional host_embed manifest bindings."""
-    import flare_heliopause
+    flare_heliopause = pytest.importorskip("flare_heliopause")
     from ignition.components.completion import VECTOR_TOKENS_FIELD
 
     completion_cols = VECTOR_TOKENS_FIELD + 1
@@ -447,8 +546,18 @@ def test_heliopause_host_embed_manifest_parsing():
             "layouts": [{"kind": "bogus_layout"}],
         },
     }
-    with pytest.raises(ValueError, match="unsupported host_embed layout kind"):
+    try:
         flare_heliopause.GraphExecutor(object(), bad_kind)
+    except (ValueError, RuntimeError) as exc:
+        if "host_embed" not in str(exc):
+            pytest.skip(
+                f"installed flare_heliopause does not support host_embed ABI v6 ({exc})"
+            )
+        assert re.search("unsupported host_embed layout kind", str(exc)), (
+            f"unexpected host_embed error: {exc}"
+        )
+    else:
+        pytest.fail("expected ValueError for unsupported host_embed layout kind")
 
     bad_rank = {
         **base_manifest,

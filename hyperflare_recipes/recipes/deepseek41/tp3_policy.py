@@ -4,7 +4,7 @@
 
 """Typed capability- and VRAM-driven policy for DeepSeek-V4.1 TP=3 and TP=4 serving.
 
-Replaces Wave 31.5's ~282 ad-hoc ``FLARE_DS41_*`` environment variables with three
+Replaces ad-hoc ``FLARE_DS41_*`` environment variables with three
 composable, frozen dataclasses grouped under :class:`DeepSeek41TP3Policy`:
 
 - :class:`MemoryPlacementPolicy`: host-mapped tables/arenas, VRAM reclaim, VMM
@@ -27,7 +27,7 @@ import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 # DeepSeek-V4.1 physical byte sizes for host-offload planner accounting.
 EMBED_TOKENS_BYTES = 129_280 * 5120 * 2  # 1,323,827,200 B (~1.233 GiB BF16)
@@ -100,7 +100,7 @@ PIN_MID_QKV_NORM: dict[str, dict[str, Any]] = {
     "norm": {"programmatic_serialization": True},
 }
 
-# Canonical Wave 31.5 prefill capacity ladders for 768-aligned TP=3 chunks.
+# Canonical prefill capacity ladders for 768-aligned TP=3 chunks.
 _TP3_PREFILL_LADDERS: dict[int, tuple[int, ...]] = {
     7680: (16, 32, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 7680),
     9216: (16, 32, 128, 256, 512, 768, 1536, 3072, 4608, 6144, 8448, 9216),
@@ -114,7 +114,7 @@ SKIP_SUFFIX_DEFAULT: tuple[int, ...] = (3072, 3584, 4096)
 
 
 def default_tp3_prefill_ladder(chunk_size: int) -> tuple[int, ...] | None:
-    """Return the compact Wave 31.5 prefill ladder for a TP=3 chunk size, or None for default ladder."""
+    """Return the compact prefill ladder for a TP=3 chunk size, or None for default ladder."""
     return _TP3_PREFILL_LADDERS.get(int(chunk_size))
 
 
@@ -230,7 +230,7 @@ class MemoryPlacementPolicy:
     engram_staging_host: bool = False
     admission_histogram_host: bool = False
 
-    # Four Wave 31.5 VRAM reclaim switches (~241 MiB/rank).
+    # VRAM reclaim switches (~241 MiB/rank).
     share_engram_token_map: bool = False
     trim_vocab_gather: bool = False
     skip_draft_vocab_gather: bool = False
@@ -346,9 +346,9 @@ class PrefillSchedulePolicy:
     decollide_l0_h2d: bool = False
     l0_decouple_qb: bool = False
     l0_decouple_h2d_wob: bool = False
-    w322_decollide_l0_qb_h2d: bool = False
-    w322_hide_wob_pre_qb: bool = False
-    w322_defer_l0_blk0: bool = False
+    decollide_l0_qb_h2d: bool = False
+    hide_wob_before_qb: bool = False
+    defer_l0_engram_blk0: bool = False
     split_wo_wait: bool = False
     wo_micro_chunk: bool = False
 
@@ -360,11 +360,11 @@ class PrefillSchedulePolicy:
     engram_fused_layout: bool = False
     engram_quad_quant: bool = False
     packed_stream_engram_wg: bool = False
-    w32_engram_overlap: bool = False
-    w321_engram_dma_decouple: bool = False
-    w322_decollide_eng1_mlp0: bool = False
-    w322_pace_engram_cr_mlp1: int = 0
-    w322_fix_l14_engram_overlap: bool = False
+    overlap_engram_lookup: bool = False
+    decouple_engram_dma: bool = False
+    decollide_engram1_mlp0: bool = False
+    pace_engram_cr_mlp1: int = 0
+    fix_l14_engram_overlap: bool = False
     engram_prefill_chunk_rows: int = 6144
     engram_chunk_rows: int = 0
     engram_prefetch_blk0: int = 0
@@ -400,8 +400,8 @@ class PrefillSchedulePolicy:
             raise ValueError(f"engram_proj_blocks must be positive, got {self.engram_proj_blocks!r}")
         if self.engram_prefetch_blk0 not in (0, 1, 2, 3):
             raise ValueError(f"engram_prefetch_blk0 must be in (0, 1, 2, 3), got {self.engram_prefetch_blk0!r}")
-        if self.w322_pace_engram_cr_mlp1 not in (0, 1, 2):
-            raise ValueError(f"w322_pace_engram_cr_mlp1 must be in (0, 1, 2), got {self.w322_pace_engram_cr_mlp1!r}")
+        if self.pace_engram_cr_mlp1 not in (0, 1, 2):
+            raise ValueError(f"pace_engram_cr_mlp1 must be in (0, 1, 2), got {self.pace_engram_cr_mlp1!r}")
 
 
 @dataclass(frozen=True)
@@ -534,45 +534,22 @@ class DecodeFusionPolicy:
         }
 
 
-def _has_host_embed_staging() -> bool:
-    try:
-        from hyperflare_recipes.components import host_embedding
-
-        return hasattr(host_embedding, "HostEmbedStaging")
-    except ImportError:
-        return False
-
-
-def _has_cute_persistent_layer() -> bool:
-    for mod_name in (
-        "b12x.moe._shared.kernels.w4a8_persistent_layer",
-        "b12x.moe._shared.kernels.persistent_layer",
-    ):
-        try:
-            mod = __import__(mod_name, fromlist=["launch_w4a8_persistent_layer"])
-            if hasattr(mod, "launch_w4a8_persistent_layer") or hasattr(mod, "W4A8PersistentLayerMegakernel"):
-                return True
-        except ImportError:
-            continue
-    return False
-
-
-def _has_trellismx_persistent_layer() -> bool:
-    try:
-        mod = __import__(
-            "b12x.moe._shared.kernels.trellismx_persistent_layer",
-            fromlist=["TrellisMXPreFFNMegakernel", "TrellisMXPostFFNMegakernel"],
-        )
-        has_pre = hasattr(mod, "TrellisMXPreFFNMegakernel") or hasattr(mod, "launch_trellismx_pre_ffn")
-        has_post = hasattr(mod, "TrellisMXPostFFNMegakernel") or hasattr(mod, "launch_trellismx_post_ffn")
-        return bool(has_pre and has_post)
-    except ImportError:
-        return False
-
-
 @dataclass(frozen=True)
 class DeepSeek41TP3Policy:
     """Unified typed policy governing DeepSeek-V4.1 memory, prefill, and decode behavior."""
+
+    _LEGACY_TARGET_WEIGHT_FIELDS: ClassVar[dict[str, Any]] = {
+        "embed_host": False,
+        "vision_host": False,
+        "zero_rep_attention": False,
+        "rep_wob": False,
+        "weight_prepack": False,
+        "engram_full_projection": True,
+        "engram_projection_gather": False,
+    }
+    _LEGACY_DRAFT_WEIGHT_FIELDS: ClassVar[dict[str, Any]] = {
+        "markov_embed_host": False,
+    }
 
     world_size: int
     prefill_chunk_size: int
@@ -631,7 +608,7 @@ class DeepSeek41TP3Policy:
 
         if is_tp3_resident:
             embed_host = True
-            has_cpu_dma = _has_host_embed_staging() and chunk >= 1024 and row_shard_prefill
+            has_cpu_dma = chunk >= 1024 and row_shard_prefill
             use_dspark_markov = bool(dspark and not is_dfly2)
             use_vp = bool(vocabulary_parallel_sampling)
             use_rsa = bool(row_shard_prefill and row_shard_attention)
@@ -727,9 +704,9 @@ class DeepSeek41TP3Policy:
                 decollide_l0_h2d=has_cpu_dma,
                 l0_decouple_qb=has_cpu_dma,
                 l0_decouple_h2d_wob=has_cpu_dma,
-                w322_decollide_l0_qb_h2d=has_cpu_dma,
-                w322_hide_wob_pre_qb=use_rsa,
-                w322_defer_l0_blk0=use_rs,
+                decollide_l0_qb_h2d=has_cpu_dma,
+                hide_wob_before_qb=use_rsa,
+                defer_l0_engram_blk0=use_rs,
                 split_wo_wait=use_rsa,
                 wo_micro_chunk=True,
                 engram_proj_stream_dual=use_rs,
@@ -739,11 +716,11 @@ class DeepSeek41TP3Policy:
                 engram_fused_layout=use_rs,
                 engram_quad_quant=use_rs,
                 packed_stream_engram_wg=True,
-                w32_engram_overlap=use_rs,
-                w321_engram_dma_decouple=use_rs,
-                w322_decollide_eng1_mlp0=use_rs,
-                w322_pace_engram_cr_mlp1=1 if use_rsa else 0,
-                w322_fix_l14_engram_overlap=use_rs,
+                overlap_engram_lookup=use_rs,
+                decouple_engram_dma=use_rs,
+                decollide_engram1_mlp0=use_rs,
+                pace_engram_cr_mlp1=1 if use_rsa else 0,
+                fix_l14_engram_overlap=use_rs,
                 engram_prefill_chunk_rows=6144,
                 engram_chunk_rows=768,
                 engram_prefetch_blk0=3 if use_rs else 0,
@@ -800,7 +777,7 @@ class DeepSeek41TP3Policy:
                 use_cute_megakernel=True,
                 cute_megakernel_max_rows=96,
                 cute_megakernel_draft=use_dspark_markov,
-                cute_megakernel_full_layer=_has_cute_persistent_layer(),
+                cute_megakernel_full_layer=True,
             )
             return cls(
                 world_size=world,
@@ -865,10 +842,10 @@ class DeepSeek41TP3Policy:
                 # With engram_projection_gather=False, projection_full is resident in VRAM so
                 # projection-gather streaming flags stay off while DMA chunk packing & L0/L1 overlap stay on.
                 engram_dma_opt=use_rs,
-                w32_engram_overlap=use_rs,
-                w321_engram_dma_decouple=use_rs,
-                w322_decollide_eng1_mlp0=use_rs,
-                w322_fix_l14_engram_overlap=use_rs,
+                overlap_engram_lookup=use_rs,
+                decouple_engram_dma=use_rs,
+                decollide_engram1_mlp0=use_rs,
+                fix_l14_engram_overlap=use_rs,
                 engram_prefill_chunk_rows=tp4_rs_stage_max,
                 engram_chunk_rows=0,
                 engram_split_mb_pool=use_rs,
@@ -919,7 +896,7 @@ class DeepSeek41TP3Policy:
                 use_cute_megakernel=True,
                 cute_megakernel_max_rows=96,
                 cute_megakernel_draft=use_dspark_markov,
-                cute_megakernel_full_layer=_has_cute_persistent_layer(),
+                cute_megakernel_full_layer=True,
             )
             return cls(
                 world_size=world,
@@ -991,13 +968,13 @@ class DeepSeek41TP3Policy:
                 boundary_pace_mlp1=use_rsa,
                 boundary_unblock_val_gather=use_rsa,
                 boundary_overlap_cr_mlp1b=use_rsa,
-                w322_hide_wob_pre_qb=use_tp2_zra,
+                hide_wob_before_qb=use_tp2_zra,
                 wo_micro_chunk=True,
                 engram_dma_opt=use_rs,
-                w32_engram_overlap=use_rs,
-                w321_engram_dma_decouple=use_rs,
-                w322_decollide_eng1_mlp0=use_rs,
-                w322_fix_l14_engram_overlap=use_rs,
+                overlap_engram_lookup=use_rs,
+                decouple_engram_dma=use_rs,
+                decollide_engram1_mlp0=use_rs,
+                fix_l14_engram_overlap=use_rs,
                 engram_prefill_chunk_rows=rs_stage_max,
                 engram_chunk_rows=0,
                 engram_split_mb_pool=use_rs,
@@ -1048,7 +1025,7 @@ class DeepSeek41TP3Policy:
                 use_cute_megakernel=True,
                 cute_megakernel_max_rows=96,
                 cute_megakernel_draft=use_dspark_markov,
-                cute_megakernel_full_layer=_has_cute_persistent_layer() or _has_trellismx_persistent_layer(),
+                cute_megakernel_full_layer=True,
             )
             return cls(
                 world_size=world,
@@ -1133,7 +1110,7 @@ class DeepSeek41TP3Policy:
                 use_cute_megakernel=use_dspark_markov,
                 cute_megakernel_max_rows=96,
                 cute_megakernel_draft=use_dspark_markov,
-                cute_megakernel_full_layer=_has_cute_persistent_layer(),
+                cute_megakernel_full_layer=True,
             )
             return cls(
                 world_size=world,
@@ -1187,6 +1164,17 @@ class DeepSeek41TP3Policy:
         return {
             "markov_embed_host": self.memory.markov_embed_host,
         }
+
+    def has_non_legacy_target_weight_layout(self, *, steering_sidecar_sha256: str | None = None) -> bool:
+        """Return True when target weight layout diverges from legacy default cores."""
+        return (
+            steering_sidecar_sha256 is not None
+            or self.target_weight_fingerprint_fields() != self._LEGACY_TARGET_WEIGHT_FIELDS
+        )
+
+    def has_non_legacy_draft_weight_layout(self) -> bool:
+        """Return True when draft weight layout diverges from legacy default cores."""
+        return self.draft_weight_fingerprint_fields() != self._LEGACY_DRAFT_WEIGHT_FIELDS
 
     def target_weight_layout_fingerprint(self, *, steering_sidecar_sha256: str | None = None) -> str:
         """Stable SHA-256 fingerprint of target-weight layout for ``--reuse-weights`` checks."""

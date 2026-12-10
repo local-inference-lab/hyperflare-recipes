@@ -54,7 +54,12 @@ try:
     from ignition.preparation.examples import declaration_summary, set_declaration_pool
 except ImportError:
     declaration_summary = set_declaration_pool = None
-from ignition.preparation.execution import GraphSignature, TunedBinding, TuningGraph
+from ignition.preparation.execution import (
+    GraphSignature,
+    TunedBinding,
+    TuningGraph,
+    set_graph_instantiation_flags,
+)
 from ignition.preparation.host_memory import virtual_device_memory, release_unused
 from hyperflare_recipes.components.image_specs import DEEPSEEK41_IMAGE_SPEC
 from hyperflare_recipes.components.frontend_assets import verified_file_asset
@@ -68,7 +73,6 @@ from ignition.preparation.tuning import RecordedPreparationSession, with_autotun
 from ignition.progress import phase
 
 from hyperflare_recipes.components.host_embedding import HostEmbedStaging, should_stage_host_embed
-from hyperflare_recipes.components.index_row_split import context_variant_name, split_capacities, split_variants
 from hyperflare_recipes.components.packed_prefill import (
     NON_AR_PACKED_PREFILL_MAX_TOKENS,
     has_terminal_prefill_op,
@@ -261,10 +265,6 @@ def allocate_host_embed_staging(
     """Allocate per-rank mapped-host staging resources when ``embed_host`` and ``host_embed_cpu_dma`` are active."""
     if not should_stage_host_embed(policy):
         return None
-    if HostEmbedStaging is None:
-        raise RuntimeError(
-            "host_embed_cpu_dma requires hyperflare_recipes.components.host_embedding.HostEmbedStaging"
-        )
     max_stage_rows = host_embed_max_stage_rows(config, world_size)
     if max_stage_rows <= 0:
         return None
@@ -416,15 +416,12 @@ def _allocate_push_v2_inbox(policy: DeepSeek41TP3Policy | None, *, group, coordi
         or core_storage.peer_storage is None
     ):
         return None
-    try:
-        from b12x.moe._shared.kernels.w4a8_persistent_layer import (
-            PUSH_V2_SUPPORTED_WORLD_SIZES,
-            pack_peer_ptrs_tensor,
-            persistent_layer_inbox_nbytes,
-        )
-        from ignition.preparation.peer_storage import _CudaByteBufferView
-    except ImportError:
-        return None
+    from b12x.moe.persistent import (
+        PUSH_V2_SUPPORTED_WORLD_SIZES,
+        pack_peer_ptrs_tensor,
+        persistent_layer_inbox_nbytes,
+    )
+    from ignition.preparation.peer_storage import CudaByteBufferView
     from hyperflare_recipes.components.ds41_trellismx_megakernel import (
         supported_trellismx_layer_world_sizes,
     )
@@ -439,7 +436,7 @@ def _allocate_push_v2_inbox(policy: DeepSeek41TP3Policy | None, *, group, coordi
     nbytes = ((int(persistent_layer_inbox_nbytes(max_rows, world, hidden=5120)) + 255) // 256) * 256
     local_ptr = int(ipc.cudaMalloc(nbytes))
     try:
-        torch.as_tensor(_CudaByteBufferView(local_ptr, nbytes), device=device).zero_()
+        torch.as_tensor(CudaByteBufferView(local_ptr, nbytes), device=device).zero_()
         local_handle = ipc.cudaIpcGetMemHandleBytes(local_ptr)
         handles = [None] * world
         dist.all_gather_object(handles, local_handle, group=group)
@@ -2155,10 +2152,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
     policy = config.policy
-    if policy is not None:
-        from hyperflare_recipes.fixtures.mxfp4_indexer import set_indexer_bench_mib
-
-        set_indexer_bench_mib(policy.memory.indexer_bench_mib)
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
     metadata_path = manifest.metadata_path
@@ -2285,13 +2278,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             progress(f"Host-mapped vision weights: {weights.vision_host_region.nbytes / (1 << 30):.3f} GiB per rank")
     sequence = persistent_zeros(1, torch.int64, device)
     frame = persistent_zeros(1, torch.int32, device)
-    engram_tables_kw = {}
-    if policy is not None and policy.memory.engram_staging_host:
-        if "engram_staging_host" in inspect.signature(Tables.prepare).parameters:
-            engram_tables_kw["engram_staging_host"] = True
-    tables = Tables.prepare(manifest, weights.config, tokens=max(config.prefill_chunk_size, config.decode_tokens),
-        device=device, sequence=sequence, frame=frame, host_allocator=core_storage.host_allocate, progress=progress,
-        shard=shard, lcm_shards=lcm_shards, **engram_tables_kw)
+    tables = Tables.prepare(
+        manifest,
+        weights.config,
+        tokens=max(config.prefill_chunk_size, config.decode_tokens),
+        device=device,
+        sequence=sequence,
+        frame=frame,
+        host_allocator=core_storage.host_allocate,
+        progress=progress,
+        shard=shard,
+        lcm_shards=lcm_shards,
+        engram_staging_host=bool(policy is not None and policy.memory.engram_staging_host),
+    )
     with phase(progress, "Allocate model state and collectives"):
         layout = continuation_layout(weights.config, dspark=config.dspark and not config.is_dfly2, dfly2=config.is_dfly2)
         snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
@@ -2433,6 +2432,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             race_budget=(1 if tight_tp3_resident else None),
             headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
         session.__enter__()
+        if policy is not None:
+            session.set_indexer_bench_cap_bytes(int(policy.memory.indexer_bench_mib) << 20)
         if not (tight_tp3_resident and policy.memory.unmap_dynamic_during_compile):
             session.register_benchmark_resource("continuations", pool, restore=pool.clear_for_preparation)
         arena = ScratchArena(device, overlap=config.stream_overlap)
@@ -2644,10 +2645,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
     catalog_previous = torch.cuda.memory_allocated(device)
     _wrap_staged = None
     if policy is not None and policy.prefill.staged_compile:
-        try:
-            from .staged import wrap_staged_forward as _wrap_staged
-        except ImportError:
-            _wrap_staged = None
+        from .staged import wrap_staged_forward as _wrap_staged
     with phase(progress, "Construct graph catalog", total=count) as stage:
         def add(name, forward, kind, rows, tokens, fields, *, enabled=None, packed_tokens=0,
                 draft_tokens=None, encoder_only=False):
@@ -2725,11 +2723,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                 )
                             )
                         )
-                        prefill_tail = (
-                            collective
-                            if (prefill_collective is not None and prefill_collective is not collective and use_prefill_collective)
-                            else None
-                        )
                         decoder = decoder_factory(mode_weights, tables, scratch[name], metadata[name], pool,
                             mode=mode,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
@@ -2790,11 +2783,6 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                         not isinstance(prefill_collective, pcie.DmaAllReduce)
                         or _prefill_uses_dma(packed_tokens, shard.world_size, stream_overlap=config.stream_overlap)
                     )
-                )
-                prefill_tail = (
-                    collective
-                    if (prefill_collective is not None and prefill_collective is not collective and use_packed_prefill_collective)
-                    else None
                 )
                 decoder = decoder_factory(
                     mode_weights, tables, scratch[name], metadata[name], pool,
@@ -2930,122 +2918,123 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
         torch.cuda.empty_cache()
 
     from ignition.preparation import compile_pool as _compile_pool, host_memory as _host_memory
-    _saved_tuning_growth = getattr(_host_memory, "_TUNING_GROWTH_BYTES", None)
-    _saved_worker_device_bytes = getattr(_compile_pool, "_DISCRETE_WORKER_DEVICE_BYTES", None)
-    if tight_tp3_resident:
-        if policy.memory.tuning_growth_mib is not None and _saved_tuning_growth is not None:
-            _host_memory._TUNING_GROWTH_BYTES = int(policy.memory.tuning_growth_mib) << 20
-        if policy.memory.compiler_worker_device_bytes is not None and _saved_worker_device_bytes is not None:
-            _compile_pool._DISCRETE_WORKER_DEVICE_BYTES = int(policy.memory.compiler_worker_device_bytes)
-    try:
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
-            tuning = session.tune(show_progress=progress is not None and rank == 0,
-                                  console=stage.console)
-        if _saved_tuning_growth is not None:
-            _host_memory._TUNING_GROWTH_BYTES = _saved_tuning_growth
-        # Dedicated capture stream outside PyTorch's 32-slot round-robin pool so it never
-        # aliases persistent auxiliary/DMA side streams and serializes captured graphs.
+    tuning_growth_bytes = (
+        int(policy.memory.tuning_growth_mib) << 20
+        if (tight_tp3_resident and policy.memory.tuning_growth_mib is not None)
+        else None
+    )
+    worker_device_bytes = (
+        int(policy.memory.compiler_worker_device_bytes)
+        if (tight_tp3_resident and policy.memory.compiler_worker_device_bytes is not None)
+        else None
+    )
+    with _compile_pool.worker_device_bytes_override(worker_device_bytes):
         try:
-            from weakref import finalize
-            from cuda.bindings import driver as cuda
+            with (
+                _host_memory.tuning_growth_bytes_override(tuning_growth_bytes),
+                phase(progress, "Prepare and tune kernels") as stage,
+                core_storage.transient(),
+            ):
+                tuning = session.tune(
+                    show_progress=progress is not None and rank == 0,
+                    console=stage.console,
+                )
+            # Dedicated capture stream outside PyTorch's 32-slot round-robin pool so it never
+            # aliases persistent auxiliary/DMA side streams and serializes captured graphs.
+            try:
+                from weakref import finalize
+                from cuda.bindings import driver as cuda
 
-            with torch.cuda.device(device):
-                _st, _sh = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
-                if _st != cuda.CUresult.CUDA_SUCCESS:
-                    raise RuntimeError(f"cannot create capture stream: {_st}")
-                stream = torch.cuda.ExternalStream(int(_sh), device=device)
-            finalize(stream, cuda.cuStreamDestroy, _sh).atexit = False
-        except Exception:
-            stream = torch.cuda.Stream(device=device)
-        graph_pool = core_storage.graph_pool.id
-        if speculation is not None:
-            speculation.release_examples()
-        metadata.clear()
-        scratch.clear()
-        examples.clear()
-        vision_max = vision_storage = None
-        prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
-        if tight_tp3_resident and hasattr(session, "_clear_tuning_owners"):
-            session._clear_tuning_owners()
-        elif hasattr(session, "release_example_owners"):
-            session.release_example_owners()
-        arena.release_preparation()
-        release_unused()
-        torch.cuda.empty_cache()
-        import gc as _gc
-        _gc.collect()
-        for _sp in (*prefill_scratch_pools, *scored_scratch_pools, *examples_pools, vision_scratch_pool):
-            if _sp is not None and _sp.pool is not None:
-                _sp.retire(discard_unbacked=True)
-        release_dynamic_regions()
-        from hyperflare_recipes.components import side_streams as _side_streams
-        session._extra_auxiliary_streams = _side_streams.streams_on(
-            device,
-            ("ds41-index", "ds41-engram", "dspark-context", "ds41-prefill-shared", "mhc", "ds41-logprobs"),
-        )
-        _before_run = None
-        if tight_tp3_resident:
-            def _before_run(_name):
-                _gc.collect()
-        capture_collectives = (
-            (collective, prefill_collective)
-            if (prefill_collective is not None and prefill_collective is not collective)
-            else collective
-        )
-        graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
-            pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
-            progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
-            materialize=materialize, warmup_storage=core_storage, before_run=_before_run,
-            compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
-        if core_storage is not None and config.stream_overlap and config.retain_graphs:
-            # Preserve per-node stream priority attributes: AUTO_FREE_ON_LAUNCH (1) | USE_NODE_PRIORITY (8).
-            for graph in graphs.values():
-                if hasattr(graph, "raw_cuda_graph") and graph.raw_cuda_graph():
-                    graph._flare_instantiation_flags = 9
-        repack_tuning_graphs = None
-        repack_tuned_bindings = None
-        repack_scratch = None
-        repack_needed = None
-        repack_resources = ()
-        if getattr(tiered, "uses_canonical_w4a8_atoms", False) and not config.tiered_moe_offload.enabled:
-            repack_tuning_graphs, repack_tuned_bindings, repack_buffers, repack_scratch = _capture_w4a8_resident_repack(
-                weights.layers,
-                hidden_size=5120,
-                intermediate_size=2304 // shard.world_size,
-                device=device,
-                stream=stream,
-                graph_pool=graph_pool,
-                core_storage=core_storage,
-                serving_graph_names=tuple(graphs.keys()),
-                kernel_cache=config.kernel_cache,
+                with torch.cuda.device(device):
+                    _st, _sh = cuda.cuStreamCreate(cuda.CUstream_flags.CU_STREAM_NON_BLOCKING)
+                    if _st != cuda.CUresult.CUDA_SUCCESS:
+                        raise RuntimeError(f"cannot create capture stream: {_st}")
+                    stream = torch.cuda.ExternalStream(int(_sh), device=device)
+                finalize(stream, cuda.cuStreamDestroy, _sh).atexit = False
+            except Exception:
+                stream = torch.cuda.Stream(device=device)
+            graph_pool = core_storage.graph_pool.id
+            if speculation is not None:
+                speculation.release_examples()
+            metadata.clear()
+            scratch.clear()
+            examples.clear()
+            vision_max = vision_storage = None
+            prefill_storage = decoder_storage = scored_storage = storage = decoder = batch = None
+            if tight_tp3_resident:
+                session.clear_tuning_owners()
+            elif hasattr(session, "release_example_owners"):
+                session.release_example_owners()
+            arena.release_preparation()
+            release_unused()
+            torch.cuda.empty_cache()
+            import gc as _gc
+            _gc.collect()
+            for _sp in (*prefill_scratch_pools, *scored_scratch_pools, *examples_pools, vision_scratch_pool):
+                if _sp is not None and _sp.pool is not None:
+                    _sp.retire(discard_unbacked=True)
+            release_dynamic_regions()
+            from hyperflare_recipes.components import side_streams as _side_streams
+            session.add_auxiliary_streams(_side_streams.streams_on(device))
+            _before_run = None
+            if tight_tp3_resident:
+                def _before_run(_name):
+                    _gc.collect()
+            capture_collectives = (
+                (collective, prefill_collective)
+                if (prefill_collective is not None and prefill_collective is not collective)
+                else collective
             )
-            repack_needed = repack_buffers["w4a8_repack_needed"]
-            buffers.update(repack_buffers)
-            repack_resources = (*repack_buffers.values(), repack_scratch)
-        tiered_export = tiered.export_kwargs(
-            stream=stream, graph_pool=graph_pool, core_storage=core_storage,
-            serving_graph_names=tuple(graphs.keys()),
-            tuning_graphs=repack_tuning_graphs,
-            tuned_bindings=repack_tuned_bindings,
-            repack_flag=repack_needed,
-        )
-    except BaseException as exc:
-        primary_exc = exc
-        tiered.close()
-        if push_v2_inbox is not None:
-            push_v2_inbox.close()
-        raise
-    finally:
-        if _saved_tuning_growth is not None:
-            _host_memory._TUNING_GROWTH_BYTES = _saved_tuning_growth
-        if _saved_worker_device_bytes is not None:
-            _compile_pool._DISCRETE_WORKER_DEVICE_BYTES = _saved_worker_device_bytes
-        if unbacked_dynamic:
-            _restore_dynamic_regions(unbacked_dynamic)
-        _materialize_unbacked_pools(
-            (feature_pool, vision_scratch_pool, *prefill_scratch_pools, *scored_scratch_pools, *examples_pools),
-            primary_exc=primary_exc,
-        )
+            graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
+                pool=graph_pool, collective=capture_collectives, coordinator=coordinator, compile_decoder=config.compile_decoder,
+                progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
+                materialize=materialize, warmup_storage=core_storage, before_run=_before_run,
+                compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "vision"))
+            if core_storage is not None and config.stream_overlap and config.retain_graphs:
+                # Preserve per-node stream priority attributes: AUTO_FREE_ON_LAUNCH (1) | USE_NODE_PRIORITY (8).
+                for graph in graphs.values():
+                    if hasattr(graph, "raw_cuda_graph") and graph.raw_cuda_graph():
+                        set_graph_instantiation_flags(graph, 9)
+            repack_tuning_graphs = None
+            repack_tuned_bindings = None
+            repack_scratch = None
+            repack_needed = None
+            repack_resources = ()
+            if getattr(tiered, "uses_canonical_w4a8_atoms", False) and not config.tiered_moe_offload.enabled:
+                repack_tuning_graphs, repack_tuned_bindings, repack_buffers, repack_scratch = _capture_w4a8_resident_repack(
+                    weights.layers,
+                    hidden_size=5120,
+                    intermediate_size=2304 // shard.world_size,
+                    device=device,
+                    stream=stream,
+                    graph_pool=graph_pool,
+                    core_storage=core_storage,
+                    serving_graph_names=tuple(graphs.keys()),
+                    kernel_cache=config.kernel_cache,
+                )
+                repack_needed = repack_buffers["w4a8_repack_needed"]
+                buffers.update(repack_buffers)
+                repack_resources = (*repack_buffers.values(), repack_scratch)
+            tiered_export = tiered.export_kwargs(
+                stream=stream, graph_pool=graph_pool, core_storage=core_storage,
+                serving_graph_names=tuple(graphs.keys()),
+                tuning_graphs=repack_tuning_graphs,
+                tuned_bindings=repack_tuned_bindings,
+                repack_flag=repack_needed,
+            )
+        except BaseException as exc:
+            primary_exc = exc
+            tiered.close()
+            if push_v2_inbox is not None:
+                push_v2_inbox.close()
+            raise
+        finally:
+            if unbacked_dynamic:
+                _restore_dynamic_regions(unbacked_dynamic)
+            _materialize_unbacked_pools(
+                (feature_pool, vision_scratch_pool, *prefill_scratch_pools, *scored_scratch_pools, *examples_pools),
+                primary_exc=primary_exc,
+            )
     session.freeze()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)

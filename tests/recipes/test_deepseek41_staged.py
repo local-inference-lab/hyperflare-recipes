@@ -450,7 +450,6 @@ class _FakeAttention:
         self.is_candidate_producer = bool(is_candidate_producer)
         self.uses_candidates = bool(uses_candidates)
         self.indexer_query_rows = 64 if selectors_count else None
-        self.index_exchange = None
         self.dedup_map_indexed = False
         self.mla_uses_request_page_table = False
         self.mla_fuses_mxfp8_wo = False

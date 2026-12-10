@@ -117,17 +117,83 @@ def register(run, purpose, device, *, low_priority: bool = False, high_priority:
     return Task(run, purpose, device, low_priority=low_priority, high_priority=high_priority)
 
 
+def _tensor_byte_span(tensor: torch.Tensor) -> tuple[object, object, object] | None:
+    """Return ``(space_key, byte_lo, byte_hi)`` for a non-empty tensor, safe under FakeTensorMode."""
+    from torch._subclasses.fake_tensor import FakeTensor
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+
+    shape = tensor.shape
+    if any(statically_known_true(dim == 0) for dim in shape):
+        return None
+    storage = tensor.untyped_storage()
+    is_symbolic_storage = isinstance(tensor, FakeTensor) or tensor.is_meta
+    base_ptr = 0 if is_symbolic_storage else int(storage.data_ptr())
+    if base_ptr != 0:
+        space_key: object = ("addr", tensor.device)
+    else:
+        space_key = ("storage", int(storage._cdata))
+
+    itemsize = int(tensor.element_size())
+    offset = tensor.storage_offset()
+    strides = tensor.stride()
+    lo_elem = offset
+    hi_elem = offset
+    for dim, stride in zip(shape, strides, strict=True):
+        if isinstance(dim, int) and isinstance(stride, int):
+            if dim > 1:
+                delta = (dim - 1) * stride
+                if delta >= 0:
+                    hi_elem = hi_elem + delta
+                else:
+                    lo_elem = lo_elem + delta
+        elif statically_known_true(dim >= 0) and statically_known_true(stride >= 0):
+            hi_elem = hi_elem + (dim - 1) * stride
+        elif statically_known_true(dim >= 0) and statically_known_true(stride < 0):
+            lo_elem = lo_elem + (dim - 1) * stride
+        else:
+            nbytes = storage.nbytes()
+            hi_bytes = 1 if statically_known_true(nbytes <= 0) else nbytes
+            return (space_key, base_ptr, base_ptr + hi_bytes)
+    return (space_key, base_ptr + lo_elem * itemsize, base_ptr + (hi_elem + 1) * itemsize)
+
+
+def _spans_may_overlap(lo: object, hi: object, prev_lo: object, prev_hi: object) -> bool:
+    if (
+        isinstance(lo, int)
+        and isinstance(hi, int)
+        and isinstance(prev_lo, int)
+        and isinstance(prev_hi, int)
+    ):
+        return lo < prev_hi and prev_lo < hi
+    from torch.fx.experimental.symbolic_shapes import statically_known_false
+
+    return not statically_known_false(lo < prev_hi) and not statically_known_false(prev_lo < hi)
+
+
 def _check_disjoint(anchor, inputs, outputs):
     # A mutated operand may not alias another operand of the same call (functionalization); fail at trace time.
-    seen = {}
+    seen_ids: dict[int, str] = {}
+    seen_spans: dict[object, list[tuple[object, object, str]]] = {}
     for role, group in (("anchor", (anchor,)), ("input", inputs), ("output", outputs)):
         for tensor in group:
             if not isinstance(tensor, torch.Tensor):
                 raise TypeError(f"side-stream {role} must be a tensor")
-            key = id(tensor)
-            if key in seen and "output" in (seen[key], role):
+            obj_key = id(tensor)
+            if obj_key in seen_ids and "output" in (seen_ids[obj_key], role):
                 raise ValueError("a side-stream output may not also be passed as another operand")
-            seen[key] = role
+            seen_ids[obj_key] = role
+
+            span = _tensor_byte_span(tensor)
+            if span is None:
+                continue
+            space_key, lo, hi = span
+            bucket = seen_spans.setdefault(space_key, [])
+            for prev_lo, prev_hi, prev_role in bucket:
+                if "output" in (prev_role, role) and _spans_may_overlap(lo, hi, prev_lo, prev_hi):
+                    raise ValueError(
+                        "a side-stream output may not alias or overlap storage with another operand"
+                    )
+            bucket.append((lo, hi, role))
 
 
 def _record(kind, handle):
@@ -138,6 +204,11 @@ def _record(kind, handle):
 @torch.library.custom_op("flare::side_stream_launch", mutates_args=("outputs",))
 def _launch(anchor: torch.Tensor, inputs: list[torch.Tensor], outputs: list[torch.Tensor],
             handle: int, stream: int) -> None:
+    if handle in _EVENTS:
+        purpose = _TASKS[handle].purpose if handle in _TASKS else "<unknown>"
+        raise RuntimeError(
+            f"side-stream launch while a previous launch of task {handle} ({purpose}) is still in flight"
+        )
     device = anchor.device
     task = _TASKS[handle]
     side = torch.cuda.ExternalStream(stream, device=device)

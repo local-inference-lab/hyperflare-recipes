@@ -813,7 +813,8 @@ class PreparedFusedSwiGLUDown:
         val_shape, row_shape, mma_shape = dense_rows_storage_shapes_aligned(
             self.rows, self.padded_k, k_alignment=self.k_alignment
         )
-        if gate_up.device.type == "cuda":
+        write_scale_rows = False
+        if not write_scale_rows:
             row_shape = (1, 1)
         self.encoded_layout = (
             (val_shape, torch.float8_e4m3fn),
@@ -842,6 +843,7 @@ class PreparedFusedSwiGLUDown:
             swiglu_alpha=float(swiglu_alpha),
             swiglu_beta=float(swiglu_beta),
             residual_capable=self.supports_residual,
+            write_scale_rows=write_scale_rows,
         )
         self.plan = blockscaled.plan_swiglu_down(
             query, device=device, scratch_bytes=bases_nbytes

@@ -605,9 +605,7 @@ class HostEmbedStaging:
         consumed_region.host_view.zero_()
 
         if host_vmm is None:
-            resolved_host_vmm = bool(
-                getattr(stage_region, "host_vmm", type(stage_region).__name__ == "HostVmmRegion")
-            )
+            resolved_host_vmm = bool(stage_region.host_vmm)
         else:
             resolved_host_vmm = bool(host_vmm)
 

@@ -333,10 +333,11 @@ def _same_declaration_except_override(plan, override) -> bool:
     """Return True when two Plans share the same operator declaration modulo launch-config override."""
     if type(plan) is not type(override) or plan.contract != override.contract:
         return False
+    if hasattr(plan, "device") and hasattr(override, "device") and plan.device != override.device:
+        return False
     return (
-        plan.contract.encode_query(plan.query) == override.contract.encode_query(override.query)
+        plan.query == override.query
         and plan.invocation == override.invocation
-        and plan._device == override._device
     )
 
 

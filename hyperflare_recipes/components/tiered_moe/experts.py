@@ -43,6 +43,11 @@ from hyperflare_recipes.components.tiered_moe.runtime import (
     direct_pool_nvfp4_slab_compatible,
 )
 
+# Positional tail arguments appended to ``_op_wait_and_bind_p8``:
+# (device_pool, trellis_unpack_scratch, ram_slot_byte_off, atoms_per_expert, hidden_size, enable_ram_writeback).
+_P8_UNPACK_ARITY = 6
+_ENABLE_RAM_WRITEBACK_ARG_INDEX = 5
+
 
 def _direct_pool_scratch_nbytes(specs: Any) -> int:
     """Validate that a direct-pool plan declares one byte workspace and return its size."""
@@ -841,9 +846,17 @@ class PreparedTieredRoutedExperts:
                 #    (issue_prefetch_kernel) is concurrently mutating the AsyncTransfer ring
                 #    (hdr->cmd_tail / dir_meta[9,11]); startup canonicalization and non-overlapped
                 #    prefill/decode paths handle canonical RAM population without ring contention.
-                overlapped_p8_unpack_args = (
-                    (*p8_unpack_args[:-1], 0) if p8_unpack_args else p8_unpack_args
-                )
+                if p8_unpack_args:
+                    assert len(p8_unpack_args) == _P8_UNPACK_ARITY, (
+                        f"unexpected p8_unpack_args arity {len(p8_unpack_args)} != {_P8_UNPACK_ARITY}"
+                    )
+                    overlapped_p8_unpack_args = (
+                        *p8_unpack_args[:_ENABLE_RAM_WRITEBACK_ARG_INDEX],
+                        0,
+                        *p8_unpack_args[_ENABLE_RAM_WRITEBACK_ARG_INDEX + 1 :],
+                    )
+                else:
+                    overlapped_p8_unpack_args = p8_unpack_args
                 _op_wait_and_bind_p8(
                     rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
                     rt.vram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes,

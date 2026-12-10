@@ -11,10 +11,6 @@ import torch
 from hyperflare_recipes.components.weights import DirectWeightLoader, _aligned_range
 from ignition.preparation.persistent import persistent_cat, persistent_copy, persistent_empty
 
-# b12x's tile-major WO copies ([L, N/tile, K/128, tile, 128], wo_mxfp8.pack_fp8_block_scaled_weight_mxfp8); every other
-# packing allocation (values, scale rows, MMA scales) keeps the persistent destination.
-WO_TILED_SHAPES = ((4, 16, 32, 64, 128), (1, 32, 32, 128, 128))
-
 
 def _pack_mxfp8_pair_persistent(rows):
     """Bind ``(values, scale_mma)`` into one 512B-aligned persistent buffer for zero-copy prepack."""
@@ -48,8 +44,12 @@ def _pack_mxfp8_pair_persistent(rows):
 
 
 def _untiled_allocate(shape, dtype, device, **kwargs):
-    if tuple(shape) in WO_TILED_SHAPES and dtype == torch.float8_e4m3fn:
-        return torch.empty(tuple(shape), dtype=dtype, device=device)
+    # b12x's tile-major WO copies have 5D shape [L, N/tile, K/128, tile, 128] (float8_e4m3fn);
+    # keep them transient when values_tiled will be dropped, while keeping every other packing
+    # allocation (2D/3D values, scale_rows, 6D scale_mma) in persistent storage.
+    shape = tuple(shape)
+    if len(shape) == 5 and dtype == torch.float8_e4m3fn:
+        return torch.empty(shape, dtype=dtype, device=device)
     return persistent_empty(shape, dtype, device, **kwargs)
 
 
@@ -61,7 +61,7 @@ def _wo_allocate(*, tiled: bool, retain_scale_rows: bool):
 
     def allocate(shape, dtype, device, **kwargs):
         shape = tuple(shape)
-        if not tiled and shape in WO_TILED_SHAPES and dtype == torch.float8_e4m3fn:
+        if not tiled and len(shape) == 5 and dtype == torch.float8_e4m3fn:
             return torch.empty(shape, dtype=dtype, device=device)
         if not retain_scale_rows and len(shape) == 3 and dtype == torch.float8_e8m0fnu:
             return torch.empty(shape, dtype=dtype, device=device)
@@ -71,7 +71,24 @@ def _wo_allocate(*, tiled: bool, retain_scale_rows: bool):
 
 
 class BlockFP8WeightLoader(DirectWeightLoader):
-    _retain_linear_scale_rows: bool = True
+    def __init__(
+        self,
+        manifest,
+        device,
+        *,
+        prefixes=None,
+        progress=None,
+        progress_label: str = "Load weights",
+        retain_linear_scale_rows: bool = True,
+    ):
+        super().__init__(
+            manifest,
+            device,
+            prefixes=prefixes,
+            progress=progress,
+            progress_label=progress_label,
+        )
+        self.retain_linear_scale_rows = bool(retain_linear_scale_rows)
 
     def _shared_column_reads(self):
         return None
@@ -191,7 +208,7 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         columns = sum(part[0].shape[1] for part in parts) if dim == 1 else parts[0][0].shape[1]
         concatenate = torch.cat if temporary or columns % k_alignment else persistent_cat
         values = concatenate([p[0] for p in parts], dim=dim) if len(parts) > 1 else parts[0][0]
-        retain_rows = bool(getattr(self, "_retain_linear_scale_rows", True))
+        retain_rows = bool(getattr(self, "retain_linear_scale_rows", True))
         # Keep expanded row scales transient when dropped (retain_scale_rows=False) so they never
         # leak into the persistent weight pool, and persistent when retained so strict transient()
         # scopes exit with zero pinned allocations.

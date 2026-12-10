@@ -79,16 +79,19 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
-- **SM120 TP3 / TP4 and TrellisMX notes:** On single-host SM120 PCIe,
-  `DeepSeek41TP3Policy` resolves typed, frozen placement/schedule/fusion
-  policies from hardware topology and explicit CLI flags (reclaiming VRAM on
-  TP3 all-resident exports via zero-replication attention weight gather,
-  host-staged embeddings/vision/Markov/Engram staging, and per-layer staged
-  compilation, fitting all 384 experts resident with zero offload and >2M KV
-  cache tokens; TP4 supports up to C=64 with packed prefill and vocabulary-
-  parallel sampling). Unified TrellisMX 2.35 bpw (`--tp 1,2`) and 3.00 bpw
-  (`--tp 1,2,3`) exports share canonical atoms across offloaded and resident
-  deployments.
+- **SM120 TP3 / TP4 and TrellisMX status (implemented, pending locked-environment qualification):**
+  On single-host SM120 PCIe, `DeepSeek41TP3Policy` implements typed, frozen
+  placement/schedule/fusion policies derived from hardware topology and explicit
+  CLI flags:
+  - *SM120 TP3 all-resident (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
+    reclaims VRAM via zero-replication attention weight gather, host-staged
+    embeddings/vision/Markov/Engram staging, and per-layer staged compilation so
+    all 384 routed experts fit resident without offload.
+  - *SM120 TP4 high-concurrency (text serving qualified at TP4; higher concurrency and packed-prefill / vocabulary-parallel combinations tracked in [docs/TODO.txt](../TODO.txt)):*
+    supports up to C=64 with packed prefill and vocabulary-parallel sampling.
+  - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
+    2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
+    atoms across offloaded and resident deployments.
 - **DGX Spark TP3 note:** On GB10, TP3 with concurrency 32, 4 image slots, 7
   DSpark drafts, BF16 MLA, and CSF scales uses ~104.7 GiB/rank before cache
   backing; serve with `--memory-limit=-1G` (a 4 GiB reserve leaves insufficient

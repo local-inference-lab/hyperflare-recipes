@@ -3,7 +3,7 @@
 
 """Feature-gated native ``b12x`` CuTe DSL 3-stage persistent megakernel for DS41 TrellisMX (TP=1/2/3/4).
 
-Wraps ``b12x.moe._shared.kernels.trellismx_persistent_layer`` around native TrellisMX P8
+Wraps ``b12x.moe.persistent`` around native TrellisMX P8
 routed MoE FC1/FC2 execution using SM120 Programmatic Dependent Launch (PDL) and zero-copy
 P8 scratch views:
 
@@ -23,11 +23,6 @@ P8 scratch views:
 All three stages execute inside a single ``@torch.library.custom_op`` while transient
 P8 scratch / routing / shared buffers are allocated inside the traced forward so Inductor
 reuses them across decoder layers with zero persistent VRAM overhead.
-
-When ``b12x.moe._shared.kernels.trellismx_persistent_layer`` is absent,
-:func:`has_trellismx_persistent_layer` and :meth:`PreparedDS41TrellisMXLayerMegakernel.fits`
-cleanly return ``False`` so target TrellisMX layers fall back to standard P8 +
-``SplitLaggedMHC`` + ``PreparedFusedMhcAllReducePostYNorm`` without overhead.
 """
 
 from __future__ import annotations
@@ -50,40 +45,21 @@ from ignition.preparation.persistent import persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
-try:
-    from b12x.moe._shared.kernels.persistent_layer._layout import (
-        LAYER_HIDDEN as TRELLISMX_LAYER_HIDDEN,
-        LAYER_MAX_ROWS as TRELLISMX_LAYER_MAX_ROWS,
-        resolve_layer_max_rows as resolve_trellismx_layer_max_rows,
-    )
-    from b12x.moe._shared.kernels.persistent_layer._push_v2 import (
-        pack_peer_ptrs_tensor,
-    )
-    from b12x.moe._shared.kernels.trellismx_persistent_layer import (
-        TRELLISMX_SUPPORTED_INTERS as TRELLISMX_LAYER_SUPPORTED_INTERS,
-        TRELLISMX_SUPPORTED_OA as TRELLISMX_LAYER_SUPPORTED_OA,
-        TRELLISMX_SUPPORTED_WORLD_SIZES as TRELLISMX_LAYER_SUPPORTED_WORLD_SIZES,
-        compile_trellismx_post_ffn,
-        compile_trellismx_pre_ffn,
-        default_trellismx_oa_for_intermediate,
-        launch_trellismx_post_ffn,
-        launch_trellismx_pre_ffn,
-        trellismx_persistent_layer_workspace_nbytes as trellismx_layer_workspace_nbytes,
-    )
-except ImportError:  # pragma: no cover - b12x without TrellisMX 3-stage persistent layer kernels
-    TRELLISMX_LAYER_HIDDEN = 5120
-    TRELLISMX_LAYER_MAX_ROWS = 96
-    TRELLISMX_LAYER_SUPPORTED_INTERS: tuple[int, ...] = ()
-    TRELLISMX_LAYER_SUPPORTED_OA: tuple[int, ...] = ()
-    TRELLISMX_LAYER_SUPPORTED_WORLD_SIZES: tuple[int, ...] = ()
-    compile_trellismx_pre_ffn = None
-    compile_trellismx_post_ffn = None
-    launch_trellismx_pre_ffn = None
-    launch_trellismx_post_ffn = None
-    default_trellismx_oa_for_intermediate = None
-    pack_peer_ptrs_tensor = None
-    resolve_trellismx_layer_max_rows = None
-    trellismx_layer_workspace_nbytes = None
+from b12x.moe.persistent import (
+    LAYER_HIDDEN as TRELLISMX_LAYER_HIDDEN,
+    LAYER_MAX_ROWS as TRELLISMX_LAYER_MAX_ROWS,
+    TRELLISMX_SUPPORTED_INTERS as TRELLISMX_LAYER_SUPPORTED_INTERS,
+    TRELLISMX_SUPPORTED_OA as TRELLISMX_LAYER_SUPPORTED_OA,
+    TRELLISMX_SUPPORTED_WORLD_SIZES as TRELLISMX_LAYER_SUPPORTED_WORLD_SIZES,
+    compile_trellismx_post_ffn,
+    compile_trellismx_pre_ffn,
+    default_trellismx_oa_for_intermediate,
+    launch_trellismx_post_ffn,
+    launch_trellismx_pre_ffn,
+    pack_peer_ptrs_tensor,
+    resolve_layer_max_rows as resolve_trellismx_layer_max_rows,
+    trellismx_persistent_layer_workspace_nbytes as trellismx_layer_workspace_nbytes,
+)
 
 
 _HANDLES = itertools.count(1)
@@ -92,31 +68,17 @@ _LOGGED_ACTIVATIONS: set[tuple] = set()
 
 
 def has_trellismx_persistent_layer() -> bool:
-    """Return True when ``b12x`` provides the TrellisMX Pre/Post-FFN persistent megakernels."""
-    return bool(
-        compile_trellismx_pre_ffn is not None
-        and compile_trellismx_post_ffn is not None
-        and launch_trellismx_pre_ffn is not None
-        and launch_trellismx_post_ffn is not None
-        and trellismx_layer_workspace_nbytes is not None
-    )
+    """Return True when ``b12x.moe.persistent`` provides the TrellisMX Pre/Post-FFN persistent megakernels."""
+    return True
 
 
 def supported_trellismx_layer_world_sizes() -> tuple[int, ...]:
     """Return the Push-v2 world sizes supported by the installed TrellisMX 3-stage layer megakernel."""
-    if not has_trellismx_persistent_layer():
-        return ()
     return tuple(int(w) for w in TRELLISMX_LAYER_SUPPORTED_WORLD_SIZES)
 
 
 def _resolve_trellismx_regime(tokens: int) -> int:
-    if resolve_trellismx_layer_max_rows is not None:
-        return int(resolve_trellismx_layer_max_rows(int(tokens)))
-    if tokens <= 8:
-        return 8
-    if tokens <= 16:
-        return 16
-    return TRELLISMX_LAYER_MAX_ROWS
+    return int(resolve_trellismx_layer_max_rows(int(tokens)))
 
 
 def _trellis_intermediate_size(routed) -> int | None:
@@ -133,10 +95,8 @@ def _trellis_intermediate_size(routed) -> int | None:
 
 
 def _trellismx_p8_runtime(routed):
-    try:
-        from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
-    except ImportError:
-        return None
+    from b12x.moe.fused_moe.trellismx_p8 import trellismx_p8_attachment
+
     attachment = trellismx_p8_attachment(routed)
     return None if attachment is None else getattr(attachment, "runtime", None)
 
@@ -698,7 +658,7 @@ class PreparedDS41TrellisMXLayerMegakernel:
             or not callable(getattr(p8_runtime, "scratch_views", None))
             or not callable(getattr(p8_runtime, "run_routed_fc1_fc2", None))
         ):
-            return _reject(source.device, tokens, "P8 runtime lacks coupled Wave-3 bridge", tag=tag)
+            return _reject(source.device, tokens, "P8 runtime lacks coupled pre/post-FFN bridge", tag=tag)
 
         router = getattr(expert_weights, "router", None)
         cb = getattr(expert_weights, "correction", None)
@@ -1194,7 +1154,8 @@ class PreparedDS41TrellisMXLayerMegakernel:
         token_scale=None,
     ):
         """Run Pre-FFN -> TrellisMX P8 FC1/FC2 -> Post-FFN + fused Post-FFN mHC + next Pre-Attn RMSNorm."""
-        del token_scale
+        if token_scale is not None:
+            raise ValueError("TrellisMX persistent layer megakernel does not support non-None token_scale")
         o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device
@@ -1334,7 +1295,8 @@ class PreparedDS41TrellisMXLayerMegakernel:
         out=None,
         token_scale=None,
     ):
-        del token_scale
+        if token_scale is not None:
+            raise ValueError("TrellisMX persistent layer megakernel does not support non-None token_scale")
         o_attn = attended.reshape(attended.shape[0], -1)
         m = int(residual.shape[0])
         dev = residual.device

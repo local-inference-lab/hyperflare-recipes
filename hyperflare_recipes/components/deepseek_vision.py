@@ -347,7 +347,10 @@ class PreparedVision:
     def staging_bytes(self):
         if not self.staged:
             return None
-        size = lambda sources: sum(tensor.nbytes for tensor in sources.values())
+
+        def size(sources):
+            return sum(tensor.nbytes for tensor in sources.values())
+
         return size(self.block_sources[0]), size(self.resident_sources), size(self.aligner_sources)
 
     def __call__(self, pixels, positions, cu, indices):
@@ -438,7 +441,7 @@ def _vision_inject_kernel(
         return
     src_row = tl.load(RowIndices + row).to(tl.int64) if HAS_ROW_INDICES else row.to(tl.int64)
     tok = tl.load(Tokens + src_row).to(tl.int64)
-    # Wave 22A P5: Early-return on text tokens before touching host-mapped Arena over PCIe.
+    # Early-return on text tokens before touching host-mapped Arena over PCIe.
     if tok < TOKEN_BASE:
         return
     if tok == FEATURE_TOKEN:

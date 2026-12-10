@@ -78,10 +78,7 @@ from hyperflare_recipes.components.parallel_draft import (
 )
 from hyperflare_recipes.components.vision_staging import stage_copies
 from hyperflare_recipes.components.vocabulary_logprobs import _verify_valid_and_logprobs_gate_kernel
-from hyperflare_recipes.components.weight_gather import (
-    BOUND_CUR_LAYER,
-    BOUND_NEXT_LAYER,
-)
+from hyperflare_recipes.components.weight_gather import BOUND_NEXT_LAYER
 from .attention import AttentionGeometry, AttentionIndices, CompressionGeometry, ShardAttentionInputs
 from .decoder import (
     _PacedPendingMlpB,
@@ -832,11 +829,11 @@ def _stage_namespace_exclude(
 ) -> tuple[str, ...]:
     """Compute per-stage ``namespace_exclude`` from the layers executed in this stage."""
     excluded = set(base_exclude)
-    if not allow_cute_megakernel or not any(getattr(l, "cute_megakernel", None) is not None for l in layers):
+    if not allow_cute_megakernel or not any(getattr(layer, "cute_megakernel", None) is not None for layer in layers):
         excluded.add("cute_megakernel")
-    if not allow_steering or not any(getattr(l, "steering", None) is not None for l in layers):
+    if not allow_steering or not any(getattr(layer, "steering", None) is not None for layer in layers):
         excluded.add("steering")
-    if not allow_moe_offload or not any(_layer_has_parked_experts(l) for l in layers):
+    if not allow_moe_offload or not any(_layer_has_parked_experts(layer) for layer in layers):
         excluded.add("tiered_moe_offload")
         excluded.add("tiered_moe_weights")
     return tuple(sorted(excluded))
@@ -879,7 +876,6 @@ def _attention_sig(attn) -> tuple:
         bool(getattr(attn, "is_candidate_producer", False)),
         bool(getattr(attn, "uses_candidates", False)),
         getattr(attn, "indexer_query_rows", None),
-        getattr(attn, "index_exchange", None) is not None,
         bool(getattr(attn, "dedup_map_indexed", False)),
         bool(getattr(attn, "mla_uses_request_page_table", False)),
         bool(getattr(attn, "mla_fuses_mxfp8_wo", False)),
@@ -1038,13 +1034,13 @@ def _layer_structural_signature(
         bool(getattr(layer, "engram_early_kconcat_prefetch", False)),
         bool(getattr(layer, "engram_dma_opt", False)),
         bool(getattr(layer, "overlap_l1_engram_w4a8", False)),
-        bool(getattr(layer, "w32_engram_overlap", False)),
-        bool(getattr(layer, "w321_engram_dma_decouple", False)),
-        bool(getattr(layer, "w322_decollide_eng1_mlp0", False)),
-        int(getattr(layer, "w322_pace_engram_cr_mlp1", 0)),
-        bool(getattr(layer, "w322_decollide_l0_qb_h2d", False)),
-        bool(getattr(layer, "w322_hide_wob_pre_qb", False)),
-        bool(getattr(layer, "w322_defer_l0_blk0", False)),
+        bool(getattr(layer, "overlap_engram_lookup", False)),
+        bool(getattr(layer, "decouple_engram_dma", False)),
+        bool(getattr(layer, "decollide_engram1_mlp0", False)),
+        int(getattr(layer, "pace_engram_cr_mlp1", 0)),
+        bool(getattr(layer, "decollide_l0_qb_h2d", False)),
+        bool(getattr(layer, "hide_wob_before_qb", False)),
+        bool(getattr(layer, "defer_l0_engram_blk0", False)),
         getattr(layer, "boundary", None) is not None,
         bool(getattr(layer, "has_image_mask", False)),
         bool(getattr(layer, "has_valid_tokens", False)),
@@ -5190,6 +5186,7 @@ class _RowShardStemStage:
                     staged_host_rows.handle,
                     copy_stream_h,
                     True,
+                    bool(staged_host_rows.host_vmm),
                 )
             else:
                 raw_a = staged_host_rows.copy_half_a(s_tok, device=dev)
@@ -5210,7 +5207,7 @@ class _RowShardStemStage:
             and getattr(decoder, "decollide_l0_h2d", False)
             and (
                 not getattr(decoder, "l0_decouple_qb", False)
-                or getattr(decoder, "w322_decollide_l0_qb_h2d", False)
+                or getattr(decoder, "decollide_l0_qb_h2d", False)
             )
             and getattr(self.layer0, "row_shard_dma", False)
         )
@@ -5340,6 +5337,7 @@ class _RowShardStemStage:
                         staged_host_rows.handle,
                         copy_stream_h,
                         False,
+                        bool(staged_host_rows.host_vmm),
                     )
 
                 if not decollide_l0:
@@ -6398,8 +6396,8 @@ class StagedRowShardPrefillForward(_StagedForwardBase):
             return None
 
         uses_non_zc_paced = any(
-            getattr(l, "pace_mlp_b", False) and not getattr(l, "pace_mlp_b_zero_copy", False)
-            for l in enc_layers
+            getattr(layer, "pace_mlp_b", False) and not getattr(layer, "pace_mlp_b_zero_copy", False)
+            for layer in enc_layers
         )
         rs_carry_layout = _RowShardCarryLayout(
             shard_tokens=int(decoder.shard_tokens),

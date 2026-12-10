@@ -256,8 +256,6 @@ class ModelWeights:
 
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
-    _retain_linear_scale_rows: bool = False
-
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
@@ -290,7 +288,13 @@ class DeepSeekWeightLoader(BlockFP8WeightLoader):
             and mem is not None
             and mem.engram_projection_gather
         )
-        super().__init__(manifest, device, progress=progress, prefixes=prefixes)
+        super().__init__(
+            manifest,
+            device,
+            progress=progress,
+            prefixes=prefixes,
+            retain_linear_scale_rows=False,
+        )
         self.config = ModelConfig.load(manifest.metadata_path)
         self.shard = shard
         self._expert_scale_scratch = {}
