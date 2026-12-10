@@ -838,7 +838,7 @@ class PreparationConfig(BasePreparationConfig):
         if kept is None:
             return ladder
         allowed = set(ladder)
-        allowed.update((16, 32, 64))
+        allowed.update((16, 32, 64, 128))
         if self.prefill_chunk_size % 768 == 0:
             allowed.update(range(768, self.prefill_chunk_size + 1, 768))
         if self.prefill_chunk_size % 512 == 0:
