@@ -11,8 +11,19 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   (95.3 GiB stored / 68.5 GiB device, TP1/2/4, 262,144-token context, 64-token
   pages); `qwen4-35b-a3b` -> local `/data/models/Qwen4-35B-A3B-NVFP4` (32.6 GiB
   stored / 21.9 GiB device, TP1/2/4, 1,048,576-token context, 64-token pages).
-- **Precision and PLE tables:** FP8 E4M3 KV pages with BF16 QSA selector keys.
-  Checkpoints may store `lm_head` in BF16 or checkpoint-native MXFP8
+- **Precision and PLE tables:** FP8 E4M3 KV pages with BF16 QSA selector keys by
+  default. Opt-in `--kv-cache-format nvfp4_4o6kv` instead stores each 64-token
+  QSA page as block-16 4-or-6-bit NVFP4 `uint8` key/value planes plus paired
+  E4M3 scale pages, saving 28,672 page bytes per QSA layer at TP1 and 14,336 at
+  TP2/TP4. `qwen38`/`qwen4_35b` keep their own `--kv-cache-format` rather than
+  the shared `--kv-cache-dtype fp8|nvfp4` (`KvCacheDtypeParameters`, block-16
+  `nvfp4_4o6k` on 128-token-page D=128 recipes): the QSA kernel format string is
+  `nvfp4_4o6kv` and its pages are 64 tokens at `head_dim=256`, which
+  `KvCacheDtypeParameters` rejects. The QSA-specific flag is a deliberate
+  carve-out next to the shared `--kv-cache-dtype nvfp4`; `docs/TODO.txt` tracks
+  it and the outstanding maintainer disposition of that naming divergence.
+- **Vocabulary heads:** Checkpoints may store `lm_head` in BF16 or
+  checkpoint-native MXFP8
   (`quant_algo: "MXFP8"` with `group_size: 32` or `weight_block_size: [1, 32]`);
   native MXFP8 vocabulary heads are
   loaded directly and shared across target decoding, prompt logprobs, prefix
@@ -68,6 +79,14 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   - `--steering-sidecar PATH`: removes up to two orthonormal directions from
     attention outputs scaled per request by `core_parameters.steering_scale` in
     `[0, 1]`.
+  - `--kv-cache-format {fp8,nvfp4_4o6kv}` (default `fp8`): stores paged QSA KV
+    caches as block-16 4-or-6 NVFP4 `uint8` key/value planes with paired E4M3
+    scale pages. Requires SM120/SM121, rejects checkpoints carrying calibrated
+    FP8 `k_proj.k_scale`/`v_proj.v_scale` tensors, and disables the fused MRoPE
+    KV write so `paged_kv_write` fills all four page planes. `fp8` is bit
+    identical to the previous default (and its `CodecEncoding`, tuning
+    identity, and page accounting are unchanged); `nvfp4_4o6kv` classifies data
+    and scale pages as `CodecEncoding.BYTES` and separates the tuning identity.
 - **YaRN context scaling (`qwen3.8-flash`):** Copy or link the snapshot into a
   local directory and add `"rope_type": "yarn"`, `"factor"` (up to `4.0` for
   `1,048,576` tokens, 64-aligned), and `"original_max_position_embeddings":
@@ -101,7 +120,12 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   exported-core serving + `--reuse-weights` reload are verified on GB10; TP4,
   `qwen4-35b-a3b` RoCE sharded QSA, SM120 TP2 A4 prefill, and checkpoint-native
   MXFP8 `lm_head` GPU export and serving remain open in
-  [docs/TODO.txt](../TODO.txt).
+  [docs/TODO.txt](../TODO.txt). `--kv-cache-format nvfp4_4o6kv` is qualified
+  for `qwen4-35b-a3b` TP1 on SM120 (RTX 5090, DFlash2 + CSF + online MXFP8):
+  live VRAM KV `786,432 -> 1,376,256` tokens, GSM8K-1319 `1,280/1,319` against
+  `1,274/1,319` for FP8, and 1M-token needle/RULER suites at 100%. TP2/TP4
+  sharded QSA, classic MTP, `qwen38` (`qwen3.8-flash`), and SM121 are not yet
+  qualified and are tracked in [docs/TODO.txt](../TODO.txt).
 
 ## `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`)
 

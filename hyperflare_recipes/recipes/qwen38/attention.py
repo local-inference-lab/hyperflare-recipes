@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from functools import partial
 
 import torch
@@ -30,6 +30,7 @@ from ignition.preparation.scratch import ScratchArena, planned_scratch, prime_ow
 from ignition.preparation.tuning import declare, register_finalizer
 
 from .attention_overlap import ConcurrentAttention, FunctionalQSA
+from .geometry import KV_FORMATS, nvfp4_page_scale_shapes, qsa_cache_format_kwargs, uses_nvfp4_kv
 from .qsa_sharded import (
     COMPRESS_RATIO,
     DEFAULT_SCORE_WORKSPACE_BYTES,
@@ -178,23 +179,61 @@ class QSAState:
     raw_rope_positions: torch.Tensor
     raw_interval_start_positions: torch.Tensor
 
+    @property
+    def kv_format(self) -> str:
+        return "fp8"
+
+    def _page_pools(self) -> tuple[tuple[str, torch.Tensor, str], ...]:
+        """Page-indexed cache pools as (field, tensor, storage label) in field order."""
+        return (("main_k_cache", self.main_k_cache, "key"),
+                ("main_v_cache", self.main_v_cache, "value"),
+                ("compressed_k_cache", self.compressed_k_cache, "selector"))
+
+    @property
+    def page_field_names(self) -> tuple[str, ...]:
+        return tuple(name for name, _, _ in self._page_pools())
+
+    @property
+    def page_bytes(self) -> int:
+        return sum(getattr(self, name)[0].nbytes for name in self.page_field_names)
+
+    def qsa_binding_tensors(self) -> dict[str, torch.Tensor]:
+        return {field.name: getattr(self, field.name) for field in fields(self)}
+
     @classmethod
     def allocate(cls, *, pages: int, slots: int, device: torch.device,
-                 page_size: int = 64, draft_tokens: int = 0, kv_heads: int = 2) -> QSAState:
+                 page_size: int = 64, draft_tokens: int = 0, kv_heads: int = 2,
+                 kv_format: str = "fp8") -> QSAState:
         if pages <= 0 or slots <= 0:
             raise ValueError("QSA page and state capacities must be positive")
-        geometry = qsa.cache_requirements(main_page_size=page_size, position_axes=3, kv_heads=kv_heads,
-                                         max_speculative_tokens=draft_tokens, kv_dtype=torch.float8_e4m3fn)
+        if kv_format not in KV_FORMATS:
+            raise ValueError(f"unsupported QSA KV cache format: {kv_format!r}")
+        geometry = qsa.cache_requirements(
+            main_page_size=page_size, position_axes=3, kv_heads=kv_heads,
+            max_speculative_tokens=draft_tokens,
+            **qsa_cache_format_kwargs(kv_format),
+        )
         def zeros(shape, dtype=torch.bfloat16):
             return torch.zeros(shape, device=device, dtype=dtype)
         def invalid(shape):
             return torch.full(shape, -1, device=device, dtype=torch.int64)
-        return cls(zeros((pages, *geometry.main_k_page_shape), geometry.kv_dtype),
-                   zeros((pages, *geometry.main_v_page_shape), geometry.kv_dtype),
-                   zeros((pages, *geometry.compressed_page_shape)),
-                   zeros((slots, *geometry.raw_k_ring_shape)),
-                   invalid((slots, *geometry.raw_logical_positions_shape)),
-                   invalid((slots, *geometry.raw_rope_positions_shape)), invalid((slots,)))
+        base = (
+            zeros((pages, *geometry.main_k_page_shape), geometry.kv_dtype),
+            zeros((pages, *geometry.main_v_page_shape), geometry.kv_dtype),
+            zeros((pages, *geometry.compressed_page_shape)),
+            zeros((slots, *geometry.raw_k_ring_shape)),
+            invalid((slots, *geometry.raw_logical_positions_shape)),
+            invalid((slots, *geometry.raw_rope_positions_shape)),
+            invalid((slots,)),
+        )
+        if uses_nvfp4_kv(kv_format):
+            k_scale_page, v_scale_page, scale_dtype = nvfp4_page_scale_shapes(geometry)
+            return NVFP4QSAState(
+                *base,
+                main_k_scales=zeros((pages, *k_scale_page), scale_dtype),
+                main_v_scales=zeros((pages, *v_scale_page), scale_dtype),
+            )
+        return cls(*base)
 
     def resize_pages_for_preparation(self, pages: int, *, metadata_mode=None, storage=None, prefix="", backed_pages=None) -> QSAState:
         """Allocate final page pools while retaining fixed raw selector slots.
@@ -203,6 +242,14 @@ class QSAState:
         native execution. Rebind each prepared attention operator and recapture
         its graphs before use. Page contents are empty after this operation.
         """
+        pools = self._resize_page_pools(pages, metadata_mode=metadata_mode, storage=storage,
+                                        prefix=prefix, backed_pages=backed_pages)
+        return type(self)(pools["main_k_cache"], pools["main_v_cache"], pools["compressed_k_cache"],
+                          self.raw_k_ring, self.raw_logical_positions, self.raw_rope_positions,
+                          self.raw_interval_start_positions)
+
+    def _resize_page_pools(self, pages, *, metadata_mode=None, storage=None, prefix="", backed_pages=None) -> dict[str, torch.Tensor]:
+        """Allocate replacement page pools for every page-indexed field of this state."""
         if type(pages) is not int or pages <= 0:
             raise ValueError("QSA page capacity must be positive")
         def pages_like(value, name):
@@ -215,9 +262,35 @@ class QSAState:
                 return storage.device_allocate(prefix + name, (pages, *value.shape[1:]), value.dtype,
                     group="KV_PAGES", maximum=pages, units=backed_pages)
             return torch.zeros((pages, *value.shape[1:]), dtype=value.dtype, device=value.device)
-        return type(self)(pages_like(self.main_k_cache, "key"), pages_like(self.main_v_cache, "value"),
-            pages_like(self.compressed_k_cache, "selector"), self.raw_k_ring, self.raw_logical_positions,
-            self.raw_rope_positions, self.raw_interval_start_positions)
+        return {name: pages_like(value, label) for name, value, label in self._page_pools()}
+
+
+@dataclass(frozen=True)
+class NVFP4QSAState(QSAState):
+    """QSAState carrying paired block-16 E4M3 K/V scale pages for NVFP4 KV caches."""
+
+    main_k_scales: torch.Tensor
+    main_v_scales: torch.Tensor
+
+    @property
+    def kv_format(self) -> str:
+        return "nvfp4_4o6kv"
+
+    def _page_pools(self) -> tuple[tuple[str, torch.Tensor, str], ...]:
+        return (("main_k_cache", self.main_k_cache, "key"),
+                ("main_v_cache", self.main_v_cache, "value"),
+                ("main_k_scales", self.main_k_scales, "key-scales"),
+                ("main_v_scales", self.main_v_scales, "value-scales"),
+                ("compressed_k_cache", self.compressed_k_cache, "selector"))
+
+    def resize_pages_for_preparation(self, pages: int, *, metadata_mode=None, storage=None, prefix="", backed_pages=None) -> QSAState:
+        """Allocate final page pools, replacing the packed scale pages alongside data pages."""
+        pools = self._resize_page_pools(pages, metadata_mode=metadata_mode, storage=storage,
+                                        prefix=prefix, backed_pages=backed_pages)
+        return type(self)(pools["main_k_cache"], pools["main_v_cache"], pools["compressed_k_cache"],
+                          self.raw_k_ring, self.raw_logical_positions, self.raw_rope_positions,
+                          self.raw_interval_start_positions,
+                          pools["main_k_scales"], pools["main_v_scales"])
 
 
 @dataclass(frozen=True)
@@ -406,6 +479,10 @@ class PreparedAttention:
         self.q_heads, self.kv_heads = scratch.query.shape[1], scratch.key.shape[1]
         self.cache_only = cache_only
         self.module, self.scratch, self.state = module, scratch, state
+        self.kv_format = getattr(state, "kv_format", "fp8")
+        self.nvfp4_kv = uses_nvfp4_kv(self.kv_format)
+        if self.nvfp4_kv and ("k_scale" in weights or "v_scale" in weights):
+            raise ValueError("NVFP4 KV cache does not accept calibrated FP8 k_scale/v_scale tensors")
         self.metadata, self.rotary = metadata, rotary
         self.tokens = source.shape[0]
         from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextRMSNorm
@@ -448,6 +525,7 @@ class PreparedAttention:
             else _unsharded_score_workspace_bytes(self.tokens, context, source.device)
         )
         caps = qsa.Caps(device=source.device, max_batch=batch, kv_dtype=state.main_k_cache.dtype,
+                        **({"kv_format": self.kv_format} if self.nvfp4_kv else {}),
                         max_raw_state_slots=state.raw_k_ring.shape[0], max_q_rows=self.tokens,
                         max_seq_len=context, num_main_cache_pages=cache_pages,
                         num_compressed_cache_pages=cache_pages,
@@ -530,7 +608,11 @@ class PreparedAttention:
         if not cache_only:
             self.projections["o_proj"] = projection(scratch.gated, weights["o_proj"], scratch.output, "o_proj")
         self.binding_kwargs = {
-            **{field: getattr(state, field) for field in state.__dataclass_fields__},
+            **(
+                state.qsa_binding_tensors()
+                if hasattr(state, "qsa_binding_tensors")
+                else {field: getattr(state, field) for field in state.__dataclass_fields__}
+            ),
             **{field: getattr(metadata, field) for field in
                ("main_block_table", "compressed_block_table", "raw_state_slot_ids")},
             "index_q_norm_weight": persistent_copy(module.indexer.q_layernorm.weight.detach().float()),
@@ -541,10 +623,11 @@ class PreparedAttention:
                     "rope_positions": metadata.rope_positions, "index_query": self.index_query,
                     "raw_index_key": self.index_key}
         self.plan = qsa.plan(caps, invocation=qsa.invocation_from_tensors(caps, **operands))
-        k_descale = weights["k_scale"] if "k_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
-        v_descale = weights["v_scale"] if "v_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
-        self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions,
-            k_descale=k_descale, v_descale=v_descale)
+        self.binding_kwargs.update(output=scratch.attended, selected_positions=scratch.selected_positions)
+        if not self.nvfp4_kv:
+            k_descale = weights["k_scale"] if "k_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
+            v_descale = weights["v_scale"] if "v_scale" in weights else persistent_copy(torch.ones(1, dtype=torch.float32, device=source.device))
+            self.binding_kwargs.update(k_descale=k_descale, v_descale=v_descale)
         self.workspace = workspace
 
         def prepare(materialized):
@@ -564,17 +647,22 @@ class PreparedAttention:
         register_finalizer(session, refresh, workspace=workspace)
         self.writer = paged_kv_write.plan(paged_kv_write.Caps(device=source.device,
             num_kv_heads=self.kv_heads, head_dim_k=256, head_dim_v=256, page_size=page_size,
-            kv_dtype=state.main_k_cache.dtype))
+            kv_dtype=self.kv_format if self.nvfp4_kv else state.main_k_cache.dtype))
         value_output = (
             qkv_output[:, kv_width:].view(self.tokens, self.kv_heads, 256)
             if self._kv_only_proj
             else scratch.projected_v.view(self.tokens, self.kv_heads, 256)
         )
-        self.write_kwargs = {"key": scratch.key, "value": value_output,
-                             "k_cache": state.main_k_cache, "v_cache": state.main_v_cache,
-                             "slot_mapping": metadata.slot_mapping,
-                             "k_scale": self.binding_kwargs["k_descale"],
-                             "v_scale": self.binding_kwargs["v_descale"]}
+        self.write_kwargs = {
+            "key": scratch.key, "value": value_output,
+            "k_cache": state.main_k_cache, "v_cache": state.main_v_cache,
+            "slot_mapping": metadata.slot_mapping,
+            **(
+                {"k_scales": state.main_k_scales, "v_scales": state.main_v_scales}
+                if self.nvfp4_kv
+                else {"k_scale": self.binding_kwargs["k_descale"], "v_scale": self.binding_kwargs["v_descale"]}
+            ),
+        }
         declare(session, (self.writer.request(name=f"{name}.kv_write", prepare_call=lambda materialized:
             PreparedCall(run=lambda: materialized.run(**self.write_kwargs))),))
         concurrent = (not cache_only and self.tokens <= 16 and source.is_cuda and isinstance(workspace, ScratchArena)
@@ -587,7 +675,7 @@ class PreparedAttention:
         # overlaps QKV production, keep b12x's attention. Without stream overlap those rows
         # run the same kernels serially.
         self.sparse = None
-        if (not cache_only and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
+        if (not cache_only and not self.nvfp4_kv and "k_scale" not in weights and "v_scale" not in weights and (use_sharded or not concurrent)
                 and sm103.is_sm103(source.device)
                 and (self.tokens > _SPARSE_ATTENTION_MIN_ROWS or self.tokens <= SPLIT_ROWS)):
             self.sparse = PreparedSparseAttention(scratch.query, state.main_k_cache, state.main_v_cache,
@@ -627,12 +715,14 @@ class PreparedAttention:
 
     def rebind_pages_for_preparation(self, state: QSAState) -> None:
         """Replace only cache page pools before final CUDA graph capture."""
+        if state.kv_format != self.kv_format:
+            raise ValueError("page rebinding must preserve the prepared KV cache format")
         if state.main_k_cache.shape[0] > self.cache_page_capacity:
             raise ValueError("replacement cache exceeds prepared QSA page capacity")
         for name in ("raw_k_ring", "raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions"):
             if getattr(state, name).data_ptr() != getattr(self.state, name).data_ptr():
                 raise ValueError("page rebinding must preserve raw selector state storage")
-        for name in ("main_k_cache", "main_v_cache", "compressed_k_cache"):
+        for name in state.page_field_names:
             before, after = getattr(self.state, name), getattr(state, name)
             if (before.shape[1:] != after.shape[1:] or before.stride() != after.stride()
                     or before.dtype != after.dtype or before.device != after.device):
@@ -647,7 +737,10 @@ class PreparedAttention:
         self.binding = qsa.bind(self.plan, scratch=self.workspace, **self.binding_kwargs)
         if self.sharded is not None:
             self.sharded.rebind_pages_for_preparation(state)
-        self.write_kwargs.update(k_cache=state.main_k_cache, v_cache=state.main_v_cache)
+        self.write_kwargs.update(
+            k_cache=state.main_k_cache, v_cache=state.main_v_cache,
+            **({"k_scales": state.main_k_scales, "v_scales": state.main_v_scales} if self.nvfp4_kv else {}),
+        )
         self.state = state
 
     def functional(self, *, session):
@@ -695,6 +788,8 @@ class PreparedAttention:
     def _can_fuse_mrope_kv_write(
         self, projected: torch.Tensor, metadata, *, need_q_norm: bool = True
     ) -> bool:
+        if self.nvfp4_kv:
+            return False
         k_cache = self.state.main_k_cache
         v_cache = self.state.main_v_cache
         slots = metadata.slot_mapping
@@ -772,10 +867,24 @@ class PreparedAttention:
                 zero_centered=self._qk_norm_zero_centered,
             )
         query, _, key, value = self._prepare_qkv_runtime(projected_qkv, metadata)
-        paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
-            v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
-            k_scale=self.constants.get("k_descale"), v_scale=self.constants.get("v_descale"))
+        self._run_kv_write_runtime(key, value, metadata.slot_mapping)
         return query
+
+    def _run_kv_write_runtime(self, key: torch.Tensor, value: torch.Tensor, slot_mapping: torch.Tensor) -> None:
+        if self.nvfp4_kv:
+            paged_kv_write.run(
+                self.writer, key=key, value=value,
+                k_cache=self.state.main_k_cache, v_cache=self.state.main_v_cache,
+                slot_mapping=slot_mapping,
+                k_scales=self.state.main_k_scales, v_scales=self.state.main_v_scales,
+            )
+            return
+        paged_kv_write.run(
+            self.writer, key=key, value=value,
+            k_cache=self.state.main_k_cache, v_cache=self.state.main_v_cache,
+            slot_mapping=slot_mapping,
+            k_scale=self.constants.get("k_descale"), v_scale=self.constants.get("v_descale"),
+        )
 
     def _prepare_kv_only_and_write_kv_runtime(self, projected_kv: torch.Tensor, metadata) -> None:
         if self._can_fuse_mrope_kv_write(projected_kv, metadata, need_q_norm=False):
@@ -807,9 +916,7 @@ class PreparedAttention:
             zero_centered=self._qk_norm_zero_centered,
         )
         value = projected_kv[:, kv_width:].view(self.tokens, self.kv_heads, 256)
-        paged_kv_write.run(self.writer, key=key, value=value, k_cache=self.state.main_k_cache,
-            v_cache=self.state.main_v_cache, slot_mapping=metadata.slot_mapping,
-            k_scale=self.constants.get("k_descale"), v_scale=self.constants.get("v_descale"))
+        self._run_kv_write_runtime(key, value, metadata.slot_mapping)
 
     def _call_input_proj(self, key: str, source: torch.Tensor, input_encoded_bases):
         proj = self.projections[key]

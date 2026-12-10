@@ -45,7 +45,8 @@ class QSABenchmarkInputs:
                 self.binding[name] = value
             else:
                 shape = ((pages, *value.shape[1:]) if name in
-                         ("main_k_cache", "main_v_cache", "compressed_k_cache") else value.shape)
+                         ("main_k_cache", "main_v_cache", "main_k_scales", "main_v_scales",
+                          "compressed_k_cache") else value.shape)
                 self.binding[name] = torch.empty_strided(shape, value.stride(),
                                                        dtype=value.dtype, device=value.device)
         self.dynamic = {name: torch.empty_strided(value.shape, value.stride(),
@@ -58,8 +59,23 @@ class QSABenchmarkInputs:
             for start in range(0, value.shape[0], chunk):
                 stop = min(start + chunk, value.shape[0])
                 part = value[start:stop]
-                part.copy_(torch.randn(part.shape, dtype=torch.bfloat16, device=device,
-                                       generator=generator).to(value.dtype))
+                if value.dtype == torch.uint8:
+                    part.copy_(torch.randint(0, 256, part.shape, dtype=torch.uint8,
+                                             device=device, generator=generator))
+                else:
+                    part.copy_(torch.randn(part.shape, dtype=torch.bfloat16, device=device,
+                                           generator=generator).to(value.dtype))
+        for name in ("main_k_scales", "main_v_scales"):
+            if name not in self.binding:
+                continue
+            value = self.binding[name]
+            chunk = 256
+            for start in range(0, value.shape[0], chunk):
+                stop = min(start + chunk, value.shape[0])
+                part = value[start:stop]
+                scales = (torch.rand(part.shape, dtype=torch.float32, device=device,
+                                     generator=generator) * 0.9 + 0.1).to(torch.float8_e4m3fn)
+                part.copy_(scales.view(torch.uint8) if value.dtype == torch.uint8 else scales)
         for name in ("query", "index_query", "raw_index_key"):
             self.dynamic[name].normal_(generator=generator)
         bounds = torch.arange(caps.max_batch + 1, device=device).clamp_max(active) * rows // active

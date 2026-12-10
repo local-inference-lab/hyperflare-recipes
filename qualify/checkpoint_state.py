@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+FP8_PAGE_FIELDS = ("main_k_cache", "main_v_cache", "compressed_k_cache")
+
 
 def _equal(left, right):
     import torch
@@ -13,6 +15,11 @@ def _equal(left, right):
     return (left.shape == right.shape and left.dtype == right.dtype
             and torch.equal(left.contiguous().reshape(-1).view(torch.uint8),
                             right.contiguous().reshape(-1).view(torch.uint8)))
+
+
+def _page_field_names(cache):
+    """Page-indexed cache fields, falling back to the FP8 triple for partial stub caches."""
+    return getattr(cache, "page_field_names", FP8_PAGE_FIELDS)
 
 
 def checkpoint_transfer_checks(pool, caches, *, slot, snapshot, pages, consumed, accepted=1):
@@ -23,6 +30,8 @@ def checkpoint_transfer_checks(pool, caches, *, slot, snapshot, pages, consumed,
     incomplete compressed groups, and invalid raw-ring entries are excluded.
     """
     import torch
+
+    from hyperflare_recipes.recipes.qwen38.state import BOUNDARY_PAGE_FIELDS
 
     if (type(slot) is not int or not 0 <= slot < 4
             or type(snapshot) is not int or snapshot < 0
@@ -68,10 +77,11 @@ def checkpoint_transfer_checks(pool, caches, *, slot, snapshot, pages, consumed,
         page = pages[consumed // 64]
         if not 0 <= page < cache.main_k_cache.shape[0]:
             raise ValueError("checkpoint tail page lies outside the prepared cache")
-        for region, attribute, count in (
-                ("boundary_key", "main_k_cache", tail),
-                ("boundary_value", "main_v_cache", tail),
-                ("boundary_selector", "compressed_k_cache", tail // 4)):
+        for attribute in _page_field_names(cache):
+            region, tokens_per_record = BOUNDARY_PAGE_FIELDS[attribute]
+            count = tail // tokens_per_record
+            # A zero count leaves both slices empty, so empty tails still compare equal and the
+            # check key set stays endpoint-independent.
             source = getattr(cache, attribute)[page, :count].cpu()
             saved = pool.region(prefix + region)[frozen, :count].cpu()
             checks[prefix + region] = _equal(source, saved)

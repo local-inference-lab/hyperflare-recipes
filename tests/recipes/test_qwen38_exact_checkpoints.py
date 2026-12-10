@@ -22,6 +22,25 @@ CUDA = pytest.mark.skipif(os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
                          reason="requires an explicitly assigned CUDA device")
 
 
+def _nvfp4_kv_supported() -> bool:
+    """Whether the installed flashinfer/b12x accepts the 64-token `nvfp4_4o6kv` QSA KV format."""
+    from hyperflare_recipes.recipes.qwen38.recipe import check_nvfp4_kv_support
+
+    try:
+        check_nvfp4_kv_support()
+    except ValueError:
+        return False
+    return True
+
+
+# Locked installs before local-inference-lab/flashinfer#339 cannot allocate these caches;
+# default `fp8` coverage stays unmarked and must pass on every pinned FlashInfer revision.
+NVFP4_KV = pytest.mark.skipif(
+    not _nvfp4_kv_supported(),
+    reason="installed flashinfer/b12x lacks nvfp4_4o6kv QSA KV support (local-inference-lab/flashinfer#339)",
+)
+
+
 def launch(kernel, grid, args, device):
     if device == "cpu":
         InterpretedFunction(kernel.fn)[grid](*args)
@@ -29,11 +48,23 @@ def launch(kernel, grid, args, device):
         kernel[grid](*args, num_warps=4)
 
 
-def endpoint_case(endpoint, device):
+def page_pool_specs(geometry, kv_format):
+    """Checkpoint page pools as (shape, dtype) in layout order for one packed KV format."""
+    specs = [(geometry.main_k_page_shape, geometry.kv_dtype),
+             (geometry.main_v_page_shape, geometry.kv_dtype)]
+    if kv_format == "nvfp4_4o6kv":
+        specs += [(geometry.main_k_scale_page_shape, geometry.main_scale_dtype),
+                  (geometry.main_v_scale_page_shape, geometry.main_scale_dtype)]
+    return [*specs, (geometry.compressed_page_shape, torch.bfloat16)]
+
+
+def endpoint_case(endpoint, device, kv_format="fp8"):
     """Use real cache page shapes with private restored pages and retained shared pages."""
     from b12x.attention import qsa
-    geometry = qsa.cache_requirements(main_page_size=64, position_axes=3, max_speculative_tokens=7,
-                                      kv_dtype=torch.float8_e4m3fn)
+    geometry = qsa.cache_requirements(
+        main_page_size=64, position_axes=3, max_speculative_tokens=7,
+        **({"kv_format": "nvfp4_4o6kv"} if kv_format == "nvfp4_4o6kv" else {"kv_dtype": torch.float8_e4m3fn}),
+    )
     ring = geometry.raw_ring_capacity
     fields = (("raw_keys", geometry.raw_k_ring_shape, torch.bfloat16),
               ("raw_positions", (ring,), torch.int64),
@@ -86,9 +117,7 @@ def endpoint_case(endpoint, device):
         # Snapshot physical slot2; restore physical slot1, distinct private pages.
         if required:
             tables[2, logical], tables[1, logical] = 1, 3
-        for shape, dtype in ((geometry.main_k_page_shape, geometry.kv_dtype),
-                             (geometry.main_v_page_shape, geometry.kv_dtype),
-                             (geometry.compressed_page_shape, torch.bfloat16)):
+        for shape, dtype in page_pool_specs(geometry, kv_format):
             size = torch.tensor(shape).prod().item() * dtype.itemsize
             cache = torch.arange(6, device=device).to(dtype).view(6, *([1] * len(shape))).expand(6, *shape).contiguous()
             pointers = torch.tensor([[cache.data_ptr(), offset]], dtype=torch.int64, device=device)
@@ -154,20 +183,28 @@ def endpoint_case(endpoint, device):
     assert torch.equal(backing[5], immutable)
 
 
-@pytest.mark.parametrize("endpoint", [1, 2, 3, 15, 63, 64, 65, 66, 67, 127, 128])
-def test_exact_cache_endpoint_cpu(endpoint, monkeypatch):
+_ENDPOINTS = (1, 2, 3, 15, 63, 64, 65, 66, 67, 127, 128)
+_ENDPOINT_CASES = [
+    *(pytest.param("fp8", endpoint, id=f"fp8-{endpoint}") for endpoint in _ENDPOINTS),
+    *(pytest.param("nvfp4_4o6kv", endpoint, id=f"nvfp4_4o6kv-{endpoint}", marks=NVFP4_KV)
+      for endpoint in (1, 65, 127)),
+]
+
+
+@pytest.mark.parametrize("kv_format,endpoint", _ENDPOINT_CASES)
+def test_exact_cache_endpoint_cpu(kv_format, endpoint, monkeypatch):
     def unexpected_cuda_access():
         pytest.fail("CPU cache checks must not access CUDA")
 
     monkeypatch.setattr(torch.cuda, "_lazy_init", unexpected_cuda_access)
-    endpoint_case(endpoint, "cpu")
+    endpoint_case(endpoint, "cpu", kv_format=kv_format)
 
 
 @CUDA
-@pytest.mark.parametrize("endpoint", [1, 2, 3, 15, 63, 64, 65, 66, 67, 127, 128])
-def test_exact_cache_endpoint_cuda_graph(endpoint):
+@pytest.mark.parametrize("kv_format,endpoint", _ENDPOINT_CASES)
+def test_exact_cache_endpoint_cuda_graph(kv_format, endpoint):
     assert os.environ.get("CUDA_VISIBLE_DEVICES")
-    endpoint_case(endpoint, "cuda")
+    endpoint_case(endpoint, "cuda", kv_format=kv_format)
 
 
 def high_page_checkpoint_case(device):

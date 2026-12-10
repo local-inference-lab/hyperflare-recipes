@@ -45,7 +45,15 @@ from hyperflare_recipes.parameters import (
 )
 from .checkpoint_schema import ARCHITECTURE, MODEL_ID, PLE_PREFIX, REVISION, TEXT_GEOMETRY
 from .draft_config import draft_spec
-from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, geometry_for_config
+from .geometry import (
+    KV_FORMATS,
+    QWEN38_GEOMETRY,
+    QWEN4_35B_GEOMETRY,
+    geometry_for_config,
+    nvfp4_kv_page_layer_savings,
+    nvfp4_page_scale_shapes,
+    uses_nvfp4_kv,
+)
 
 # Twelve target sparse-attention layers each store one page; learned drafts add the draft layer's.
 _TARGET_PAGE_LAYERS = 12
@@ -79,6 +87,64 @@ def _target_head_mxfp8_savings(geometry) -> int:
     return bf16_bytes - mxfp8_packed_bytes(geometry.vocab_size, geometry.hidden_size)
 
 
+# Calibrated FP8 K/V projection scales in a checkpoint are incompatible with packed NVFP4 KV pages.
+_CALIBRATED_KV_SCALE_SUFFIXES = (".k_proj.k_scale", ".v_proj.v_scale")
+
+
+def has_calibrated_kv_scales(names) -> bool:
+    """Whether checkpoint tensor names include calibrated FP8 K/V projection scales."""
+    return any(name.endswith(_CALIBRATED_KV_SCALE_SUFFIXES) for name in names)
+
+
+def calibrated_kv_scales_in_index(path: Path) -> bool:
+    """Detect calibrated K/V scales from a safetensors index, failing closed on unreadable metadata."""
+    try:
+        document = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise UsageError(f"{path.name}: cannot read the checkpoint weight map ({error})") from error
+    weight_map = document.get("weight_map") if isinstance(document, Mapping) else None
+    if weight_map is None:
+        return False
+    if not isinstance(weight_map, Mapping):
+        raise UsageError(f"{path.name}: weight_map must map tensor names to shard files")
+    return has_calibrated_kv_scales(weight_map)
+
+
+def check_nvfp4_kv_support(*, kv_heads: int = 2, max_speculative_tokens: int = 0, device=None) -> None:
+    """Fail closed if the installed b12x lacks NVFP4 (4o6kv) QSA KV support.
+
+    Planning-time validation inspects capabilities without a device. Preparation repeats the
+    probe with the rank's device and speculative depth before allocating page pools.
+    """
+    try:
+        from b12x.attention import paged_kv_write, qsa
+
+        requirements = qsa.cache_requirements(
+            main_page_size=64,
+            position_axes=3,
+            kv_heads=kv_heads,
+            max_speculative_tokens=max_speculative_tokens,
+            kv_format="nvfp4_4o6kv",
+        )
+        nvfp4_page_scale_shapes(requirements)
+        if device is not None:
+            paged_kv_write.plan(
+                paged_kv_write.Caps(
+                    device=device,
+                    num_kv_heads=kv_heads,
+                    head_dim_k=256,
+                    head_dim_v=256,
+                    page_size=64,
+                    kv_dtype="nvfp4_4o6kv",
+                )
+            )
+    except (ImportError, TypeError, ValueError, NotImplementedError) as error:
+        raise ValueError(
+            "--kv-cache-format nvfp4_4o6kv: installed flashinfer/b12x does not support"
+            f" NVFP4 (4o6kv) QSA KV cache ({error})"
+        ) from error
+
+
 @dataclass(frozen=True)
 class Qwen38Checkpoint(Checkpoint):
     """Qwen3.8 checkpoint carrying the checkpoint configuration's validated rotary parameters."""
@@ -86,6 +152,7 @@ class Qwen38Checkpoint(Checkpoint):
     rope_parameters: Mapping[str, object] | None = None
     bf16_mtp_experts: bool = False
     mxfp8_lm_head: bool = False
+    has_calibrated_kv_scales: bool = False
 
 
 @dataclass(frozen=True)
@@ -160,6 +227,18 @@ class Qwen38Parameters(RecipeParameters):
         help="store the target vocabulary head as MXFP8 while loading instead of BF16",
         status_label=lambda v: f"target head {v.upper()}" if v else None,
     )
+    kv_cache_format: str = param(
+        "fp8",
+        flag="--kv-cache-format",
+        metavar="FORMAT",
+        choices=KV_FORMATS,
+        group="capacity and compression",
+        manifest_key="kv_cache_format",
+        dict_key="kv_cache_format",
+        scope=ParameterScope.DEPLOYMENT,
+        help="paged QSA KV cache storage format (fp8 or nvfp4_4o6kv)",
+        status_label=lambda v: f"KV cache {v}" if v != "fp8" else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -230,6 +309,43 @@ class Qwen38Parameters(RecipeParameters):
             self.speculation is None or (self.speculation.method or "mtp") != "mtp"
         ):
             raise UsageError("--mtp-expert-quantization requires --speculative-method mtp")
+        if self.kv_cache_format not in KV_FORMATS:
+            supported = ", ".join(KV_FORMATS)
+            raise UsageError(
+                f"--kv-cache-format {self.kv_cache_format!r} is not supported; supported formats: {supported}"
+            )
+        if uses_nvfp4_kv(self.kv_cache_format):
+            if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
+                raise UsageError(f"--kv-cache-format {self.kv_cache_format} requires SM120/121 GPUs")
+            if isinstance(context.checkpoint, Qwen38Checkpoint) and context.checkpoint.has_calibrated_kv_scales:
+                raise UsageError(
+                    f"--kv-cache-format {self.kv_cache_format} cannot be used with checkpoints carrying "
+                    "calibrated FP8 k_scale/v_scale tensors"
+                )
+            mtp = self.speculation is not None and (self.speculation.method or "mtp") == "mtp"
+            kv_heads = max(1, geometry.num_key_value_heads // (context.world_size or 1))
+            try:
+                # Planning inspects capabilities without binding to a GPU; preparation repeats
+                # the probe with the rank's device and speculative depth.
+                check_nvfp4_kv_support(kv_heads=kv_heads, max_speculative_tokens=7 if mtp else 0)
+            except ValueError as error:
+                raise UsageError(str(error)) from error
+
+    def adjust_rank_costs(self, costs, context: ParameterContext):
+        costs = super().adjust_rank_costs(costs, context)
+        if uses_nvfp4_kv(self.kv_cache_format) and context.world_size:
+            g = _geometry_for_context(context)
+            per_layer = nvfp4_kv_page_layer_savings(g, context.world_size)
+            target_layers = len(g.qsa_layers)
+            has_mtp = self.speculation is not None and (self.speculation.method or "mtp") == "mtp"
+            page_savings = (target_layers + int(has_mtp)) * per_layer
+            state_savings = (target_layers + (2 if has_mtp else 0)) * per_layer
+            return replace(
+                costs,
+                page_bytes=costs.page_bytes - page_savings,
+                state_row_bytes=costs.state_row_bytes - state_savings,
+            )
+        return costs
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
@@ -421,13 +537,18 @@ def inspect_replacement(metadata, replacement):
             })
         else:
             values["scale_compressed_device_bytes"] = MappingProxyType({})
-    if values == original and not bf16_mtp_experts and not mxfp8_lm_head:
+    has_calibrated_kv_scales = False
+    index_path = metadata / "model.safetensors.index.json"
+    if index_path.is_file():
+        has_calibrated_kv_scales = calibrated_kv_scales_in_index(index_path)
+    if values == original and not bf16_mtp_experts and not mxfp8_lm_head and not has_calibrated_kv_scales:
         return None
     return Qwen38Checkpoint(
         **values,
         rope_parameters=MappingProxyType(dict(text["rope_parameters"])),
         bf16_mtp_experts=bf16_mtp_experts,
         mxfp8_lm_head=mxfp8_lm_head,
+        has_calibrated_kv_scales=has_calibrated_kv_scales,
     )
 
 

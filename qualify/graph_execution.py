@@ -262,7 +262,7 @@ def verify_prepared_scratch_arena(model, decoders, owners, evidence):
                         "scratch", "prepared_index_query", "scores", "eligible_group_counts", "merge_lengths",
                         "topk_values", "topk_group_ids", "topk_values_b", "topk_group_ids_b",
                         "partial_output", "partial_lse", "output_lse"),
-                        external_fields=("main_k_cache", "main_v_cache", "compressed_k_cache", "raw_k_ring", "output", "selected_positions"))
+                        external_fields=(*attention.state.page_field_names, "raw_k_ring", "output", "selected_positions"))
                     audit.view(name + ".qsa.workspace", attention.workspace)
                 else:
                     raise AssertionError(f"{name} has an unknown attention type")
@@ -438,6 +438,8 @@ class MutableReset:
                 pristine[offset:offset + tensor.nbytes].copy_(raw[offset:offset + tensor.nbytes].cpu())
 
     def reset(self, *, executor=None):
+        import torch
+
         if self.model.consumed and executor is None:
             raise RuntimeError("Python reset is forbidden after native ownership handoff")
         if executor is not None:
@@ -448,13 +450,20 @@ class MutableReset:
             device.copy_(pristine)
         for name, pristine in self.pristine_request.items():
             getattr(self.requests, name).copy_(pristine)
+        packed = torch.uint8
         for layer in self.cache.values():
-            for name in ("main_k_cache", "main_v_cache", "compressed_k_cache", "raw_k_ring"):
-                getattr(layer, name).fill_(0.125)
+            for name in (*layer.page_field_names, "raw_k_ring"):
+                tensor = getattr(layer, name)
+                if tensor.dtype != packed:
+                    tensor.fill_(0.125)
+                elif name.endswith("_scales"):
+                    tensor.fill_(0x38)  # E4M3 1.0 keeps packed scale pages positive and finite.
+                else:
+                    tensor.fill_(0x3D)  # Nonzero packed 4-or-6 nibble pairs.
             for name in ("raw_logical_positions", "raw_rope_positions", "raw_interval_start_positions"):
                 getattr(layer, name).fill_(-1)
         self.features.arena.fill_(-0.125)
-        __import__("torch").cuda.synchronize(self.model.device)
+        torch.cuda.synchronize(self.model.device)
 
     def hashes(self):
         result = {name: {"nbytes": cpu.numel(), "sha256": sha256(byte_view(device.cpu()))}

@@ -271,6 +271,23 @@
 [ ] Qualify Qwen3.8 Flash at TP4 end to end: export and native serving through
     flare run. See docs/models/qwen38.md.
 
+[ ] Run the Layer-2 SM120 GPU checks for the opt-in
+    `--kv-cache-format nvfp4_4o6kv` QSA KV cache on the RTX 5090 host: the
+    `test_qwen38_exact_checkpoints.py` CUDA cases, the single-GPU `*_cuda.py`
+    QSA cases, and the edited `qualify/checkpoint_state.py`,
+    `qualify/graph_execution.py`, and `scripts/diagnose_prefix_replay.py`
+    checkpoint-transfer and prefix-replay paths. CPU planning and the reference
+    suites pass, but docs/design-review.md requires the affected Layer-2 GPU
+    checks before this path is called qualified. Unqualified TP2/TP4, classic
+    MTP, `qwen38`, and SM121 targets stay open.
+
+[ ] Post or waive the `qwen4_35b` NVFP4 KV correctness A/Bs against FP8 KV cache
+    (GPQA, tool-eval-bench, hotel lights, estonia) that maintainer @original-el8
+    requested, and record the maintainer disposition of the `duplicate` label
+    and of `--kv-cache-format nvfp4_4o6kv` living beside the shared
+    `--kv-cache-dtype nvfp4` flag from merged #276 (64-token `head_dim=256` QSA
+    pages versus 128-token D=128 pages; see docs/models/qwen38.md).
+
 [ ] Qualify device-gated vocabulary-parallel proposal steps in native
     DeepSeek V4.1 exports. Replay transitions from zero drafts to full
     depth with mixed per-request limits. Compare tokens, probabilities,
@@ -499,3 +516,13 @@
     classic MTP (`--speculative-method mtp`), `--prompt-logprobs`, and
     SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
     supported target pass exported-core qualification.
+
+[ ] Qualify `--kv-cache-format nvfp4_4o6kv` beyond the measured RTX 5090 TP1
+    `qwen4-35b-a3b` run (DFlash2 + CSF + online MXFP8): export and serve
+    `qwen3.8-flash` (262,144-token context, SM120 and SM121), TP2/TP4 sharded
+    QSA over RoCE, classic MTP (`--speculative-method mtp`) draft boundary
+    scale pages, the `*_cuda.py` overlap suites, and the checkpoint-transfer and
+    prefix-replay qualification harnesses. Byte accounting, codec layout,
+    scale-page snapshot/restore, and the default-`fp8` invariant are covered by
+    CPU unit tests; close when each target passes exported-core qualification
+    with matched FP8 baselines and recorded FlashInfer/ignition pins.

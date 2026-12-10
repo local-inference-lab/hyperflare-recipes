@@ -7,6 +7,44 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
+
+KV_FORMATS: tuple[str, ...] = ("fp8", "nvfp4_4o6kv")
+
+
+def uses_nvfp4_kv(kv_cache_format: str) -> bool:
+    """Whether a recipe KV cache format stores packed NVFP4 page planes plus paired scales."""
+    return kv_cache_format == "nvfp4_4o6kv"
+
+
+def qsa_cache_format_kwargs(kv_cache_format: str) -> dict:
+    """b12x `qsa.cache_requirements` format keyword arguments for a recipe KV cache format."""
+    if uses_nvfp4_kv(kv_cache_format):
+        return {"kv_format": kv_cache_format}
+    if kv_cache_format == "fp8":
+        import torch  # Declarations stay importable without model dependencies.
+
+        return {"kv_dtype": torch.float8_e4m3fn}
+    raise ValueError(f"unsupported Qwen3.8 KV cache format: {kv_cache_format!r}")
+
+
+def nvfp4_page_scale_shapes(requirements) -> tuple[tuple[int, ...], tuple[int, ...], torch.dtype]:
+    """Block-16 key/value scale page shapes and dtype, failing closed when b12x omits them."""
+    missing = [name for name in ("main_k_scale_page_shape", "main_v_scale_page_shape", "main_scale_dtype")
+               if getattr(requirements, name, None) is None]
+    if missing:
+        raise ValueError("b12x QSA geometry lacks NVFP4 (4o6kv) page scale fields: " + ", ".join(missing))
+    return (tuple(requirements.main_k_scale_page_shape), tuple(requirements.main_v_scale_page_shape),
+            requirements.main_scale_dtype)
+
+
+def nvfp4_kv_page_layer_savings(geometry: QwenGeometry, world_size: int) -> int:
+    """Exact per-QSA-layer page-byte savings from FP8 to block-16 NVFP4 (4o6kv)."""
+    kv_heads = max(1, geometry.num_key_value_heads // world_size)
+    return 64 * kv_heads * 2 * (geometry.head_dim - geometry.head_dim // 2 - geometry.head_dim // 16)
 
 
 @dataclass(frozen=True)

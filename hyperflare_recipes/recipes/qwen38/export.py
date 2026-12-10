@@ -10,5 +10,5 @@ from ignition.preparation.disposable import storage_ranges
 def disposable_ranges(*, cache):
     values = []
     for state in cache.values():
-        values.extend((state.main_k_cache, state.main_v_cache, state.compressed_k_cache, state.raw_k_ring))
+        values.extend(getattr(state, name) for name in (*state.page_field_names, "raw_k_ring"))
     return storage_ranges(values)
