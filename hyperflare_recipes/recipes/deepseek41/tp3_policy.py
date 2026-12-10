@@ -52,7 +52,7 @@ PIN_SMALL_QPROJ: dict[str, dict[str, Any]] = {
         "large_m_unroll": True,
         "target_occupancy": None,
         "programmatic_serialization": True,
-        "evict_first": True,
+        "evict_first": False,
     },
     "q_b": {
         "backend": "cutedsl",
@@ -65,7 +65,7 @@ PIN_SMALL_QPROJ: dict[str, dict[str, Any]] = {
         "large_m_unroll": False,
         "target_occupancy": None,
         "programmatic_serialization": True,
-        "evict_first": True,
+        "evict_first": False,
     },
     "norm": {"programmatic_serialization": True},
 }
@@ -82,7 +82,7 @@ PIN_MID_QKV_NORM: dict[str, dict[str, Any]] = {
         "large_m_unroll": True,
         "target_occupancy": None,
         "programmatic_serialization": True,
-        "evict_first": True,
+        "evict_first": False,
     },
     "q_b": {
         "backend": "cutedsl",
@@ -95,7 +95,7 @@ PIN_MID_QKV_NORM: dict[str, dict[str, Any]] = {
         "large_m_unroll": False,
         "target_occupancy": None,
         "programmatic_serialization": True,
-        "evict_first": True,
+        "evict_first": False,
     },
     "norm": {"programmatic_serialization": True},
 }
@@ -491,25 +491,25 @@ class DecodeFusionPolicy:
             )
 
     def pin_small_qproj_plans(self) -> dict[str, dict[str, Any]]:
-        """Return pinned small-row (<= 8) split-K + PDL + evict_first qkv_a/q_b/norm plans."""
+        """Return pinned small-row (<= 8) split-K + PDL qkv_a/q_b/norm plans."""
         return {
             "qkv_a": {
                 **PIN_SMALL_QPROJ["qkv_a"],
                 "tile_m": self.qkva_tile_m,
                 "split_k_slices": self.qkva_split_k,
-                "evict_first": True,
+                "evict_first": False,
             },
             "q_b": {
                 **PIN_SMALL_QPROJ["q_b"],
                 "tile_m": 16,
                 "tile_n": self.qb_tile_n,
-                "evict_first": True,
+                "evict_first": False,
             },
             "norm": dict(PIN_SMALL_QPROJ["norm"]),
         }
 
     def pin_mid_qkv_norm_plans(self, rows: int) -> dict[str, dict[str, Any]]:
-        """Return pinned split-K + PDL + evict_first qkv_a/q_b/norm plans for 9..96 rows."""
+        """Return pinned split-K + PDL qkv_a/q_b/norm plans for 9..96 rows."""
         qkv_sk = 4 if rows > self.qkv_sk5_max_m else self.qkva_split_k
         qkv_tile_m = max(
             self.qkva_tile_m,
@@ -522,13 +522,13 @@ class DecodeFusionPolicy:
                 **PIN_MID_QKV_NORM["qkv_a"],
                 "tile_m": qkv_tile_m,
                 "split_k_slices": qkv_sk,
-                "evict_first": True,
+                "evict_first": False,
             },
             "q_b": {
                 **PIN_MID_QKV_NORM["q_b"],
                 "tile_m": qb_tile_m,
                 "tile_n": qb_tn,
-                "evict_first": True,
+                "evict_first": False,
             },
             "norm": dict(PIN_MID_QKV_NORM["norm"]),
         }

@@ -541,7 +541,7 @@ def test_row_shard_splits_and_pinned_qproj_plans():
 
     pol = DeepSeek41TP3Policy.resolve(world_size=3, prefill_chunk_size=18432, row_shard_prefill=True, row_shard_attention=True)
     small = pol.decode.pin_small_qproj_plans()
-    assert small["qkv_a"]["split_k_slices"] == 5 and small["qkv_a"]["evict_first"] is True
+    assert small["qkv_a"]["split_k_slices"] == 5 and small["qkv_a"]["evict_first"] is False
     assert small["q_b"]["tile_m"] == 16 and small["norm"]["programmatic_serialization"] is True
 
     mid32 = pol.decode.pin_mid_qkv_norm_plans(32)
