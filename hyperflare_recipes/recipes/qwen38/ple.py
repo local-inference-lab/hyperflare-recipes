@@ -660,7 +660,7 @@ class PLETable:
 
     @classmethod
     def load(cls, manifest, device, *, tokens, progress=None, host_allocator=None):
-        from b12x.sequence import MappedHostAllocation
+        from ignition.preparation.storage_views import MappedHostAllocation
         from ignition.preparation.runtime_core import FileSource
         from ignition.preparation.persistent import persistent_empty
         from .checkpoint import is_compressed_tensors_quantization

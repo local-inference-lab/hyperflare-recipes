@@ -43,6 +43,7 @@ from hyperflare_recipes.components.tiered_moe.packer import (
     validate_offload_checkpoint,
 )
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
+from ignition.components import async_transfer
 from ignition.preparation.execution import AsyncTransferChannel, TunedBinding, TuningGraph
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros
 from ignition.preparation.runtime_core import record_export_graph
@@ -203,7 +204,11 @@ class TieredMoeRuntime:
         self.sfb_bytes = int(getattr(self.layout, "sfb_aligned_bytes", 0))
         self.i_atom = int(getattr(self.layout, "i_atom", 0))
         self.n64_repack = int(bool(getattr(self.layout, "n64_repack", False)))
-        self.control_bytes = 256 + config.ring_capacity * 64 + config.completion_slots * 8
+        self.control_bytes = (
+            async_transfer.HEADER_BYTES
+            + config.ring_capacity * async_transfer.COMMAND_BYTES
+            + config.completion_slots * 8
+        )
         self.prefill_wave_cap = max(1, min(E, config.s_active_max) // 2)
 
         # 1. Runtime-sized DEVICE_POOL (back only prep capacity during capture so oversized models export on 1 GPU).
@@ -259,7 +264,7 @@ class TieredMoeRuntime:
             self.control_tensor = self.control_region.device_view
             self._owns_control_region = False  # Owned by core_storage.host_regions.
         else:
-            from b12x.sequence import MappedHostAllocation
+            from ignition.preparation.storage_views import MappedHostAllocation
 
             self.device_pool = persistent_zeros(pool_shape, dtype=torch.uint8, device=self.device)
             self.control_region = MappedHostAllocation((self.control_bytes,), torch.uint8, self.device)
@@ -484,6 +489,10 @@ class TieredMoeRuntime:
                 )
                 attached_layers.append(attached)
             self.trellis_layer_experts = tuple(attached_layers)
+            # Release the packer's temporary placeholder pool now that every layer references device_pool.
+            if torch.cuda.is_available():
+                with torch.cuda.device(self.device):
+                    torch.cuda.empty_cache()
         elif not self.direct_pool_nvfp4:
             self.ensure_staging()
 

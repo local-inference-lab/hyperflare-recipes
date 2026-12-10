@@ -5,8 +5,9 @@
 """Prepared b12x reductions and gathers embedded in compiled CUDA graphs.
 
 Ranks on one host communicate through b12x PCIe runtimes; ranks on separate
-DGX Sparks through RoCEnante (b12x.comm.roce), whose one-shot all-reduce and
-all-gather are captured in the same graphs. A component given no runtime serves
+DGX Sparks through RoCEnante (`ignition.components.roce`), whose one-shot
+all-reduce and all-gather are captured in the same graphs. A component given
+no runtime serves
 one rank: the reduction or gather is the rank's own values, copied into the
 output its consumers read.
 """
@@ -230,7 +231,7 @@ def packed_broadcast_layout(fields):
 
 def _roce(runtime):
     """True for a RoCEnante runtime joining ranks on separate hosts."""
-    from b12x.comm import roce
+    from ignition.components import roce
 
     return isinstance(runtime, roce.AllReduce)
 
@@ -305,7 +306,7 @@ def _roce_supports_reduce_scatter_addend(runtime, source) -> bool:
 
 def _roce_plan(runtime, coordinator, surface):
     """One fixed RoCEnante plan; every operation's geometry is validated by the runtime at launch."""
-    from b12x.comm import roce
+    from ignition.components import roce
 
     query = roce.query_from_runtime(runtime, surface=surface, call={"dtypes": ("bfloat16",)},
                                     topology="roce_rdma", peer_hosts=coordinator.hosts)
@@ -560,7 +561,7 @@ class PreparedAllReduce:
                     return PreparedCall(
                         run=lambda: state.all_reduce(source, out=output, addend=zero_addend),
                         output=output,
-                        owners=(runtime, zero_addend),
+                        owners=(runtime,),
                     )
                 return PreparedCall(run=lambda: state.all_reduce(source, out=output), output=output,
                                     owners=(runtime,))
@@ -609,7 +610,7 @@ class PreparedAllReduce:
                             run=call.run,
                             output=call.output,
                             capture_safe=call.capture_safe,
-                            owners=(*call.owners, runtime, zero_addend),
+                            owners=(*call.owners, runtime),
                         )
                     return pcie.twoshot_prepared_call(state, payload=source, out=output)
                 state.bind_input(source)
@@ -617,7 +618,7 @@ class PreparedAllReduce:
                     run=((lambda: state.run_plain(source, output, addend=zero_addend))
                          if zero_addend is not None else (lambda: state.run_plain(source, output))),
                     output=output,
-                    owners=(runtime,) if zero_addend is None else (runtime, zero_addend),
+                    owners=(runtime,),
                 )
 
         ranks = tuple(dist.get_process_group_ranks(group))
@@ -696,7 +697,7 @@ def row_shard_surfaces(runtime):
         return True
     if not _roce(runtime):
         return False
-    from b12x.comm.roce import PROXY_ABI_VERSION
+    from ignition.components.roce import PROXY_ABI_VERSION
 
     return (PROXY_ABI_VERSION >= 11
             and hasattr(runtime, "should_reduce_scatter") and hasattr(runtime, "should_gather_shards"))
@@ -907,7 +908,7 @@ class PreparedReduceScatter:
                     return PreparedCall(
                         run=lambda: state.reduce_scatter(source, out=output, addend=zero_addend),
                         output=output,
-                        owners=(runtime, source, output, zero_addend),
+                        owners=(runtime, source, output),
                     )
                 return PreparedCall(run=lambda: state.reduce_scatter(source, out=output), output=output,
                                     owners=(runtime, source, output))

@@ -16,7 +16,7 @@ import torch
 if os.environ.get("FLARE_RUN_CUDA_TESTS") != "1":
     pytest.skip("set FLARE_RUN_CUDA_TESTS=1 to run CUDA tiered MoE kernel tests", allow_module_level=True)
 
-from b12x.sequence import MappedHostAllocation
+from ignition.preparation.storage_views import MappedHostAllocation
 from hyperflare_recipes.components.tiered_moe_kernel import initialize as init_tiered_kernel
 
 ABI_VERSION = 1
