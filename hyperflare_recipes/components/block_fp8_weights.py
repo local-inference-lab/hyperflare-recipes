@@ -71,6 +71,8 @@ def _wo_allocate(*, tiled: bool, retain_scale_rows: bool):
 
 
 class BlockFP8WeightLoader(DirectWeightLoader):
+    _retain_linear_scale_rows: bool = True
+
     def _shared_column_reads(self):
         return None
 
@@ -189,8 +191,12 @@ class BlockFP8WeightLoader(DirectWeightLoader):
         columns = sum(part[0].shape[1] for part in parts) if dim == 1 else parts[0][0].shape[1]
         concatenate = torch.cat if temporary or columns % k_alignment else persistent_cat
         values = concatenate([p[0] for p in parts], dim=dim) if len(parts) > 1 else parts[0][0]
-        # Keep expanded row scales transient so they never leak into the persistent weight pool.
-        scales = torch.cat(
+        retain_rows = bool(getattr(self, "_retain_linear_scale_rows", True))
+        # Keep expanded row scales transient when dropped (retain_scale_rows=False) so they never
+        # leak into the persistent weight pool, and persistent when retained so strict transient()
+        # scopes exit with zero pinned allocations.
+        scale_cat = torch.cat if (temporary or not retain_rows) else concatenate
+        scales = scale_cat(
             [
                 p[1].repeat_interleave(p[2], dim=0).repeat_interleave(p[3] // 32, dim=1)
                 for p in parts
@@ -198,6 +204,8 @@ class BlockFP8WeightLoader(DirectWeightLoader):
             dim=dim,
         )
         options = {} if temporary else {"allocate": persistent_empty}
+        if not retain_rows:
+            options["retain_scale_rows"] = False
         if k_alignment != 128:
             options["k_alignment"] = k_alignment
         return pack_weight(values, scales, recipe="mxfp8", **options)

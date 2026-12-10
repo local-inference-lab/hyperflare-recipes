@@ -256,6 +256,8 @@ class ModelWeights:
 
 
 class DeepSeekWeightLoader(BlockFP8WeightLoader):
+    _retain_linear_scale_rows: bool = False
+
     def __init__(self, manifest, device, *, shard, progress=None, prefixes=None, dspark=False,
                  expert_scale_compression=None, engram_full_projection=None, tiered_packer=None,
                  share_expert_slabs=False, lcm_shards=None, trellismx_source=_UNSET,
