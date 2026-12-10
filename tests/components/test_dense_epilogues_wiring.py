@@ -289,12 +289,13 @@ def test_feature_probes_fall_back_cleanly_on_unmodified_base_b12x(monkeypatch):
 @pytest.mark.parametrize(
     ("rows", "head_dim", "expected"),
     [
-        # q_b (head_dim=512): ON for M <= 1024, OFF for M > 1024
+        # q_b (head_dim=512): ON for M <= 1280, OFF for M > 1280
         (32, 512, True),
         (128, 512, True),
         (512, 512, True),
         (1024, 512, True),
-        (1025, 512, False),
+        (1280, 512, True),
+        (1281, 512, False),
         (2048, 512, False),
         (4096, 512, False),
         # index_q (head_dim=128): ON for M <= 128, OFF for M > 128
