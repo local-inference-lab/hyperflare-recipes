@@ -148,6 +148,7 @@ def _wo_prequantized_scratch_out(
     dst = out[:rows] if out.shape[0] > rows else out
     _run_prequantized_out(
         x_q_values,
+        None,
         x_q_scale_mma.view(torch.uint8),
         weights,
         scale_rows_a,

@@ -4,7 +4,6 @@
 """Populated short/full-context MXFP4 indexer workloads for kernel selection."""
 
 from functools import partial
-import os
 
 import torch
 from b12x.preparation import PreparedCall
@@ -13,7 +12,7 @@ from ignition.preparation.scratch import planned_scratch
 from ignition.preparation.tuning import benchmark_resource
 
 
-_MAX_BENCHMARK_CACHE_BYTES = int(os.environ.get("HYPERFLARE_DS41_INDEXER_BENCH_MIB", "96")) * 1024 * 1024
+_MAX_BENCHMARK_CACHE_BYTES = 96 * 1024 * 1024
 _KEYS_CHUNK_BYTES = 16 * 1024 * 1024
 
 
