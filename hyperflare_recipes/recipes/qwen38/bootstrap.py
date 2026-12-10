@@ -724,7 +724,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             expert_scale_compression=config.expert_scale_compression,
             tiered_packer=tiered.packer,
             include_replicated_row_shard=include_replicated_row_shard,
-            steering_sidecar=config.steering_sidecar,
+            steering_sidecar=config.steering_sidecar, core_storage=core_storage,
             online_mxfp8=target_online_mxfp8,
             target_head_quantization=config.target_head_quantization)
         if config.target_head_quantization is not None and (
@@ -911,6 +911,22 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             from ignition.components.readiness import ReadinessTimings
             table.timings = ReadinessTimings.allocate(frame, 1)
             completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity), device=device)
+            ada_offload_export = (core_storage is not None and config.tiered_moe_offload.enabled
+                                  and g is QWEN4_35B_GEOMETRY and torch.cuda.get_device_capability(device) == (8, 9))
+            if ada_offload_export:
+                # A queued D2H from VRAM on the request return stream can block the
+                # expert copies that the running graph needs on single-engine WDDM.
+                def mapped_result(name, tensor):
+                    region = core_storage.host_allocate(name, tuple(tensor.shape), tensor.dtype)
+                    region.host_view.copy_(tensor)
+                    return region.device_view
+
+                completion = replace(completion,
+                    records=mapped_result("completion_records", completion.records),
+                    logprobs=mapped_result("completion_logprobs", completion.logprobs),
+                    speculative_survival=(mapped_result("completion_speculative_survival", completion.speculative_survival)
+                                          if completion.speculative_survival is not None else None))
+                table.timings.timestamps = mapped_result("readiness_timestamps", table.timings.timestamps)
             features = VisionFeatureState.allocate(device, capacity=slots, image_slots=config.image_concurrency,
                 feature_slot=inputs.vision_feature_slot, width=g.vision_out_hidden_size)
             vision_inputs = VisionInputs.allocate(device)
@@ -1204,6 +1220,13 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 state.memory_capacity[1] = page_capacity
 
         capture_catalog(compile_decoder=compile_decoder, materialize=materialize_cache)
+        if ada_offload_export:
+            from hyperflare_recipes.components.ada_graph_memory import prepare_speculative_graph_memory
+
+            prepare_speculative_graph_memory(
+                [graph for name, graph in graphs.items() if signatures[name].kind == "speculative"],
+                config.kernel_cache,
+            )
         tiered_export = tiered.export_kwargs(
             stream=stream, graph_pool=graph_pool, core_storage=core_storage,
             serving_graph_names=tuple(graphs.keys()),

@@ -78,7 +78,12 @@ __device__ __forceinline__ void st_release_sys_u64(uint64_t* ptr, uint64_t v) {
 }
 
 __device__ __forceinline__ bool is_dev_completions(const ControlHeader* hdr, const uint64_t* dev_comp) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    // Flare publishes expert completion signals to mapped host slots on SM89 WDDM.
+    return false;
+#else
     return (dev_comp != nullptr) && ((hdr->flags & FLAG_DEVICE_COMPLETIONS) != 0);
+#endif
 }
 
 __device__ __forceinline__ uint64_t* completions_ptr(ControlHeader* hdr, uint64_t* dev_comp) {

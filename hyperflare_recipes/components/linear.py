@@ -267,6 +267,20 @@ class UnquantizedProjection:
 
 
 class QuantizedProjection:
+    def __new__(cls, source=None, weight=None, *args, **kwargs):
+        if (source is not None and source.device.type == "cuda"
+                and torch.cuda.get_device_capability(source.device) == (8, 9)):
+            if isinstance(weight, blockscaled.NVFP4LinearWeight) and kwargs.get("activation_mode") == "a16":
+                from .ada_blockscaled import AdaW4A16Projection
+
+                return AdaW4A16Projection(source, weight, *args, **kwargs)
+            if not isinstance(weight, blockscaled.MXFP8LinearWeight):
+                return super().__new__(cls)
+            from .ada_blockscaled import AdaMXProjection
+
+            return AdaMXProjection(source, weight, *args, **kwargs)
+        return super().__new__(cls)
+
     def __init__(
         self,
         source: torch.Tensor,

@@ -103,6 +103,39 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   MXFP8 `lm_head` GPU export and serving remain open in
   [docs/TODO.txt](../TODO.txt).
 
+### Qwen4 NVFP4 offload on RTX 40 series
+
+On Linux with an RTX 4090, use the SM89 exporter for
+`local-inference-lab/Qwen4-35B-A3B-NVFP4`. It places device and mapped host
+allocations below 1 TiB to fit the RTX 4070 SUPER address window.
+The QAD target and DFlash2 drafter share the checkpoint's native MXFP8
+vocabulary head. Ada export requires the SM89 paged attention kernels from
+the FlashInfer feature branch. From the recipes checkout, install the
+branch over the locked environment and use the same Hub cache for download
+and export.
+
+```sh
+git clone --recursive --branch eugr/sm89-qwen4 https://github.com/local-inference-lab/flashinfer.git ../flashinfer-sm89
+git -C ../flashinfer-sm89 checkout --detach 980ae497449763defcae1f20d7b8665d7df59e7c
+python3 scripts/dev_env.py link --flashinfer ../flashinfer-sm89
+
+snapshot=$(hf download --quiet local-inference-lab/Qwen4-35B-A3B-NVFP4 \
+  --revision ec22828e5c35e505b43c195133deb49a97e1c851)
+.venv/bin/python tools/export_qwen4_sm89.py "$snapshot" \
+  --gpus 0 --enable-offload --offload-only --offload-extents-dir "$PWD/extents-ec22828e" \
+  --autotune-effort off --max-concurrency 8 --prefill-chunk-size 4096 \
+  --speculative-method dflash2 --mtp-draft-tokens 5 --speculative-token-capacity 128
+```
+
+For the MTP core with unpacked revision
+`42496ec4a707b56858943534cf3cd5b5aab93f15`, use its own expert extent
+directory and omit `--speculative-method dflash2`.
+
+The GPU writes completion records, log probabilities, speculative survival
+counts and embedding readiness timestamps into mapped host buffers. Speculative
+graphs execute device copies and zero fills on the SMs so the copy engine can
+service expert transfers while a second frame is queued.
+
 ## `qwen38_dense` (`qwen3.8-27b`, `qwen3.8-27b-qad`)
 
 - **Checkpoints (TP1, 262,144-token context, 128-token pages):**

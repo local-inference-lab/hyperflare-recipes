@@ -107,6 +107,15 @@ class PreparedMTPFeedback:
             "hidden_fc_weight": module.fc_hidden.weight,
             "output": output.view(-1, 4, self.hidden_size),
         }
+        self.ada = torch.cuda.get_device_capability(target_hidden.device) == (8, 9)
+        if self.ada:
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+            self.constants = tuple(self.kwargs[key] for key in (
+                "token_norm_weight", "state_norm_weight", "embedding_fc_weight", "hidden_fc_weight"))
+            for weight in self.constants:
+                record_numeric_tensor(weight)
+            self.kwargs = None
+            return
         self.plan = mtp_feedback.plan(
             mtp_feedback.Caps(device=target_hidden.device, max_tokens=target_hidden.shape[0],
                               hidden_size=self.hidden_size),
@@ -134,6 +143,8 @@ class PreparedMTPFeedback:
         register_finalizer(session, finalize, workspace=workspace)
 
     def functional(self, *, session):
+        if self.ada:
+            return self
         register_finalizer(session, self._finalize_functional)
         return self
 
@@ -145,6 +156,16 @@ class PreparedMTPFeedback:
         self.binding = self.kwargs = self.scratch = None
 
     def __call__(self, token_embedding, target_hidden):
+        if self.ada:
+            import torch.nn.functional as F
+            def norm(x, weight):
+                values = x.float()
+                return (values * torch.rsqrt(values.square().mean(-1, keepdim=True) + self.eps)
+                        * (1. + weight.float())).to(x.dtype)
+            token_norm, state_norm, token_fc, state_fc = self.constants
+            token = F.linear(norm(token_embedding, token_norm), token_fc)
+            state = norm(target_hidden.flatten(1), state_norm).view(-1, 4, self.hidden_size)
+            return (F.linear(state, state_fc) + token[:, None, :]).flatten(1)
         from b12x.sequence.mtp_feedback import run_mtp_feedback
 
         output = torch.empty(self.output_layout[0], dtype=self.output_layout[1], device=token_embedding.device)

@@ -690,8 +690,13 @@ class TieredMoeOffloadParameters(ParameterGroup):
                 "--offload-predictor learned requires --offload-predictor-weights PATH "
                 "for models without a published predictor"
             )
-        if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
-            raise UsageError("--enable-offload requires SM120/SM121 packed FP4 experts")
+        capabilities = ((12, 0), (12, 1))
+        if (context.recipe is not None and context.recipe.name == "qwen4_35b"
+                and getattr(context.recipe, "preparation_capabilities", None) == ((8, 9),)):
+            capabilities += ((8, 9),)
+        if any(gpu.capability not in capabilities for gpu in context.gpus):
+            supported = "/".join(f"SM{major}{minor}" for major, minor in capabilities)
+            raise UsageError(f"--enable-offload requires {supported} packed FP4 experts")
         root = context.root
         if root is not None and root.mixed_prefill is not None and root.mixed_prefill.enabled:
             raise UsageError("--enable-offload cannot accompany --mixed-prefill")

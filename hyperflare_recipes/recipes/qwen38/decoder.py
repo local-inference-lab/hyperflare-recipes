@@ -102,7 +102,7 @@ class ModelWeights:
              shard_hyperconnections: bool = False, force_moe_decode_a16: bool = False,
              expert_scale_compression: str | None = None,
              tiered_packer=None, include_replicated_row_shard: bool | None = None,
-             steering_sidecar: str | None = None,
+             steering_sidecar: str | None = None, core_storage=None,
              online_mxfp8: bool = False,
              target_head_quantization: str | None = None) -> ModelWeights:
         device = torch.device(device)
@@ -110,7 +110,9 @@ class ModelWeights:
             raise ValueError("model weights require a CUDA device")
         device = torch.device("cuda", torch.cuda.current_device() if device.index is None else device.index)
         capability = torch.cuda.get_device_capability(device)
-        if capability not in SUPPORTED_CAPABILITIES:
+        ada_offload = (capability == (8, 9) and manifest.geometry.name == "qwen4_35b"
+                       and tiered_packer is not None and shard.world_size == 1)
+        if capability not in SUPPORTED_CAPABILITIES and not ada_offload:
             raise ValueError(f"the Qwen recipe requires {SUPPORTED_ARCHITECTURES}")
         if force_moe_decode_a16 and capability not in ((12, 0), (12, 1)):
             raise ValueError("force_moe_decode_a16 requires SM120/121 packed NVFP4 experts")
@@ -168,7 +170,26 @@ class ModelWeights:
                                    tuple(extents.get(f"{name}.weight") for name in selected), temporary=temporary)
                 packed_down_projection(tree.get_submodule(prefix))
 
-            parameters((f"{TEXT_PREFIX}.embed_tokens.weight",))
+            embedding_name = f"{TEXT_PREFIX}.embed_tokens.weight"
+            if ada_offload and core_storage is not None:
+                from ignition.preparation import provenance
+                from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+                entry = manifest.tensors[embedding_name]
+                region = core_storage.host_allocate(embedding_name, entry.shape, torch.bfloat16)
+                if region.host_view.nbytes != entry.nbytes:
+                    raise ValueError("Qwen input embeddings require checkpoint BF16 storage")
+                with (manifest.snapshot / entry.shard).open("rb") as source:
+                    source.seek(entry.offset)
+                    if source.readinto(region.host_view.view(torch.uint8).numpy()) != entry.nbytes:
+                        raise EOFError(f"incomplete checkpoint tensor {embedding_name}")
+                embedding = region.device_view
+                record_numeric_tensor(embedding)
+                provenance.record(embedding, tensor_name=embedding_name,
+                                  ranges=provenance.ranges_of(None, entry.shape), packing="bfloat16")
+                tree.model.language_model.embed_tokens.weight = torch.nn.Parameter(embedding, requires_grad=False)
+            else:
+                parameters((embedding_name,))
             lm_head_is_quantized = "lm_head" in (getattr(manifest, "quantized_layers", None) or ())
             head = loader.load_linear(
                 "lm_head",

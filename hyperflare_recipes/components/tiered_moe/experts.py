@@ -51,6 +51,22 @@ def _direct_pool_scratch_nbytes(specs: Any) -> int:
     return int(specs[0].nbytes)
 
 
+class _AdaPoolMemoryRequirements:
+    """Zero-arena requirement reported by direct-pool operators that allocate transient scratch."""
+
+    scratch_nbytes: int = 0
+    scratch: Any = None
+
+
+class _AdaPoolPlan:
+    """Lightweight plan stand-in for ScratchArena and ConcurrentSharedExpert when staging is omitted."""
+
+    _prepared: Any = None
+
+    def memory_requirements(self) -> _AdaPoolMemoryRequirements:
+        return _AdaPoolMemoryRequirements()
+
+
 class PreparedTieredRoutedExperts:
     """Drop-in replacement for PreparedRoutedExperts backed by TieredMoeRuntime."""
 
@@ -282,11 +298,16 @@ class PreparedTieredRoutedExperts:
             )
         )
 
+        self._ada_pool = (
+            allow_direct_pool and base_direct_pool_ok and source.device.type == "cuda"
+            and torch.cuda.get_device_capability(source.device) == (8, 9)
+        )
         csf_kwargs: dict[str, Any] = {"csf_inline_scales": True} if self._csf_resident else {}
         self._use_direct_pool_decode = (
             not self.is_tiled_prefill
             and allow_direct_pool
             and base_direct_pool_ok
+            and not self._ada_pool
             and weights.dtype in (torch.float32, torch.bfloat16)
             and fused_moe.nvfp4_decode_tc_direct_pool_supported(
                 k=hidden,
@@ -302,6 +323,7 @@ class PreparedTieredRoutedExperts:
             self.is_tiled_prefill
             and allow_direct_pool
             and base_direct_pool_ok
+            and not self._ada_pool
             and weights.dtype in (torch.float32, torch.bfloat16)
             and hasattr(runtime, "prefill_expert_tile_base")
             and fused_moe.nvfp4_prefill_direct_pool_supported(
@@ -329,7 +351,11 @@ class PreparedTieredRoutedExperts:
             self._csf_w1s_view = None
             self._csf_w2s_view = None
 
-        if self._use_direct_pool_decode:
+        if self._ada_pool:
+            self._use_direct_pool_decode = not self.is_tiled_prefill
+            self.plan = _AdaPoolPlan()
+            self.staged = self._example_local_ids = self._example_local_weights = None
+        elif self._use_direct_pool_decode:
             self.staged = None
             self._example_local_ids = None
             self._example_local_weights = None
@@ -561,13 +587,21 @@ class PreparedTieredRoutedExperts:
     def functional(self, *, session: PreparationSession):
         if self.staged is not None:
             self.staged.functional(session=session)
-        elif self._use_direct_pool_decode or self._use_direct_pool_prefill:
+        elif not self._ada_pool and (self._use_direct_pool_decode or self._use_direct_pool_prefill):
             register_finalizer(
                 session, self._finalize_direct_pool_functional, workspace=self.preparation_arena
             )
         self._example_local_ids = None
         self._example_local_weights = None
         return self
+
+    def _ada_experts(self, source, ids, weights):
+        from hyperflare_recipes.components.ada_pool import nvfp4_pool
+        rt = self.runtime
+        return nvfp4_pool(source, ids, weights, rt.device_pool, rt.active_count, rt.active_expert_ids,
+                            rt.gather_src_slots, self._layer_scales_list, self._direct_pool_inter,
+                            self.s_active, self._slab_bytes,
+                            [0, self._b_w1, self._b_w1+self._b_w2, self._b_w1+self._b_w2+self._b_w1s])
 
     def _finalize_direct_pool_functional(self) -> None:
         self.workspace_nbytes = _direct_pool_scratch_nbytes(self.plan.scratch_specs())
@@ -669,6 +703,8 @@ class PreparedTieredRoutedExperts:
                 raise RuntimeError("direct-pool NVFP4 decode does not accept prequantized MXFP8 activations")
 
             def _run_direct_pool() -> torch.Tensor:
+                if self._ada_pool:
+                    return self._ada_experts(source, local_ids, local_weights).to(source.dtype)
                 scratch = self._direct_pool_scratch(source.device)
                 out_dp = torch.empty(
                     (self.tokens, self._direct_pool_hidden), dtype=source.dtype, device=source.device
@@ -883,6 +919,29 @@ class PreparedTieredRoutedExperts:
             #    alive across the asynchronous auxiliary-stream window (pred_num_valid is persistent).
             rt.join_pending_predict(pending, out)
             return out
+
+        if self._ada_pool:
+            if prequant_a_values is not None or prequant_a_scales is not None:
+                raise ValueError("Ada NVFP4 experts require BF16 source activations")
+            acc = None
+            for start in range(0, E, self.s_active):
+                end = min(start + self.s_active, E)
+                local_ids, local_weights = torch.empty_like(ids), torch.empty_like(weights)
+                _op_demand_and_wait(
+                    rt.dir_meta, rt._state_reads, rt.active_count, rt._active_reads,
+                    ids, weights, num_valid_tokens, local_ids, local_weights,
+                    self._layer_handle, E, self.s_active, start, end, rt.cache_dir,
+                )
+                part = self._ada_experts(source, local_ids, local_weights)
+                if end < E:
+                    _op_prefill_prefetch_tile(
+                        rt.dir_meta, rt._state_reads, part, local_ids,
+                        ids, num_valid_tokens, self._layer_handle, E, end,
+                        min(end + self.s_active, E), rt.cache_dir,
+                    )
+                acc = part if acc is None else acc + part
+            out = acc.to(source.dtype)
+            return (out, None) if defer_join else out
 
         if self._use_direct_pool_prefill:
             if prequant_a_values is not None or prequant_a_scales is not None:

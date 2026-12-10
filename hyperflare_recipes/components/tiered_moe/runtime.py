@@ -58,8 +58,11 @@ def direct_pool_nvfp4_slab_compatible(
     device: torch.device,
     csf_resident: bool,
 ) -> bool:
-    """Return True when ``layout`` satisfies the SM120+ direct-pool NVFP4 slab contract."""
-    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] < 12:
+    """Return True when ``layout`` satisfies the direct-pool NVFP4 slab contract."""
+    if device.type != "cuda":
+        return False
+    capability = torch.cuda.get_device_capability(device)
+    if capability[0] < 12 and (capability != (8, 9) or csf_resident):
         return False
     if getattr(layout, "atoms_per_expert", 0) > 0:
         return False
@@ -100,7 +103,7 @@ def supports_direct_pool_nvfp4(
     layout: ExpertSlabLayout,
     device: torch.device,
 ) -> bool:
-    """Return True when layout and b12x support SM120+ direct-pool NVFP4 (gates both prefill and decode; each layer also probes its own geometry)."""
+    """Check the device, slab layout and expert geometry for direct-pool NVFP4."""
     hidden = int(config.hidden_size)
     inter = int(config.intermediate_size)
     csf_resident = bool(getattr(layout, "csf_resident_scales", False))
@@ -111,6 +114,10 @@ def supports_direct_pool_nvfp4(
     impl_plan = getattr(layout, "template_impl_plan", None)
     activation = str(getattr(impl_plan, "activation", "silu"))
     w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) == (8, 9):
+        return (hidden, inter, config.top_k) == (2048, 512, 8) and (
+            activation == "silu" and w13_layout == "w13" and getattr(impl_plan, "swiglu_limit", None) is None
+        )
     probe_kwargs: dict[str, Any] = {"csf_inline_scales": True} if csf_resident else {}
     return bool(
         fused_moe.nvfp4_prefill_direct_pool_supported(

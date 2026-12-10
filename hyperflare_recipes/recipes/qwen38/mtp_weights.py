@@ -19,7 +19,7 @@ from hyperflare_recipes.recipes.qwen38.checkpoint import CheckpointManifest
 from .checkpoint_schema import require_transformers_version
 from ignition.preparation.persistent import persistent_cat, allocated_tensor_bytes
 
-from .moe import QwenMoeWeights, SharedExpertWeights
+from .moe import BF16DraftExperts, QwenMoeWeights, SharedExpertWeights
 from .hyperconnection import packed_down_projection, hyperconnection_extents
 from .weights import QwenWeightLoader, _expert_ids, _expert_scale_vectors, _require_equal_fc1_global_scales
 from ignition.preparation.rebuild_manifest import weight_container
@@ -71,10 +71,33 @@ class MTPWeightLoader(QwenWeightLoader):
         prefix = "mtp.layers.0.mlp.experts"
         if f"{prefix}.gate_up_proj" in self._sources and f"{prefix}.down_proj" in self._sources:
             if self.expert_quantization != "nvfp4":
-                raise CheckpointError(
-                    "checkpoint stores fused BF16 MTP routed experts; pass "
-                    "--mtp-expert-quantization nvfp4 to quantize them online to NVFP4 W4A16"
-                )
+                from .geometry import QWEN4_35B_GEOMETRY
+
+                if (self.expert_quantization is not None or g is not QWEN4_35B_GEOMETRY
+                        or torch.device(self.device).type != "cuda" or torch.cuda.get_device_capability(self.device) != (8, 9)):
+                    raise CheckpointError(
+                        "checkpoint stores fused BF16 MTP routed experts; pass "
+                        "--mtp-expert-quantization nvfp4 to quantize them online to NVFP4 W4A16"
+                    )
+                inter = g.moe_intermediate_size
+                first, last = self.shard.partition(inter)
+
+                def read(name, extent, *, temporary=False):
+                    if ids == tuple(range(ids[0], ids[-1] + 1)):
+                        return self.load_tensor(f"{prefix}.{name}", extent=(slice(ids[0], ids[-1] + 1), *extent),
+                                                temporary=temporary)
+                    parts = [self.load_tensor(f"{prefix}.{name}", extent=(slice(i, i + 1), *extent), temporary=True)
+                             for i in ids]
+                    return torch.cat(parts) if temporary else persistent_cat(parts)
+
+                if self.shard.world_size == 1:
+                    gate_up = read("gate_up_proj", (slice(None), slice(None)))
+                else:
+                    gate_up = persistent_cat([
+                        read("gate_up_proj", (slice(offset + first, offset + last), slice(None)), temporary=True)
+                        for offset in (0, inter)
+                    ], dim=1)
+                return BF16DraftExperts(gate_up, read("down_proj", (slice(None), slice(first, last))))
             return self.load_bf16_experts_as_nvfp4(
                 prefix,
                 num_experts=g.num_experts,
