@@ -201,7 +201,7 @@ def resolve_dependencies(
                         status="needs_override",
                         reason=(
                             f"merged ({merge_sha[:10]}), but uv.lock pins {locked_sha[:10]} "
-                            f"(compare={cmp_status}); rebase after chore/sync-uv-lock lands"
+                            f"(compare={cmp_status}); rebase after uv.lock advances on main"
                         ),
                         fetch_ref=merge_sha,
                         expected_sha=merge_sha,

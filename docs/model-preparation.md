@@ -32,9 +32,10 @@ uv sync --locked --extra test
 
 `pyproject.toml` tracks `main` of `local-inference-lab/flashinfer` and
 `NVIDIA/hyperflare-inference`; `.github/workflows/update-lockfile.yml` runs
-every 6 hours (and on manual dispatch) to open or update the rolling
-`chore/sync-uv-lock` pull request, validating `tools/check_lockfile.py` and the
-`python-cpu.yml` suite before merging. To advance `uv.lock` locally:
+every 6 hours (and on manual dispatch), validates `tools/check_lockfile.py` and
+`python-cpu.yml` on an ephemeral staging ref, and pushes the updated `uv.lock`
+commit directly to `main` only when all checks pass (skipping the push on
+failure). To advance `uv.lock` locally:
 
 ```sh
 python3 scripts/dev_env.py upgrade
