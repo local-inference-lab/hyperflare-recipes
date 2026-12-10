@@ -653,7 +653,8 @@ def prepare(snapshot, config, *, progress=None, core_storage):
     for owner in (() if speculation is None else (speculation,)) + tuple(study_owners.values()):
         owner.release_examples()
     del prefill_storage, decode_storage, m, scratch
-    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
         tuning = session.tune(show_progress=progress is not None, console=stage.console)
     arena.release_preparation()
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id

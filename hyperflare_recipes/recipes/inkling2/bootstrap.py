@@ -611,7 +611,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         speculation.release_examples()
     examples.clear()
     prefill_storage = decode_storage = None
-    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     arena.release_preparation()

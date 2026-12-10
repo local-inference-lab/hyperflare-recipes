@@ -497,7 +497,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
             f"before tuning: {torch.cuda.memory_allocated(device) >> 20} MiB allocated, "
             f"{torch.cuda.mem_get_info(device)[0] >> 20} MiB free"
         )
-    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+    # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     pages = initial_pages

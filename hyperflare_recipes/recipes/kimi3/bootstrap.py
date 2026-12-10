@@ -755,7 +755,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                         add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()),
                             enabled=enabled)
-        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
+        # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
+        with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
             tuning = session.tune(show_progress=progress is not None, console=stage.console)
 
         # Release preparation examples and scratch arena before composition tuning so
