@@ -4,6 +4,7 @@
 """Populated short/full-context MXFP4 indexer workloads for kernel selection."""
 
 from functools import partial
+import os
 
 import torch
 from b12x.preparation import PreparedCall
@@ -12,8 +13,16 @@ from ignition.preparation.scratch import planned_scratch
 from ignition.preparation.tuning import benchmark_resource
 
 
-_MAX_BENCHMARK_CACHE_BYTES = 96 * 1024 * 1024
+_MAX_BENCHMARK_CACHE_BYTES = int(os.environ.get("HYPERFLARE_DS41_INDEXER_BENCH_MIB", "96")) * 1024 * 1024
 _KEYS_CHUNK_BYTES = 16 * 1024 * 1024
+
+
+def set_indexer_bench_mib(mib: int) -> None:
+    """Configure the per-rank MXFP4 indexer benchmark cache cap in MiB."""
+    global _MAX_BENCHMARK_CACHE_BYTES
+    if type(mib) is not int or mib <= 0:
+        raise ValueError(f"indexer benchmark cache cap must be a positive integer MiB, got {mib!r}")
+    _MAX_BENCHMARK_CACHE_BYTES = mib * 1024 * 1024
 
 
 class Inputs:
@@ -101,7 +110,46 @@ def acquire_inputs(state, arguments, session):
 
 def benchmark_call(state, *, arguments, session, workspace):
     inputs = acquire_inputs(state, arguments, session)
+    operands = getattr(getattr(state, "query", None), "operands", None)
+    needs_pms = bool(
+        (isinstance(operands, dict) or hasattr(operands, "get"))
+        and operands.get("persistent_merge_state") is not None
+    )
+    merge_state = None
+    if needs_pms:
+        layout = getattr(state, "layout", None)
+        need_elems = 0
+        for obj in (state, layout):
+            if obj is None:
+                continue
+            fn = getattr(obj, "merge_state_numel", None)
+            if callable(fn):
+                need_elems = int(fn())
+                break
+            if fn is not None:
+                need_elems = int(fn)
+                break
+        if need_elems <= 0 and layout is not None:
+            for entry in getattr(layout, "views", ()):
+                if len(entry) >= 3 and entry[0] == "merge_state":
+                    v_shape, v_dtype = entry[1], entry[2]
+                    numel = 1
+                    for dim in v_shape:
+                        numel *= int(dim)
+                    need_elems = (numel * v_dtype.itemsize + 3) // 4
+                    break
+        merge_state = torch.zeros(
+            (max(need_elems, 1),), dtype=torch.int32, device=inputs.query.device
+        )
     scratch = planned_scratch(state.layout.scratch_specs(), workspace)
-    binding = state.bind(scratch=scratch, **inputs.bind_arguments(state))
+    bind_kwargs = dict(inputs.bind_arguments(state))
+    if merge_state is not None:
+        bind_kwargs["persistent_merge_state"] = merge_state
+    binding = state.bind(scratch=scratch, **bind_kwargs)
+    owners = (
+        (inputs, scratch, binding)
+        if merge_state is None
+        else (inputs, scratch, binding, merge_state)
+    )
     return PreparedCall(run=lambda: state.run(binding), produce=inputs.producers[0],
-        benchmark_producers=inputs.producers, owners=(inputs, scratch, binding))
+        benchmark_producers=inputs.producers, owners=owners)
