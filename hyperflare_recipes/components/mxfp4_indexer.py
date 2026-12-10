@@ -746,9 +746,11 @@ class PreparedMXFP4Indexer:
                 state.quantize_query(inputs.query, q_mxfp4=arguments["q_mxfp4"], q_scales=arguments["q_scales"])
                 state.run(binding)
 
-            owners = prime_owners(workspace, inputs, scratch, binding)
-            if merge_state is not None:
-                owners = (*owners, merge_state)
+            owners = (
+                prime_owners(workspace, inputs, scratch, binding)
+                if merge_state is None
+                else prime_owners(workspace, inputs, scratch, binding, merge_state)
+            )
             return PreparedCall(run=run, owners=owners)
 
         declare(

@@ -29,6 +29,7 @@ _OWNERS = weakref.WeakValueDictionary()
 _HANDLES = itertools.count()
 _ZERO_ADDENDS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _ZERO_ADDEND_MAX: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_PRIME_LIVE_ROWS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 def _can_weakref_key(obj) -> bool:
@@ -47,26 +48,49 @@ def _zero_addend_scope(session, runtime):
     return scope if _can_weakref_key(scope) else None
 
 
+def _ensure_priming_finalizer(scope) -> None:
+    if not _can_weakref_key(scope):
+        return
+    if scope in _ZERO_ADDEND_MAX:
+        return
+    _ZERO_ADDEND_MAX[scope] = {}
+    register = getattr(scope, "register_finalizer", None)
+    if callable(register):
+        scope_ref = weakref.ref(scope)
+
+        def _release_zero_addend():
+            target_scope = scope_ref()
+            if target_scope is not None:
+                _ZERO_ADDENDS.pop(target_scope, None)
+                _ZERO_ADDEND_MAX.pop(target_scope, None)
+                _PRIME_LIVE_ROWS.pop(target_scope, None)
+
+        register(_release_zero_addend)
+
+
 def _register_zero_addend(scope, source: torch.Tensor) -> None:
     if not _can_weakref_key(scope) or not source.is_contiguous():
         return
-    sizes = _ZERO_ADDEND_MAX.get(scope)
-    if sizes is None:
-        sizes = {}
-        _ZERO_ADDEND_MAX[scope] = sizes
-        register = getattr(scope, "register_finalizer", None)
-        if callable(register):
-            scope_ref = weakref.ref(scope)
-
-            def _release_zero_addend():
-                target_scope = scope_ref()
-                if target_scope is not None:
-                    _ZERO_ADDENDS.pop(target_scope, None)
-                    _ZERO_ADDEND_MAX.pop(target_scope, None)
-
-            register(_release_zero_addend)
+    _ensure_priming_finalizer(scope)
+    sizes = _ZERO_ADDEND_MAX[scope]
     key = (source.device, source.dtype)
     sizes[key] = max(sizes.get(key, 0), source.numel())
+
+
+def _shared_prime_live(scope, rows: int, device: torch.device) -> torch.Tensor:
+    """Return a session-scoped 1-element int32 live-row tensor released on finalization."""
+    if not _can_weakref_key(scope):
+        return torch.tensor([rows], dtype=torch.int32, device=device)
+    cache = _PRIME_LIVE_ROWS.get(scope)
+    if cache is None:
+        cache = {}
+        _PRIME_LIVE_ROWS[scope] = cache
+    key = (device, int(rows))
+    buf = cache.get(key)
+    if buf is None:
+        buf = torch.tensor([int(rows)], dtype=torch.int32, device=device)
+        cache[key] = buf
+    return buf
 
 
 def _shared_zero_addend(scope, source: torch.Tensor) -> torch.Tensor:
@@ -671,6 +695,8 @@ class PreparedAllReduce:
             zero_scope = _zero_addend_scope(session, runtime)
             if fused_addend:
                 _register_zero_addend(zero_scope, source)
+            if dynamic_live_rows:
+                _ensure_priming_finalizer(zero_scope)
 
             def prepare(state):
                 zero_addend = _shared_zero_addend(zero_scope, source) if fused_addend else None
@@ -688,12 +714,12 @@ class PreparedAllReduce:
                     return pcie.twoshot_prepared_call(state, payload=source, out=output)
                 state.bind_input(source)
                 if dynamic_live_rows:
-                    prime_live = torch.tensor([source.shape[0]], dtype=torch.int32, device=source.device)
+                    prime_live = _shared_prime_live(zero_scope, source.shape[0], source.device)
                     return PreparedCall(
                         run=((lambda: state.run_plain(source, output, addend=zero_addend, live_rows=prime_live))
                              if zero_addend is not None else (lambda: state.run_plain(source, output, live_rows=prime_live))),
                         output=output,
-                        owners=(runtime, prime_live) if zero_addend is None else (runtime, zero_addend, prime_live),
+                        owners=(runtime,),
                     )
                 return PreparedCall(
                     run=((lambda: state.run_plain(source, output, addend=zero_addend))
