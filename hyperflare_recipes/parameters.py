@@ -825,9 +825,23 @@ class KvCacheDtypeParameters(ParameterGroup):
     def __post_init__(self):
         if not self.supported_dtypes or any(not isinstance(v, str) or not v for v in self.supported_dtypes):
             raise ValueError("supported_dtypes must be a nonempty tuple of precision names")
+        seen_worlds: set[int] = set()
         for world_size, nbytes in self.nvfp4_global_page_bytes:
             if type(world_size) is not int or world_size <= 0 or type(nbytes) is not int or nbytes <= 0 or nbytes % 16:
                 raise ValueError("nvfp4_global_page_bytes entries must be positive (world_size, 16-aligned bytes)")
+            if world_size in seen_worlds:
+                raise ValueError(f"duplicate nvfp4_global_page_bytes entry for world_size={world_size}")
+            seen_worlds.add(world_size)
+
+    def _global_fp8_page_bytes(self, context: ParameterContext) -> int:
+        assert context.world_size is not None
+        global_fp8_bytes = dict(self.nvfp4_global_page_bytes).get(context.world_size)
+        if global_fp8_bytes is None:
+            raise UsageError(
+                f"--kv-cache-dtype nvfp4 has no declared global KV page byte count for {context.alias}"
+                f" at TP={context.world_size}"
+            )
+        return global_fp8_bytes
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -840,15 +854,14 @@ class KvCacheDtypeParameters(ParameterGroup):
                 f"--kv-cache-dtype nvfp4 requires 128-token KV pages"
                 f" ({context.alias} uses {context.recipe.page_tokens})"
             )
+        if context.world_size is not None:
+            self._global_fp8_page_bytes(context)
 
     def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:
         costs = super().adjust_rank_costs(costs, context)
         if self.dtype != "nvfp4" or context.world_size is None:
             return costs
-        global_fp8_bytes = dict(self.nvfp4_global_page_bytes).get(context.world_size)
-        if global_fp8_bytes is None:
-            return costs
-        saved = global_fp8_bytes * 7 // 16
+        saved = self._global_fp8_page_bytes(context) * 7 // 16
         return replace(
             costs,
             state_row_bytes=costs.state_row_bytes - saved,

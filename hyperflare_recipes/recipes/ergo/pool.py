@@ -10,7 +10,6 @@ import math
 import torch
 
 from hyperflare_recipes.components.paged_state import (
-    NVFP4_BLOCK_SIZE,
     PagedStateStorage,
     nvfp4_kv_page_specs,
     validate_kv_cache_dtype,
@@ -124,24 +123,40 @@ class ContinuationPool(PagedStateStorage):
             kv_cache_dtype,
         )
 
+    def _nvfp4_views(self, layer, geometry):
+        if geometry.key_dim != geometry.value_dim:
+            raise ValueError("nvfp4_4o6k paged KV requires equal key and value head dimensions")
+        _, heads = geometry.local(self.shard)
+        return self.nvfp4_kv_views(
+            f"layer{layer}", page_tokens=PAGE_TOKENS, kv_heads=heads, head_dim=geometry.key_dim
+        )
+
     def cache(self, layer, kind):
         geometry = self.config.attention(layer)
         name = f"layer{layer}.{kind}"
         if geometry.window > 0:
             return self.reserved_region(name)
+        if self.kv_cache_dtype == "nvfp4":
+            k_cache, _, v_cache, _ = self._nvfp4_views(layer, geometry)
+            if kind == "key":
+                return k_cache
+            if kind == "value":
+                return v_cache
+            raise ValueError(f"unsupported KV plane kind: {kind!r}")
         _, heads = geometry.local(self.shard)
         dim = geometry.key_dim if kind == "key" else geometry.value_dim
-        if self.kv_cache_dtype == "nvfp4":
-            return self.pages[name].view(-1, PAGE_TOKENS, heads, dim // 2)
         return self.pages[name].view(KV_DTYPE).view(-1, PAGE_TOKENS, heads, dim)
 
     def cache_scales(self, layer, kind):
         geometry = self.config.attention(layer)
         if geometry.window > 0 or self.kv_cache_dtype != "nvfp4":
             return None
-        _, heads = geometry.local(self.shard)
-        dim = geometry.key_dim if kind == "key" else geometry.value_dim
-        return self.pages[f"layer{layer}.{kind}_scales"].view(-1, PAGE_TOKENS, heads, dim // NVFP4_BLOCK_SIZE)
+        _, k_scales, _, v_scales = self._nvfp4_views(layer, geometry)
+        if kind == "key":
+            return k_scales
+        if kind == "value":
+            return v_scales
+        raise ValueError(f"unsupported KV plane kind: {kind!r}")
 
     def draft_cache(self, layer, kind):
         draft = self.config.draft

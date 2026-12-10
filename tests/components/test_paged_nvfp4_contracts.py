@@ -10,14 +10,12 @@ from dataclasses import replace
 from functools import partial
 import json
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import torch
 
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.paged_state import (
-    NVFP4_BLOCK_SIZE,
     NVFP4_HEAD_DIM,
     NVFP4_PAGE_TOKENS,
     PagedStateStorage,
@@ -30,6 +28,7 @@ from hyperflare_recipes.recipes import ResolvedModel, recipes as official_recipe
 from ignition import planning
 from ignition.cli import parse_args, preparation
 from ignition.components.state import StateLayout
+from ignition.declaration import RankCosts
 from ignition.errors import UsageError
 from ignition.parameters import ParameterContext
 from ignition.preparation import contract as c
@@ -270,6 +269,36 @@ def test_excluded_recipes_do_not_expose_kv_cache_dtype(alias):
         parse_args(["export", alias, "--kv-cache-dtype", "nvfp4"], recipes=official_recipes())
 
 
+def test_kv_cache_dtype_parameters_fail_closed_for_unconfigured_world_size():
+    with pytest.raises(ValueError, match="duplicate nvfp4_global_page_bytes"):
+        KvCacheDtypeParameters(nvfp4_global_page_bytes=((1, 524_288), (1, 524_288)))
+
+    costs = RankCosts(state_row_bytes=4_000_000, page_bytes=524_288, graph_bytes=1 << 30)
+    sm120 = (_gpu(0, free_gib=96, capability=(12, 0)), _gpu(1, free_gib=96, capability=(12, 0)))
+
+    # Default fp8 leaves costs unchanged even without nvfp4_global_page_bytes entries.
+    fp8_only = KvCacheDtypeParameters(dtype="fp8")
+    ctx_tp2 = ParameterContext(world_size=2, gpus=sm120)
+    fp8_only.validate(ctx_tp2)
+    assert fp8_only.adjust_rank_costs(costs, ctx_tp2) == costs
+
+    # NVFP4 with missing or empty table fails closed in both validate() and adjust_rank_costs().
+    for params in (
+        KvCacheDtypeParameters(dtype="nvfp4"),
+        KvCacheDtypeParameters(dtype="nvfp4", nvfp4_global_page_bytes=((1, 524_288),)),
+    ):
+        with pytest.raises(UsageError, match="no declared global KV page byte count.*TP=2"):
+            params.validate(ctx_tp2)
+        with pytest.raises(UsageError, match="no declared global KV page byte count.*TP=2"):
+            params.adjust_rank_costs(costs, ctx_tp2)
+
+    # Pre-topology contexts without a world_size do not fail on the world-size table lookup.
+    ctx_no_world = ParameterContext(gpus=(sm120[0],))
+    nvfp4_empty = KvCacheDtypeParameters(dtype="nvfp4")
+    nvfp4_empty.validate(ctx_no_world)
+    assert nvfp4_empty.adjust_rank_costs(costs, ctx_no_world) == costs
+
+
 def test_nemotron_h_nvfp4_pool_matches_declared_costs_and_codec_layout():
     from hyperflare_recipes.recipes.nemotron_h.bootstrap import PreparationConfig as NemotronPrepConfig
     from hyperflare_recipes.recipes.nemotron_h.config import ModelConfig as NemotronConfig, PAGE_TOKENS
@@ -360,6 +389,29 @@ def test_nemotron_h_nvfp4_pool_matches_declared_costs_and_codec_layout():
     with pytest.raises(ValueError, match="unsupported kv_cache_dtype"):
         NemotronPrepConfig(
             parameters=replace(NEMOTRON_RECIPE.parameters, kv_cache_dtype=KvCacheDtypeParameters(dtype="int4"))
+        )
+
+
+def test_nemotron_h_prepare_rank_rejects_non_sm12x_before_checkpoint_load(monkeypatch, tmp_path):
+    from hyperflare_recipes.recipes.nemotron_h import bootstrap as nemotron_bootstrap
+    from hyperflare_recipes.recipes.nemotron_h.recipe import RECIPE as NEMOTRON_RECIPE
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device: (10, 3))
+    config = nemotron_bootstrap.PreparationConfig(
+        parameters=replace(
+            NEMOTRON_RECIPE.parameters,
+            speculation=None,
+            kv_cache_dtype=replace(NEMOTRON_RECIPE.parameters.kv_cache_dtype, dtype="nvfp4"),
+        ),
+    )
+    with pytest.raises(ValueError, match="requires SM120 or SM121 GPUs"):
+        nemotron_bootstrap.prepare_rank(
+            tmp_path / "nonexistent-checkpoint",
+            config,
+            rank=0,
+            group=None,
+            core_storage=None,
         )
 
 
@@ -455,8 +507,17 @@ def test_ergo_nvfp4_pool_matches_declared_costs_and_codec_layout():
     assert checkpoint_encoding("cache.draft0.key", torch.uint8, (PAGE_TOKENS * 2 * 128 * 2,), kv_cache_dtype="nvfp4") == c.CodecEncoding.BFLOAT16
 
     pool = ContinuationPool.allocate(dspark_cfg, TensorParallelShard(0, 4), slots=2, pages=2, device="cpu", kv_cache_dtype="nvfp4")
-    assert pool.cache(3, "key").shape == (2, 128, 2, 64) and pool.cache(3, "key").dtype == torch.uint8
-    assert pool.cache_scales(3, "key").shape == (2, 128, 2, 8) and pool.cache_scales(3, "key").dtype == torch.uint8
+    for kind in ("key", "value"):
+        assert pool.cache(3, kind).shape == (2, 128, 2, 64) and pool.cache(3, kind).dtype == torch.uint8
+        assert pool.cache_scales(3, kind).shape == (2, 128, 2, 8) and pool.cache_scales(3, kind).dtype == torch.uint8
+    assert pool.cache(3, "key").data_ptr() == pool.pages["layer3.key"].data_ptr()
+    assert pool.cache(3, "value").data_ptr() == pool.pages["layer3.value"].data_ptr()
+    assert pool.cache_scales(3, "key").data_ptr() == pool.pages["layer3.key_scales"].data_ptr()
+    assert pool.cache_scales(3, "value").data_ptr() == pool.pages["layer3.value_scales"].data_ptr()
+    with pytest.raises(ValueError, match="unsupported KV plane kind"):
+        pool.cache(3, "invalid")
+    with pytest.raises(ValueError, match="unsupported KV plane kind"):
+        pool.cache_scales(3, "invalid")
     assert pool.cache(0, "key").dtype == torch.float8_e4m3fn and pool.cache_scales(0, "key") is None
     assert pool.draft_cache(0, "key").dtype == torch.bfloat16
     buffers = {"state_pool": pool.backing}
@@ -532,8 +593,17 @@ def test_inkling2_small_and_mini_nvfp4_pool_identity_and_codec_layout():
     assert checkpoint_encoding("layer0.key", torch.float8_e4m3fn, (1152, 4, 128), kv_cache_dtype="nvfp4") == c.CodecEncoding.FP8_PAGE_512
 
     pool = ContinuationPool.allocate(mini_cache, mini_geom, slots=2, pages=2, device="cpu", draft=mini_cfg.draft, kv_cache_dtype="nvfp4")
-    assert pool.cache(5, "key").shape == (2, 128, 8, 64) and pool.cache(5, "key").dtype == torch.uint8
-    assert pool.cache_scales(5, "key").shape == (2, 128, 8, 8) and pool.cache_scales(5, "key").dtype == torch.uint8
+    for kind in ("key", "value"):
+        assert pool.cache(5, kind).shape == (2, 128, 8, 64) and pool.cache(5, kind).dtype == torch.uint8
+        assert pool.cache_scales(5, kind).shape == (2, 128, 8, 8) and pool.cache_scales(5, kind).dtype == torch.uint8
+    assert pool.cache(5, "key").data_ptr() == pool.pages["layer5.key"].data_ptr()
+    assert pool.cache(5, "value").data_ptr() == pool.pages["layer5.value"].data_ptr()
+    assert pool.cache_scales(5, "key").data_ptr() == pool.pages["layer5.key_scales"].data_ptr()
+    assert pool.cache_scales(5, "value").data_ptr() == pool.pages["layer5.value_scales"].data_ptr()
+    with pytest.raises(ValueError, match="unsupported KV plane kind"):
+        pool.cache(5, "invalid")
+    with pytest.raises(ValueError, match="unsupported KV plane kind"):
+        pool.cache_scales(5, "invalid")
     assert pool.key(1, draft=True).dtype == torch.float8_e4m3fn
     buffers = {"state_pool": pool.backing}
     regions = [

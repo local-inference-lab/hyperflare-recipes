@@ -223,6 +223,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     device_ordinal = config.device if config.devices is None else config.devices[rank]
     device = torch.device("cuda", device_ordinal)
     torch.cuda.set_device(device)
+    if config.kv_cache_dtype == "nvfp4" and torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+        raise ValueError("Nemotron-H --kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_nemotron_checkpoint(snapshot)
     draft_checkpoint = config.draft_checkpoint
@@ -244,11 +246,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         release_page_cache(manifest.shard_paths)
         if draft_checkpoint is not None:
             release_page_cache(inspect_indexed_checkpoint(draft_checkpoint).shard_paths)
-    if config.kv_cache_dtype == "nvfp4":
-        if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
-            raise ValueError("Nemotron-H --kv-cache-dtype nvfp4 requires SM120 or SM121 GPUs")
-        if weights.config.text["head_dim"] != 128:
-            raise ValueError("Nemotron-H --kv-cache-dtype nvfp4 requires head_dim=128")
+    if config.kv_cache_dtype == "nvfp4" and weights.config.text["head_dim"] != 128:
+        raise ValueError("Nemotron-H --kv-cache-dtype nvfp4 requires head_dim=128")
     drafting = weights.draft is not None
     release_unused()
     layout = continuation_layout(weights.config, shard, kv_cache_dtype=config.kv_cache_dtype)

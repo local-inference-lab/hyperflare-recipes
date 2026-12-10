@@ -24,7 +24,6 @@ from dataclasses import dataclass
 import torch
 
 from hyperflare_recipes.components.paged_state import (
-    NVFP4_BLOCK_SIZE,
     PagedStateStorage,
     nvfp4_kv_page_specs,
     validate_kv_cache_dtype,
@@ -161,7 +160,14 @@ class ContinuationPool(PagedStateStorage):
             raise ValueError(f"layer {layer} keeps its keys in continuation rings")
         g = self.geometry
         if self.kv_cache_dtype == "nvfp4":
-            return self.pages[f"layer{layer}.{kind}"].view(-1, PAGE_TOKENS, g.kv_heads, g.head_dim // 2)
+            k_cache, _, v_cache, _ = self.nvfp4_kv_views(
+                f"layer{layer}", page_tokens=PAGE_TOKENS, kv_heads=g.kv_heads, head_dim=g.head_dim
+            )
+            if kind == "key":
+                return k_cache
+            if kind == "value":
+                return v_cache
+            raise ValueError(f"unsupported KV plane kind: {kind!r}")
         return self.pages[f"layer{layer}.{kind}"].view(KV_DTYPE).view(-1, PAGE_TOKENS, g.kv_heads, g.head_dim)
 
     def cache_scales(self, layer, kind):
@@ -171,9 +177,14 @@ class ContinuationPool(PagedStateStorage):
         if self.kv_cache_dtype != "nvfp4":
             return None
         g = self.geometry
-        return self.pages[f"layer{layer}.{kind}_scales"].view(
-            -1, PAGE_TOKENS, g.kv_heads, g.head_dim // NVFP4_BLOCK_SIZE
+        _, k_scales, _, v_scales = self.nvfp4_kv_views(
+            f"layer{layer}", page_tokens=PAGE_TOKENS, kv_heads=g.kv_heads, head_dim=g.head_dim
         )
+        if kind == "key":
+            return k_scales
+        if kind == "value":
+            return v_scales
+        raise ValueError(f"unsupported KV plane kind: {kind!r}")
 
     def history(self, layer, kind):
         """`[rows, W - 1, channels]` raw inputs of a short convolution, oldest first."""
