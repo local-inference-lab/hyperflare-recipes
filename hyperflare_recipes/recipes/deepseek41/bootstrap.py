@@ -17,10 +17,6 @@ from pathlib import Path
 import torch
 
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
-try:
-    from ignition.components.host_embed import HostEmbedStaging
-except ImportError:
-    HostEmbedStaging = None
 from hyperflare_recipes.components.prefill_capacity import (
     aligned_prefill_capacities,
     row_shard_prefill_alignment,
@@ -71,7 +67,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
-from hyperflare_recipes.components.host_embedding import should_stage_host_embed
+from hyperflare_recipes.components.host_embedding import HostEmbedStaging, should_stage_host_embed
 from hyperflare_recipes.components.index_row_split import context_variant_name, split_capacities, split_variants
 from hyperflare_recipes.components.packed_prefill import (
     NON_AR_PACKED_PREFILL_MAX_TOKENS,
@@ -267,7 +263,7 @@ def allocate_host_embed_staging(
         return None
     if HostEmbedStaging is None:
         raise RuntimeError(
-            "host_embed_cpu_dma requires ignition.components.host_embed.HostEmbedStaging"
+            "host_embed_cpu_dma requires hyperflare_recipes.components.host_embedding.HostEmbedStaging"
         )
     max_stage_rows = host_embed_max_stage_rows(config, world_size)
     if max_stage_rows <= 0:

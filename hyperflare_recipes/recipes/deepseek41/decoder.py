@@ -41,7 +41,7 @@ from hyperflare_recipes.components.collectives import (
 )
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.expert_overlap import ConcurrentSharedExpert
-from hyperflare_recipes.components.host_embedding import HostRowGather
+from hyperflare_recipes.components.host_embedding import HostRowGather, PreparedHostEmbedStage
 from hyperflare_recipes.components.index_row_split import prefill_split_context
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.mhc import (
@@ -87,11 +87,6 @@ from hyperflare_recipes.components.weight_gather import (
     full_ds41_attention_template,
     is_gatherable_ds41_attention,
 )
-
-try:
-    from ignition.components.host_embed import PreparedHostEmbedStage
-except ImportError:
-    PreparedHostEmbedStage = None
 
 from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy

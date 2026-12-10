@@ -536,9 +536,9 @@ class DecodeFusionPolicy:
 
 def _has_host_embed_staging() -> bool:
     try:
-        from ignition.components import host_embed
+        from hyperflare_recipes.components import host_embedding
 
-        return hasattr(host_embed, "HostEmbedStaging")
+        return hasattr(host_embedding, "HostEmbedStaging")
     except ImportError:
         return False
 
