@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify recipe bootstraps scope CoreStorage.transient() strictly around ephemeral work."""
+"""Verify recipe modules scope CoreStorage.transient() strictly around ephemeral work."""
 
 from __future__ import annotations
 
@@ -17,17 +17,17 @@ RECIPES_ROOT = Path(__file__).resolve().parents[2] / "hyperflare_recipes" / "rec
 # DeepSeek V4.1 retains at most three narrow allow_pinned=True scopes wrapping
 # third-party deepinfer parameter loading (load_ordinary,
 # ReferenceExpertPreparation.load) and DeepGEMM stream seeding.
-_ALLOWED_BOOTSTRAP_ALLOW_PINNED_CAPS = {
+_ALLOWED_RECIPE_ALLOW_PINNED_CAPS = {
     "deepseek41/bootstrap.py": 3,
 }
 
 
-def test_recipe_bootstraps_never_enter_transient_on_long_lived_exit_stack():
+def test_recipe_modules_never_enter_transient_on_long_lived_exit_stack():
     """Model state construction must allocate in CoreStorage.pool, not an ExitStack transient pool."""
     violations: list[str] = []
-    bootstraps = sorted(RECIPES_ROOT.glob("*/bootstrap.py"))
-    assert len(bootstraps) >= 14
-    for path in bootstraps:
+    modules = sorted(RECIPES_ROOT.glob("**/*.py"))
+    assert len(modules) >= 14
+    for path in modules:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if (
@@ -43,12 +43,12 @@ def test_recipe_bootstraps_never_enter_transient_on_long_lived_exit_stack():
     assert violations == [], f"Long-lived ExitStack transient() scopes found: {violations}"
 
 
-def test_recipe_bootstraps_disallow_direct_allow_pinned_true_outside_allowlist():
-    """Recipe bootstraps must keep direct transient() calls strict outside the documented allowlist."""
+def test_recipe_modules_disallow_direct_allow_pinned_true_outside_allowlist():
+    """Recipe modules must keep direct transient() calls strict outside the documented allowlist."""
     observed: dict[str, list[int]] = {}
-    bootstraps = sorted(RECIPES_ROOT.glob("*/bootstrap.py"))
-    assert len(bootstraps) >= 14
-    for path in bootstraps:
+    modules = sorted(RECIPES_ROOT.glob("**/*.py"))
+    assert len(modules) >= 14
+    for path in modules:
         rel = str(path.relative_to(RECIPES_ROOT))
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         lines: list[int] = []
@@ -72,17 +72,17 @@ def test_recipe_bootstraps_disallow_direct_allow_pinned_true_outside_allowlist()
                         break
         if lines:
             observed[rel] = sorted(lines)
-    unexpected = {rel: lines for rel, lines in observed.items() if rel not in _ALLOWED_BOOTSTRAP_ALLOW_PINNED_CAPS}
+    unexpected = {rel: lines for rel, lines in observed.items() if rel not in _ALLOWED_RECIPE_ALLOW_PINNED_CAPS}
     assert unexpected == {}, (
-        f"Unexpected non-strict transient() scopes in recipe bootstraps: {unexpected}"
+        f"Unexpected non-strict transient() scopes in recipe modules: {unexpected}"
     )
     exceeded = {
-        rel: (len(lines), _ALLOWED_BOOTSTRAP_ALLOW_PINNED_CAPS[rel])
+        rel: (len(lines), _ALLOWED_RECIPE_ALLOW_PINNED_CAPS[rel])
         for rel, lines in observed.items()
-        if len(lines) > _ALLOWED_BOOTSTRAP_ALLOW_PINNED_CAPS[rel]
+        if len(lines) > _ALLOWED_RECIPE_ALLOW_PINNED_CAPS[rel]
     }
     assert exceeded == {}, (
-        f"Allowlisted non-strict transient() cap exceeded in recipe bootstraps: {exceeded} ({observed})"
+        f"Allowlisted non-strict transient() cap exceeded in recipe modules: {exceeded} ({observed})"
     )
 
 

@@ -479,7 +479,8 @@ class TieredMoeRuntime:
             self.trellis_layer_experts = tuple(attached_layers)
             # Release the packer's temporary placeholder pool now that every layer references device_pool.
             if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                with torch.cuda.device(self.device):
+                    torch.cuda.empty_cache()
         elif not self.direct_pool_nvfp4:
             self.ensure_staging()
 
