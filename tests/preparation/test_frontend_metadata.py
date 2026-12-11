@@ -410,7 +410,7 @@ def test_absent_prompt_encoder_preserves_jinja_assets():
         serving(ModelIndex(), source)
 
 
-@pytest.mark.parametrize("encoder", ["DEEPSEEK_V4", 1, True, None])
+@pytest.mark.parametrize("encoder", ["UNKNOWN_ENCODER", 1, True, None])
 def test_preparation_requires_typed_prompt_encoder(tmp_path, encoder):
     with pytest.raises(ValueError, match="PromptEncoder"):
         prepare_frontend(tmp_path, eos_token_ids=1, prompt_encoder=encoder)
