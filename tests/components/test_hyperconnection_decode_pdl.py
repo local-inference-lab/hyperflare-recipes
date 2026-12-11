@@ -336,3 +336,66 @@ def test_qwen38_decoder_and_mtp_wire_decode_combine_mix_arch_cap(monkeypatch, ca
     )
     assert len(mtp_calls) == 1
     assert mtp_calls[0]["allow_combine_mix"] is expected_allow
+
+
+def test_get_compiled_rejects_m_over_32_on_non_sm121(monkeypatch):
+    """Defense-in-depth: direct _get_compiled rejects M>32 on non-SM121 devices."""
+    import contextlib
+    from hyperflare_recipes.components import hyperconnection_decode_pdl as hc_pdl
+
+    monkeypatch.setattr(hc_pdl, "decode_combine_mix_pdl_max_tokens", lambda _d: 32)
+    monkeypatch.setattr(torch.cuda, "device", lambda _idx: contextlib.nullcontext())
+    # Pre-populate the combine_norm cache entry so _get_compiled reaches the Down branch.
+    key_cn = ("cn", 0, 2560, False, False)
+    monkeypatch.setitem(hc_pdl._CACHE, key_cn, object())
+    monkeypatch.delitem(
+        hc_pdl._CACHE, ("dn", 0, 10240, 320, True, False, 40, False), raising=False
+    )
+    with pytest.raises(ValueError, match="at most 32 tokens"):
+        hc_pdl._get_compiled(
+            device=torch.device("cuda", 0),
+            tokens=40,
+            hidden_size=2560,
+            lowrank=320,
+            has_next_injection=True,
+            fuse_mlp=False,
+            eps=1e-6,
+            use_m1=False,
+            use_pdl=False,
+        )
+
+
+def test_down_dsmem16_pdl_kernel_ast_orders_pdl_wait_before_gmem_and_launch():
+    """DownDsmem16Pdl.kernel waits on prior PDL before global loads and _pdl_launch."""
+    import ast
+    import inspect
+    from hyperflare_recipes.components import hyperconnection_decode_pdl as hc_pdl
+
+    src = inspect.getsource(hc_pdl.DownDsmem16Pdl.kernel)
+    tree = ast.parse(inspect.cleandoc(src))
+    wait_lines = [
+        n.lineno
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "_pdl_wait"
+    ]
+    launch_lines = [
+        n.lineno
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "_pdl_launch"
+    ]
+    gmem_lines = [
+        n.lineno
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id.startswith(("ld_global", "st_global"))
+    ]
+    assert wait_lines, "DownDsmem16Pdl.kernel must emit _pdl_wait()"
+    assert launch_lines, "DownDsmem16Pdl.kernel must emit _pdl_launch()"
+    assert gmem_lines, "DownDsmem16Pdl.kernel must emit global loads"
+    assert min(wait_lines) < min(launch_lines)
+    assert min(wait_lines) < min(gmem_lines)

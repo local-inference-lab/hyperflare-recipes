@@ -522,7 +522,6 @@ class DownDsmemPdl:
         cute.arch.cluster_wait()
 
 
-
 class DownDsmem16Pdl:
     """M=33..64 split-K DSMEM down projection (16 output rows/CTA) + fused ScaledSilu."""
 
@@ -693,6 +692,7 @@ class DownDsmem16Pdl:
                             _flat(next_inj)[Int64(m_idx) * Int64(4) + Int64(feat - Int32(self.lowrank))] = rb
         cute.arch.cluster_arrive()
         cute.arch.cluster_wait()
+
 
 class GateNoSyncPdl:
     """BF16 tensor-core hyperconnection gate and 4-stream mean with early w_up prefetch."""
@@ -917,6 +917,12 @@ def _get_compiled(
                     compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_m1", 2, key_dn),
                 )
             elif max_rows > _MAX_DECODE_TOKENS:
+                max_cap = decode_combine_mix_pdl_max_tokens(device)
+                if max_rows > max_cap:
+                    raise ValueError(
+                        f"decode_combine_mix_pdl supports at most {max_cap} tokens "
+                        f"on cuda:{dev_idx}, got {tokens}"
+                    )
                 k_dn = b12x_compile(
                     DownDsmem16Pdl(
                         k, lowrank, has_next_injection,
