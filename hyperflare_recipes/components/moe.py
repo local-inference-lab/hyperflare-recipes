@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 
 import torch
+import triton
 from b12x.moe import fused_moe
 from b12x.moe.fused_moe.workloads import TUNING_WORKLOAD_VERSION
 from b12x.preparation import FrozenMapping, PreparationSession, PreparedCall
@@ -106,6 +107,69 @@ class RouteRecord:
         self.words[:, self.top_k:].view(torch.float32).copy_(weights)
 
 
+@dataclass(frozen=True)
+class RouterInvocation:
+    """A prepared router's top-k invocation, as another launch can perform it.
+
+    A token's selected logits, ids, and weights depend only on that token's logits
+    row, the scoring arithmetic, and the correction biases. A prepared expert
+    preparation can therefore select the routes inside its own grid instead of
+    waiting for the router's launch, as long as it reproduces the same selection.
+    This value carries what that launch needs: the logits operand, the router
+    outputs and their constants, the selection arithmetic as Triton
+    compile-time values, and the per-call options a functional router requires.
+    """
+
+    logits: tuple[tuple[int, int], tuple[int, int], torch.dtype]
+    top_k: int
+    outputs: tuple[tuple[tuple[int, int], tuple[int, int], torch.dtype], ...]
+    selection: dict
+    block_experts: int
+    correction_bias: torch.Tensor | None
+    image_correction_bias: torch.Tensor | None
+    routed_scaling_factor: float
+    dynamic: tuple[str, ...]
+
+    @property
+    def warps(self) -> int:
+        """The warp count the router's own launch uses for this expert count."""
+        return 4 if self.block_experts <= 512 else 8
+
+    def arguments(self, logits, selected, ids, weights, *, image_mask=None,
+                  num_valid_tokens=None):
+        """The router operand prefix of a launch that performs this invocation.
+
+        The operands are the router's own launch arguments in its kernel order: the
+        logits row, the three router outputs, the correction biases, the image mask,
+        and their row strides. ``image_mask`` and ``num_valid_tokens`` are required
+        exactly when the router was prepared with them.
+        """
+        shape, stride, dtype = self.logits
+        if logits.dtype != dtype or logits.shape != shape or logits.stride() != stride:
+            raise ValueError("fused router logits must preserve the prepared dtype, shape, and strides")
+        options = {}
+        for name, value in (("image_mask", image_mask), ("num_valid_tokens", num_valid_tokens)):
+            if name in self.dynamic:
+                if value is None:
+                    raise ValueError(f"fused router requires {name}")
+                options[name] = value
+            elif value is not None:
+                raise ValueError(f"fused router was prepared without {name}")
+        bias, image_bias = self.correction_bias, self.image_correction_bias
+        mask, valid = options.get("image_mask"), options.get("num_valid_tokens")
+        # The row strides are the prepared layout's: the outputs are allocated from
+        # those layouts, so a declaration mock needs no storage to describe them.
+        return (
+            logits, selected, ids, weights, bias, image_bias, mask,
+            logits.stride()[0], self.outputs[0][1][0], self.outputs[1][1][0],
+            self.outputs[2][1][0],
+            bias.stride()[0] if bias is not None else 0,
+            image_bias.stride()[0] if image_bias is not None else 0,
+            mask.stride()[0] if mask is not None else 0,
+            self.routed_scaling_factor, shape[1], valid,
+        )
+
+
 class PreparedRouter:
     """Native top-k routing, FP32 weights, and descending-ID ties.
 
@@ -138,6 +202,7 @@ class PreparedRouter:
             ("correction_bias", correction_bias), ("image_correction_bias", image_correction_bias),
             ("image_mask", image_mask), ("num_valid_tokens", num_valid_tokens)) if value is not None}
         self.shape, self.stride = logits.shape, logits.stride()
+        self.scoring = (score_func, renormalize, float(routed_scaling_factor))
         self.plan = fused_moe.plan_route_topk(fused_moe.RouteTopKInvocation(
             num_tokens=tokens, num_experts=experts, top_k=shape[1], logits_dtype=str(logits.dtype).removeprefix("torch."),
             score_func=score_func, renormalize=renormalize, routed_scaling_factor=routed_scaling_factor,
@@ -177,6 +242,31 @@ class PreparedRouter:
             elif value is not None:
                 raise ValueError(f"router was prepared without {name}")
         return options
+
+    def fused_invocation(self) -> RouterInvocation:
+        """This router's selection, for a plan that performs it in its own launch."""
+        if self.scratch is not None:
+            raise ValueError("call functional() before fusing the router into another plan")
+        score_func, renormalize, scaling = self.scoring
+        top_k = int(self.output_layouts[1][0][1])
+        block_experts = triton.next_power_of_2(int(self.shape[1]))
+        return RouterInvocation(
+            logits=(tuple(self.shape), tuple(self.stride), self.dtype),
+            top_k=top_k,
+            outputs=tuple(self.output_layouts),
+            selection=dict(
+                BLOCK_E=block_experts, TOP_K=top_k,
+                TOPK_BLOCK=triton.next_power_of_2(top_k),
+                RENORMALIZE=renormalize, SCORE_FUNC=score_func,
+                HAS_CORRECTION_BIAS="correction_bias" in self.options,
+                HAS_IMAGE_BIAS=("image_correction_bias" in self.options
+                                and "image_mask" in self.dynamic_options),
+                HAS_VALID_TOKENS="num_valid_tokens" in self.dynamic_options),
+            block_experts=block_experts,
+            correction_bias=self.options.get("correction_bias"),
+            image_correction_bias=self.options.get("image_correction_bias"),
+            routed_scaling_factor=scaling,
+            dynamic=self.dynamic_options)
 
     def __call__(self, logits: torch.Tensor, *, image_mask=None, num_valid_tokens=None):
         if (logits.dtype != self.dtype or logits.shape != self.shape
