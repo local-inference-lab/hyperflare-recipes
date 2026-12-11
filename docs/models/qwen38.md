@@ -26,7 +26,7 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     and QSA indexers, calibrated FP8 KV scales, and `NVFP4_E4M3_GLOBAL` PLE
     table.
   - Single-GPU DGX Spark (SM121) export examples (re-verification against
-    current `uv.lock` pins is pending; TP2/TP4, SM120, and SM103 are not yet
+    current main dependencies is pending; TP2/TP4, SM120, and SM103 are not yet
     hardware-validated):
     `ignition export qwen4-35b-a3b-mxfp8 --gpus 0 --max-concurrency 4 --prefill-chunk-size 2048 --mtp-expert-quantization nvfp4`
     and

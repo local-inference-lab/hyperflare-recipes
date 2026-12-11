@@ -481,6 +481,111 @@ def test_qwen4_hybrid_checkpoint_rejects_tiered_moe_offload_at_validation(tmp_pa
             params.validate(ctx)
 
 
+def test_inspect_replacement_budgets_pre_encoded_csf_qwen4_35b(tmp_path) -> None:
+    from dataclasses import replace
+
+    from hyperflare_recipes.recipes.qwen38.checkpoint_schema import PLE_PREFIX, ROPE_GEOMETRY
+    from hyperflare_recipes.recipes.qwen38.recipe import (
+        RECIPE,
+        _csf_estimated_scale_saving,
+        inspect_replacement,
+    )
+
+    base_q4 = QWEN4_35B_RECIPE.checkpoints[0]
+    assert base_q4.expansion_bytes == 0
+    expected_saving = _csf_estimated_scale_saving(QWEN4_35B_GEOMETRY)
+    assert expected_saving > 0
+
+    for label, ple_fp8, stored_bytes, expected_ple_bytes in (
+        ("csf_nvfp4_ple", False, 35_000_000_000, QWEN4_35B_GEOMETRY.ple_table_bytes),
+        ("csf_fp8_ple", True, 44_500_000_000, QWEN4_35B_GEOMETRY.ple_fp8_bytes),
+    ):
+        qlayers = {
+            f"model.language_model.layers.{layer}.mlp.experts": {
+                "quant_algo": "NVFP4",
+                "group_size": 16,
+                "weight_scale_encoding": "csf",
+            }
+            for layer in range(QWEN4_35B_GEOMETRY.num_hidden_layers)
+        }
+        if ple_fp8:
+            qlayers[f"{PLE_PREFIX}.ngram_embedding"] = {"quant_algo": "FP8"}
+        ckpt_dir = tmp_path / label
+        ckpt_dir.mkdir()
+        (ckpt_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": QWEN4_35B_GEOMETRY.model_type,
+                    "architectures": [QWEN4_35B_GEOMETRY.architecture],
+                    "text_config": {
+                        **QWEN4_35B_GEOMETRY.text_geometry,
+                        "rope_parameters": {"rope_type": "default", **ROPE_GEOMETRY},
+                    },
+                    "quantization_config": {"quantized_layers": qlayers},
+                }
+            )
+        )
+        rep = replace(
+            base_q4,
+            alias=label,
+            repository=str(ckpt_dir),
+            revision="local",
+            stored_bytes=stored_bytes,
+            device_bytes=round(base_q4.device_bytes * (stored_bytes / base_q4.stored_bytes)),
+        )
+        inspected = inspect_replacement(ckpt_dir, rep)
+        assert inspected is not None
+        expected_device = stored_bytes - expected_ple_bytes
+        assert inspected.device_bytes == expected_device
+        assert inspected.expansion_bytes == expected_saving
+        assert inspected.scale_compressed_device_bytes == {"csf": expected_device - expected_saving}
+        router_pad = QWEN4_35B_GEOMETRY.num_hidden_layers * 15 * QWEN4_35B_GEOMETRY.hidden_size * 2
+        csf_params = replace(
+            QWEN4_35B_RECIPE.parameters,
+            expert_scale_compression=replace(
+                QWEN4_35B_RECIPE.parameters.expert_scale_compression,
+                encoding="csf",
+            ),
+        )
+        for world_size in (1, 2, 4):
+            native_bytes = QWEN4_35B_RECIPE.weights_bytes(inspected, world_size)
+            csf_bytes = QWEN4_35B_RECIPE.weights_bytes(inspected, world_size, csf_params)
+            assert native_bytes == -(-(expected_device + expected_saving) // world_size) + router_pad
+            assert csf_bytes == -(-expected_device // world_size) + router_pad
+            assert csf_bytes < native_bytes
+
+    # Preserves Qwen3.8's exact measured expansion_bytes when a CSF replacement is inspected.
+    q38_base = RECIPE.checkpoints[0]
+    q38_dir = tmp_path / "q38_csf"
+    q38_dir.mkdir()
+    from hyperflare_recipes.recipes.qwen38.checkpoint_schema import QWEN38_GEOMETRY
+
+    q38_qlayers = {
+        f"model.language_model.layers.{layer}.mlp.experts": {
+            "quant_algo": "NVFP4",
+            "group_size": 16,
+            "weight_scale_encoding": "csf",
+        }
+        for layer in range(QWEN38_GEOMETRY.num_hidden_layers)
+    }
+    (q38_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": QWEN38_GEOMETRY.model_type,
+                "architectures": [QWEN38_GEOMETRY.architecture],
+                "text_config": {
+                    **QWEN38_GEOMETRY.text_geometry,
+                    "rope_parameters": {"rope_type": "default", **ROPE_GEOMETRY},
+                },
+                "quantization_config": {"quantized_layers": q38_qlayers},
+            }
+        )
+    )
+    q38_inspected = inspect_replacement(q38_dir, q38_base)
+    assert q38_inspected is None
+    assert q38_base.expansion_bytes == 3_393_142_636
+
+
 def test_load_bf16_experts_as_nvfp4_rejects_half_fused_sources() -> None:
     loader = object.__new__(DirectWeightLoader)
     loader._require_open = lambda: None

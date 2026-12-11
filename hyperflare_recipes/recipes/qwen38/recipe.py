@@ -350,13 +350,16 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
                          ranks=ranks, checkpoint=plan.checkpoint)
 
 
-def _csf_estimated_device_bytes(device_bytes: int, geometry) -> int:
-    saving = (
+def _csf_estimated_scale_saving(geometry) -> int:
+    return (
         geometry.routed_expert_scale_bytes
         * _CSF_ESTIMATED_SCALE_SAVING_NUM
         // _CSF_ESTIMATED_SCALE_SAVING_DEN
     )
-    return max(1, device_bytes - saving)
+
+
+def _csf_estimated_device_bytes(device_bytes: int, geometry) -> int:
+    return max(1, device_bytes - _csf_estimated_scale_saving(geometry))
 
 
 def inspect_replacement(metadata, replacement):
@@ -421,24 +424,26 @@ def inspect_replacement(metadata, replacement):
     lm_head_entry = qlayers.get("lm_head")
     mxfp8_lm_head = isinstance(lm_head_entry, Mapping) and lm_head_entry.get("quant_algo") == "MXFP8"
     if has_qcfg or geometry is QWEN4_35B_GEOMETRY:
-        if ple_fp8 or not is_csf or mxfp8_lm_head:
+        if ple_fp8 or not is_csf or mxfp8_lm_head or geometry is QWEN4_35B_GEOMETRY:
             ple_bytes = geometry.ple_fp8_bytes if ple_fp8 else geometry.ple_table_bytes
             values["device_bytes"] = max(1, replacement.stored_bytes - ple_bytes)
         if mxfp8_lm_head:
             # MXFP8 linear weights retain a second MMA-swizzled UE8M0 scale plane in VRAM.
             values["device_bytes"] += geometry.vocab_size * (geometry.hidden_size // 32)
-        if not is_csf:
-            values["expansion_bytes"] = 0
         if is_csf:
+            if values["expansion_bytes"] == 0:
+                values["expansion_bytes"] = _csf_estimated_scale_saving(geometry)
             values["scale_compressed_device_bytes"] = MappingProxyType({
                 "csf": max(1, values["device_bytes"] - values["expansion_bytes"]),
             })
-        elif all_plain_nvfp4:
-            values["scale_compressed_device_bytes"] = MappingProxyType({
-                "csf": _csf_estimated_device_bytes(values["device_bytes"], geometry),
-            })
         else:
-            values["scale_compressed_device_bytes"] = MappingProxyType({})
+            values["expansion_bytes"] = 0
+            if all_plain_nvfp4:
+                values["scale_compressed_device_bytes"] = MappingProxyType({
+                    "csf": _csf_estimated_device_bytes(values["device_bytes"], geometry),
+                })
+            else:
+                values["scale_compressed_device_bytes"] = MappingProxyType({})
     if (
         values == original
         and not bf16_mtp_experts
