@@ -27,7 +27,10 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   7 width-one graphs at concurrency 32). `--speculative-method dflash2` selects
   `incoai/Qwen3.8-Flash-Next-DFlash2@a22a1744` (8-token block, up to 7 drafts,
   taps averaged hyperconnection layers 5/15/25/35/45, five 2,048-token draft
-  rings); rejects `--mixed-prefill` and YaRN contexts `> 262,144`.
+  rings); rejects `--mixed-prefill`, and accepts YaRN-scaled target contexts up
+  to `1,048,576` tokens on SM120/SM121 (rejecting scaled contexts on SM103;
+  end-to-end export and serving of YaRN with DFlash2 remain tracked in
+  [docs/TODO.txt](../TODO.txt)).
   `--online-mxfp8` and `--draft-head-quantization nvfp4|mxfp8` require
   `--speculative-method dflash2`; `--mtp-expert-quantization nvfp4` requires
   `--speculative-method mtp`. `--online-mxfp8` defaults to
@@ -74,8 +77,12 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   262144` under `text_config.rope_parameters` (`mrope_interleaved: true`,
   `mrope_section: [11, 11, 10]`, `rope_theta: 10000000`,
   `partial_rotary_factor: 0.25`). YaRN frequencies are static across all prompt
-  lengths; planning rejects YaRN on SM103 and rejects DFlash2 above 262,144
-  tokens.
+  lengths; planning rejects YaRN on SM103. On SM120 and SM121,
+  `--speculative-method dflash2` accepts YaRN-scaled target contexts up to
+  `1,048,576` tokens because the draft's five 2,048-position sliding-window
+  rings compute rotary angles on the fly from temporal positions; end-to-end
+  YaRN export and serving with DFlash2 remain unqualified and are tracked in
+  [docs/TODO.txt](../TODO.txt).
 - **RoCE overlap note:** Single-host PCIe paths overlap QSA index
   projection/selection with QKV/norm/RoPE/KV-write; multi-host RoCE TP2 and TP4
   run group-split sharded QSA serially on the single captured stream.

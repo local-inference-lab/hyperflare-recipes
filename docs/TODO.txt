@@ -413,6 +413,17 @@
     rejections in `Qwen38Parameters.validate` and `_validate_rotary_context`
     when a scaled core exports and serves on SM103.
 
+[ ] Qualify YaRN-scaled `qwen38` (`qwen3.8-flash`) contexts above 262,144
+    tokens with `--speculative-method dflash2` through end-to-end `ignition
+    export` and native `flare run` serving on SM120, SM121, and TP>1 (SM103
+    remains explicitly rejected by planning). Planning, preparation validation,
+    FP32/BF16 rotary precision bounds, and synthetic SM120 CUDA-graph replay
+    through 1,048,575 tokens are covered by
+    `tests/recipes/test_qwen38_dflash_preparation.py`, while end-to-end core
+    export, long-context speculative acceptance, and native-262k A/B comparison
+    remain unrun. Remove this entry when YaRN-scaled `qwen38` DFlash2 cores
+    export and pass native serving validation on SM120, SM121, and TP>1.
+
 [ ] Wire `num_valid_tokens` (`metadata.live_counts[:1]`) into the remaining
     `PreparedRouter` recipes (`deepseek4` on non-prefill modes, where prefill
     masks `ids` via `metadata.positions >= 0`; `glm53`, `kimi3`, `mimo_v2`,

@@ -245,35 +245,11 @@ def test_qwen38_prefill_absorption_passes_mrope_and_validated_lengths():
     assert written[-1][2].tolist() == [-1, -1, -1, -1]
 
 
-def test_dflash_rejects_context_above_draft_limit(tmp_path):
-    from dataclasses import replace
-    import json
-    from ignition import planning
-    from ignition.errors import UsageError
-    from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
-    from hyperflare_recipes.recipes.qwen38.recipe import inspect_replacement
-
-    base_params = PreparationConfig().parameters
-    dflash_params = replace(base_params, speculation=replace(RECIPE.speculation, method="dflash2"))
-    with pytest.raises(ValueError, match="max_position_embeddings 262,144"):
-        PreparationConfig(parameters=dflash_params, draft_snapshot=Path("draft"), context=524288)
-    qwen4_cfg = PreparationConfig(parameters=dflash_params, draft_snapshot=Path("draft"),
-                                  geometry=QWEN4_35B_GEOMETRY, context=524288)
-    assert qwen4_cfg.context == 524288
-
-    yarn = {"mrope_interleaved": True, "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25,
-            "rope_theta": 10000000, "rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 262144}
-    (tmp_path / "config.json").write_text(json.dumps({"text_config": {"rope_parameters": yarn}}))
-    scaled = inspect_replacement(tmp_path, RECIPE.checkpoints[0])
-    gpu = planning.Gpu(0, "GPU", "GPU-0", 192 << 30, 188 << 30, (12, 0))
-    with pytest.raises(UsageError, match="max_position_embeddings 262,144"):
-        planning.plan(RECIPE, scaled, (gpu,), selected=(0,),
-                      parameters=replace(RECIPE.parameters, max_concurrency=1,
-                                         speculation=replace(RECIPE.speculation, method="dflash2")))
-
+def test_dflash_rejects_context_above_draft_limit():
+    """Shared DFlash2Config.validate_context still enforces declared draft max_position_embeddings."""
+    import copy
     from hyperflare_recipes.components.dflash2_geometry import DFlash2Config
     from hyperflare_recipes.recipes.qwen38.draft_config import EXPECTED
-    import copy
 
     raw = dict(model_type="qwen3", architectures=["DFlash2DraftModel"], hidden_act="silu",
                dtype="bfloat16", attention_bias=False, attention_dropout=0., tie_word_embeddings=False,
@@ -282,6 +258,50 @@ def test_dflash_rejects_context_above_draft_limit(tmp_path):
                                            target_layers=48, expected=EXPECTED)
     with pytest.raises(ValueError, match="max_position_embeddings 262,144"):
         draft_config.validate_context(524288)
+
+
+def test_dflash_allows_yarn_context_above_draft_limit(tmp_path):
+    """Qwen3.8 DFlash2 pairs with YaRN-scaled target contexts up to 1,048,576 tokens."""
+    from dataclasses import replace
+    import json
+    from ignition import planning
+    from ignition.errors import UsageError
+    from hyperflare_recipes.recipes.qwen38.bootstrap import _validate_rotary_context
+    from hyperflare_recipes.recipes.qwen38.geometry import QWEN4_35B_GEOMETRY
+    from hyperflare_recipes.recipes.qwen38.recipe import inspect_replacement
+
+    base_params = PreparationConfig().parameters
+    dflash_params = replace(base_params, speculation=replace(RECIPE.speculation, method="dflash2"))
+    for context in (524288, 1048576):
+        cfg = PreparationConfig(parameters=dflash_params, draft_snapshot=Path("draft"), context=context)
+        assert cfg.context == context
+    with pytest.raises(ValueError, match="1048576"):
+        PreparationConfig(parameters=dflash_params, draft_snapshot=Path("draft"), context=1048576 + 64)
+
+    qwen4_cfg = PreparationConfig(parameters=dflash_params, draft_snapshot=Path("draft"),
+                                  geometry=QWEN4_35B_GEOMETRY, context=524288)
+    assert qwen4_cfg.context == 524288
+
+    sm120 = planning.Gpu(0, "GPU", "GPU-0", 192 << 30, 188 << 30, (12, 0))
+    sm103 = planning.Gpu(0, "GPU", "GPU-0", 192 << 30, 188 << 30, (10, 3))
+    plan_params = replace(RECIPE.parameters, max_concurrency=1,
+                          speculation=replace(RECIPE.speculation, method="dflash2"))
+    for factor, expected_context in ((2.0, 524288), (4.0, 1048576)):
+        yarn = {"mrope_interleaved": True, "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25,
+                "rope_theta": 10000000, "rope_type": "yarn", "factor": factor,
+                "original_max_position_embeddings": 262144}
+        (tmp_path / "config.json").write_text(json.dumps({"text_config": {"rope_parameters": yarn}}))
+        scaled = inspect_replacement(tmp_path, RECIPE.checkpoints[0])
+        plan = planning.plan(RECIPE, scaled, (sm120,), selected=(0,), parameters=plan_params)
+        assert plan.context == expected_context
+        assert plan.declared_context == expected_context
+        with pytest.raises(UsageError, match="a rope-scaled context is not measured on SM103"):
+            planning.plan(RECIPE, scaled, (sm103,), selected=(0,), parameters=plan_params)
+
+    native_rope = {"mrope_interleaved": True, "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25,
+                   "rope_theta": 10000000, "rope_type": "default"}
+    with pytest.raises(ValueError, match="exceeds the 262,144 tokens"):
+        _validate_rotary_context(SimpleNamespace(rope_parameters=native_rope), 524288, torch.device("cpu"))
 
 
 def test_pinned_flash_next_dflash2_config_parses_with_expected_profile(tmp_path):
@@ -717,6 +737,184 @@ def test_qwen38_dflash_prefill_context_and_draft_attention_mrope_cuda_graph():
     all_k = torch.cat((ref_ctx_k_fp8.float(), dk_fp8.float()), dim=0).repeat_interleave(q_heads // kv_heads, dim=1)
     all_v = torch.cat((ref_ctx_v_fp8.float(), dv_fp8.float()), dim=0).repeat_interleave(q_heads // kv_heads, dim=1)
     scores = torch.einsum("qhd,khd->hqk", dq.float(), all_k) / (head_dim ** 0.5)
+    attended = torch.einsum("hqk,khd->qhd", scores.softmax(-1), all_v).bfloat16()
+    expected = F.linear(attended.flatten(1), layer_w.output)
+    torch.testing.assert_close(out_attn, expected, rtol=3e-2, atol=2.5e-2)
+
+
+def test_dflash_rotary_cos_sin_precision_past_draft_limit():
+    """On-the-fly draft rotary_cos_sin remains finite and matches FP64 reference at 2x/4x YaRN positions."""
+    from hyperflare_recipes.components.dflash2 import _inverse
+    from hyperflare_recipes.components.dflash2_geometry import DraftAttentionGeometry
+    from hyperflare_recipes.components.head_norm_rope import rotary_cos_sin
+
+    head_dim = 128
+    geometry = DraftAttentionGeometry(32, 8, head_dim, head_dim, head_dim, 10000.0, 2048)
+    inverse = _inverse(geometry, torch.device("cpu"))
+    positions = torch.tensor([262_144, 524_280, 524_287, 1_048_572, 1_048_575], dtype=torch.int64)
+    got = rotary_cos_sin(positions, inverse, dtype=torch.bfloat16)
+    assert torch.isfinite(got).all()
+
+    inv64 = 1.0 / (10000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float64) / head_dim))
+    freq64 = positions.double()[:, None] * inv64[None]
+    ref64 = torch.cat((freq64.cos(), freq64.sin()), dim=-1)
+    # At 1M positions, FP32 multiplication `pos * inv` introduces bounded phase jitter on the highest frequencies,
+    # while BF16 cos/sin stays finite and well-conditioned across all 64 frequency pairs.
+    max_err = (got.double() - ref64).abs().max().item()
+    assert max_err < 0.08, f"unexpected rotary_cos_sin drift at 1M positions: {max_err}"
+
+
+@pytest.mark.skipif(
+    __import__("os").environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="requires assigned CUDA GPU",
+)
+@pytest.mark.parametrize("base_pos,rope_delta", [
+    (524_280, -182),     # 2x YaRN boundary, ring wraparound across 524,288, 448x448 image M-RoPE offset
+    (1_048_556, -182),   # 4x YaRN ceiling (draft reaches 1,048,575), ring wraparound across 1,048,560
+])
+@torch.no_grad()
+def test_qwen38_dflash_rotary_past_draft_max_position_cuda_graph(base_pos, rope_delta):
+    """PreparedContext and DraftAttention replay cleanly past 262,144 with ring wraparound and M-RoPE offsets."""
+    import torch.nn.functional as F
+    from b12x.preparation import PreparationSession
+    from ignition.preparation.compilation import compile_forward
+    from ignition.preparation.scratch import ScratchArena
+    from hyperflare_recipes.components.dflash2 import (
+        DraftAttention, DraftScratch, PreparedContext, _draft_templates, _rotary,
+    )
+    from hyperflare_recipes.components.dflash2_geometry import DraftAttentionGeometry
+    from hyperflare_recipes.components.paged_batch import Metadata
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.qwen38.dflash import CaptureMetadata
+
+    torch.manual_seed(709 + base_pos)
+    device = torch.device("cuda:0")
+    window, hidden, kv_heads, q_heads, head_dim, block = 16, 128, 2, 4, 64, 4
+    geometry = DraftAttentionGeometry(q_heads, kv_heads, head_dim, head_dim, head_dim, 10000.0, window)
+    draft_cfg = SimpleNamespace(
+        layers=1, block_size=block, attention=geometry,
+        text=dict(
+            hidden_size=hidden, intermediate_size=256, vocab_size=64, rms_norm_eps=1e-6,
+            dflash_config=dict(conv_kernel_size=2, conv_group_size=16, selector_top_k=4),
+        ),
+    )
+    qkv_w = (torch.randn((q_heads * head_dim + 2 * kv_heads * head_dim, hidden), device=device) * 0.05).bfloat16()
+    layer_w = SimpleNamespace(
+        qkv=qkv_w,
+        output=(torch.randn((hidden, q_heads * head_dim), device=device) * 0.05).bfloat16(),
+        query_norm=torch.ones(head_dim, device=device, dtype=torch.bfloat16),
+        key_norm=torch.ones(head_dim, device=device, dtype=torch.bfloat16),
+    )
+    weights = SimpleNamespace(
+        shard=TensorParallelShard(0, 1),
+        config=SimpleNamespace(draft=draft_cfg),
+        draft=SimpleNamespace(
+            projection=(torch.randn((hidden, hidden), device=device) * 0.05).bfloat16(),
+            hidden_norm=torch.ones(hidden, device=device, dtype=torch.bfloat16),
+            context_kv=qkv_w[q_heads * head_dim:].contiguous(),
+            layers=(layer_w,),
+        ),
+    )
+
+    ring_k = torch.zeros((2, window, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+    ring_v = torch.zeros((2, window, kv_heads, head_dim), dtype=torch.float8_e4m3fn, device=device)
+    pool = SimpleNamespace(
+        reserved_region=lambda name: ring_k if name == "draft0.key" else ring_v,
+    )
+
+    prefill_tokens = window
+    aux = (torch.randn((prefill_tokens, hidden), device=device) * 0.2).bfloat16()
+    prefill_positions = base_pos + torch.arange(prefill_tokens, device=device, dtype=torch.int64)
+    temporal = prefill_positions + rope_delta
+    assert int(temporal.min()) > 262_144
+    prefill_mrope = torch.stack((temporal, temporal + 1, temporal + 2), dim=-1)
+    prefill_meta = CaptureMetadata(
+        positions=prefill_positions,
+        starts=torch.tensor([base_pos], device=device, dtype=torch.int64),
+        lengths=torch.tensor([prefill_tokens], device=device, dtype=torch.int32),
+        requests=torch.zeros(prefill_tokens, device=device, dtype=torch.int64),
+        state_rows=torch.tensor([1], device=device, dtype=torch.int64),
+        query_start_loc=torch.tensor([0, prefill_tokens], device=device, dtype=torch.int32),
+        rotary_positions=prefill_mrope,
+    )
+    draft_start = base_pos + prefill_tokens
+    draft_meta = Metadata.pack(
+        torch.tensor([draft_start], device=device, dtype=torch.int64),
+        torch.tensor([block], device=device, dtype=torch.int32),
+        torch.tensor([1], device=device, dtype=torch.int64),
+        torch.zeros((1, 1), device=device, dtype=torch.int32),
+        torch.zeros((1, block), device=device, dtype=torch.int64),
+        torch.tensor([1], device=device, dtype=torch.int32),
+        token_capacity=block, sample_count=block,
+        rotary_offset=torch.tensor([rope_delta], device=device, dtype=torch.int64),
+    )
+    draft_source = (torch.randn((block, hidden), device=device) * 0.2).bfloat16()
+    out_attn = torch.empty((block, hidden), device=device, dtype=torch.bfloat16)
+
+    with PreparationSession(device=device, autotune=False) as session:
+        arena = ScratchArena(device)
+        ctx = PreparedContext(
+            weights, aux, prefill_meta, pool,
+            session=session, name="ctx_highpos", workspace=arena, runtime=None, coordinator=None,
+        )
+        scratch = DraftScratch.allocate(draft_cfg, weights.shard, block, device)
+        templates = _draft_templates(draft_cfg, weights.shard, scratch, device)
+        attn = DraftAttention(
+            0, layer_w, templates.normalized, draft_cfg, weights.shard, templates, draft_meta, pool,
+            runtime=None, coordinator=None, session=session, name="attn_highpos", workspace=arena,
+        )
+        arena.finalize()
+
+        def step():
+            ctx(aux, prefill_meta.lengths, prefill_meta)
+            out_attn.copy_(attn(draft_source, draft_meta))
+
+        compiled = compile_forward(step)
+        compiled()
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            compiled()
+
+        ring_k.zero_()
+        ring_v.zero_()
+        before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+        graph.reset()
+
+    assert torch.isfinite(out_attn).all()
+    inverse = 1.0 / (10000.0 ** (torch.arange(0, head_dim, 2, dtype=torch.float32, device=device) / head_dim))
+
+    def rms(x):
+        return (x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + 1e-6)).bfloat16()
+
+    proj = rms(F.linear(aux, weights.draft.projection))
+    ctx_kv = F.linear(proj, weights.draft.context_kv)
+    ctx_k, ctx_v = ctx_kv.split(kv_heads * head_dim, dim=-1)
+    ref_ctx_k = _rotary(rms(ctx_k.view(prefill_tokens, kv_heads, head_dim)), prefill_mrope[:, 0], inverse)
+    ref_ctx_k_fp8 = ref_ctx_k.float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    ref_ctx_v_fp8 = ctx_v.view(prefill_tokens, kv_heads, head_dim).float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    wrapped_slots = prefill_positions.remainder(window)
+    # Compiled projection and rotary kernels can shift boundary values by 1 FP8 E4M3 ULP vs eager reference.
+    assert torch.isfinite(ring_k[1, wrapped_slots].float()).all()
+    assert torch.isfinite(ring_v[1, wrapped_slots].float()).all()
+    torch.testing.assert_close(ring_k[1, wrapped_slots].float(), ref_ctx_k_fp8.float(), rtol=0.15, atol=0.125)
+    torch.testing.assert_close(ring_v[1, wrapped_slots].float(), ref_ctx_v_fp8.float(), rtol=0.15, atol=0.125)
+
+    qkv = F.linear(draft_source, qkv_w)
+    dq, dk, dv = qkv.split((q_heads * head_dim, kv_heads * head_dim, kv_heads * head_dim), dim=-1)
+    draft_rope = torch.arange(draft_start, draft_start + block, device=device) + rope_delta
+    assert int(draft_rope.max()) > 262_144
+    dq = _rotary(rms(dq.view(block, q_heads, head_dim)), draft_rope, inverse)
+    dk_fp8 = _rotary(rms(dk.view(block, kv_heads, head_dim)), draft_rope, inverse).float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    dv_fp8 = dv.view(block, kv_heads, head_dim).float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    all_k = torch.cat((ref_ctx_k_fp8.float(), dk_fp8.float()), dim=0).repeat_interleave(q_heads // kv_heads, dim=1)
+    all_v = torch.cat((ref_ctx_v_fp8.float(), dv_fp8.float()), dim=0).repeat_interleave(q_heads // kv_heads, dim=1)
+    scores = torch.einsum("qhd,khd->hqk", dq.float(), all_k) / (head_dim ** 0.5)
+    q_idx = torch.arange(prefill_tokens, prefill_tokens + block, device=device)
+    k_idx = torch.arange(prefill_tokens + block, device=device)
+    scores = scores.masked_fill((q_idx[:, None] - k_idx[None, :]) > (window - 1), float("-inf"))
     attended = torch.einsum("hqk,khd->qhd", scores.softmax(-1), all_v).bfloat16()
     expected = F.linear(attended.flatten(1), layer_w.output)
     torch.testing.assert_close(out_attn, expected, rtol=3e-2, atol=2.5e-2)

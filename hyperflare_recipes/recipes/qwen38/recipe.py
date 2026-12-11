@@ -168,15 +168,6 @@ class Qwen38Parameters(RecipeParameters):
                 and context.checkpoint.context > geometry.max_position_embeddings
                 and any(gpu.capability == (10, 3) for gpu in context.gpus)):
             raise UsageError("a rope-scaled context is not measured on SM103")
-        draft_limit = draft_spec(geometry).expected.get("max_position_embeddings")
-        if (self.speculation is not None and self.speculation.method == "dflash2"
-                and draft_limit is not None
-                and context.checkpoint is not None and context.checkpoint.context is not None
-                and context.checkpoint.context > draft_limit):
-            raise UsageError(
-                f"context {context.checkpoint.context:,} exceeds DFlash2 draft "
-                f"max_position_embeddings {draft_limit:,}"
-            )
         if self.expert_scale_compression.encoding is not None:
             if any(gpu.capability not in ((12, 0), (12, 1)) for gpu in context.gpus):
                 raise UsageError("--expert-scale-compression requires SM120/121 GPUs")
