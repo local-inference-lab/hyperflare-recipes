@@ -19,12 +19,10 @@ import urllib.request
 ALLOWED_REPOS = {
     "local-inference-lab/flashinfer": {
         "git_url": "https://github.com/local-inference-lab/flashinfer.git",
-        "primary_pkg": "flashinfer-python",
         "install_order": ("",),
     },
     "NVIDIA/hyperflare-inference": {
         "git_url": "https://github.com/NVIDIA/hyperflare-inference.git",
-        "primary_pkg": "ignition",
         "install_order": ("heliopause", ""),
     },
 }
@@ -90,8 +88,10 @@ def resolve_dependencies(
     body: str,
     *,
     token: str | None = None,
-    api_get=_gh_api_json,
+    api_get=None,
 ) -> list[ResolvedDependency]:
+    if api_get is None:
+        api_get = _gh_api_json
     refs = parse_depends_on(body)
     seen_repos: set[str] = set()
     resolved: list[ResolvedDependency] = []
@@ -130,22 +130,60 @@ def resolve_dependencies(
         pr = api_get(f"repos/{canonical}/pulls/{ref.number}", token)
         state = str(pr.get("state", ""))
         merged = bool(pr.get("merged", False))
-        head_sha = str(pr.get("head", {}).get("sha", ""))
+        head_sha = str((pr.get("head") or {}).get("sha") or "")
         merge_sha = str(pr.get("merge_commit_sha") or "")
 
         if merged:
-            resolved.append(
-                ResolvedDependency(
-                    repo=canonical,
-                    number=ref.number,
-                    state=state,
-                    merged=True,
-                    status="satisfied",
-                    reason=f"merged ({merge_sha[:10] or head_sha[:10]}); CI resolves upstream main directly",
-                    fetch_ref="",
-                    expected_sha=merge_sha or head_sha,
+            if not merge_sha:
+                resolved.append(
+                    ResolvedDependency(
+                        repo=canonical,
+                        number=ref.number,
+                        state=state,
+                        merged=True,
+                        status="blocked",
+                        reason=f"{canonical}#{ref.number} is merged without a merge_commit_sha",
+                        fetch_ref="",
+                        expected_sha="",
+                    )
                 )
-            )
+                continue
+            cmp = api_get(f"repos/{canonical}/compare/{merge_sha}...main", token)
+            cmp_status = str(cmp.get("status", ""))
+            if cmp_status in ("identical", "ahead"):
+                resolved.append(
+                    ResolvedDependency(
+                        repo=canonical,
+                        number=ref.number,
+                        state=state,
+                        merged=True,
+                        status="satisfied",
+                        reason=(
+                            f"merged ({merge_sha[:10]}) and reachable from upstream main "
+                            f"(compare={cmp_status})"
+                        ),
+                        fetch_ref="",
+                        expected_sha=merge_sha,
+                    )
+                )
+            else:
+                base_ref = str((pr.get("base") or {}).get("ref") or "unknown")
+                resolved.append(
+                    ResolvedDependency(
+                        repo=canonical,
+                        number=ref.number,
+                        state=state,
+                        merged=True,
+                        status="blocked",
+                        reason=(
+                            f"{canonical}#{ref.number} was merged into {base_ref!r} "
+                            f"({merge_sha[:10]}), not reachable from main "
+                            f"(compare={cmp_status})"
+                        ),
+                        fetch_ref="",
+                        expected_sha=merge_sha,
+                    )
+                )
         elif state == "open":
             resolved.append(
                 ResolvedDependency(

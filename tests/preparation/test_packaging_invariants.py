@@ -47,12 +47,17 @@ def test_pyproject_tracks_upstream_main_and_exact_pins_linux_cublas():
         assert isinstance(entry, dict), f"missing [tool.uv.sources].{pkg}"
         assert entry.get("git") == expected_git
         assert entry.get("branch") == "main"
-        assert "rev" not in entry, f"[tool.uv.sources].{pkg} must not set rev"
+        for forbidden in ("rev", "tag", "path"):
+            assert forbidden not in entry, f"[tool.uv.sources].{pkg} must not set {forbidden!r}"
 
     overrides = pyproject.get("tool", {}).get("uv", {}).get("override-dependencies", [])
     cublas_overrides = [s for s in overrides if s.startswith("nvidia-cublas")]
     assert len(cublas_overrides) == 1
-    assert re.match(r"^nvidia-cublas==[0-9]+(\.[0-9]+)+;", cublas_overrides[0])
+    assert re.fullmatch(
+        r"nvidia-cublas==[0-9]+(\.[0-9]+)+; sys_platform == 'linux' "
+        r"and \(platform_machine == 'aarch64' or platform_machine == 'x86_64'\)",
+        cublas_overrides[0],
+    ), f"unexpected Linux nvidia-cublas override: {cublas_overrides[0]!r}"
 
     gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
     assert "/uv.lock" in gitignore
@@ -79,9 +84,12 @@ def test_resolve_depends_on_states_and_gate(tmp_path):
             return {
                 "state": "closed",
                 "merged": True,
+                "base": {"ref": "main"},
                 "merge_commit_sha": FI_SHA,
                 "head": {"sha": FI_SHA},
             }
+        if path == f"repos/local-inference-lab/flashinfer/compare/{FI_SHA}...main":
+            return {"status": "ahead"}
         if path == "repos/NVIDIA/hyperflare-inference/pulls/11":
             return {"state": "closed", "merged": False, "head": {"sha": OTHER_SHA}}
         raise AssertionError(f"unexpected path {path}")
@@ -95,6 +103,7 @@ def test_resolve_depends_on_states_and_gate(tmp_path):
     assert by_repo["NVIDIA/hyperflare-inference"].status == "needs_override"
     assert by_repo["NVIDIA/hyperflare-inference"].fetch_ref == "refs/pull/10/head"
     assert by_repo["local-inference-lab/flashinfer"].status == "satisfied"
+    assert by_repo["local-inference-lab/flashinfer"].expected_sha == FI_SHA
 
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps([r.__dict__ for r in resolved]), encoding="utf-8")
@@ -113,6 +122,91 @@ def test_resolve_depends_on_states_and_gate(tmp_path):
         api_get=fake_api,
     )
     assert [r.status for r in bad] == ["blocked", "blocked", "blocked"]
+
+
+@pytest.mark.parametrize("cmp_status", ["identical", "ahead"])
+def test_resolve_depends_on_accepts_merged_pr_reachable_from_main(cmp_status):
+    def fake_api(path: str, token: str | None) -> dict:
+        if path == "repos/NVIDIA/hyperflare-inference/pulls/42":
+            return {
+                "state": "closed",
+                "merged": True,
+                "base": {"ref": "main"},
+                "merge_commit_sha": OTHER_SHA,
+                "head": {"sha": FI_SHA},
+            }
+        if path == f"repos/NVIDIA/hyperflare-inference/compare/{OTHER_SHA}...main":
+            return {"status": cmp_status}
+        raise AssertionError(f"unexpected path {path}")
+
+    resolved = depends_on.resolve_dependencies(
+        "Depends-On: NVIDIA/hyperflare-inference#42\n",
+        api_get=fake_api,
+    )
+    assert len(resolved) == 1
+    assert resolved[0].status == "satisfied"
+    assert resolved[0].expected_sha == OTHER_SHA
+    assert resolved[0].fetch_ref == ""
+
+
+@pytest.mark.parametrize("cmp_status", ["diverged", "behind"])
+def test_resolve_depends_on_blocks_merged_pr_not_reachable_from_main(
+    cmp_status, monkeypatch, tmp_path
+):
+    def fake_api(path: str, token: str | None) -> dict:
+        if path == "repos/local-inference-lab/flashinfer/pulls/77":
+            return {
+                "state": "closed",
+                "merged": True,
+                "base": {"ref": "release/v0"},
+                "merge_commit_sha": FI_SHA,
+                "head": {"sha": OTHER_SHA},
+            }
+        if path == f"repos/local-inference-lab/flashinfer/compare/{FI_SHA}...main":
+            return {"status": cmp_status}
+        raise AssertionError(f"unexpected path {path}")
+
+    monkeypatch.setattr(depends_on, "_gh_api_json", fake_api)
+    body_path = tmp_path / "body.txt"
+    plan_path = tmp_path / "plan.json"
+    body_path.write_text("Depends-On: local-inference-lab/flashinfer#77\n", encoding="utf-8")
+
+    assert depends_on.main(["resolve", "--body-file", str(body_path), "--output", str(plan_path)]) == 1
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert len(plan) == 1
+    assert plan[0]["status"] == "blocked"
+    assert plan[0]["fetch_ref"] == ""
+    assert plan[0]["expected_sha"] == FI_SHA
+    assert "release/v0" in plan[0]["reason"]
+    assert cmp_status in plan[0]["reason"]
+    assert depends_on.main(["gate", "--plan", str(plan_path)]) == 1
+
+
+def test_resolve_depends_on_blocks_merged_pr_without_merge_commit_sha(monkeypatch, tmp_path):
+    def fake_api(path: str, token: str | None) -> dict:
+        if path == "repos/NVIDIA/hyperflare-inference/pulls/88":
+            return {
+                "state": "closed",
+                "merged": True,
+                "base": {"ref": "main"},
+                "merge_commit_sha": None,
+                "head": {"sha": OTHER_SHA},
+            }
+        raise AssertionError(f"unexpected path {path}")
+
+    monkeypatch.setattr(depends_on, "_gh_api_json", fake_api)
+    body_path = tmp_path / "body.txt"
+    plan_path = tmp_path / "plan.json"
+    body_path.write_text("Depends-On: NVIDIA/hyperflare-inference#88\n", encoding="utf-8")
+
+    assert depends_on.main(["resolve", "--body-file", str(body_path), "--output", str(plan_path)]) == 1
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert len(plan) == 1
+    assert plan[0]["status"] == "blocked"
+    assert plan[0]["fetch_ref"] == ""
+    assert plan[0]["expected_sha"] == ""
+    assert "merge_commit_sha" in plan[0]["reason"]
+    assert depends_on.main(["gate", "--plan", str(plan_path)]) == 1
 
 
 def test_dev_env_upgrade_pairs_ignition_and_heliopause(monkeypatch):
@@ -185,12 +279,10 @@ def test_apply_overrides_fetches_verifies_sha_and_orders_installs(monkeypatch, t
         {
             "local-inference-lab/flashinfer": {
                 "git_url": str(fi_repo),
-                "primary_pkg": "flashinfer-python",
                 "install_order": ("",),
             },
             "NVIDIA/hyperflare-inference": {
                 "git_url": str(flare_repo),
-                "primary_pkg": "ignition",
                 "install_order": ("heliopause", ""),
             },
         },
@@ -276,7 +368,6 @@ def test_apply_overrides_rejects_toctou_sha_mismatch(monkeypatch, tmp_path):
         {
             "NVIDIA/hyperflare-inference": {
                 "git_url": str(flare_repo),
-                "primary_pkg": "ignition",
                 "install_order": ("heliopause", ""),
             },
         },

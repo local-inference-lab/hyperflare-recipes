@@ -57,7 +57,9 @@ python3 scripts/dev_env.py status
 
 Pass `--qualification` to `scripts/dev_env.py link` to build `flare-heliopause`
 with `--features=qualification`. `python3 scripts/dev_env.py sync` (equivalent
-to `uv sync --extra test`) restores the upstream `main` Git dependencies.
+to `uv sync --extra test`) restores the Git dependencies from `pyproject.toml`
+(and any local gitignored `uv.lock`); use `scripts/dev_env.py upgrade` to
+advance them to the latest upstream `main`.
 
 For pull requests that require an unmerged `NVIDIA/hyperflare-inference` or
 `local-inference-lab/flashinfer` pull request, list each dependency on its own
