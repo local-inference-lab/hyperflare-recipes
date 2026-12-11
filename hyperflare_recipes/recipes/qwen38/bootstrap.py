@@ -67,7 +67,14 @@ from .checkpoint_schema import (
     MODEL_ID,
     REVISION,
 )
-from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, QwenGeometry
+from .geometry import (
+    KV_FORMATS,
+    QWEN38_GEOMETRY,
+    QWEN4_35B_GEOMETRY,
+    QwenGeometry,
+    nvfp4_kv_page_layer_savings,
+    uses_nvfp4_kv,
+)
 from .qsa_sharded import (
     DECODE_GATHER_COLUMNS,
     DECODE_MAX_ROWS,
@@ -79,7 +86,7 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.progress import phase
 
 from .draft_config import draft_spec
-from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE
+from .recipe import QWEN4_35B_RECIPE, Qwen38Parameters, RECIPE, check_nvfp4_kv_support, has_calibrated_kv_scales
 from .attention import QSAState, RotaryTables
 from .decoder import (
     _PIPELINED_PREFILL_MIN_TOKENS,
@@ -162,6 +169,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.target_head_quantization
 
     @property
+    def kv_cache_format(self) -> str:
+        return self.parameters.kv_cache_format
+
+    @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
 
@@ -211,6 +222,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("--mtp-expert-quantization requires MTP speculation")
         if self.target_head_quantization not in (None, "mxfp8"):
             raise ValueError("target head quantization must be mxfp8")
+        if self.kv_cache_format not in KV_FORMATS:
+            raise ValueError(f"unsupported Qwen3.8 KV cache format: {self.kv_cache_format!r}")
         if (self.online_mxfp8 or self.draft_head_quantization is not None) and (
                 not self.mtp or self.speculative_method != "dflash2"):
             raise ValueError("Flash Next online MXFP8 and draft head conversion require DFlash2")
@@ -272,13 +285,21 @@ class PreparationConfig(BasePreparationConfig):
             raise TypeError("mixed_prefill must be a boolean")
         world_size = 1 if self.devices is None else len(self.devices)
         active_recipe = QWEN4_35B_RECIPE if self.geometry is QWEN4_35B_GEOMETRY else RECIPE
-        minimum_snapshot = (active_recipe.speculative_methods["dflash2"].ranks[world_size].state_row_bytes
-            if self.mtp and self.speculative_method == "dflash2" else
-            HybridStateLayout.build(
+        if self.mtp and self.speculative_method == "dflash2":
+            base_dflash = active_recipe.speculative_methods["dflash2"].ranks[world_size].state_row_bytes
+            savings = (
+                len(self.geometry.qsa_layers) * nvfp4_kv_page_layer_savings(self.geometry, world_size)
+                if uses_nvfp4_kv(self.kv_cache_format)
+                else 0
+            )
+            minimum_snapshot = base_dflash - savings
+        else:
+            minimum_snapshot = HybridStateLayout.build(
                 speculative_tokens=7 if self.mtp else 0,
                 world_size=world_size,
                 geometry=self.geometry,
-            ).row_bytes)
+                kv_cache_format=self.kv_cache_format,
+            ).row_bytes
         if self.snapshot_budget_bytes < minimum_snapshot or self.headroom_bytes < 0:
             raise ValueError("snapshot budget requires at least one state row; headroom must be nonnegative")
         widths = self.speculative_widths
@@ -387,9 +408,10 @@ def _identity(manifest, world_size=1, *, config=None, draft_config=None, steerin
     sources.update({f"components/{path.name}": hashlib.sha256(path.read_bytes()).hexdigest()
                     for path in sorted(components.glob("*.py"))})
     geometry = getattr(manifest, "geometry", QWEN38_GEOMETRY)
+    kv_dtype = "float8_e4m3fn" if (config is None or config.kv_cache_format == "fp8") else config.kv_cache_format
     value = {"checkpoint": REVISION if geometry is QWEN38_GEOMETRY else geometry.name,
              "headers": manifest.headers_sha256,
-             "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": "float8_e4m3fn", "page_size": 64, "world_size": world_size}
+             "config": manifest.metadata_sha256["config.json"], "recipe": sources, "kv_dtype": kv_dtype, "page_size": 64, "world_size": world_size}
     if steering_sha256 is not None:
         value["steering_sidecar_sha256"] = steering_sha256
     if config is not None:
@@ -688,6 +710,16 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
     if config.target_head_quantization is not None and "lm_head" in (manifest.quantized_layers or ()):
         raise ValueError("vocabulary head conversion requires BF16 checkpoint vocabulary weights")
     g = manifest.geometry
+    if uses_nvfp4_kv(config.kv_cache_format):
+        if torch.cuda.get_device_capability(device) not in ((12, 0), (12, 1)):
+            raise ValueError(f"--kv-cache-format {config.kv_cache_format} requires SM120 or SM121 GPUs")
+        if has_calibrated_kv_scales(manifest.tensors):
+            raise ValueError(
+                f"--kv-cache-format {config.kv_cache_format} cannot be used with checkpoints carrying "
+                "calibrated FP8 k_scale/v_scale tensors"
+            )
+        check_nvfp4_kv_support(kv_heads=max(1, g.num_key_value_heads // shard.world_size),
+                               max_speculative_tokens=7 if config.mtp else 0, device=device)
     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
     from ignition.preparation import core_snapshot
 
@@ -859,7 +891,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                       if config.expert_scale_compression is not None else {}),
                    **({"steering_sidecar_sha256": steering_hex} if steering_hex is not None else {}),
                    **({} if config.target_head_quantization is None else {
-                       "target_head_quantization": config.target_head_quantization})},
+                       "target_head_quantization": config.target_head_quantization}),
+                   **({} if config.kv_cache_format == "fp8" else {
+                       "kv_cache_format": config.kv_cache_format})},
         forward_namespace=tiered.identity_fields(),
         headroom_bytes=config.headroom_bytes, benchmark_storage=core_storage)
     session.__enter__()
@@ -869,7 +903,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             speculative_tokens = 7 if config.mtp else 0
             layout = HybridStateLayout.build(
                 speculative_tokens=speculative_tokens, world_size=shard.world_size,
-                draft_config=draft_config, geometry=g,
+                draft_config=draft_config, geometry=g, kv_cache_format=config.kv_cache_format,
             )
             snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
             slots = config.request_capacity
@@ -880,7 +914,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
                 speculative_tokens=speculative_tokens, world_size=shard.world_size, storage=core_storage,
                 backed_slots=(min(state_rows + 1, config.preparation_state_rows) if core_storage is not None else None),
                 maximum_rows=state_maximum,
-                draft_config=draft_config, geometry=g)
+                draft_config=draft_config, geometry=g, kv_cache_format=config.kv_cache_format)
             register_benchmark_state(
                 session, next(iter(state.gdn.values())).recurrent,
                 storage=state.backing, restore=state.reset_for_preparation,
@@ -898,10 +932,9 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             text_config = weights.tree.config.text_config
             _validate_rotary_context(text_config, config.context, device, geometry=g)
             rotary = RotaryTables.allocate(text_config, config.context, device)
-            cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, g.num_key_value_heads // shard.world_size))
+            cache = {index: QSAState.allocate(pages=1, slots=slots + 1, device=device, draft_tokens=speculative_tokens, kv_heads=max(1, g.num_key_value_heads // shard.world_size), kv_format=config.kv_cache_format)
                      for index in (*g.qsa_layers, *((g.mtp_layer_idx,) if has_mtp else ()))}
-            page_bytes = sum(sum(getattr(value, name).nbytes for name in
-                ("main_k_cache", "main_v_cache", "compressed_k_cache")) for value in cache.values())
+            page_bytes = sum(value.page_bytes for value in cache.values())
             planned_pages = minimum_across_ranks(torch.cuda.mem_get_info(device)[1] // page_bytes, group)
             admission = AdmissionBuffers.allocate(device, vocab_size=g.vocab_size, capacity=slots)
             transfer = StateTransferMetadata.allocate(slots, device)
@@ -1226,7 +1259,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
             "shard_hyperconnections": config.shard_hyperconnections,
             "force_moe_decode_a16": config.force_moe_decode_a16,
             "expert_scale_compression": config.expert_scale_compression,
-            "target_head_quantization": config.target_head_quantization}
+            "target_head_quantization": config.target_head_quantization,
+            "kv_cache_format": config.kv_cache_format}
         if scoring is not None:
             memory.update(scoring.memory_report())
         if speculation is not None:
@@ -1244,7 +1278,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
         cache_regions = [history_region(buffers, f"cache.{layer}.{name}", getattr(value, name), contract_proto.PAGED_KEY_VALUE,
             tokens_per_record=4 if name == "compressed_k_cache" else 1)
             for layer, value in (final_cache or cache).items()
-            for name in ("main_k_cache", "main_v_cache", "compressed_k_cache")]
+            for name in value.page_field_names]
         buffers["request_pending_token"] = requests.pending_token
         image_spec = QWEN38_IMAGE_SPEC if g is QWEN38_GEOMETRY else QWEN4_IMAGE_SPEC
         server_config = {"model_id": MODEL_ID if g is QWEN38_GEOMETRY else active_recipe.served_model_name,

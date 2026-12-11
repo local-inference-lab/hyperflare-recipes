@@ -181,8 +181,8 @@ class Layer3QSARecorder:
         if any(page < 0 for page in pages | compressed_pages):
             raise RuntimeError("QSA recording found an unmapped live cache page")
         record["cache_after"] = {}
-        for name, identifiers in (("main_k_cache", pages), ("main_v_cache", pages),
-                                  ("compressed_k_cache", compressed_pages)):
+        for name in operator.state.page_field_names:
+            identifiers = compressed_pages if name == "compressed_k_cache" else pages
             tensor = getattr(operator.state, name)
             ids = sorted(identifiers)
             values = (torch.stack([tensor[index].cpu() for index in ids]) if ids

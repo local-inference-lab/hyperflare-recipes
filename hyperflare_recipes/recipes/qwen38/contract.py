@@ -36,6 +36,8 @@ def checkpoint_encoding(name, dtype, shape):
     """Lossless KV codec encoding for one contiguous Qwen3.8 checkpoint field."""
     if name.endswith((".main_k_cache", ".main_v_cache")) and str(dtype) == "torch.float8_e4m3fn" and tuple(shape) == (64, 2, 256):
         return c.CodecEncoding.FP8_PAGE_512
+    if name.endswith((".main_k_scales", ".main_v_scales")):
+        return c.CodecEncoding.BYTES
     return c.default_field_encoding(name, dtype, shape)
 
 

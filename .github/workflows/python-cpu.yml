@@ -187,6 +187,14 @@ jobs:
             tests/components/test_moe_functional.py \
             tests/components/test_paged_attention_wiring.py \
             tests/components/test_paged_nvfp4_contracts.py
+      - name: Run recipe CPU unit tests
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          HF_HUB_OFFLINE: "1"
+        run: |
+          .venv/bin/python -m pytest -q -ra \
+            tests/recipes/test_qwen38_nvfp4_kv.py \
+            tests/reference/test_checkpoint_state.py
       - name: Run CPU preparation pytest suite
         env:
           CUDA_VISIBLE_DEVICES: ""

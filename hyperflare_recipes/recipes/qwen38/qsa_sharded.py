@@ -498,6 +498,7 @@ class PreparedShardedQSA:
         self.device = attention.scratch.query.device
         self.plan = attention.plan
         self.selection_only = attention.sparse is not None
+        self.nvfp4_kv = attention.nvfp4_kv
         # RoCE collectives must all be captured on one stream, so group-split QSA
         # runs serially on the main stream when gathering over RoCE.
         self.overlap = (
@@ -541,6 +542,7 @@ class PreparedShardedQSA:
             device=self.device,
             max_batch=self.batch,
             kv_dtype=attention.state.main_k_cache.dtype,
+            **({"kv_format": attention.kv_format} if self.nvfp4_kv else {}),
             max_raw_state_slots=attention.state.raw_k_ring.shape[0],
             max_q_rows=self.local_rows,
             max_seq_len=self.select_context,
@@ -576,7 +578,7 @@ class PreparedShardedQSA:
             ex_main_table = ex_table
 
         select_binding_kwargs = {
-            **{field: getattr(attention.state, field) for field in attention.state.__dataclass_fields__},
+            **attention.state.qsa_binding_tensors(),
             "main_block_table": ex_main_table,
             "compressed_block_table": ex_table,
             "raw_state_slot_ids": self.inactive_raw_slots,
@@ -604,8 +606,14 @@ class PreparedShardedQSA:
         select_binding_kwargs.update(
             output=attention.scratch.attended[:self.local_rows],
             selected_positions=attention.scratch.selected_positions[:self.local_rows],
-            k_descale=attention.binding_kwargs["k_descale"],
-            v_descale=attention.binding_kwargs["v_descale"],
+            **(
+                {}
+                if self.nvfp4_kv
+                else {
+                    "k_descale": attention.binding_kwargs["k_descale"],
+                    "v_descale": attention.binding_kwargs["v_descale"],
+                }
+            ),
         )
         self.select_binding_kwargs = select_binding_kwargs
         self._select_dynamic_ex = {
@@ -653,10 +661,28 @@ class PreparedShardedQSA:
         self.handle = next(_SHARDED_HANDLES)
         _SHARDED_CONTEXTS[self.handle] = self
 
+    def _common_constants(self, bindings):
+        k_scale_name, v_scale_name = (
+            ("main_k_scales", "main_v_scales") if self.nvfp4_kv else ("k_descale", "v_descale")
+        )
+        return [
+            bindings["main_k_cache"], bindings["main_v_cache"], bindings["compressed_k_cache"],
+            bindings["raw_k_ring"], bindings["raw_logical_positions"],
+            bindings["raw_rope_positions"], bindings["raw_interval_start_positions"],
+            bindings["index_q_norm_weight"], bindings["index_k_norm_weight"],
+            bindings["rope_cos"], bindings["rope_sin"],
+            bindings[k_scale_name], bindings[v_scale_name],
+        ]
+
+    def _kv_scale_kwargs(self, scale_k, scale_v):
+        if self.nvfp4_kv:
+            return {"main_k_scales": scale_k, "main_v_scales": scale_v}
+        return {"k_descale": scale_k, "v_descale": scale_v}
+
     def rebind_pages_for_preparation(self, state) -> None:
         if self.select_binding_kwargs is None:
             return
-        for name in ("main_k_cache", "main_v_cache", "compressed_k_cache"):
+        for name in state.page_field_names:
             self.select_binding_kwargs[name] = getattr(state, name)
         self.select_binding = qsa.bind(
             self.select_plan, scratch=self.select_workspace, **self.select_binding_kwargs
@@ -685,7 +711,7 @@ class PreparedShardedQSA:
     def run_select(self, reads, send, workspace):
         (
             main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
-            index_q_norm, index_k_norm, rope_cos, rope_sin, k_descale, v_descale,
+            index_q_norm, index_k_norm, rope_cos, rope_sin, scale_k, scale_v,
             main_table, comp_table, out_buf, sel_buf,
             index_query, request_ids, query_positions, rope_positions, sequence_lengths,
         ) = reads
@@ -708,8 +734,7 @@ class PreparedShardedQSA:
             rope_sin=rope_sin,
             output=out_buf[:self.local_rows],
             selected_positions=sel_buf[:self.local_rows],
-            k_descale=k_descale,
-            v_descale=v_descale,
+            **self._kv_scale_kwargs(scale_k, scale_v),
         )
         # b12x.attention.qsa exposes no public dcp_size=1 selection-only entry, so
         # validate the active selection operand ABI and scratch bounds before launching only the
@@ -866,7 +891,7 @@ class PreparedShardedQSA:
     def run_attend(self, reads, output, workspace):
         (
             main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
-            index_q_norm, index_k_norm, rope_cos, rope_sin, k_descale, v_descale,
+            index_q_norm, index_k_norm, rope_cos, rope_sin, scale_k, scale_v,
             main_table, comp_table, raw_slots, selected_positions,
             query, request_ids, query_positions,
         ) = reads
@@ -889,8 +914,7 @@ class PreparedShardedQSA:
             rope_sin=rope_sin,
             output=output,
             selected_positions=selected_positions,
-            k_descale=k_descale,
-            v_descale=v_descale,
+            **self._kv_scale_kwargs(scale_k, scale_v),
         )
         _run_attention(binding, query=query, request_ids=request_ids, query_positions=query_positions)
 
@@ -909,7 +933,7 @@ class PreparedShardedQSA:
         auxiliary.wait_stream(main)
         (
             main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
-            index_q_norm, index_k_norm, rope_cos, rope_sin, k_descale, v_descale,
+            index_q_norm, index_k_norm, rope_cos, rope_sin, scale_k, scale_v,
             comp_table, out_buf, request_ids, query_positions,
             rope_positions, sequence_lengths,
         ) = select_reads
@@ -929,7 +953,7 @@ class PreparedShardedQSA:
         )
         common_constants = [
             main_k, main_v, comp_k, raw_k_ring, raw_pos, raw_rope, raw_anchor,
-            index_q_norm, index_k_norm, rope_cos, rope_sin, k_descale, v_descale,
+            index_q_norm, index_k_norm, rope_cos, rope_sin, scale_k, scale_v,
         ]
         with torch.cuda.stream(auxiliary):
             if proj_plans:
@@ -1034,14 +1058,7 @@ class PreparedShardedQSA:
             ]
         )
         cache_writes = [bindings[name] for name in _CACHE_MUTABLE_FIELDS]
-        common_constants = [
-            bindings["main_k_cache"], bindings["main_v_cache"], bindings["compressed_k_cache"],
-            bindings["raw_k_ring"], bindings["raw_logical_positions"],
-            bindings["raw_rope_positions"], bindings["raw_interval_start_positions"],
-            bindings["index_q_norm_weight"], bindings["index_k_norm_weight"],
-            bindings["rope_cos"], bindings["rope_sin"],
-            bindings["k_descale"], bindings["v_descale"],
-        ]
+        common_constants = self._common_constants(bindings)
         select_reads = common_constants + [
             metadata.compressed_block_table, attended,
             metadata.request_ids, metadata.query_positions, metadata.rope_positions,
@@ -1109,14 +1126,7 @@ class PreparedShardedQSA:
         _qsa_cache_only_op(source, cache_reads, cache_writes, cache_workspace, self.handle)
         del cache_workspace
 
-        common_constants = [
-            bindings["main_k_cache"], bindings["main_v_cache"], bindings["compressed_k_cache"],
-            bindings["raw_k_ring"], bindings["raw_logical_positions"],
-            bindings["raw_rope_positions"], bindings["raw_interval_start_positions"],
-            bindings["index_q_norm_weight"], bindings["index_k_norm_weight"],
-            bindings["rope_cos"], bindings["rope_sin"],
-            bindings["k_descale"], bindings["v_descale"],
-        ]
+        common_constants = self._common_constants(bindings)
         local_index_q = dynamic["index_query"].index_select(0, self.row_indices)
         local_req = dynamic["request_ids"].index_select(0, self.row_indices)
         local_pos = dynamic["query_positions"].index_select(0, self.row_indices)
@@ -1194,14 +1204,7 @@ class PreparedShardedQSA:
         del cache_workspace
 
         # 2) Prepare rank-local selection inputs without rank-dependent Dynamo guards.
-        common_constants = [
-            bindings["main_k_cache"], bindings["main_v_cache"], bindings["compressed_k_cache"],
-            bindings["raw_k_ring"], bindings["raw_logical_positions"],
-            bindings["raw_rope_positions"], bindings["raw_interval_start_positions"],
-            bindings["index_q_norm_weight"], bindings["index_k_norm_weight"],
-            bindings["rope_cos"], bindings["rope_sin"],
-            bindings["k_descale"], bindings["v_descale"],
-        ]
+        common_constants = self._common_constants(bindings)
         half_width = self.table_width // self.world_size
         half_table = torch.empty((self.batch, half_width), dtype=torch.int32, device=device)
         local_pos = torch.empty_like(dynamic["query_positions"])

@@ -18,13 +18,22 @@ import triton.language as tl
 from ignition.components.state import StateLayout, StateStorage
 
 from hyperflare_recipes.components.gated_delta import GDNState
-from .geometry import QWEN38_GEOMETRY, QwenGeometry
+from .geometry import KV_FORMATS, QWEN38_GEOMETRY, QwenGeometry, nvfp4_page_scale_shapes, qsa_cache_format_kwargs, uses_nvfp4_kv
 
 GDN_LAYERS = tuple(layer for layer in range(48) if layer % 4 != 3)
 QSA_LAYERS = tuple(range(3, 48, 4))
 EOS_TOKEN_ID = 248044
 COPY = 0
 RESET = 1
+
+# Checkpoint boundary region and page tokens per record for every page-indexed QSA state field.
+BOUNDARY_PAGE_FIELDS = {
+    "main_k_cache": ("boundary_key", 1),
+    "main_v_cache": ("boundary_value", 1),
+    "main_k_scales": ("boundary_key_scales", 1),
+    "main_v_scales": ("boundary_value_scales", 1),
+    "compressed_k_cache": ("boundary_selector", 4),
+}
 
 
 @dataclass(frozen=True)
@@ -34,6 +43,7 @@ class HybridStateLayout(StateLayout):
     speculative_tokens: int = 0
     draft_ring_capacity: int = 0
     geometry: QwenGeometry = QWEN38_GEOMETRY
+    kv_cache_format: str = "fp8"
 
     @classmethod
     def build(
@@ -43,9 +53,12 @@ class HybridStateLayout(StateLayout):
         world_size: int = 1,
         draft_config=None,
         geometry: QwenGeometry = QWEN38_GEOMETRY,
+        kv_cache_format: str = "fp8",
     ) -> HybridStateLayout:
         if type(speculative_tokens) is not int or not 0 <= speculative_tokens <= 7:
             raise ValueError("hybrid state supports zero through seven speculative tokens")
+        if kv_cache_format not in KV_FORMATS:
+            raise ValueError(f"unsupported Qwen3.8 KV cache format: {kv_cache_format!r}")
         from hyperflare_recipes.components.parallel import TensorParallelShard
 
         TensorParallelShard(0, world_size)
@@ -67,8 +80,11 @@ class HybridStateLayout(StateLayout):
 
         qsa_geometry = qsa.cache_requirements(
             main_page_size=64, position_axes=3, kv_heads=max(1, g.num_key_value_heads // world_size),
-            max_speculative_tokens=speculative_tokens, kv_dtype=torch.float8_e4m3fn,
+            max_speculative_tokens=speculative_tokens,
+            **qsa_cache_format_kwargs(kv_cache_format),
         )
+        scale_pages = (nvfp4_page_scale_shapes(qsa_geometry) if uses_nvfp4_kv(kv_cache_format)
+                       else None)
         for layer in g.qsa_layers:
             add(f"qsa.{layer}.raw_keys", qsa_geometry.raw_k_ring_shape, torch.bfloat16)
             add(f"qsa.{layer}.raw_positions", qsa_geometry.raw_logical_positions_shape, torch.int64)
@@ -76,6 +92,9 @@ class HybridStateLayout(StateLayout):
             add(f"qsa.{layer}.raw_anchor", (1,), torch.int64)
             add(f"qsa.{layer}.boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
             add(f"qsa.{layer}.boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
+            if scale_pages is not None:
+                add(f"qsa.{layer}.boundary_key_scales", scale_pages[0], scale_pages[2])
+                add(f"qsa.{layer}.boundary_value_scales", scale_pages[1], scale_pages[2])
             add(f"qsa.{layer}.boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
         ring = 0
         if speculative_tokens and draft_config is None:
@@ -88,9 +107,15 @@ class HybridStateLayout(StateLayout):
             add("draft_raw_anchor", (1,), torch.int64)
             add("draft_boundary_key", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
             add("draft_boundary_value", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
+            if scale_pages is not None:
+                add("draft_boundary_key_scales", scale_pages[0], scale_pages[2])
+                add("draft_boundary_value_scales", scale_pages[1], scale_pages[2])
             add("draft_boundary_selector", qsa_geometry.compressed_page_shape, torch.bfloat16)
             add("draft_boundary_key_extra", qsa_geometry.main_k_page_shape, qsa_geometry.kv_dtype)
             add("draft_boundary_value_extra", qsa_geometry.main_v_page_shape, qsa_geometry.kv_dtype)
+            if scale_pages is not None:
+                add("draft_boundary_key_scales_extra", scale_pages[0], scale_pages[2])
+                add("draft_boundary_value_scales_extra", scale_pages[1], scale_pages[2])
             add("draft_boundary_selector_extra", qsa_geometry.compressed_page_shape, torch.bfloat16)
         if draft_config is not None:
             from hyperflare_recipes.components.dflash2_geometry import draft_context_specs
@@ -98,7 +123,7 @@ class HybridStateLayout(StateLayout):
             specifications.extend(draft_context_specs(draft_config, TensorParallelShard(0, world_size)))
         layout = StateLayout.from_specs(specifications, rotary_region="rope_delta")
         return cls(layout.regions, layout.row_bytes, speculative_tokens, ring, g,
-                   rotary_region=layout.rotary_region)
+                   kv_cache_format=kv_cache_format, rotary_region=layout.rotary_region)
 
 
 @dataclass(frozen=True)
@@ -128,7 +153,8 @@ class HybridStatePool(StateStorage):
     @classmethod
     def allocate(cls, slots: int, device, *, speculative_tokens: int = 0, world_size: int = 1,
                  storage=None, backed_slots: int | None = None, maximum_rows: int | None = None,
-                 draft_config=None, geometry: QwenGeometry = QWEN38_GEOMETRY) -> HybridStatePool:
+                 draft_config=None, geometry: QwenGeometry = QWEN38_GEOMETRY,
+                 kv_cache_format: str = "fp8") -> HybridStatePool:
         if type(slots) is not int or slots < 2:
             raise ValueError("hybrid state requires null and live slots")
         backed_slots = slots if backed_slots is None else backed_slots
@@ -139,6 +165,7 @@ class HybridStatePool(StateStorage):
         layout = HybridStateLayout.build(
             speculative_tokens=speculative_tokens, world_size=world_size,
             draft_config=draft_config, geometry=geometry,
+            kv_cache_format=kv_cache_format,
         )
         backing = (torch.zeros((slots, layout.row_bytes), dtype=torch.uint8, device=device) if storage is None else
             storage.device_allocate(
@@ -719,11 +746,14 @@ class PreparedCheckpointCaches:
         if self.draft is not None:
             groups.append(((self.draft,), ("draft_",), True))
         for states, prefixes, draft in groups:
+            page_fields = tuple((name, BOUNDARY_PAGE_FIELDS[name][0]) for name in states[0].page_field_names)
             ring = states[0].raw_k_ring.shape[1]
             for state in states:
                 if state.raw_k_ring.shape[0] < slots + 1 or state.raw_k_ring.shape[1] != ring:
                     raise ValueError("checkpoint raw-state geometry differs across layers")
-                for name in ("main_k_cache", "main_v_cache", "compressed_k_cache"):
+                if state.page_field_names != tuple(name for name, _ in page_fields):
+                    raise ValueError("checkpoint page pools differ across layers")
+                for name, _ in page_fields:
                     value = getattr(state, name)
                     if value.shape[0] != self.page_count or value.device != pool.backing.device or not value.is_contiguous():
                         raise ValueError("checkpoint page pools must share capacity and contiguous device layout")
@@ -746,8 +776,7 @@ class PreparedCheckpointCaches:
                      metadata.expected_consumed, metadata.num_ops, metadata.errors, metadata.request_slots, metadata.qsa_slots, pool.layout.row_bytes,
                      size, ring, field, draft, triton.next_power_of_2(size), slots), (metadata.source_slots.numel(), len(states), 1)))
             for part in ((0, 1) if draft else (-1,)):
-                for name, suffix in (("main_k_cache", "boundary_key"), ("main_v_cache", "boundary_value"),
-                                      ("compressed_k_cache", "boundary_selector")):
+                for name, suffix in page_fields:
                     pointers = []
                     for state, prefix in zip(states, prefixes, strict=True):
                         region = pool.layout.region(prefix + suffix + ("_extra" if part == 1 else ""))
@@ -770,6 +799,7 @@ class PreparedCheckpointCaches:
 
 
 __all__ = [
+    "BOUNDARY_PAGE_FIELDS",
     "COPY",
     "EOS_TOKEN_ID",
     "GDN_LAYERS",
