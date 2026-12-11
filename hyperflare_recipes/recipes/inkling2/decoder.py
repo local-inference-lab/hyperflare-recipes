@@ -155,8 +155,14 @@ class PreparedLayer(torch.nn.Module):
     def _finish_mlp_layer(self, state, mlp_input, attention, attention_raw, attention_previous,
                           attention_values, metadata, *, fused_decode, verify_batch):
         t, m = self.text, metadata
-        routes = self.router(self.router_projection(mlp_input.to(self.router_dtype)), num_valid_tokens=m.live_counts[:1])
-        expert_partial = self.experts(mlp_input, routes.ids, routes.weights)
+        logits = self.router_projection(mlp_input.to(self.router_dtype))
+        if getattr(self.experts, "fused_router", False):
+            # The preparation launch performs the selection, so the visit saves the
+            # router's own launch.
+            expert_partial = self.experts(mlp_input, logits=logits, num_valid_tokens=m.live_counts[:1])
+        else:
+            routes = self.router(logits, num_valid_tokens=m.live_counts[:1])
+            expert_partial = self.experts(mlp_input, routes.ids, routes.weights)
         mlp_raw = self._reduce_hidden(expert_partial)
         if self.layer % t.residual_block == 0:
             next_partial, mlp_previous = self._apply_hidden_conv(
