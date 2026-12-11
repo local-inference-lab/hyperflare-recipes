@@ -18,21 +18,8 @@ RECIPES_ROOT = Path(__file__).resolve().parents[2] / "hyperflare_recipes" / "rec
 # - DeepSeek V4.1 retains at most three narrow scopes wrapping third-party
 #   deepinfer parameter loading (load_ordinary, ReferenceExpertPreparation.load)
 #   and DeepGEMM stream seeding.
-# - The nine PreparedPagedAttention recipes retain one narrow scope each around
-#   session.tune() until b12x/attention/paged routes plan_paged_attention_scratch,
-#   prepare_graph_replay_state, and materialize_paged_resources out of active
-#   transient pools and that change lands on FlashInfer main.
 _ALLOWED_RECIPE_ALLOW_PINNED_CAPS = {
     "deepseek41/bootstrap.py": 3,
-    "ergo/bootstrap.py": 1,
-    "gemma4/bootstrap.py": 1,
-    "inkling2/bootstrap.py": 1,
-    "kimi3/bootstrap.py": 1,
-    "mimo_v2/bootstrap.py": 1,
-    "minimax_m3/bootstrap.py": 1,
-    "muse_spark/bootstrap.py": 1,
-    "nemotron_h/bootstrap.py": 1,
-    "qwen38_dense/bootstrap.py": 1,
 }
 
 
@@ -969,6 +956,67 @@ try:
         assert val.workspace is not val.tiers[1].workspace
         assert torch.equal(val.workspace.cpu(), torch.tensor([1, 2, 3, 4], dtype=torch.int32))
         assert torch.equal(val.tiers[1].workspace.cpu(), torch.tensor([9, 8], dtype=torch.int32))
+finally:
+    storage.close()
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=120)
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1" or not torch.cuda.is_available(),
+    reason="explicit CUDA assignment required",
+)
+def test_prepared_paged_attention_session_tune_exits_strict_transient_cleanly():
+    """PreparedPagedAttention (decode, extend, verify) exits strict CoreStorage.transient() cleanly during session.tune()."""
+    import subprocess
+    import sys
+
+    script = """
+import torch
+from ignition.preparation.core_storage import CoreStorage
+from ignition.preparation.scratch import ScratchArena
+from ignition.preparation.tuning import RecordedPreparationSession
+from hyperflare_recipes.components.paged_attention import PreparedPagedAttention
+
+device = torch.device("cuda", 0)
+storage = CoreStorage(device=0)
+try:
+    with storage:
+        num_pages, page_size, q_heads, kv_heads, head_dim = 8, 64, 8, 2, 128
+        max_batch, max_pages = 2, 4
+        k_cache = torch.zeros((num_pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+        v_cache = torch.zeros((num_pages, page_size, kv_heads, head_dim), dtype=torch.bfloat16, device=device)
+        pages = torch.zeros((max_batch, max_pages), dtype=torch.int32, device=device)
+        lengths = torch.full((max_batch,), page_size, dtype=torch.int32, device=device)
+        arena = ScratchArena(device)
+        session = RecordedPreparationSession(
+            device=device,
+            checkpoint="strict-paged-e2e",
+            workload_schema="strict-paged-e2e",
+            numerical_policy="default",
+            autotune_effort="off",
+            benchmark_storage=storage,
+        )
+        session.register_scratch(arena)
+        with session:
+            ops = []
+            for mode, total_q, width in (("decode", max_batch, 1), ("extend", 8, 1), ("verify", 4, 2)):
+                q = torch.zeros((total_q, q_heads, head_dim), dtype=torch.bfloat16, device=device)
+                out = torch.zeros_like(q)
+                if mode == "decode":
+                    cu = torch.arange(max_batch + 1, dtype=torch.int32, device=device)
+                elif mode == "verify":
+                    cu = torch.arange(max_batch + 1, dtype=torch.int32, device=device) * width
+                else:
+                    cu = torch.tensor([0, 1, total_q], dtype=torch.int32, device=device)
+                op = PreparedPagedAttention(
+                    q, k_cache, v_cache, pages, lengths, cu, out,
+                    mode=mode, width=width, session=session, workspace=arena, name=f"strict.{mode}",
+                )
+                ops.append(op)
+            with storage.transient():
+                session.tune(show_progress=False)
+        assert len(ops) == 3
 finally:
     storage.close()
 """
