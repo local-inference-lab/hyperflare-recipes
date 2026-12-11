@@ -2,14 +2,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM120 3-kernel PDL decode chain for hyperconnection combine-norm-down-silu-gate.
+"""SM120/SM121 3-kernel PDL decode chain for hyperconnection combine-norm-down-silu-gate.
 
-For small decode capacities (1..32 tokens), executes three PDL-overlapped CuTe
-DSL kernels with early HBM weight prefetching before ``griddepcontrol.wait``:
+For small decode capacities (1..32 tokens on SM120, 1..64 tokens on SM121),
+executes three PDL-overlapped CuTe DSL kernels with early HBM weight
+prefetching before ``griddepcontrol.wait``:
 
 1. ``CombineNormMlpPdl``: residual injection (optionally fused with MoE
    ``routed + shared_proj * sigmoid(shared_gate)``) and grouped RMSNorm.
-2. ``DownM1Pdl`` (for ``M == 1``) or ``DownDsmemPdl`` (for ``M in 2..32``):
+2. ``DownM1Pdl`` (for ``M == 1``), ``DownDsmemPdl`` (for ``M in 2..32``), or
+   ``DownDsmem16Pdl`` (for ``M in 33..64`` on SM121, 16 output rows/CTA):
    down projection fused with scaled SiLU into bottleneck and next-layer
    injection logits, prefetching the first two ``w_down`` vectors before PDL
    wait.
@@ -50,6 +52,14 @@ from b12x.gemm.blockscaled._mxfp8_tc_gemv import _ld_global_nc_evict_v8_u32
 
 _LANES = 32
 _MAX_DECODE_TOKENS = 32
+_MAX_DECODE_TOKENS_SM121 = 64
+
+
+def decode_combine_mix_pdl_max_tokens(device: torch.device) -> int:
+    """Maximum decode token count eligible for the 3-stage PDL combine+mix path."""
+    if device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 1):
+        return _MAX_DECODE_TOKENS_SM121
+    return _MAX_DECODE_TOKENS
 
 
 @dsl_user_op
@@ -512,6 +522,178 @@ class DownDsmemPdl:
         cute.arch.cluster_wait()
 
 
+
+class DownDsmem16Pdl:
+    """M=33..64 split-K DSMEM down projection (16 output rows/CTA) + fused ScaledSilu."""
+
+    def __init__(
+        self,
+        k: int = 10240,
+        lowrank: int = 320,
+        has_next_inj: bool = True,
+        max_rows: int = 40,
+        split_k: int = 4,
+        warps: int = 8,
+        use_pdl: bool = True,
+    ):
+        assert 1 <= max_rows <= _MAX_DECODE_TOKENS_SM121
+        assert k % (split_k * warps * 64) == 0
+        self.k = int(k)
+        self.lowrank = int(lowrank)
+        self.has_next_inj = bool(has_next_inj)
+        self.n_down = self.lowrank + (4 if self.has_next_inj else 0)
+        self.n_tiles = (self.n_down + 15) // 16
+        self.max_rows = int(max_rows)
+        self.max_m_tiles = (self.max_rows + 7) // 8
+        self.split_k = int(split_k)
+        self.warps = int(warps)
+        self.threads = self.warps * _LANES
+        self.use_pdl = bool(use_pdl)
+
+    def _smem_cls(self):
+        class S:
+            pass
+
+        S.__annotations__ = {
+            "red": cute.struct.Align[cute.struct.MemRange[Float32, self.warps * self.max_m_tiles * 128], 16],
+            "part": cute.struct.Align[cute.struct.MemRange[Float32, self.max_m_tiles * 128], 16],
+        }
+        return cute.struct(S)
+
+    @cute.jit
+    def __call__(
+        self,
+        normalized: cute.Pointer,
+        w_down: cute.Pointer,
+        bottleneck: cute.Pointer,
+        next_inj: cute.Pointer,
+        rows: Int32,
+        w_down_stride: Int64,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(normalized, w_down, bottleneck, next_inj, rows, w_down_stride).launch(
+            grid=(self.split_k, self.n_tiles, 1),
+            block=(self.threads, 1, 1),
+            cluster=(self.split_k, 1, 1),
+            use_pdl=self.use_pdl,
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        normalized: cute.Pointer,
+        w_down: cute.Pointer,
+        bottleneck: cute.Pointer,
+        next_inj: cute.Pointer,
+        rows: Int32,
+        w_down_stride: Int64,
+    ):
+        sk_x, n_tile_x, _ = cute.arch.block_idx()
+        tid_x, _, _ = cute.arch.thread_idx()
+        sk = Int32(sk_x)
+        n_tile = Int32(n_tile_x)
+        tid = Int32(tid_x)
+        warp = tid // _LANES
+        lane = tid % _LANES
+        group = lane // 4
+        quad = lane % 4
+
+        storage = cutlass.memory.SmemAllocator().allocate(self._smem_cls())
+        smem_red = storage.red.get_tensor(cute.make_layout((self.warps * self.max_m_tiles * 128,)))
+        smem_part = storage.part.get_tensor(cute.make_layout((self.max_m_tiles * 128,)))
+
+        w_row_a = cutlass.min(n_tile * Int32(16) + group, Int32(self.n_down - 1))
+        w_row_b = cutlass.min(n_tile * Int32(16) + Int32(8) + group, Int32(self.n_down - 1))
+        w_addr_a = Int64(w_down.toint()) + Int64(w_row_a) * w_down_stride * Int64(2)
+        w_addr_b = Int64(w_down.toint()) + Int64(w_row_b) * w_down_stride * Int64(2)
+        norm_base = Int64(normalized.toint())
+        k_chunk = self.k // self.split_k
+        warp_k = k_chunk // self.warps
+        k_steps = warp_k // 64
+        k_base = sk * Int32(k_chunk) + warp * Int32(warp_k)
+
+        acc = cute.make_rmem_tensor((self.max_m_tiles, 4), Float32)
+        for mt in cutlass.range_constexpr(self.max_m_tiles):
+            for e in cutlass.range_constexpr(4):
+                acc[mt, e] = Float32(0.0)
+
+        wa0 = _ld_global_nc_evict_v8_u32(w_addr_a + Int64(k_base + quad * Int32(16)) * Int64(2))
+        wb0 = _ld_global_nc_evict_v8_u32(w_addr_b + Int64(k_base + quad * Int32(16)) * Int64(2))
+        if cutlass.const_expr(self.use_pdl):
+            _pdl_wait()
+
+        for step in cutlass.range_constexpr(k_steps):
+            k_byte = Int64(k_base + Int32(step * 64) + quad * Int32(16)) * Int64(2)
+            if cutlass.const_expr(step == 0):
+                wa, wb = wa0, wb0
+            else:
+                wa = _ld_global_nc_evict_v8_u32(w_addr_a + k_byte)
+                wb = _ld_global_nc_evict_v8_u32(w_addr_b + k_byte)
+            for mt in cutlass.range_constexpr(self.max_m_tiles):
+                tok = cutlass.min(Int32(mt * 8) + group, rows - Int32(1))
+                px = norm_base + Int64(tok) * Int64(self.k * 2) + k_byte
+                x0, x1, x2, x3 = ld_global_v4_u32(px)
+                x4, x5, x6, x7 = ld_global_v4_u32(px + Int64(16))
+                xs = (x0, x1, x2, x3, x4, x5, x6, x7)
+                a0, a1, a2, a3 = acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3]
+                for s in cutlass.range_constexpr(4):
+                    a0, a1, a2, a3 = bf16_mma_m16n8k16_f32(
+                        a0, a1, a2, a3, wa[2 * s], wb[2 * s], wa[2 * s + 1], wb[2 * s + 1], xs[2 * s], xs[2 * s + 1]
+                    )
+                acc[mt, 0], acc[mt, 1], acc[mt, 2], acc[mt, 3] = a0, a1, a2, a3
+
+        if cutlass.const_expr(self.use_pdl):
+            _pdl_launch()
+
+        for mt in cutlass.range_constexpr(self.max_m_tiles):
+            bidx = (warp * Int32(self.max_m_tiles) + Int32(mt)) * Int32(128)
+            smem_red[bidx + group * Int32(8) + quad * Int32(2)] = acc[mt, 0]
+            smem_red[bidx + group * Int32(8) + quad * Int32(2) + Int32(1)] = acc[mt, 1]
+            smem_red[bidx + Int32(64) + group * Int32(8) + quad * Int32(2)] = acc[mt, 2]
+            smem_red[bidx + Int32(64) + group * Int32(8) + quad * Int32(2) + Int32(1)] = acc[mt, 3]
+        cute.arch.sync_threads()
+
+        n_vals = self.max_m_tiles * 128
+        iters = (n_vals + self.threads - 1) // self.threads
+        for it in cutlass.range_constexpr(iters):
+            idx = tid + Int32(it * self.threads)
+            if idx < Int32(n_vals):
+                s_sum = Float32(0.0)
+                for ww in cutlass.range_constexpr(self.warps):
+                    s_sum += smem_red[Int32(ww * n_vals) + idx]
+                smem_part[idx] = s_sum
+
+        part_addr = shared_ptr_to_u32(storage.part.data_ptr())
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+        if sk == Int32(0):
+            for it in cutlass.range_constexpr(iters):
+                idx = tid + Int32(it * self.threads)
+                if idx < Int32(n_vals):
+                    mt = idx // Int32(128)
+                    rem = idx % Int32(128)
+                    n_loc = rem // Int32(8)
+                    m_loc = rem % Int32(8)
+                    m_idx = mt * Int32(8) + m_loc
+                    feat = n_tile * Int32(16) + n_loc
+                    if m_idx < rows and feat < Int32(self.n_down):
+                        aligned_idx = idx & Int32(-4)
+                        sub = idx & Int32(3)
+                        dsm_off = part_addr + aligned_idx * Int32(4)
+                        tot = Float32(0.0)
+                        for peer in cutlass.range_constexpr(self.split_k):
+                            v0, v1, v2, v3 = ld_dsm_v4_f32(dsm_off, Int32(peer))
+                            tot += v0 if sub == Int32(0) else (v1 if sub == Int32(1) else (v2 if sub == Int32(2) else v3))
+                        rb = BFloat16(tot)
+                        if feat < Int32(self.lowrank):
+                            sc = Float32(BFloat16(Float32(rb) * Float32(0.25)))
+                            _flat(bottleneck)[Int64(m_idx) * Int64(self.lowrank) + Int64(feat)] = BFloat16(sc * _sigmoid(sc))
+                        elif cutlass.const_expr(self.has_next_inj):
+                            _flat(next_inj)[Int64(m_idx) * Int64(4) + Int64(feat - Int32(self.lowrank))] = rb
+        cute.arch.cluster_arrive()
+        cute.arch.cluster_wait()
+
 class GateNoSyncPdl:
     """BF16 tensor-core hyperconnection gate and 4-stream mean with early w_up prefetch."""
 
@@ -525,7 +707,7 @@ class GateNoSyncPdl:
         use_pdl: bool = True,
     ):
         assert lowrank % 64 == 0 and lowrank >= 128 and streams == 4
-        assert 1 <= max_rows <= _MAX_DECODE_TOKENS
+        assert 1 <= max_rows <= _MAX_DECODE_TOKENS_SM121
         self.hidden_size = int(hidden_size)
         self.streams = int(streams)
         self.residual_width = self.streams * self.hidden_size
@@ -672,7 +854,7 @@ def supports_decode_combine_mix_pdl(
     major, _ = torch.cuda.get_device_capability(device)
     if major < 12:
         return False
-    if tokens != following_tokens or not 1 <= tokens <= _MAX_DECODE_TOKENS:
+    if tokens != following_tokens or not 1 <= tokens <= decode_combine_mix_pdl_max_tokens(device):
         return False
     if hidden_size not in (2048, 2560) or lowrank not in (256, 320):
         return False
@@ -733,6 +915,15 @@ def _get_compiled(
                     DownM1Pdl(k, lowrank, has_next_injection, use_pdl),
                     p_bf, p_bf, p_bf, p_bf, Int64(k), current_cuda_stream(),
                     compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_m1", 2, key_dn),
+                )
+            elif max_rows > _MAX_DECODE_TOKENS:
+                k_dn = b12x_compile(
+                    DownDsmem16Pdl(
+                        k, lowrank, has_next_injection,
+                        max_rows=max_rows, split_k=4, warps=8, use_pdl=use_pdl,
+                    ),
+                    p_bf, p_bf, p_bf, p_bf, Int32(tokens), Int64(k), current_cuda_stream(),
+                    compile_spec=KernelCompileSpec.from_key("recipes.mhc_pdl.down_dsmem_n16", 1, key_dn),
                 )
             else:
                 k_dn = b12x_compile(
@@ -891,6 +1082,11 @@ def warmup_decode_combine_mix_pdl(
     eps: float,
     device: torch.device,
 ) -> DecodeCombineMixPdlSpec:
+    max_tokens = decode_combine_mix_pdl_max_tokens(device)
+    if not 1 <= int(tokens) <= max_tokens:
+        raise ValueError(
+            f"decode PDL combine_mix supports 1..{max_tokens} tokens on {device}, got {tokens}"
+        )
     spec = DecodeCombineMixPdlSpec(
         tokens=int(tokens),
         hidden_size=int(hidden_size),

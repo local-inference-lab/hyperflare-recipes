@@ -1318,11 +1318,15 @@ class PreparedDecoder:
                     shard_scratch.residual, layer_scratch.residual, runtime=runtime, session=session,
                     coordinator=coordinator, name=f"{name}.final_res_gather.b")
         allow_triton_combine_norm = state.mode == "prefill" and not verification
+        from hyperflare_recipes.components.hyperconnection_decode_pdl import (
+            decode_combine_mix_pdl_max_tokens,
+        )
+
         allow_decode_combine_mix = (
             state.mode == "decode"
             and not self.pipelined_prefill
             and not self.row_shard_dma
-            and self.tokens <= 32
+            and self.tokens <= decode_combine_mix_pdl_max_tokens(layer_scratch.residual.device)
         )
         allow_combine_mix = (
             (allow_triton_combine_norm or allow_decode_combine_mix)

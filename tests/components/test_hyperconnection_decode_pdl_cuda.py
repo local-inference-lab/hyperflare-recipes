@@ -128,12 +128,14 @@ def _pytorch_reference(
 
 
 @pytest.mark.parametrize("hidden_size,lowrank", [(2560, 320), (2048, 256)])
-@pytest.mark.parametrize("tokens", [1, 2, 4, 6, 8, 12, 16, 24, 32])
+@pytest.mark.parametrize("tokens", [1, 2, 4, 6, 8, 12, 16, 24, 32, 33, 40, 48, 64])
 @pytest.mark.parametrize("fuse_mlp", [False, True])
 @pytest.mark.parametrize("has_next_injection", [True, False])
 @torch.inference_mode()
 def test_decode_combine_mix_pdl_parity(hidden_size, lowrank, tokens, fuse_mlp, has_next_injection):
     _requires_sm120()
+    if tokens > 32 and torch.cuda.get_device_capability(0) != (12, 1):
+        pytest.skip("M=33..64 PDL decode combine+mix is SM121-scoped")
     device = torch.device("cuda", 0)
     k = 4 * hidden_size
     g = torch.Generator(device=device).manual_seed(tokens * 97 + hidden_size + int(fuse_mlp) * 7)
@@ -175,7 +177,7 @@ def test_decode_combine_mix_pdl_parity(hidden_size, lowrank, tokens, fuse_mlp, h
         assert next_inj is None
 
 
-@pytest.mark.parametrize("tokens", [1, 6, 12, 24])
+@pytest.mark.parametrize("tokens", [1, 6, 12, 24, 40, 64])
 @pytest.mark.parametrize("fuse_mlp", [False, True])
 @pytest.mark.parametrize("has_next_injection", [True, False])
 @torch.inference_mode()
@@ -183,6 +185,8 @@ def test_prepared_hyperconnection_decode_pdl_matches_unfused_and_captures_graph(
     tokens, fuse_mlp, has_next_injection
 ):
     _requires_sm120()
+    if tokens > 32 and torch.cuda.get_device_capability(0) != (12, 1):
+        pytest.skip("M=33..64 PDL decode combine+mix is SM121-scoped")
     device = torch.device("cuda", 0)
     first_mod = _make_hc_module(2560, 320, has_inject=True, device=device, seed=101)
     second_mod = _make_hc_module(2560, 320, has_inject=has_next_injection, device=device, seed=202)
@@ -338,3 +342,29 @@ def test_combine_norm_mlp_pdl_waits_before_global_access_and_dependent_launch():
     assert torch.equal(o_on.view(torch.uint16), o_off.view(torch.uint16))
     assert ni_on is not None and ni_off is not None
     assert torch.equal(ni_on.view(torch.uint16), ni_off.view(torch.uint16))
+
+    if torch.cuda.get_device_capability(device) == (12, 1):
+        spec40_on = hc_pdl.DecodeCombineMixPdlSpec(
+            tokens=40, hidden_size=2560, lowrank=320,
+            has_next_injection=True, fuse_mlp=True, eps=1e-6, use_m1=False, use_pdl=True,
+        )
+        spec40_off = hc_pdl.DecodeCombineMixPdlSpec(
+            tokens=40, hidden_size=2560, lowrank=320,
+            has_next_injection=True, fuse_mlp=True, eps=1e-6, use_m1=False, use_pdl=False,
+        )
+        residual40 = torch.randn((40, k), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+        block40 = torch.randn((40, 2560), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+        sp40 = torch.randn((40, 2560), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+        sg40 = torch.randn((40, 1), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+        inj40 = torch.randn((40, 4), dtype=torch.bfloat16, device=device, generator=g) * 0.5
+        c40_on, o40_on, ni40_on = launch_decode_combine_mix_pdl(
+            residual40, block40, inj40, gain, w_down, w_up, spec=spec40_on, shared_projected=sp40, shared_gate=sg40,
+        )
+        c40_off, o40_off, ni40_off = launch_decode_combine_mix_pdl(
+            residual40, block40, inj40, gain, w_down, w_up, spec=spec40_off, shared_projected=sp40, shared_gate=sg40,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.equal(c40_on.view(torch.uint16), c40_off.view(torch.uint16))
+        assert torch.equal(o40_on.view(torch.uint16), o40_off.view(torch.uint16))
+        assert ni40_on is not None and ni40_off is not None
+        assert torch.equal(ni40_on.view(torch.uint16), ni40_off.view(torch.uint16))
