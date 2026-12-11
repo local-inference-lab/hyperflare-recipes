@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -31,6 +30,7 @@ from hyperflare_recipes.components.prompt_logprobs import (
     prefill_variants,
     terminal_prefill_capacities,
 )
+from hyperflare_recipes.components.weights import transient_storage_context
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.components.capacity import (
@@ -543,7 +543,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
 
     if speculation is not None:
         speculation.release_examples()
-    transient_tune = nullcontext() if core_storage is None else core_storage.transient()
+    transient_tune = transient_storage_context(core_storage)
     with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     torch.cuda.synchronize(device)

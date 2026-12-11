@@ -4,7 +4,6 @@
 
 """Prepare a single- or multi-rank Gemma 4 text and Assistant MTP graph catalog."""
 
-from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
@@ -700,7 +699,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
     del m, scratch
-    transient_tune = nullcontext() if core_storage is None else core_storage.transient()
+    transient_tune = transient_storage_context(core_storage)
     with phase(progress, "Prepare and tune kernels") as stage, transient_tune:
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     examples.clear()

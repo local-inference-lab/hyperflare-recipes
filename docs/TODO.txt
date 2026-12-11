@@ -1,9 +1,9 @@
 [ ] Complete GPU core export and native `flare run` replay for remaining
     unqualified recipes: Step-5 (uncompressed and CSF `scale_scratch`), Ergo,
-    Inkling 2, Muse Spark, MiniMax M3 (uncompressed and CSF), MiMo V2 (text,
-    vision, and DFlash), Nemotron H, Qwen3.8 Dense, Kimi K3, and DeepSeek V4.1
-    (resident TP4 and TrellisMX tiered MoE offload). Qwen3.8 Flash TP2
-    (DFlash2, CSF, and online MXFP8 all-scope) and Gemma 4 E2B pass full SM120
+    Gemma 4, Inkling 2, Muse Spark, MiniMax M3 (uncompressed and CSF), MiMo V2
+    (text, vision, and DFlash), Nemotron H, Qwen3.8 Dense, Kimi K3, and
+    DeepSeek V4.1 (resident TP4 and TrellisMX tiered MoE offload). Qwen3.8
+    Flash TP2 (DFlash2, CSF, and online MXFP8 all-scope) passes full SM120
     export and live `flare run` serving on `ignition@86018cf1` and
     `flashinfer-python@0ac499ae`.
 
