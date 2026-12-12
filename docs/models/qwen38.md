@@ -17,7 +17,9 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   native MXFP8 vocabulary heads are
   loaded directly and shared across target decoding, prompt logprobs, prefix
   resume, MTP (without synthesizing an NVFP4 draft head), and DFlash2
-  (`--draft-head-quantization` requires BF16 checkpoint `lm_head`).
+  (`--draft-head-quantization mxfp8` requires BF16 checkpoint `lm_head`;
+  `--draft-head-quantization nvfp4` derives a separate NVFP4 proposal head from
+  either BF16 or native MXFP8 `lm_head`).
   Qwen PLE n-gram tables (26.8 GiB for Flash Next) store once in the core and
   deliver indirectly into GPU row buffers before layer 1; Helios reads from disk
   by default (sharing reader and row cache across local GPUs) or from host RAM
