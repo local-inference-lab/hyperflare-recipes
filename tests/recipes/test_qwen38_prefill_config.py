@@ -163,3 +163,38 @@ def test_terminal_prefill_catalog_split(chunk, expected_terminal):
     if terminal:
         inferred_window = max((c for c in caps if c not in terminal), default=0)
         assert inferred_window == 256
+
+
+def test_packed_text_prefill_catalog():
+    from hyperflare_recipes.parameters import PackedPrefillParameters
+    default = PreparationConfig()
+    assert default.packed_prefill_shapes == ()
+    params = replace(default.parameters, packed_prefill=PackedPrefillParameters(enabled=True))
+    with pytest.raises(ValueError, match="text-only"):
+        PreparationConfig(parameters=params)
+    params = replace(params, vision=replace(params.vision, language_model_only=True), max_concurrency=64)
+    cfg = PreparationConfig(parameters=params)
+    assert cfg.packed_prefill_shapes == ((4, 128, 512), (8, 128, 1024), (16, 128, 2048))
+    assert cfg.prefill_capacities == default.prefill_capacities
+    assert PreparationConfig(parameters=replace(params, max_concurrency=2)).packed_prefill_shapes == ((2, 128, 256),)
+    with pytest.raises(ValueError, match="no packed"):
+        PreparationConfig(parameters=replace(params, prefill_chunk=128))
+    with pytest.raises(ValueError, match="single"):
+        PreparationConfig(parameters=params, devices=(0, 1))
+
+
+def test_packed_prefill_cli_requires_text_only_and_no_speculation():
+    from ignition.cli import parse_args, preparation
+    from ignition.errors import UsageError
+    from hyperflare_recipes.recipes import recipes, resolve
+
+    def parameters(*flags):
+        model = "qwen3.8-flash"
+        args = parse_args(["export", model, "--packed-prefill", *flags], recipes=recipes())
+        return preparation.resolve_parameters(resolve(model), args)
+
+    with pytest.raises(UsageError, match="--packed-prefill"):
+        parameters("--language-model-only")
+    with pytest.raises(UsageError, match="--packed-prefill"):
+        parameters("--no-mtp")
+    assert parameters("--no-mtp", "--language-model-only").packed_prefill.enabled

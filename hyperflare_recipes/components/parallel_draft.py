@@ -1099,7 +1099,7 @@ class PreparedParallelDraftRound:
                 fused_walk = can_fused_selector_draft_walk(
                     *walk_args, **walk_kwargs,
                     post_softcap=self.shortlisted_selector.post_softcap,
-                    valid_vocabulary=self.shortlisted_selector.valid_vocabulary,
+                    valid_vocabulary=getattr(self.shortlisted_selector, "valid_vocabulary", None),
                 )
                 if compact_walk and not fused_walk:
                     raise ValueError("compact fused draft walk operands violate the prepared contract")
@@ -1114,7 +1114,10 @@ class PreparedParallelDraftRound:
                 )
                 fused_lattice = can_fused_lattice_draft_walk(*lattice_args)
             if fused_walk:
-                fused_selector_draft_walk(*walk_args, **walk_kwargs)
+                fused_selector_draft_walk(
+                    *walk_args, **walk_kwargs,
+                    valid_vocabulary=getattr(self.shortlisted_selector, "valid_vocabulary", None),
+                )
             elif fused_lattice:
                 fused_lattice_draft_walk(*lattice_args)
             else:

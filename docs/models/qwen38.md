@@ -46,6 +46,13 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
   with 15 zero pad rows into one `[E + 16, H]` `router_and_gate` projection per
   layer.
 - **Recipe-specific options (`Qwen38Parameters`):**
+  - `--packed-prefill` adds terminal prefill graphs for concurrent text prompts
+    with up to 128 remaining tokens per request. It defaults to off and requires
+    TP1, `--language-model-only`, `--no-mtp` and a chunk large enough for a full
+    batch. At concurrency 64 with a 4,096-token chunk, the catalog adds batches
+    of 4, 8 and 16. Singleton and scored prefill retain their ordinary graphs.
+    Serving measurements cover Qwen4-35B-A3B NVFP4 on GB10. Numerical parity
+    across batch shapes and Qwen3.8-Flash-Next serving remain unverified.
   - `--mixed-prefill`: captures mixed prompt/decode graphs (disabled by default;
     incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
     `dflash2`).

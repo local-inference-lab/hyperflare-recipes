@@ -39,9 +39,39 @@ def compile_kernel(kernel, args, grid):
 
 
 @triton.jit
+def _validate_packed(Slots, Epochs, Live, Lengths, Generation, Status, Error, Pending, Consumed,
+              ROWS: tl.constexpr, TOKENS: tl.constexpr, CONTEXT: tl.constexpr,
+              CONSUMED_STRIDE: tl.constexpr, SLOTS: tl.constexpr = 4):
+    # Dropping an interior row would shift all later offsets into the uploaded tokens.
+    # Validate the entire span in one program before gather reads request status.
+    slots = tl.arange(0, SLOTS)
+    rows = tl.arange(0, ROWS)
+    live = tl.load(Live)
+    ids = tl.load(Slots + rows)
+    epochs = tl.load(Epochs + rows)
+    lengths = tl.load(Lengths + rows)
+    match = (ids[:, None] == slots[None, :]) & (rows[:, None] < live)
+    match &= epochs[:, None] == tl.load(Generation + slots)[None, :]
+    counts = tl.sum(match.to(tl.int32), 0)
+    length = tl.max(tl.where(match, lengths[:, None], 0), 0)
+    current = (counts > 0) & (tl.load(Status + slots) == 1)
+    consumed = tl.load(Consumed + slots * CONSUMED_STRIDE)
+    valid = current & (counts == 1) & (length > 0) & (length <= TOKENS)
+    valid &= (consumed >= 0) & (consumed <= CONTEXT - length) & (tl.load(Pending + slots) < 0)
+    if tl.sum(valid.to(tl.int32), 0) != live:
+        tl.store(Status + slots, 3, current)
+        tl.store(Error + slots, 32, current)
+
+
+@triton.jit
 def _validate(Slots, Epochs, Live, Lengths, Generation, Status, Error, Pending, Consumed,
               ROWS: tl.constexpr, TOKENS: tl.constexpr, CONTEXT: tl.constexpr,
               CONSUMED_STRIDE: tl.constexpr, PREFILL: tl.constexpr, SLOTS: tl.constexpr = 4):
+    if tl.constexpr(PREFILL and ROWS > 1):
+        _validate_packed(Slots, Epochs, Live, Lengths, Generation, Status, Error, Pending, Consumed,
+                         ROWS, TOKENS, CONTEXT, CONSUMED_STRIDE, SLOTS)
+        return
+
     slot = tl.program_id(0)
     rows = tl.arange(0, SLOTS)
     match = (rows < ROWS) & (rows < tl.load(Live))
@@ -71,16 +101,17 @@ class DecoderInputs:
     live_rows: torch.Tensor
     query_lengths: torch.Tensor
     token_ids: torch.Tensor
-    prefill_positions: torch.Tensor
+    prefill_positions: torch.Tensor | None
     page_tables: torch.Tensor
     sample_enabled: torch.Tensor
-    vision_token_indices: torch.Tensor
+    vision_token_indices: torch.Tensor | None
     prefill_row: torch.Tensor
-    vision_feature_slot: torch.Tensor
+    vision_feature_slot: torch.Tensor | None
     steering_scales: torch.Tensor | None = field(default=None, kw_only=True)
 
     @classmethod
-    def allocate(cls, device, *, context: int, tokens: int = 512, capacity: int = 4, steering: bool = False):
+    def allocate(cls, device, *, context: int, tokens: int = 512, capacity: int = 4,
+                 steering: bool = False, vision: bool = True):
         if capacity not in BATCH_CAPACITIES:
             raise ValueError("decoder request capacity must be a power of two through 64")
         if (type(context) is not int or type(tokens) is not int
@@ -92,12 +123,12 @@ class DecoderInputs:
             torch.zeros(1, dtype=torch.int32, device=device),
             torch.zeros(capacity, dtype=torch.int32, device=device),
             torch.full((tokens,), 248044, dtype=torch.int64, device=device),
-            torch.zeros((tokens, 3), dtype=torch.int64, device=device),
+            torch.zeros((tokens, 3), dtype=torch.int64, device=device) if vision else None,
             torch.full((capacity, context // 64), -1, dtype=torch.int32, device=device),
             torch.zeros(capacity, dtype=torch.int32, device=device),
-            torch.full((tokens,), -1, dtype=torch.int32, device=device),
+            torch.full((tokens,), -1, dtype=torch.int32, device=device) if vision else None,
             torch.full((1,), -1, dtype=torch.int32, device=device),
-            torch.full((1,), -1, dtype=torch.int32, device=device),
+            torch.full((1,), -1, dtype=torch.int32, device=device) if vision else None,
             steering_scales=torch.zeros(capacity, dtype=torch.float32, device=device) if steering else None,
         )
 
@@ -115,7 +146,8 @@ def _metadata(Slots, Live, Lengths, Pending, Positions, Active, Delta, Tokens, I
               NumSeqs, NumTokens, RequestIds, QueryPositions, Rope, SequenceLengths,
               SlotMapping, PhysicalPages, PackedPages, IsPrefilling, StateRows, RawSlots,
               ROWS: tl.constexpr, TOKENS: tl.constexpr, PAGES: tl.constexpr,
-              DELTA_STRIDE: tl.constexpr, PREFILL: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4):
+              DELTA_STRIDE: tl.constexpr, PREFILL: tl.constexpr, BLOCK: tl.constexpr, SLOTS: tl.constexpr = 4,
+              HAS_INPUT_ROPE: tl.constexpr = True):
     row = tl.program_id(0)
     rows = tl.arange(0, SLOTS)
     live = tl.minimum(tl.load(Live), ROWS)
@@ -158,7 +190,11 @@ def _metadata(Slots, Live, Lengths, Pending, Positions, Active, Delta, Tokens, I
         tl.store(QueryPositions + index, logical, mask)
         tl.store(SlotMapping + index, page * 64 + logical % 64, mask)
         for axis in tl.static_range(3):
-            rope = tl.load(InputRope + index * 3 + axis, mask, other=0) if PREFILL else logical + delta
+            rope = (
+                tl.load(InputRope + index * 3 + axis, mask, other=0)
+                if (PREFILL and HAS_INPUT_ROPE)
+                else logical + delta
+            )
             tl.store(Rope + index * 3 + axis, rope, mask)
     for block in range(tl.cdiv(PAGES, BLOCK)):
         page_indices = block * BLOCK + tl.arange(0, BLOCK)
@@ -257,21 +293,29 @@ def _resume_hidden(Saved, Sample, Slots, Epochs, Live, Generation, Status, Error
 class PreparedDecoderState:
     """Derive model metadata from persistent generation state inside each graph.
 
-    Prefill has one sequence and consumes explicit token/position uploads.
+    Prefill uses explicit prompt tokens and per-request lengths.
     Decode packs the pending GPU samples from physical request slots. Epoch
     and terminal-state checks precede any model-state mutation. The scheduler
     validates lengths, vocabulary IDs, context bounds and physical page IDs.
     """
 
     def __init__(self, inputs: DecoderInputs, requests: DeviceRequestState, pool: HybridStatePool,
-                 *, tokens: int, rows: int, mode: str, maintain_draft_state=True):
+                 *, tokens: int, rows: int, mode: str, maintain_draft_state=True, packed_width: int | None = None):
         if mode not in ("prefill", "decode") or type(rows) is not int or not 1 <= rows <= inputs.row_slot_ids.numel():
             raise ValueError("decoder mode requires prefill/decode and rows within request capacity")
-        if (type(tokens) is not int or tokens <= 0
-                or any(tokens > tensor.shape[0] for tensor in
-                       (inputs.token_ids, inputs.prefill_positions, inputs.vision_token_indices))):
+        token_buffers = tuple(
+            tensor for tensor in (inputs.token_ids, inputs.prefill_positions, inputs.vision_token_indices)
+            if tensor is not None
+        )
+        if type(tokens) is not int or tokens <= 0 or any(tokens > tensor.shape[0] for tensor in token_buffers):
             raise ValueError("decoder token capacity exceeds its input buffers")
-        if (mode == "prefill" and rows != 1) or (mode == "decode" and tokens != rows):
+        if packed_width is not None:
+            if (mode != "prefill" or rows < 2 or rows & (rows - 1)
+                    or type(packed_width) is not int or packed_width <= 0
+                    or tokens != rows * packed_width or tokens % 64 or maintain_draft_state
+                    or inputs.prefill_positions is not None or inputs.vision_token_indices is not None):
+                raise ValueError("packed prefill requires full-width text-only rows without draft state")
+        elif (mode == "prefill" and rows != 1) or (mode == "decode" and tokens != rows):
             raise ValueError("prefill has one row; decode has one token per row")
         self.inputs, self.requests, self.pool = inputs, requests, pool
         self.tokens, self.rows, self.mode = tokens, rows, mode
@@ -290,19 +334,23 @@ class PreparedDecoderState:
         self._validate = compile_kernel(_validate,
             (inputs.row_slot_ids, inputs.row_generations, inputs.live_rows, inputs.query_lengths,
              requests.generation, requests.status, requests.error_code, requests.pending_token,
-             requests.consumed_tokens, rows, tokens, inputs.page_tables.shape[1] * 64,
-             requests.consumed_tokens.stride(0), mode == "prefill", requests.capacity), (requests.capacity, 1, 1))
+             requests.consumed_tokens, rows, packed_width or tokens, inputs.page_tables.shape[1] * 64,
+             requests.consumed_tokens.stride(0), mode == "prefill", requests.capacity),
+            (1 if packed_width is not None else requests.capacity, 1, 1))
         self.ple = PLEMetadata(inputs.token_ids[:tokens], self.gdn.query_start_loc,
             self.token_state.history, self.gdn.convolution_slots, self.gdn.fresh,
             self.gdn.accepted_tokens, self.gdn.num_seqs, self.gdn.num_tokens)
         g, q, t = self.gdn, self.qsa, self.token_state
+        prefill_positions = inputs.prefill_positions if mode == "prefill" else None
         args = (inputs.row_slot_ids, inputs.live_rows, inputs.query_lengths,
-            t.pending_tokens, t.positions, t.active, pool.rope_delta, inputs.token_ids, inputs.prefill_positions,
+            t.pending_tokens, t.positions, t.active, pool.rope_delta, inputs.token_ids,
+            inputs.token_ids if prefill_positions is None else prefill_positions,
             g.query_start_loc, g.convolution_slots, g.fresh, g.state_indices, g.initial_state_indices,
             g.final_state_indices, g.checkpoint_state_indices, g.checkpoint_offsets, g.num_seqs, g.num_tokens,
             q.request_ids, q.query_positions, q.rope_positions, q.sequence_lengths, q.slot_mapping,
             inputs.page_tables, q.main_block_table, q.is_prefilling, inputs.request_state_rows, q.raw_state_slot_ids,
-            rows, tokens, inputs.page_tables.shape[1], pool.rope_delta.stride(0), mode == "prefill", 128, requests.capacity)
+            rows, tokens, inputs.page_tables.shape[1], pool.rope_delta.stride(0), mode == "prefill", 128,
+            requests.capacity, prefill_positions is not None)
         self._metadata = compile_kernel(_metadata, args, (rows, 1, 1))
         self._hidden = self._rope_delta = self._residual = None
 
@@ -346,8 +394,10 @@ class PreparedDecoderState:
         examples.update({name: getattr(self.token_state, name)
                          for name in ("pending_tokens", "positions", "history", "active")})
         if dynamic_inputs:
-            examples.update({f"input.{name}": getattr(self.inputs, name) for name in
-                ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids", "prefill_positions")})
+            input_names = ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids",
+                           *(("prefill_positions",)
+                             if self.mode == "prefill" and self.inputs.prefill_positions is not None else ()))
+            examples.update({f"input.{name}": getattr(self.inputs, name) for name in input_names})
         if self._hidden is not None:
             examples.update(hidden=self._hidden.args[0], sample=self._hidden.args[3])
         if self._residual is not None:
@@ -382,8 +432,9 @@ class PreparedDecoderState:
         inputs = self.inputs if inputs is None else inputs
         if inputs is None:
             raise ValueError("functional decoder state requires runtime role inputs")
-        input_values = {f"input.{name}": getattr(inputs, name) for name in
-            ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids", "prefill_positions")}
+        input_names = ("row_slot_ids", "row_generations", "live_rows", "query_lengths", "token_ids",
+                       *(("prefill_positions",) if inputs.prefill_positions is not None else ()))
+        input_values = {f"input.{name}": getattr(inputs, name) for name in input_names}
         if self._runtime_validate is None:
             self._validate()
             pending, positions, history, active = self.token_state.gather()
