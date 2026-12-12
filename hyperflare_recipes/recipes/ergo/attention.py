@@ -14,7 +14,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from hyperflare_recipes.components.collectives import PreparedChunkedAllReduce
-from hyperflare_recipes.components.linear import UnquantizedProjection
+from hyperflare_recipes.components.linear import QuantizedProjection, UnquantizedProjection
 from hyperflare_recipes.components.paged_attention import PreparedPagedAttention, PreparedPagedKVWriter
 from hyperflare_recipes.components.window_attention import commit_window, stage_windows
 from ignition.preparation.examples import declaration_tensor
@@ -237,9 +237,14 @@ class PreparedAttention(torch.nn.Module):
         partial_ex = example("partial", (tokens, config.hidden))
         reduced_ex = example("reduced", (tokens, config.hidden))
 
-        self.qkv_proj = UnquantizedProjection(
-            source, weights.wqkv, qkv_ex, session=session, name=name + ".wqkv"
-        ).functional(session=session)
+        def _proj(src, weight, dst, proj_name):
+            if isinstance(weight, torch.Tensor):
+                return UnquantizedProjection(src, weight, dst, session=session, name=proj_name).functional(session=session)
+            return QuantizedProjection(
+                src, weight, dst, session=session, name=proj_name, activation_mode="auto", workspace=workspace
+            ).functional(session=session)
+
+        self.qkv_proj = _proj(source, weights.wqkv, qkv_ex, name + ".wqkv")
         self.qk_norm_rope = PreparedQKNormRoPE(
             qkv_ex,
             weights.q_norm,
@@ -253,13 +258,9 @@ class PreparedAttention(torch.nn.Module):
             global_attention_scale=geometry.global_attention_scale,
             examples=examples,
         )
-        self.o_proj = UnquantizedProjection(
-            attended_ex.view(tokens, self.heads * self.dim),
-            weights.wo,
-            partial_ex,
-            session=session,
-            name=name + ".wo",
-        ).functional(session=session)
+        self.o_proj = _proj(
+            attended_ex.view(tokens, self.heads * self.dim), weights.wo, partial_ex, name + ".wo"
+        )
         self.reduce = PreparedChunkedAllReduce(
             partial_ex,
             reduced_ex,
