@@ -46,6 +46,9 @@ def test_default_mode_uses_manually_declared_model_card_sampling(recipe):
         expected["ranges"] = {"temperature": {"min": .95, "max": 1.}, "top_p": {"min": .95, "max": 1.}}
     elif recipe.name == "kimi3":
         expected["ranges"] = {"top_p": {"min": .95, "max": 1.}}
+    elif recipe.name in ("inkling2", "inkling2_mini", "inkling2_parallax"):
+        expected["ranges"] = {"top_p": {"min": 1., "max": 1.}, "top_k": {"min": -1, "max": -1},
+                              "min_p": {"min": 0., "max": 0.}}
     assert recipe.sampling_defaults.as_dict() == expected
 
 
