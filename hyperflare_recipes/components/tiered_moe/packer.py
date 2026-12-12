@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import hashlib
 import json
@@ -507,6 +507,14 @@ def unrepack_w4a8_to_logical(
         w13_u8[:, intermediate_size:, :].contiguous(),
         w2_u8.contiguous(),
     )
+
+
+def _effective_slab_impl_plan(impl: Any) -> Any:
+    """Return impl.plan with w13_layout normalized to 'w13' when b12x already rotated w1_fp4/CSF in place."""
+    plan = impl.plan
+    if getattr(impl, "w13_normalized", False) and getattr(plan, "w13_layout", None) == "w31":
+        return replace(plan, specs=tuple(replace(spec, w13_layout="w13") for spec in plan.specs))
+    return plan
 
 
 def _is_w4a8_mxfp4_layer(impl: Any) -> bool:
@@ -1803,7 +1811,7 @@ class TieredExpertExtentPacker:
             w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
             w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
             w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
-            template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
+            template_outer_plan=prepared.plan, template_impl_plan=_effective_slab_impl_plan(impl), template_impl_type=type(impl),
             template_rep_spec=rep_spec,
             template_a4_prefill_scales=template_a4_prefill_scales,
             atoms_per_expert=C,
@@ -2207,7 +2215,7 @@ class TieredExpertExtentPacker:
                     w1s_shape=w1s_shape, w2s_shape=w2s_shape,
                     w1_dtype=w1.dtype, w2_dtype=w2.dtype,
                     w1s_dtype=w1s_dtype, w2s_dtype=w2s_dtype,
-                    template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
+                    template_outer_plan=prepared.plan, template_impl_plan=_effective_slab_impl_plan(impl), template_impl_type=type(impl),
                     template_rep_spec=rep_spec,
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                     csf_resident_scales=csf_resident,
@@ -3064,7 +3072,7 @@ class TieredExpertExtentPacker:
                     w1s_shape=w1s_shape, w2s_shape=w2s_shape,
                     w1_dtype=w1.dtype, w2_dtype=w2.dtype,
                     w1s_dtype=w1s_dtype, w2s_dtype=w2s_dtype,
-                    template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
+                    template_outer_plan=prepared.plan, template_impl_plan=_effective_slab_impl_plan(impl), template_impl_type=type(impl),
                     template_a4_prefill_scales=layer_a4_prefill_scales,
                     csf_resident_scales=csf_resident,
                 )

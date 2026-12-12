@@ -50,6 +50,20 @@ from ignition.preparation.runtime_core import record_export_graph
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 
+_UNGATED_MOE_ACTIVATIONS = frozenset({"relu2"})
+_GATED_MOE_ACTIVATIONS = frozenset({"silu", "situ", "geglu", "swigluoai_uninterleave"})
+
+
+def _nvfp4_w1_rows(activation: str, inter: int) -> int | None:
+    """Return FC1 weight row count for a supported MoE activation, or None when unknown."""
+    act = str(activation)
+    if act in _UNGATED_MOE_ACTIVATIONS:
+        return int(inter)
+    if act in _GATED_MOE_ACTIVATIONS:
+        return 2 * int(inter)
+    return None
+
+
 def direct_pool_nvfp4_slab_compatible(
     layout: ExpertSlabLayout,
     *,
@@ -67,6 +81,10 @@ def direct_pool_nvfp4_slab_compatible(
         return False
     impl_plan = getattr(layout, "template_impl_plan", None)
     quant_modes = getattr(impl_plan, "quant_modes", ())
+    activation = str(getattr(impl_plan, "activation", "silu"))
+    w1_rows = _nvfp4_w1_rows(activation, inter)
+    if w1_rows is None:
+        return False
     b_w1 = int(layout.b_w1)
     b_w2 = int(layout.b_w2)
     b_w1s = int(layout.b_w1s)
@@ -79,7 +97,7 @@ def direct_pool_nvfp4_slab_compatible(
         (b_w1s == 0 and b_w2s == 0)
         if csf_resident
         else (
-            b_w1s == 2 * inter * (hidden // 16)
+            b_w1s == w1_rows * (hidden // 16)
             and b_w2s == hidden * (inter // 16)
         )
     )
@@ -87,7 +105,7 @@ def direct_pool_nvfp4_slab_compatible(
         "nvfp4" in quant_modes
         and getattr(layout, "w1_dtype", None) == torch.uint8
         and getattr(layout, "w2_dtype", None) == torch.uint8
-        and b_w1 == 2 * inter * (hidden // 2)
+        and b_w1 == w1_rows * (hidden // 2)
         and b_w2 == hidden * (inter // 2)
         and scales_ok
         and int(layout.slab_bytes) % 256 == 0
@@ -111,17 +129,45 @@ def supports_direct_pool_nvfp4(
     impl_plan = getattr(layout, "template_impl_plan", None)
     activation = str(getattr(impl_plan, "activation", "silu"))
     w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
+    swiglu_limit = getattr(impl_plan, "swiglu_limit", None)
+    swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
+    swiglu_alpha = getattr(impl_plan, "swiglu_alpha", None)
+    swiglu_beta = getattr(impl_plan, "swiglu_beta", None)
     probe_kwargs: dict[str, Any] = {"csf_inline_scales": True} if csf_resident else {}
+    prefill_kwargs = dict(probe_kwargs)
+    if swiglu_alpha is not None:
+        prefill_kwargs["swiglu_alpha"] = swiglu_alpha
+    if swiglu_beta is not None:
+        prefill_kwargs["swiglu_beta"] = swiglu_beta
+    if fused_moe.nvfp4_prefill_direct_pool_supported(
+        k=hidden,
+        inter=inter,
+        m=16,
+        top_k=config.top_k,
+        activation=activation,
+        w13_layout=w13_layout,
+        source_tile_m=64,
+        **prefill_kwargs,
+    ):
+        return True
+    decode_kwargs = dict(probe_kwargs)
+    if swiglu_limit is not None:
+        decode_kwargs["swiglu_limit"] = swiglu_limit
+    if swiglu_clamp_after_silu:
+        decode_kwargs["swiglu_clamp_after_silu"] = swiglu_clamp_after_silu
+    if swiglu_alpha is not None:
+        decode_kwargs["swiglu_alpha"] = swiglu_alpha
+    if swiglu_beta is not None:
+        decode_kwargs["swiglu_beta"] = swiglu_beta
     return bool(
-        fused_moe.nvfp4_prefill_direct_pool_supported(
+        fused_moe.nvfp4_decode_tc_direct_pool_supported(
             k=hidden,
             inter=inter,
-            m=16,
+            m=1,
             top_k=config.top_k,
             activation=activation,
             w13_layout=w13_layout,
-            source_tile_m=64,
-            **probe_kwargs,
+            **decode_kwargs,
         )
     )
 

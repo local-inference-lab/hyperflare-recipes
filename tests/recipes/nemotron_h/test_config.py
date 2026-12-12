@@ -268,3 +268,129 @@ def test_draft_quantization_parameters_and_full_attention_config():
     assert draft.target_layers == (1, 18, 35, 51, 68, 85)
     assert draft.has_sink_bias is True
     assert draft.has_own_lm_head is False
+
+
+def test_expert_scale_compression_parameter_and_config_contracts(tmp_path):
+    from safetensors.torch import save_file
+    import torch
+
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.recipes.nemotron_h.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.nemotron_h.recipe import RECIPE
+    from hyperflare_recipes.recipes.nemotron_h.weights import NemotronWeightLoader, inspect_nemotron_checkpoint
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+
+    bolt_ckpt, super_ckpt = RECIPE.checkpoints
+    assert bolt_ckpt.alias == "nemotron-bolt-24gb"
+    assert super_ckpt.alias == "nemotron-3.5-super-vl-nvfp4"
+    assert bolt_ckpt.scale_compressed_device_bytes == {}
+    assert super_ckpt.scale_compressed_device_bytes == {"csf": super_ckpt.device_bytes}
+
+    default_params = RECIPE.parameters
+    assert default_params.expert_scale_compression.encoding is None
+    csf_params = replace(
+        default_params,
+        expert_scale_compression=replace(default_params.expert_scale_compression, encoding="csf"),
+    )
+    super_ctx = ParameterContext(
+        recipe=RECIPE, checkpoint=super_ckpt, root=csf_params,
+        defaults=default_params, gpus=(), world_size=1,
+    )
+    csf_params.validate(super_ctx)
+    assert csf_params.expert_scale_compression.reproduction_args(super_ctx) == ["--expert-scale-compression", "csf"]
+
+    bolt_ctx = ParameterContext(
+        recipe=RECIPE, checkpoint=bolt_ckpt, root=csf_params,
+        defaults=default_params, gpus=(), world_size=1,
+    )
+    with pytest.raises(UsageError, match="does not prepare this scale encoding"):
+        csf_params.validate(bolt_ctx)
+
+    cfg = PreparationConfig(parameters=replace(csf_params, speculation=None))
+    assert cfg.expert_scale_compression == "csf"
+    with pytest.raises(ValueError, match="does not support NRV2 mock mode"):
+        PreparationConfig(parameters=replace(csf_params, speculation=None), nrv2_mock_mode="hybrid")
+    bad_params = replace(
+        default_params,
+        speculation=None,
+        expert_scale_compression=replace(default_params.expert_scale_compression, encoding="bogus"),
+    )
+    with pytest.raises(ValueError, match="must be None or 'csf'"):
+        PreparationConfig(parameters=bad_params)
+
+    # NemotronWeightLoader rejects CSF when a MoE layer uses non-NVFP4-A4 experts.
+    raw_cfg = {
+        "model_type": "nemotron_h_omni",
+        "architectures": ["NemotronH_Omni_Reasoning_V3"],
+        "img_context_token_id": 18,
+        "eos_token_id": 2,
+        "vision_config": {},
+        "llm_config": {
+            "model_type": "nemotron_h",
+            "mamba_hidden_act": "silu",
+            "mlp_hidden_act": "relu2",
+            "use_bias": False,
+            "mlp_bias": False,
+            "attention_bias": False,
+            "use_conv_bias": True,
+            "conv_kernel": 4,
+            "n_group": 1,
+            "topk_group": 1,
+            "norm_topk_prob": True,
+            "residual_in_fp32": False,
+            "tie_word_embeddings": False,
+            "sliding_window": None,
+            "scoring_func": "sigmoid",
+            "routed_scaling_factor": 1.0,
+            "hidden_size": 256,
+            "vocab_size": 256,
+            "mamba_num_heads": 4,
+            "mamba_head_dim": 64,
+            "ssm_state_size": 64,
+            "n_groups": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "moe_latent_size": 256,
+            "moe_shared_expert_intermediate_size": 256,
+            "max_position_embeddings": 1024,
+            "layers_block_type": ["moe"],
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 256,
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(raw_cfg))
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps({
+        "producer": {"name": "modelopt"},
+        "quantization": {
+            "quant_algo": "MIXED_PRECISION",
+            "kv_cache_quant_algo": None,
+            "quantized_layers": {
+                "language_model.backbone.layers.0.mixer.experts.0.up_proj": {
+                    "quant_algo": "W4A16_NVFP4",
+                    "group_size": 16,
+                },
+            },
+        },
+    }))
+    save_file(
+        {
+            "language_model.backbone.layers.0.norm.weight": torch.ones((256,), dtype=torch.bfloat16),
+            "language_model.backbone.layers.0.mixer.gate.weight": torch.zeros((4, 256), dtype=torch.float32),
+            "language_model.backbone.layers.0.mixer.gate.e_score_correction_bias": torch.zeros((4,), dtype=torch.float32),
+        },
+        tmp_path / "model.safetensors",
+    )
+    manifest = inspect_nemotron_checkpoint(tmp_path)
+    with pytest.raises(ValueError, match="must be None or 'csf'"):
+        NemotronWeightLoader(
+            manifest, torch.device("cuda:0"), shard=TensorParallelShard(0, 1),
+            expert_scale_compression="bogus",
+        )
+    with pytest.raises(ValueError, match="does not support NRV2 mock mode"):
+        NemotronWeightLoader(
+            manifest, torch.device("cuda:0"), shard=TensorParallelShard(0, 1),
+            nrv2_mock_mode="hybrid", expert_scale_compression="csf",
+        )

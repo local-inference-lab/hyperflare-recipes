@@ -96,6 +96,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.stream_overlap.enabled
 
     @property
+    def expert_scale_compression(self) -> str | None:
+        return self.parameters.expert_scale_compression.encoding
+
+    @property
     def draft_body_quantization(self) -> str | None:
         return self.parameters.effective_draft_body_quantization()
 
@@ -182,6 +186,10 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.nrv2_mock_mode is not None and self.nrv2_mock_mode not in NRV2_MOCK_MODES:
             raise ValueError(f"unsupported NRV2 mock mode: {self.nrv2_mock_mode!r}")
+        if self.expert_scale_compression not in (None, "csf"):
+            raise ValueError("Nemotron-H expert scale compression must be None or 'csf'")
+        if self.expert_scale_compression is not None and self.nrv2_mock_mode is not None:
+            raise ValueError("Nemotron-H expert scale compression does not support NRV2 mock mode")
         if (self.parameters.online_mxfp8.enabled
                 and self.parameters.draft_quantization.draft_body_quantization not in (None, "mxfp8")):
             raise ValueError(
@@ -315,7 +323,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     with core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress,
                                     draft_checkpoint=draft_checkpoint, nrv2_mock_mode=config.nrv2_mock_mode,
-                                    draft_body_quantization=config.draft_body_quantization)
+                                    draft_body_quantization=config.draft_body_quantization,
+                                    expert_scale_compression=config.expert_scale_compression)
     if config.context > weights.config.text["max_position_embeddings"]:
         raise ValueError(
             f"Nemotron-H context {config.context} exceeds checkpoint limit {weights.config.text['max_position_embeddings']}"

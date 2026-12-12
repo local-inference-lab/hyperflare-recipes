@@ -3505,3 +3505,186 @@ def test_overlapped_p8_decode_disables_ram_writeback_to_avoid_ring_race(monkeypa
     assert sync_unpack[:5] == (device_pool, unpack_scratch, ram_slot_byte_off, 2, 64)
     assert sync_unpack[experts_mod._ENABLE_RAM_WRITEBACK_ARG_INDEX] == 1
 
+
+def test_direct_pool_nvfp4_non_silu_activations_and_ungated_csf_contracts(monkeypatch):
+    """Direct-pool slab checks, runtime probes, CSF validation, and decode planning forward non-SiLU activations."""
+    from types import SimpleNamespace
+    import hyperflare_recipes.components.tiered_moe.experts as experts_mod
+    import hyperflare_recipes.components.tiered_moe.ops as ops_mod
+    import hyperflare_recipes.components.tiered_moe.runtime as runtime_mod
+
+    H, inter, E, top_k = 512, 256, 8, 2
+
+    def _make_layout(*, activation, w13_layout, csf_resident=False, w1_rows_override=None,
+                     swiglu_limit=None, swiglu_clamp_after_silu=False, swiglu_alpha=None, swiglu_beta=None):
+        w1_rows = (inter if activation == "relu2" else 2 * inter) if w1_rows_override is None else w1_rows_override
+        b_w1 = w1_rows * (H // 2)
+        b_w2 = H * (inter // 2)
+        b_w1s = 0 if csf_resident else w1_rows * (H // 16)
+        b_w2s = 0 if csf_resident else H * (inter // 16)
+        slab_bytes = ((b_w1 + b_w2 + b_w1s + b_w2s + 255) // 256) * 256
+        return SimpleNamespace(
+            b_w1=b_w1,
+            b_w2=b_w2,
+            b_w1s=b_w1s,
+            b_w2s=b_w2s,
+            slab_bytes=slab_bytes,
+            w1_dtype=torch.uint8,
+            w2_dtype=torch.uint8,
+            csf_resident_scales=csf_resident,
+            template_impl_plan=SimpleNamespace(
+                quant_modes=("nvfp4",),
+                activation=activation,
+                w13_layout=w13_layout,
+                swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+            ),
+        )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    cuda_dev = torch.device("cuda:0")
+
+    # Slab compatibility uses w1_rows = inter for ungated relu2 and 2 * inter for gated swigluoai_uninterleave.
+    relu2_layout = _make_layout(activation="relu2", w13_layout="w13")
+    relu2_wrong_rows = _make_layout(activation="relu2", w13_layout="w13", w1_rows_override=2 * inter)
+    oai_layout = _make_layout(
+        activation="swigluoai_uninterleave", w13_layout="w31",
+        swiglu_limit=7.0, swiglu_alpha=1.702, swiglu_beta=1.0,
+    )
+    unknown_layout = _make_layout(activation="unknown_act", w13_layout="w13")
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        relu2_layout, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is True
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        relu2_wrong_rows, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is False
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        oai_layout, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is True
+    assert runtime_mod.direct_pool_nvfp4_slab_compatible(
+        unknown_layout, hidden=H, inter=inter, device=cuda_dev, csf_resident=False
+    ) is False
+
+    # supports_direct_pool_nvfp4 enables direct-pool decode for swigluoai_uninterleave and relu2
+    # even though prefill direct-pool remains silu-only.
+    cfg = SimpleNamespace(
+        hidden_size=H, intermediate_size=inter, num_experts=E, top_k=top_k,
+        s_active_decode=E, s_active_prefill=E, max_decode_tokens=8, predictor_mode="none",
+    )
+    assert runtime_mod.supports_direct_pool_nvfp4(cfg, oai_layout, cuda_dev) is True
+    assert runtime_mod.supports_direct_pool_nvfp4(cfg, relu2_layout, cuda_dev) is True
+    assert runtime_mod.supports_direct_pool_nvfp4(
+        cfg, _make_layout(activation="relu2", w13_layout="w13", csf_resident=True), cuda_dev
+    ) is True
+
+    # validate_and_slice_resident_csf validates rows=inter for relu2 and rows=2*inter for swigluoai_uninterleave.
+    import b12x._lib.quant.csf_blocks as csf_blocks_mod
+    import b12x.moe._shared.kernels.nvfp4_decode_tc as decode_tc_mod
+
+    validated_rows: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        decode_tc_mod,
+        "validate_nvfp4_decode_tc_csf_storage",
+        lambda _t, *, rows, columns, num_experts, device, name: validated_rows.append((name, rows)),
+    )
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "BlockStorageLayout",
+        lambda rows, cols, experts, fmt, group_records=True: SimpleNamespace(source_records=16),
+    )
+    dummy_csf = torch.zeros((64,), dtype=torch.uint8)
+    ops_mod.validate_and_slice_resident_csf(
+        dummy_csf, dummy_csf, hidden=H, inter=inter, num_experts=E, device=torch.device("cpu"), activation="relu2"
+    )
+    assert validated_rows[:2] == [("w1_csf", inter), ("w2_csf", H)]
+    validated_rows.clear()
+    ops_mod.validate_and_slice_resident_csf(
+        dummy_csf, dummy_csf, hidden=H, inter=inter, num_experts=E, device=torch.device("cpu"),
+        activation="swigluoai_uninterleave",
+    )
+    assert validated_rows[:2] == [("w1_csf", 2 * inter), ("w2_csf", H)]
+
+    # PreparedTieredRoutedExperts passes activation, swiglu_alpha, swiglu_beta into Nvfp4DecodeTcDirectPoolInvocation.
+    captured_invocations: list[object] = []
+
+    def _fake_plan_decode(invocation, *, device=None):
+        captured_invocations.append(invocation)
+        return SimpleNamespace(
+            request=lambda **kw: SimpleNamespace(name=kw["name"]),
+            scratch_specs=lambda: (),
+        )
+
+    monkeypatch.setattr(experts_mod, "direct_pool_nvfp4_slab_compatible", lambda *a, **kw: True)
+    monkeypatch.setattr(experts_mod.fused_moe, "plan_nvfp4_decode_tc_direct_pool", _fake_plan_decode)
+    monkeypatch.setattr(experts_mod, "declare", lambda *a, **kw: None)
+    monkeypatch.setattr(experts_mod, "register_finalizer", lambda *a, **kw: None)
+
+    for act, layout_name, alpha, beta, limit, csf_res in (
+        ("swigluoai_uninterleave", "w31", 1.702, 1.0, 7.0, True),
+        ("relu2", "w13", None, None, None, True),
+    ):
+        lay = SimpleNamespace(
+            a1_gscale=torch.ones((E,), dtype=torch.float32),
+            w1_alphas=torch.ones((E,), dtype=torch.float32),
+            a2_gscale=torch.ones((E,), dtype=torch.float32),
+            w2_alphas=torch.ones((E,), dtype=torch.float32),
+            w1_csf=dummy_csf if csf_res else None,
+            w2_csf=dummy_csf if csf_res else None,
+        )
+        rt = SimpleNamespace(
+            stream_handle=0,
+            is_trellis_p8=False,
+            layout=_make_layout(
+                activation=act, w13_layout=layout_name, csf_resident=csf_res,
+                swiglu_limit=limit, swiglu_alpha=alpha, swiglu_beta=beta,
+            ),
+            config=cfg,
+            layer_scales=(lay,),
+            horizons_for_layer=lambda _l: (-1, -1),
+            router_weights=(),
+            router_biases=(),
+            direct_pool_nvfp4=True,
+            device_pool=torch.zeros((16,), dtype=torch.uint8),
+            ensure_staging=lambda: object(),
+            staged_experts_weights=object(),
+        )
+        src = torch.zeros((2, H), dtype=torch.bfloat16)
+        ids = torch.zeros((2, top_k), dtype=torch.int32)
+        wts = torch.full((2, top_k), 0.5, dtype=torch.float32)
+        out = torch.zeros((2, H), dtype=torch.bfloat16)
+        prepared = experts_mod.PreparedTieredRoutedExperts(
+            src, rt, 0, ids, wts, out, session=None, name=f"dp_{act}",
+        )
+        assert prepared._use_direct_pool_decode is True
+        inv = captured_invocations[-1]
+        assert inv.activation == act
+        assert inv.w13_layout == layout_name
+        assert inv.swiglu_limit == limit
+        assert inv.swiglu_alpha == alpha
+        assert inv.swiglu_beta == beta
+        assert inv.csf_inline_scales is csf_res
+
+    # _effective_slab_impl_plan normalizes w31 -> w13 when b12x already rotated w1_fp4/CSF in place.
+    from dataclasses import dataclass
+    import hyperflare_recipes.components.tiered_moe.packer as packer_mod
+
+    @dataclass(frozen=True)
+    class _FakeSpec:
+        w13_layout: str
+
+    @dataclass(frozen=True)
+    class _FakeImplPlan:
+        specs: tuple[_FakeSpec, ...]
+
+        @property
+        def w13_layout(self) -> str:
+            return self.specs[0].w13_layout
+
+    plan_w31 = _FakeImplPlan(specs=(_FakeSpec("w31"),))
+    norm_plan = packer_mod._effective_slab_impl_plan(SimpleNamespace(plan=plan_w31, w13_normalized=True))
+    assert norm_plan.w13_layout == "w13"
+    raw_plan = packer_mod._effective_slab_impl_plan(SimpleNamespace(plan=plan_w31, w13_normalized=False))
+    assert raw_plan.w13_layout == "w31"
+

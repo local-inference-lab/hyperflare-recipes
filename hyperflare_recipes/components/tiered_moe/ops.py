@@ -1318,7 +1318,16 @@ def _op_expand_csf_scales(
     mod.tiered_moe_mask_csf_active_ids(
         active_count, active_expert_ids, gather_src_slots, valid_active_ids, s_active
     )
-    p1 = _full_plane(csf_w1s_view, 2 * intermediate_size, hidden_size // 16)
+    w1_cols = hidden_size // 16
+    w1_rows = int(exp_w1s.numel()) // (num_experts * w1_cols)
+    if w1_rows not in (intermediate_size, 2 * intermediate_size) or (
+        w1_rows * num_experts * w1_cols != int(exp_w1s.numel())
+    ):
+        raise ValueError(
+            f"exp_w1s element count {exp_w1s.numel()} does not match gated or ungated "
+            f"NVFP4 scales for (num_experts={num_experts}, inter={intermediate_size}, hidden={hidden_size})"
+        )
+    p1 = _full_plane(csf_w1s_view, w1_rows, w1_cols)
     p2 = _full_plane(csf_w2s_view, hidden_size, intermediate_size // 16)
     prog = compile_nvfp4_csf_pair(p1.geometry, p2.geometry, False)
     decode_nvfp4_csf_pair(p1, p2, valid_active_ids[:s_active], exp_w1s, exp_w2s, mode=1, program=prog)
@@ -1366,6 +1375,15 @@ class _RetainedProgramHandle:
         return {"_retained": None}
 
 
+def _csf_w1_rows(activation: str, inter: int) -> int:
+    act = str(activation)
+    if act == "relu2":
+        return int(inter)
+    if act in ("silu", "situ", "geglu", "swigluoai_uninterleave"):
+        return 2 * int(inter)
+    raise ValueError(f"unsupported MoE activation for resident CSF scales: {activation!r}")
+
+
 def validate_and_slice_resident_csf(
     w1_csf: torch.Tensor,
     w2_csf: torch.Tensor,
@@ -1374,14 +1392,16 @@ def validate_and_slice_resident_csf(
     inter: int,
     num_experts: int,
     device: torch.device,
+    activation: str = "silu",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Validate resident CSF scale allocations and return uniform-shape prefix views."""
     from b12x._lib.quant.csf_blocks import BlockStorageLayout
     from b12x.moe._shared.kernels.nvfp4_decode_tc import validate_nvfp4_decode_tc_csf_storage
 
+    w1_rows = _csf_w1_rows(activation, inter)
     validate_nvfp4_decode_tc_csf_storage(
         w1_csf,
-        rows=2 * inter,
+        rows=w1_rows,
         columns=hidden // 16,
         num_experts=num_experts,
         device=device,
@@ -1396,7 +1416,7 @@ def validate_and_slice_resident_csf(
         name="w2_csf",
     )
     csf1_layout = BlockStorageLayout(
-        2 * inter, hidden // 16, num_experts, "nvfp4", group_records=True
+        w1_rows, hidden // 16, num_experts, "nvfp4", group_records=True
     )
     csf2_layout = BlockStorageLayout(
         hidden, inter // 16, num_experts, "nvfp4", group_records=True
@@ -1411,16 +1431,18 @@ def precompile_staged_csf_scales(
     hidden: int,
     inter: int,
     num_experts: int,
+    activation: str = "silu",
 ) -> _RetainedProgramHandle:
     """Precompile and retain the staged CSF pair decompression kernel outside CUDA graph capture."""
     from b12x._lib.compile_plan import retain_compiled_programs
     from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
     from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
 
+    w1_rows = _csf_w1_rows(activation, inter)
     p1 = Nvfp4CompactBlockPlane(
         CsfBlockPayload(
             w1_csf,
-            rows=2 * inter,
+            rows=w1_rows,
             columns=hidden // 16,
             num_experts=num_experts,
             quantization="nvfp4",

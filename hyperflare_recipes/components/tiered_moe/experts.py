@@ -245,6 +245,8 @@ class PreparedTieredRoutedExperts:
         w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
         swiglu_limit = getattr(impl_plan, "swiglu_limit", None)
         swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
+        swiglu_alpha = getattr(impl_plan, "swiglu_alpha", None)
+        swiglu_beta = getattr(impl_plan, "swiglu_beta", None)
         w1_csf = None if self._is_trellis_p8 else getattr(lay, "w1_csf", None)
         w2_csf = None if self._is_trellis_p8 else getattr(lay, "w2_csf", None)
         self._csf_resident = bool(w1_csf is not None and w2_csf is not None)
@@ -288,6 +290,20 @@ class PreparedTieredRoutedExperts:
         )
 
         csf_kwargs: dict[str, Any] = {"csf_inline_scales": True} if self._csf_resident else {}
+        decode_probe_kwargs = dict(csf_kwargs)
+        if swiglu_limit is not None:
+            decode_probe_kwargs["swiglu_limit"] = swiglu_limit
+        if swiglu_clamp_after_silu:
+            decode_probe_kwargs["swiglu_clamp_after_silu"] = swiglu_clamp_after_silu
+        if swiglu_alpha is not None:
+            decode_probe_kwargs["swiglu_alpha"] = swiglu_alpha
+        if swiglu_beta is not None:
+            decode_probe_kwargs["swiglu_beta"] = swiglu_beta
+        prefill_probe_kwargs = dict(csf_kwargs)
+        if swiglu_alpha is not None:
+            prefill_probe_kwargs["swiglu_alpha"] = swiglu_alpha
+        if swiglu_beta is not None:
+            prefill_probe_kwargs["swiglu_beta"] = swiglu_beta
         self._use_direct_pool_decode = (
             not self.is_tiled_prefill
             and allow_direct_pool
@@ -300,7 +316,7 @@ class PreparedTieredRoutedExperts:
                 top_k=self.top_k,
                 activation=activation,
                 w13_layout=w13_layout,
-                **csf_kwargs,
+                **decode_probe_kwargs,
             )
         )
         self._use_direct_pool_prefill = (
@@ -317,7 +333,7 @@ class PreparedTieredRoutedExperts:
                 activation=activation,
                 w13_layout=w13_layout,
                 source_tile_m=self._direct_pool_prefill_tile_m,
-                **csf_kwargs,
+                **prefill_probe_kwargs,
             )
         )
         if self._csf_resident:
@@ -329,6 +345,7 @@ class PreparedTieredRoutedExperts:
                 inter=inter,
                 num_experts=runtime.config.num_experts,
                 device=source.device,
+                activation=activation,
             )
         else:
             self._csf_w1s_view = None
@@ -350,11 +367,14 @@ class PreparedTieredRoutedExperts:
                     num_experts=runtime.config.num_experts,
                     ids_dtype=ids.dtype,
                     weights_dtype=weights.dtype,
+                    activation=activation,
                     w13_layout=w13_layout,
                     per_expert_a1=int(lay.a1_gscale.numel()) > 1,
                     per_expert_a2=int(lay.a2_gscale.numel()) > 1,
                     swiglu_limit=swiglu_limit,
                     swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                    swiglu_alpha=swiglu_alpha,
+                    swiglu_beta=swiglu_beta,
                     fast_math=True,
                     csf_inline_scales=self._csf_resident,
                 ),
@@ -553,6 +573,7 @@ class PreparedTieredRoutedExperts:
                     hidden=hidden,
                     inter=inter,
                     num_experts=runtime.config.num_experts,
+                    activation=activation,
                 )
 
     @property
