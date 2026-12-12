@@ -300,3 +300,90 @@ def test_residual_coefficients_match_fp64_without_cancellation():
 
     with pytest.raises(ValueError, match="contiguous 1D"):
         residual_coefficients(torch.zeros((2, 2), dtype=torch.float32))
+
+
+@pytest.mark.parametrize("case", ["peer_download", "peer_local_subdir", "rank0_no_download"])
+def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch, case):
+    from types import SimpleNamespace
+    from ignition.parameters import SpeculationParameters
+    from hyperflare_recipes.recipes.ergo import bootstrap as ergo_bootstrap
+    from hyperflare_recipes.recipes.ergo.dspark_config import (
+        DRAFT_DIRECTORY,
+        DSPARK_REPOSITORY,
+        DSPARK_REVISION,
+    )
+
+    class _StopAfterLoad(RuntimeError):
+        pass
+
+    model_snapshot = tmp_path / "ergo_model"
+    model_snapshot.mkdir()
+    rank0_only = tmp_path / "rank0_mount" / "dspark_cache"
+    peer_hub_draft = tmp_path / "peer_hub_dspark"
+    peer_hub_draft.mkdir()
+    peer_hub_cache = str(tmp_path / "peer_hf_cache")
+    monkeypatch.setenv("HF_HUB_CACHE", peer_hub_cache)
+
+    if case == "peer_local_subdir":
+        bundled = model_snapshot / DRAFT_DIRECTORY
+        bundled.mkdir()
+        (bundled / "config.json").write_text("{}")
+        (bundled / "model.safetensors").write_text("")
+
+    downloads = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: downloads.append((repo, kw)) or str(peer_hub_draft),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(
+        ergo_bootstrap,
+        "inspect_indexed_checkpoint",
+        lambda _p: SimpleNamespace(shards=()),
+    )
+    seen_draft = []
+
+    def fake_load(manifest, device, *, shard, progress=None, core_storage=None, draft_snapshot=None):
+        seen_draft.append(draft_snapshot)
+        raise _StopAfterLoad()
+
+    monkeypatch.setattr(ergo_bootstrap.ModelWeights, "load", staticmethod(fake_load))
+
+    params = replace(
+        ergo_bootstrap._default_parameters(),
+        speculation=SpeculationParameters(draft_tokens=3),
+    )
+    is_peer = case != "rank0_no_download"
+    config = ergo_bootstrap.PreparationConfig(
+        parameters=params,
+        devices=(0, 0),
+        hosts=("spark-0", "spark-1"),
+        draft_checkpoint=str(rank0_only),
+    )
+    with pytest.raises(_StopAfterLoad):
+        ergo_bootstrap.prepare_rank(
+            model_snapshot,
+            config,
+            rank=1 if is_peer else 0,
+            group=object(),
+        )
+
+    assert len(seen_draft) == 1
+    if case == "peer_download":
+        assert seen_draft[0] == peer_hub_draft
+        assert downloads == [
+            (
+                DSPARK_REPOSITORY,
+                {
+                    "revision": DSPARK_REVISION,
+                    "cache_dir": peer_hub_cache,
+                    "allow_patterns": ("config.json", "model.safetensors"),
+                },
+            )
+        ]
+    elif case == "peer_local_subdir":
+        assert seen_draft[0] == (model_snapshot.resolve() / DRAFT_DIRECTORY)
+        assert downloads == []
+    else:
+        assert seen_draft[0] == rank0_only
+        assert downloads == []

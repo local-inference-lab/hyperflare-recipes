@@ -129,3 +129,119 @@ def test_draft_factory_uses_its_bf16_channel_without_changing_target(monkeypatch
     draft(vocabulary_runtime=target_runtime)
     assert calls[0]['vocabulary_runtime'] is draft_runtime
     assert target.keywords['mla_compute_mode'] == calls[0]['mla_compute_mode'] == 'bf16'
+
+
+@pytest.mark.parametrize("case", ["peer_download", "peer_local_subdir", "rank0_no_download"])
+def test_deepseek41_prepare_rank_resolves_peer_dfly2_checkpoint(tmp_path, monkeypatch, case):
+    import contextlib
+    from dataclasses import replace
+    from pathlib import Path
+    import torch
+    from ignition.parameters import SpeculationParameters
+    from hyperflare_recipes.components import model as model_mod
+    from hyperflare_recipes.components import tiered_moe_offload
+    from hyperflare_recipes.recipes.deepseek41.config import (
+        DFLY2_ALLOW_PATTERNS,
+        DFLY2_REPOSITORY,
+        DFLY2_REVISION,
+    )
+
+    class _StopAfterDflyInspect(RuntimeError):
+        pass
+
+    model_snapshot = tmp_path / "ds41_model"
+    model_snapshot.mkdir()
+    rank0_only = tmp_path / "rank0_mount" / "dfly2_cache"
+    peer_hub_dfly = tmp_path / "peer_hub_dfly2"
+    peer_hub_dfly.mkdir()
+    peer_hub_cache = str(tmp_path / "peer_hf_cache")
+    monkeypatch.setenv("HF_HUB_CACHE", peer_hub_cache)
+
+    if case == "peer_local_subdir":
+        bundled = model_snapshot / "dfly2"
+        bundled.mkdir()
+        (bundled / "config.json").write_text("{}")
+        (bundled / "model.safetensors.index.json").write_text("{}")
+
+    downloads = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: downloads.append((repo, kw)) or str(peer_hub_dfly),
+    )
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
+    monkeypatch.setattr(model_mod, "validate_max_position_embeddings", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        bootstrap,
+        "CollectivePreparation",
+        lambda _g: SimpleNamespace(spans_hosts=True),
+    )
+    monkeypatch.setattr(
+        tiered_moe_offload.TieredMoeAttachment,
+        "configure",
+        classmethod(
+            lambda cls, *a, **kw: SimpleNamespace(
+                enabled=False,
+                packer=None,
+                shares_resident_slabs=False,
+                bind_weights=lambda *a, **kw: None,
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        bootstrap.ModelWeights,
+        "load",
+        staticmethod(lambda *a, **kw: SimpleNamespace(config=object(), head=object(), allocated_bytes=0)),
+    )
+
+    inspected = []
+
+    def fake_inspect(path):
+        inspected.append(Path(path))
+        if len(inspected) == 1:
+            return SimpleNamespace(snapshot=model_snapshot, metadata_path=model_snapshot, shards=())
+        raise _StopAfterDflyInspect()
+
+    monkeypatch.setattr(bootstrap, "inspect_indexed_checkpoint", fake_inspect)
+
+    params = replace(
+        recipe.RECIPE.parameters,
+        speculation=SpeculationParameters(method="dfly2", draft_tokens=5, max_draft_tokens=5, packed_verification=True, draft_prefix_selection="gpu"),
+        vocabulary_parallel_sampling=True,
+    )
+    is_peer = case != "rank0_no_download"
+    config = bootstrap.PreparationConfig(
+        parameters=params,
+        devices=(0, 0, 0, 0),
+        hosts=("spark-0", "spark-1", "spark-2", "spark-3"),
+        draft_checkpoint=str(rank0_only),
+    )
+    storage = SimpleNamespace(transient=lambda: contextlib.nullcontext())
+
+    with pytest.raises(_StopAfterDflyInspect):
+        bootstrap.prepare_rank(
+            model_snapshot,
+            config,
+            rank=1 if is_peer else 0,
+            group=object(),
+            core_storage=storage,
+        )
+
+    assert len(inspected) == 2
+    if case == "peer_download":
+        assert inspected[1] == peer_hub_dfly
+        assert downloads == [
+            (
+                DFLY2_REPOSITORY,
+                {
+                    "revision": DFLY2_REVISION,
+                    "cache_dir": peer_hub_cache,
+                    "allow_patterns": DFLY2_ALLOW_PATTERNS,
+                },
+            )
+        ]
+    elif case == "peer_local_subdir":
+        assert inspected[1] == (model_snapshot.resolve() / "dfly2")
+        assert downloads == []
+    else:
+        assert inspected[1] == rank0_only
+        assert downloads == []

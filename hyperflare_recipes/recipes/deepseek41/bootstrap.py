@@ -1632,7 +1632,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     lcm_shards=lcm_shards,
                                     trellismx_source=tmx_source)
         if config.is_dfly2:
-            dfly_snapshot = Path(config.draft_checkpoint).resolve()
+            from hyperflare_recipes.components.weights import resolve_draft_snapshot
+            from .config import DFLY2_ALLOW_PATTERNS, DFLY2_REPOSITORY, DFLY2_REVISION
+
+            dfly_snapshot = resolve_draft_snapshot(
+                config.draft_checkpoint,
+                repository=DFLY2_REPOSITORY,
+                revision=DFLY2_REVISION,
+                rank=rank,
+                hosts=config.hosts,
+                allow_patterns=DFLY2_ALLOW_PATTERNS,
+                allow_sharded=True,
+                local_subdir=snapshot / "dfly2",
+            )
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
             dfly_identity = {
                 "config": json.loads((dfly_manifest.metadata_path / "config.json").read_text()),

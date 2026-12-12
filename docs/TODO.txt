@@ -508,14 +508,6 @@
     SM120/SM103 GPUs. Close when post-#211 SM121 serving and each remaining
     supported target pass exported-core qualification.
 
-[ ] Resolve external draft checkpoints on peer ranks during multi-host
-    preparation for `ergo` (`hyperflare_recipes/recipes/ergo/bootstrap.py:183`,
-    `DSPARK_REPOSITORY`) and `deepseek41`
-    (`hyperflare_recipes/recipes/deepseek41/bootstrap.py:1635`,
-    `DFLY2_REPOSITORY`) when rank 0's `config.draft_checkpoint` path is on a
-    host-local mount not present on peer hosts. Close once both recipes fall
-    back to peer-local pinned downloads with unit coverage.
-
 [ ] Qualify the SM121 `M=33..64` PDL decode hyperconnection path (`DownDsmem16Pdl`
     and widened `GateNoSyncPdl` in `hyperconnection_decode_pdl.py`, wired in
     `qwen38/decoder.py` and `qwen38/mtp.py`) via full `ignition export` and live

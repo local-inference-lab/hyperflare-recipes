@@ -180,7 +180,20 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     with phase(progress, "Inspect checkpoint"):
         manifest = inspect_indexed_checkpoint(snapshot)
         headers = [s.header_sha256 for s in manifest.shards]
-    draft_snapshot = Path(config.draft_checkpoint).resolve() if config.drafting else None
+    draft_snapshot = None
+    if config.drafting:
+        from hyperflare_recipes.components.weights import resolve_draft_snapshot
+        from .dspark_config import DRAFT_DIRECTORY, DSPARK_REPOSITORY, DSPARK_REVISION
+
+        draft_snapshot = resolve_draft_snapshot(
+            config.draft_checkpoint,
+            repository=DSPARK_REPOSITORY,
+            revision=DSPARK_REVISION,
+            rank=rank,
+            hosts=config.hosts,
+            allow_sharded=True,
+            local_subdir=snapshot / DRAFT_DIRECTORY,
+        )
     weights = ModelWeights.load(
         manifest,
         device,

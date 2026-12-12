@@ -1803,3 +1803,107 @@ def test_resolve_draft_snapshot_fetches_when_peer_directory_missing_weights(tmp_
         hosts=("boot-0", "boot-1", "boot-2"),
     )
     assert resolved == peer_local
+
+
+def test_resolve_draft_snapshot_accepts_sharded_index_when_allowed(tmp_path, monkeypatch):
+    from hyperflare_recipes.components.weights import resolve_draft_snapshot
+
+    sharded = tmp_path / "sharded"
+    sharded.mkdir()
+    (sharded / "config.json").write_text("{}")
+    (sharded / "model.safetensors.index.json").write_text("{}")
+
+    downloaded = tmp_path / "downloaded"
+    downloaded.mkdir()
+    calls = []
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda *a, **kw: calls.append((a, kw)) or str(downloaded),
+    )
+
+    # Sharded index satisfies allow_sharded=True without downloading.
+    assert (
+        resolve_draft_snapshot(
+            sharded,
+            repository="org/draft",
+            revision="rev1",
+            rank=1,
+            hosts=("spark-0", "spark-1"),
+            allow_sharded=True,
+        )
+        == sharded
+    )
+    assert calls == []
+
+    # Default allow_sharded=False still requires model.safetensors and falls back to download.
+    assert (
+        resolve_draft_snapshot(
+            sharded,
+            repository="org/draft",
+            revision="rev1",
+            rank=1,
+            hosts=("spark-0", "spark-1"),
+        )
+        == downloaded
+    )
+    assert len(calls) == 1
+
+
+def test_resolve_draft_snapshot_checks_peer_local_subdir_and_forwards_allow_patterns(
+    tmp_path, monkeypatch
+):
+    from hyperflare_recipes.components.weights import resolve_draft_snapshot
+
+    rank0_only = tmp_path / "rank0_only" / "draft"
+    peer_subdir = tmp_path / "peer_model" / "dfly2"
+    peer_subdir.mkdir(parents=True)
+    (peer_subdir / "config.json").write_text("{}")
+    (peer_subdir / "model.safetensors.index.json").write_text("{}")
+
+    calls = []
+    peer_downloaded = tmp_path / "peer_hub_draft"
+    peer_downloaded.mkdir()
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: calls.append((repo, kw)) or str(peer_downloaded),
+    )
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "peer_cache"))
+
+    # When peer_subdir has valid checkpoint files, resolve locally without downloading.
+    resolved_local = resolve_draft_snapshot(
+        rank0_only,
+        repository="org/dfly2",
+        revision="rev2",
+        rank=1,
+        hosts=("spark-0", "spark-1"),
+        allow_patterns=("config.json", "model.safetensors*", "*.index.json"),
+        allow_sharded=True,
+        local_subdir=peer_subdir,
+    )
+    assert resolved_local == peer_subdir
+    assert calls == []
+
+    # When peer_subdir is missing, download pinned (repository, revision) with allow_patterns.
+    missing_subdir = tmp_path / "peer_model" / "missing_dfly2"
+    patterns = ("config.json", "model.safetensors*", "*.index.json")
+    resolved_remote = resolve_draft_snapshot(
+        rank0_only,
+        repository="org/dfly2",
+        revision="rev2",
+        rank=1,
+        hosts=("spark-0", "spark-1"),
+        allow_patterns=patterns,
+        allow_sharded=True,
+        local_subdir=missing_subdir,
+    )
+    assert resolved_remote == peer_downloaded
+    assert calls == [
+        (
+            "org/dfly2",
+            {
+                "revision": "rev2",
+                "cache_dir": str(tmp_path / "peer_cache"),
+                "allow_patterns": patterns,
+            },
+        )
+    ]

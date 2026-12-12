@@ -34,7 +34,7 @@ from hyperflare_recipes.parameters import (
     StreamOverlapParameters,
     TieredMoeOffloadParameters,
 )
-from .config import DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
+from .config import DFLY2_ALLOW_PATTERNS, DFLY2_REPOSITORY, DFLY2_REVISION, replicated_attention_bytes
 
 _TRELLISMX_HEADROOM_OVERHEAD = 4 << 30
 _STANDARD_HEADROOM_OVERHEAD = 8 << 30
@@ -77,7 +77,7 @@ def _resolve_dfly2_checkpoint(snapshot, plan):
         DFLY2_REPOSITORY,
         revision=DFLY2_REVISION,
         cache_dir=plan.hub_cache,
-        allow_patterns=("config.json", "model.safetensors*", "*.index.json"),
+        allow_patterns=DFLY2_ALLOW_PATTERNS,
     ))
 
 
