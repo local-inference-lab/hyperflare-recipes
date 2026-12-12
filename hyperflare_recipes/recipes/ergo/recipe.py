@@ -52,7 +52,7 @@ def prepare(
 ):
     from ignition.preparation.rank_group import prepare_group
     from .bootstrap import PreparationConfig, prepare as prepare_model, prepare_rank
-    from .dspark_config import DRAFT_DIRECTORY, DSPARK_REPOSITORY, DSPARK_REVISION
+    from .dspark_config import DRAFT_DIRECTORY, DSPARK_ALLOW_PATTERNS, DSPARK_REPOSITORY, DSPARK_REVISION
 
     draft_checkpoint = None
     if plan.speculation is not None:
@@ -66,7 +66,7 @@ def prepare(
                 DSPARK_REPOSITORY,
                 revision=DSPARK_REVISION,
                 cache_dir=plan.hub_cache,
-                allow_patterns=("config.json", "model.safetensors"),
+                allow_patterns=DSPARK_ALLOW_PATTERNS,
             )
 
     config = PreparationConfig(

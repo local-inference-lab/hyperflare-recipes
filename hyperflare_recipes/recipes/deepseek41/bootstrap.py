@@ -1644,7 +1644,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 allow_patterns=DFLY2_ALLOW_PATTERNS,
                 allow_sharded=True,
                 local_subdir=snapshot / "dfly2",
-            )
+            ).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
             dfly_identity = {
                 "config": json.loads((dfly_manifest.metadata_path / "config.json").read_text()),

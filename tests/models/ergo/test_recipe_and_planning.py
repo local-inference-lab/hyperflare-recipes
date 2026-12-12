@@ -309,6 +309,7 @@ def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch,
     from hyperflare_recipes.recipes.ergo import bootstrap as ergo_bootstrap
     from hyperflare_recipes.recipes.ergo.dspark_config import (
         DRAFT_DIRECTORY,
+        DSPARK_ALLOW_PATTERNS,
         DSPARK_REPOSITORY,
         DSPARK_REVISION,
     )
@@ -377,7 +378,7 @@ def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch,
                 {
                     "revision": DSPARK_REVISION,
                     "cache_dir": peer_hub_cache,
-                    "allow_patterns": ("config.json", "model.safetensors"),
+                    "allow_patterns": DSPARK_ALLOW_PATTERNS,
                 },
             )
         ]

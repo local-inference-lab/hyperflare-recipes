@@ -183,7 +183,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
     draft_snapshot = None
     if config.drafting:
         from hyperflare_recipes.components.weights import resolve_draft_snapshot
-        from .dspark_config import DRAFT_DIRECTORY, DSPARK_REPOSITORY, DSPARK_REVISION
+        from .dspark_config import DRAFT_DIRECTORY, DSPARK_ALLOW_PATTERNS, DSPARK_REPOSITORY, DSPARK_REVISION
 
         draft_snapshot = resolve_draft_snapshot(
             config.draft_checkpoint,
@@ -191,9 +191,10 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             revision=DSPARK_REVISION,
             rank=rank,
             hosts=config.hosts,
+            allow_patterns=DSPARK_ALLOW_PATTERNS,
             allow_sharded=True,
             local_subdir=snapshot / DRAFT_DIRECTORY,
-        )
+        ).resolve()
     weights = ModelWeights.load(
         manifest,
         device,
