@@ -172,6 +172,12 @@ class QwenMoeWeights:
             if tiered_packer is not None
             else loader.load_experts(layer, scale_scratch=scale_scratch)
         )
+        activation = getattr(getattr(experts, "plan", None), "activation", None)
+        experts_a4_prefill = (
+            bool(activation.a4_prefill)
+            if activation is not None and hasattr(activation, "a4_prefill")
+            else QwenWeightLoader.layer_uses_a4_prefill(loader, layer)
+        )
         device = torch.device(loader.device)
         is_sm120 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
         shared_replicated = (
@@ -182,7 +188,7 @@ class QwenMoeWeights:
                 and tiered_packer is None
                 and layer >= 1
                 and loader.shard.world_size > 1
-                and loader.force_moe_decode_a16
+                and experts_a4_prefill
             )
             else None
         )
@@ -190,7 +196,7 @@ class QwenMoeWeights:
             router,
             experts,
             shared,
-            experts_a4_prefill=loader.force_moe_decode_a16,
+            experts_a4_prefill=experts_a4_prefill,
             shared_replicated=shared_replicated,
             router_and_gate=router_and_gate,
         )

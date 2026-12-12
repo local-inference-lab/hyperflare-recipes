@@ -5,12 +5,32 @@ Covers `qwen38` (`Qwen3.8-Flash-Next`), `qwen4_35b` (`Qwen4-35B-A3B`), and
 top_p=0.95, top_k=20, min_p=0.0)` and vision support (`--image-concurrency`
 defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
 
-## `qwen38` (`qwen3.8-flash`) and `qwen4_35b` (`qwen4-35b-a3b`)
+## `qwen38` (`qwen3.8-flash`) and `qwen4_35b` (`qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, `qwen4-35b-a3b-hybrid`)
 
-- **Checkpoints:** `qwen3.8-flash` -> `nvidia/Qwen3.8-Flash-Next-FP4-Local`
-  (95.3 GiB stored / 68.5 GiB device, TP1/2/4, 262,144-token context, 64-token
-  pages); `qwen4-35b-a3b` -> local `/data/models/Qwen4-35B-A3B-NVFP4` (32.6 GiB
-  stored / 21.9 GiB device, TP1/2/4, 1,048,576-token context, 64-token pages).
+- **Checkpoints:**
+  - `qwen3.8-flash` -> `nvidia/Qwen3.8-Flash-Next-FP4-Local` (95.3 GiB stored /
+    68.5 GiB device, TP1/2/4, 262,144-token context, 64-token pages).
+  - `qwen4-35b-a3b` -> `local-inference-lab/Qwen4-35B-A3B-NVFP4` (42.5 GiB
+    stored / 23.4 GiB device, TP1/2/4, 1,048,576-token context, 64-token pages):
+    calibrated NVFP4 routed experts, MXFP8 GDN/QSA projections, calibrated FP8
+    KV scales, BF16 MTP/vision/shared experts, and `FP8_E4M3_GLOBAL` PLE table
+    (19.1 GiB on disk).
+  - `qwen4-35b-a3b-mxfp8` -> `eidonix/Qwen4-35B-A3B-MXFP8` (56.6 GiB stored /
+    37.5 GiB device, SM120/SM121 only): all 40 routed MoE layers and layers 4–39
+    dense projections in MXFP8, BF16 layers 0–3 dense projections and QSA
+    indexers, calibrated FP8 KV scales, and `FP8_E4M3_GLOBAL` PLE table.
+  - `qwen4-35b-a3b-hybrid` -> `eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid`
+    (38.4 GiB stored / 27.7 GiB device, SM120/SM121 only): 12 routed MoE layers
+    (`1,4,5,6,8,10–16`) in MXFP8, 28 routed MoE layers in calibrated NVFP4,
+    layers 4–39 dense projections in MXFP8, BF16 layers 0–3 dense projections
+    and QSA indexers, calibrated FP8 KV scales, and `NVFP4_E4M3_GLOBAL` PLE
+    table.
+  - Single-GPU DGX Spark (SM121) export examples (re-verification against
+    current main dependencies is pending; TP2/TP4, SM120, and SM103 are not yet
+    hardware-validated):
+    `ignition export qwen4-35b-a3b-mxfp8 --gpus 0 --max-concurrency 4 --prefill-chunk-size 2048 --mtp-expert-quantization nvfp4`
+    and
+    `ignition export qwen4-35b-a3b-hybrid --gpus 0 --max-concurrency 4 --prefill-chunk-size 2048 --force-moe-decode-a16 --mtp-expert-quantization nvfp4`.
 - **Precision and PLE tables:** FP8 E4M3 KV pages with BF16 QSA selector keys.
   Checkpoints may store `lm_head` in BF16 or checkpoint-native MXFP8
   (`quant_algo: "MXFP8"` with `group_size: 32` or `weight_block_size: [1, 32]`);
@@ -50,8 +70,10 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     incompatible with `--force-moe-decode-a16`, `--enable-offload`, and
     `dflash2`).
   - `--force-moe-decode-a16`: packs NVFP4 target routed experts as W4A16 for
-    decode/verification while keeping calibrated A4 prefill; requires SM120/SM121
-    and rank-local intermediate width divisible by 64 (TP1/2).
+    decode/verification while keeping calibrated A4 prefill; requires SM120/SM121,
+    rank-local intermediate width divisible by 64 (TP1/2), and at least one
+    NVFP4 routed-expert layer (all-MXFP8 checkpoints fail closed; hybrid
+    checkpoints keep MXFP8 routed layers on A8).
   - `--expert-scale-compression csf`: losslessly compresses NVFP4 routed-expert
     scales on SM120/SM121 with shared per-rank scratch. Works alongside
     `--enable-offload` on W4A4 NVFP4 paths by keeping compressed CSF scales
@@ -60,7 +82,9 @@ defaults to `min(4, max_concurrency)`; `--language-model-only` omits vision).
     and staged per-layer CSF scale expansion otherwise); incompatible with
     `--force-moe-decode-a16` when offload is active.
   - `--enable-offload` (`--offload-only`, `--offload-predictor`): exports a
-    unified fixed-residency + 3-tier MoE offload core on SM120/SM121.
+    unified fixed-residency + 3-tier MoE offload core on SM120/SM121; requires
+    uniform routed-expert quantization across decoder layers (hybrid
+    NVFP4/MXFP8 checkpoints fail closed before loading).
   - `--shard-hyperconnections`: partitions the 320-wide hyperconnection
     bottleneck across TP2/TP4 (rounds partial gate logits to BF16 before
     reduction, changing rounding vs replicated default; incompatible with

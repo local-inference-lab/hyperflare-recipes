@@ -29,6 +29,41 @@ if TYPE_CHECKING:
     from b12x.moe.fused_moe import PreparedExperts
 
 
+_NVFP4_EXPERT_FORMATS = frozenset(("nvfp4", "nvfp4_csf"))
+
+
+def decoder_routed_expert_specs(
+    quantization: Mapping[str, object],
+    geometry: QwenGeometry,
+) -> frozenset[tuple[str, str]]:
+    """Return distinct ``(format, activation_mode)`` pairs across decoder routed experts."""
+    from ignition.preparation.quantization import expert_format
+
+    return frozenset(
+        expert_format(quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
+        for layer in range(geometry.num_hidden_layers)
+    )
+
+
+def require_uniform_decoder_routed_experts(
+    quantization: Mapping[str, object],
+    geometry: QwenGeometry,
+) -> frozenset[tuple[str, str]]:
+    """Reject mixed routed-expert formats or activation modes under tiered MoE offload."""
+    specs = decoder_routed_expert_specs(quantization, geometry)
+    if len(specs) > 1:
+        raise ValueError(
+            "tiered MoE offload requires uniform routed-expert quantization across decoder layers; "
+            f"found {sorted(specs)}"
+        )
+    return specs
+
+
+def has_nvfp4_a4_routed_experts(specs: frozenset[tuple[str, str]]) -> bool:
+    """Return True when at least one decoder layer has calibrated W4A4 NVFP4 routed experts."""
+    return any(fmt in _NVFP4_EXPERT_FORMATS and mode == "a4" for fmt, mode in specs)
+
+
 def _expert_ids(
     layer: int,
     expert_ids: Sequence[int] | None,
@@ -408,6 +443,25 @@ class QwenWeightLoader(DirectWeightLoader):
                 )
         return result
 
+    def load_qsa_kv_scales(self, prefix: str) -> dict[str, object]:
+        k_scale_name = f"{prefix}.k_proj.k_scale"
+        v_scale_name = f"{prefix}.v_proj.v_scale"
+        has_k, has_v = k_scale_name in self._sources, v_scale_name in self._sources
+        if has_k != has_v:
+            raise CheckpointError(f"{prefix}: k_proj.k_scale and v_proj.v_scale must be paired")
+        if not has_k:
+            return {}
+        import torch
+        from ignition.preparation.persistent import persistent_copy
+
+        scales: dict[str, object] = {}
+        for key, name in (("k_scale", k_scale_name), ("v_scale", v_scale_name)):
+            scale = self.load_tensor(name, temporary=True).reshape(1).to(torch.float32)
+            if not bool(torch.isfinite(scale).all() and (scale > 0).all()):
+                raise CheckpointError(f"{name}: KV cache scale must be finite and positive")
+            scales[key] = persistent_copy(scale)
+        return scales
+
     def load_qsa_projections(self, prefix: str) -> dict[str, Weight]:
         from hyperflare_recipes.components.weights import quantize_bf16_linear_as_mxfp8
 
@@ -425,21 +479,16 @@ class QwenWeightLoader(DirectWeightLoader):
                 else self.load_linear(indexer_prefix)
             ),
         }
-        k_scale_name = f"{prefix}.k_proj.k_scale"
-        v_scale_name = f"{prefix}.v_proj.v_scale"
-        has_k, has_v = k_scale_name in self._sources, v_scale_name in self._sources
-        if has_k != has_v:
-            raise CheckpointError(f"{prefix}: k_proj.k_scale and v_proj.v_scale must be paired")
-        if has_k:
-            import torch
-            from ignition.preparation.persistent import persistent_copy
-
-            for key, name in (("k_scale", k_scale_name), ("v_scale", v_scale_name)):
-                scale = self.load_tensor(name, temporary=True).reshape(1).to(torch.float32)
-                if not bool(torch.isfinite(scale).all() and (scale > 0).all()):
-                    raise CheckpointError(f"{name}: KV cache scale must be finite and positive")
-                out[key] = persistent_copy(scale)
+        out.update(self.load_qsa_kv_scales(prefix))
         return out
+
+    def layer_uses_a4_prefill(self, layer: int) -> bool:
+        if not self.force_moe_decode_a16:
+            return False
+        from ignition.preparation.quantization import expert_format
+
+        fmt, mode = expert_format(self.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
+        return fmt in _NVFP4_EXPERT_FORMATS and mode == "a4"
 
     def load_experts(
         self, layer: int, *, expert_ids: Sequence[int] | None = None,
@@ -458,18 +507,25 @@ class QwenWeightLoader(DirectWeightLoader):
         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
         fmt, mode = expert_format(self.quantization, prefix)
         activation_options = {}
+        if self.expert_scale_compression is not None:
+            if fmt not in _NVFP4_EXPERT_FORMATS:
+                raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
+            if scale_scratch is None:
+                raise ValueError("Qwen expert scale compression requires scale_scratch")
+        if fmt == "mxfp8":
+            return self.load_mxfp8_experts(
+                tuple(f"{prefix}.{expert}" for expert in ids),
+                hidden_size=g.hidden_size,
+                intermediate_size=g.moe_intermediate_size,
+                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32),
+            )
         if self.force_moe_decode_a16:
-            if fmt not in ("nvfp4", "nvfp4_csf") or mode != "a4":
+            if fmt not in _NVFP4_EXPERT_FORMATS or mode != "a4":
                 raise ValueError("force_moe_decode_a16 requires calibrated W4A4 NVFP4 routed experts")
             if (g.moe_intermediate_size // self.shard.world_size) % 64:
                 raise ValueError("force_moe_decode_a16 requires rank-local expert intermediate width divisible by 64")
             mode = "a16"
             activation_options["a4_prefill"] = True
-        if self.expert_scale_compression is not None:
-            if fmt not in ("nvfp4", "nvfp4_csf"):
-                raise ValueError("Qwen expert scale compression requires NVFP4 routed experts")
-            if scale_scratch is None:
-                raise ValueError("Qwen expert scale compression requires scale_scratch")
         if fmt != "nvfp4_csf":
             compressed = self.quantization.get(prefix, {}).get("storage") == "compressed_tensors"
             if compressed and mode == "a16":

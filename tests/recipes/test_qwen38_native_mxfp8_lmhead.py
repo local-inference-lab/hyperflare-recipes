@@ -527,6 +527,9 @@ def test_mtp_weights_load_accepts_mxfp8_without_nvfp4_conversion_and_rejects_bad
         def load_experts(self):
             return object()
 
+        def load_qsa_kv_scales(self, _prefix):
+            return {}
+
     nvfp4_calls = []
     orig_device = torch.device
     monkeypatch.setattr(mtp_w.torch, "device", lambda *a: orig_device(*a) if len(a) == 1 else device)
@@ -742,14 +745,8 @@ def test_validate_and_bootstrap_reject_draft_head_quantization_on_mxfp8_lm_head(
     from hyperflare_recipes.recipes.qwen38 import bootstrap
 
     base_ckpt = QWEN4_35B_RECIPE.checkpoints[0]
-    mxfp8_ckpt = Qwen38Checkpoint(
-        **{f.name: getattr(base_ckpt, f.name) for f in base_ckpt.__dataclass_fields__.values()},
-        mxfp8_lm_head=True,
-    )
-    bf16_ckpt = Qwen38Checkpoint(
-        **{f.name: getattr(base_ckpt, f.name) for f in base_ckpt.__dataclass_fields__.values()},
-        mxfp8_lm_head=False,
-    )
+    mxfp8_ckpt = replace(base_ckpt, mxfp8_lm_head=True)
+    bf16_ckpt = replace(base_ckpt, mxfp8_lm_head=False)
     dflash_params = replace(
         QWEN4_35B_RECIPE.parameters,
         speculation=SpeculationParameters(

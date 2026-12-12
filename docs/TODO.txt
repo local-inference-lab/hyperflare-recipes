@@ -476,7 +476,7 @@
     `router_and_gate` and opt-in `--speculative-method dflash2 --online-mxfp8
     --online-mxfp8-scope all` exported-core serving + `--reuse-weights` reload
     and KLD ablation are verified on GB10).
-    
+
 [ ] Qualify Inkling 2 DSpark FP8 E4M3 draft KV caches on Small TP4, SM103, and
     SM121, and measure live MTP mean accepted tokens per round against matched
     BF16-draft cores (Mini TP1 SM120 live export/serving was validated with
@@ -524,3 +524,9 @@
     or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
     exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
     hardware checks pass.
+
+[ ] Qualify `qwen4-35b-a3b`, `qwen4-35b-a3b-mxfp8`, and `qwen4-35b-a3b-hybrid`
+    at TP2/TP4 on SM120/121, and qualify all-NVFP4 `qwen4-35b-a3b` on SM103
+    (including verifying calibrated FP8 KV scales on SM103 where unit-scaled
+    `PreparedSparseAttention` is bypassed; MXFP8 routed experts require
+    SM120/121). Re-run SM121 TP1 CUDA suites against current main dependencies.
