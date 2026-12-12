@@ -1279,6 +1279,7 @@ def _op_expand_csf_scales(
     num_experts: int,
     hidden_size: int,
     intermediate_size: int,
+    w1_rows: int,
     s_active: int,
     cache_dir: str,
 ) -> None:
@@ -1319,13 +1320,16 @@ def _op_expand_csf_scales(
         active_count, active_expert_ids, gather_src_slots, valid_active_ids, s_active
     )
     w1_cols = hidden_size // 16
-    w1_rows = int(exp_w1s.numel()) // (num_experts * w1_cols)
+    expected_exp_w1s_numel = (
+        num_experts * (((w1_rows + 127) // 128) * 128) * (((w1_cols + 3) // 4) * 4)
+    )
     if w1_rows not in (intermediate_size, 2 * intermediate_size) or (
-        w1_rows * num_experts * w1_cols != int(exp_w1s.numel())
+        int(exp_w1s.numel()) != expected_exp_w1s_numel
     ):
         raise ValueError(
-            f"exp_w1s element count {exp_w1s.numel()} does not match gated or ungated "
-            f"NVFP4 scales for (num_experts={num_experts}, inter={intermediate_size}, hidden={hidden_size})"
+            f"exp_w1s element count {exp_w1s.numel()} does not match padded F8_128x4 "
+            f"NVFP4 scales ({expected_exp_w1s_numel}) for "
+            f"(num_experts={num_experts}, w1_rows={w1_rows}, inter={intermediate_size}, hidden={hidden_size})"
         )
     p1 = _full_plane(csf_w1s_view, w1_rows, w1_cols)
     p2 = _full_plane(csf_w2s_view, hidden_size, intermediate_size // 16)
@@ -1359,6 +1363,7 @@ def _fake_expand_csf_scales(
     num_experts,
     hidden_size,
     intermediate_size,
+    w1_rows,
     s_active,
     cache_dir,
 ) -> None:
@@ -1375,13 +1380,26 @@ class _RetainedProgramHandle:
         return {"_retained": None}
 
 
-def _csf_w1_rows(activation: str, inter: int) -> int:
+_UNGATED_MOE_ACTIVATIONS = frozenset({"relu2"})
+_GATED_MOE_ACTIVATIONS = frozenset({"silu", "situ", "geglu", "swigluoai_uninterleave"})
+
+
+def nvfp4_w1_rows(activation: str, inter: int) -> int | None:
+    """Return logical FC1 weight row count for a supported MoE activation, or None when unknown."""
     act = str(activation)
-    if act == "relu2":
+    if act in _UNGATED_MOE_ACTIVATIONS:
         return int(inter)
-    if act in ("silu", "situ", "geglu", "swigluoai_uninterleave"):
+    if act in _GATED_MOE_ACTIVATIONS:
         return 2 * int(inter)
-    raise ValueError(f"unsupported MoE activation for resident CSF scales: {activation!r}")
+    return None
+
+
+def require_nvfp4_w1_rows(activation: str, inter: int) -> int:
+    """Return logical FC1 weight row count for a supported MoE activation, raising on unknown values."""
+    rows = nvfp4_w1_rows(activation, inter)
+    if rows is None:
+        raise ValueError(f"unsupported MoE activation for resident CSF scales: {activation!r}")
+    return rows
 
 
 def validate_and_slice_resident_csf(
@@ -1398,7 +1416,7 @@ def validate_and_slice_resident_csf(
     from b12x._lib.quant.csf_blocks import BlockStorageLayout
     from b12x.moe._shared.kernels.nvfp4_decode_tc import validate_nvfp4_decode_tc_csf_storage
 
-    w1_rows = _csf_w1_rows(activation, inter)
+    w1_rows = require_nvfp4_w1_rows(activation, inter)
     validate_nvfp4_decode_tc_csf_storage(
         w1_csf,
         rows=w1_rows,
@@ -1438,7 +1456,7 @@ def precompile_staged_csf_scales(
     from b12x._lib.quant.csf_blocks import CsfBlockPayload, Nvfp4CompactBlockPlane
     from b12x._lib.quant.nvfp4_csf import compile_nvfp4_csf_pair
 
-    w1_rows = _csf_w1_rows(activation, inter)
+    w1_rows = require_nvfp4_w1_rows(activation, inter)
     p1 = Nvfp4CompactBlockPlane(
         CsfBlockPayload(
             w1_csf,

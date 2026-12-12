@@ -326,8 +326,10 @@ def test_synthetic_nvfp4_relu2_latent_moe_csf_and_decode_tc(compression, inline_
         expert_scale_compression=compression,
     ) as loader:
         weights, config = loader.load_layer(0), loader.config
+        scale_scratch = loader.scale_scratch
 
     assert weights["experts"].has_csf_blocks is (compression == "csf")
+    assert len(scale_scratch) == (2 if compression == "csf" else 0)
 
     staged = torch.empty_like(source)
     count = torch.tensor([tokens], device="cuda", dtype=torch.int32)

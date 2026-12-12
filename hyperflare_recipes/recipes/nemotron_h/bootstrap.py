@@ -299,6 +299,50 @@ def _collective_runtimes(
     return collective, prefill_collective, vocabulary_collective, result_collective
 
 
+def _preparation_identity_payload(
+    weights_config,
+    manifest,
+    *,
+    world_size: int,
+    drafting: bool,
+    config: PreparationConfig,
+) -> dict:
+    payload = {
+        "config": weights_config.text,
+        "draft": weights_config.draft.text if drafting else None,
+        "headers": [s.header_sha256 for s in manifest.shards],
+        "world_size": world_size,
+        "contract": "nemotron-h.graph-inputs.v1",
+    }
+    if config.nrv2_mock_mode is not None:
+        payload["nrv2_mock_mode"] = config.nrv2_mock_mode
+    if config.draft_body_quantization is not None:
+        payload["draft_body_quantization"] = config.draft_body_quantization
+    if config.kv_cache_dtype != "fp8":
+        payload["kv_cache_dtype"] = config.kv_cache_dtype
+    if config.expert_scale_compression is not None:
+        payload["expert_scale_compression"] = config.expert_scale_compression
+    return payload
+
+
+def _preparation_identity(
+    weights_config,
+    manifest,
+    *,
+    world_size: int,
+    drafting: bool,
+    config: PreparationConfig,
+) -> str:
+    payload = _preparation_identity_payload(
+        weights_config,
+        manifest,
+        world_size=world_size,
+        drafting=drafting,
+        config=config,
+    )
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 @torch.no_grad()
 @with_autotune_effort
 def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
@@ -377,18 +421,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             drafting=drafting,
             prefill_sizes=prefill_sizes,
         )
-        identity_payload = {
-            "config": weights.config.text, "draft": weights.config.draft.text if drafting else None,
-            "headers": [s.header_sha256 for s in manifest.shards],
-            "world_size": shard.world_size,
-            "contract": "nemotron-h.graph-inputs.v1"}
-        if config.nrv2_mock_mode is not None:
-            identity_payload["nrv2_mock_mode"] = config.nrv2_mock_mode
-        if config.draft_body_quantization is not None:
-            identity_payload["draft_body_quantization"] = config.draft_body_quantization
-        if config.kv_cache_dtype != "fp8":
-            identity_payload["kv_cache_dtype"] = config.kv_cache_dtype
-        identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
+        identity = _preparation_identity(
+            weights.config,
+            manifest,
+            world_size=shard.world_size,
+            drafting=drafting,
+            config=config,
+        )
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -589,7 +628,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             (scoring, prefill_collective, vocabulary_collective, result_collective, collective)) if c is not None),
         graph_resources=(() if observers is None else (observers,)),
         export_zero_ranges=(*(() if scoring is None else scoring.zero_ranges()),
-                           *storage_ranges([arena.tensor, vision_state.arena]), *completion.zero_ranges()),
+                           *storage_ranges([arena.tensor, vision_state.arena]),
+                           *storage_ranges(weights.scale_scratch), *completion.zero_ranges()),
         resources=(scoring, weights, pool, requests, inputs, admission, commands, arena, forwards,
                    compiled, stream, graph_pool, session, coordinator, collective, prefill_collective,
                    vocabulary_collective, result_collective, speculation, vision_state, vision_inputs,

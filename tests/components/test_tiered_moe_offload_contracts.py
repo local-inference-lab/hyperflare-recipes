@@ -3666,25 +3666,114 @@ def test_direct_pool_nvfp4_non_silu_activations_and_ungated_csf_contracts(monkey
         assert inv.swiglu_beta == beta
         assert inv.csf_inline_scales is csf_res
 
-    # _effective_slab_impl_plan normalizes w31 -> w13 when b12x already rotated w1_fp4/CSF in place.
-    from dataclasses import dataclass
+    # direct_pool_nvfp4_w13_layout maps w31 -> w13 when slabs were already normalized in place,
+    # while leaving template_impl_plan.w13_layout intact for staged b12x validation.
     import hyperflare_recipes.components.tiered_moe.packer as packer_mod
 
-    @dataclass(frozen=True)
-    class _FakeSpec:
-        w13_layout: str
+    norm_layout = SimpleNamespace(
+        template_impl_plan=SimpleNamespace(w13_layout="w31"),
+        template_w13_normalized=True,
+    )
+    raw_layout = SimpleNamespace(
+        template_impl_plan=SimpleNamespace(w13_layout="w31"),
+        template_w13_normalized=False,
+    )
+    assert runtime_mod.direct_pool_nvfp4_w13_layout(norm_layout) == "w13"
+    assert runtime_mod.direct_pool_nvfp4_w13_layout(raw_layout) == "w31"
 
-    @dataclass(frozen=True)
-    class _FakeImplPlan:
-        specs: tuple[_FakeSpec, ...]
+    # direct_pool_nvfp4_probe_kwargs forwards alpha/beta to both probes and limit/clamp only to decode.
+    pre_kw, dec_kw = runtime_mod.direct_pool_nvfp4_probe_kwargs(
+        oai_layout.template_impl_plan, csf_resident=True
+    )
+    assert pre_kw == {"csf_inline_scales": True, "swiglu_alpha": 1.702, "swiglu_beta": 1.0}
+    assert dec_kw == {
+        "csf_inline_scales": True,
+        "swiglu_alpha": 1.702,
+        "swiglu_beta": 1.0,
+        "swiglu_limit": 7.0,
+    }
 
-        @property
-        def w13_layout(self) -> str:
-            return self.specs[0].w13_layout
+    # _scale_layout_metadata sizes CSF fallback staging buffers using activation-aware w1_rows
+    # and 128x4 F8_128x4 swizzle padding (relu2 uses inter rows; gated silu TP4 inter=160 pads 320 -> 384).
+    relu2_packer = packer_mod.TieredExpertExtentPacker(
+        packer_mod.TieredMoeConfig(
+            num_layers=1, num_experts=E, hidden_size=512, intermediate_size=256, top_k=top_k,
+            extents_dir="/tmp/unused_relu2",
+        )
+    )
+    w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = relu2_packer._scale_layout_metadata(
+        SimpleNamespace(plan=SimpleNamespace(activation="relu2"), w1_blockscale=None, w2_blockscale=None),
+        None,
+        None,
+        csf_resident=True,
+    )
+    assert (w1s_shape, w2s_shape, w1s_dtype, w2s_dtype) == (
+        (256, 32), (512, 16), torch.float8_e4m3fn, torch.float8_e4m3fn,
+    )
+    qwen_tp4_packer = packer_mod.TieredExpertExtentPacker(
+        packer_mod.TieredMoeConfig(
+            num_layers=1, num_experts=512, hidden_size=2560, intermediate_size=160, top_k=8,
+            extents_dir="/tmp/unused_qwen_tp4",
+        )
+    )
+    w1s_tp4, w2s_tp4, _, _ = qwen_tp4_packer._scale_layout_metadata(
+        SimpleNamespace(plan=SimpleNamespace(activation="silu"), w1_blockscale=None, w2_blockscale=None),
+        None,
+        None,
+        csf_resident=True,
+    )
+    assert (w1s_tp4, w2s_tp4) == ((384, 160), (2560, 12))
 
-    plan_w31 = _FakeImplPlan(specs=(_FakeSpec("w31"),))
-    norm_plan = packer_mod._effective_slab_impl_plan(SimpleNamespace(plan=plan_w31, w13_normalized=True))
-    assert norm_plan.w13_layout == "w13"
-    raw_plan = packer_mod._effective_slab_impl_plan(SimpleNamespace(plan=plan_w31, w13_normalized=False))
-    assert raw_plan.w13_layout == "w31"
+    # _op_expand_csf_scales accepts 128x4 padded exp_w1s for non-128-aligned 2*inter (e.g. inter=160 -> 384 rows)
+    # and rejects mismatched gated vs ungated storage sizes.
+    import b12x._lib.quant.nvfp4_csf as nvfp4_csf_mod
+
+    recorded_planes: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        ops_mod,
+        "_kernel_mod",
+        lambda _cache_dir: SimpleNamespace(
+            tiered_moe_mask_csf_active_ids=lambda *a: None,
+            tiered_moe_gather_csf_scales=lambda *a: None,
+        ),
+    )
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "CsfBlockPayload",
+        lambda buf, *, rows, columns, num_experts, **kw: SimpleNamespace(
+            rows=rows, columns=columns, num_experts=num_experts,
+        ),
+    )
+    monkeypatch.setattr(
+        csf_blocks_mod,
+        "Nvfp4CompactBlockPlane",
+        lambda payload: SimpleNamespace(geometry=(payload.rows, payload.columns)),
+    )
+    monkeypatch.setattr(
+        nvfp4_csf_mod,
+        "compile_nvfp4_csf_pair",
+        lambda g1, g2, _is64: recorded_planes.extend((g1, g2)) or object(),
+    )
+    monkeypatch.setattr(nvfp4_csf_mod, "decode_nvfp4_csf_pair", lambda *a, **kw: None)
+
+    stub_i32 = torch.zeros((4,), dtype=torch.int32)
+    stub_u8 = torch.zeros((4,), dtype=torch.uint8)
+    padded_tp4_w1s = torch.empty((8, 384, 160), dtype=torch.uint8)
+    padded_tp4_w2s = torch.empty((8, 2560, 12), dtype=torch.uint8)
+    ops_mod._op_expand_csf_scales(
+        dummy_csf, dummy_csf, stub_i32[:1], stub_i32, stub_i32, stub_i32,
+        stub_u8, stub_u8, padded_tp4_w1s, padded_tp4_w2s,
+        8, 2560, 160, 320, 4, "/tmp",
+    )
+    assert recorded_planes == [(320, 160), (2560, 10)]
+
+    # Passing a gated 2*inter buffer with ungated w1_rows=inter fails closed.
+    with pytest.raises(ValueError, match="does not match padded F8_128x4"):
+        ops_mod._op_expand_csf_scales(
+            dummy_csf, dummy_csf, stub_i32[:1], stub_i32, stub_i32, stub_i32,
+            stub_u8, stub_u8, torch.empty((8, 512, 32), dtype=torch.uint8),
+            torch.empty((8, 512, 16), dtype=torch.uint8),
+            8, 512, 256, 256, 4, "/tmp",
+        )
+
 

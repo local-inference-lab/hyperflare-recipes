@@ -21,7 +21,10 @@ import uuid
 import torch
 
 from b12x.moe import fused_moe
-from hyperflare_recipes.components.tiered_moe.ops import temporary_expert_loading
+from hyperflare_recipes.components.tiered_moe.ops import (
+    require_nvfp4_w1_rows,
+    temporary_expert_loading,
+)
 from hyperflare_recipes.components.weights import retained_storage_context
 from ignition.preparation.persistent import persistent_copy
 from ignition.preparation.rebuild_manifest import weight_container
@@ -507,14 +510,6 @@ def unrepack_w4a8_to_logical(
         w13_u8[:, intermediate_size:, :].contiguous(),
         w2_u8.contiguous(),
     )
-
-
-def _effective_slab_impl_plan(impl: Any) -> Any:
-    """Return impl.plan with w13_layout normalized to 'w13' when b12x already rotated w1_fp4/CSF in place."""
-    plan = impl.plan
-    if getattr(impl, "w13_normalized", False) and getattr(plan, "w13_layout", None) == "w31":
-        return replace(plan, specs=tuple(replace(spec, w13_layout="w13") for spec in plan.specs))
-    return plan
 
 
 def _is_w4a8_mxfp4_layer(impl: Any) -> bool:
@@ -1090,6 +1085,7 @@ class ExpertSlabLayout:
     template_impl_type: type
     template_rep_spec: _RepresentationSpec | None = None
     template_a4_prefill_scales: bool = False
+    template_w13_normalized: bool = False
     atoms_per_expert: int = 0
     atom_bytes: int = 0
     sfb_aligned_bytes: int = 0
@@ -1764,6 +1760,7 @@ class TieredExpertExtentPacker:
         b_w2s: int,
         rep_spec: _RepresentationSpec | None,
         template_a4_prefill_scales: bool = False,
+        template_w13_normalized: bool = False,
     ) -> ExpertSlabLayout:
         assert self.lcm_shards is not None and self.lcm_shards > 1
         M = self.lcm_shards
@@ -1811,9 +1808,10 @@ class TieredExpertExtentPacker:
             w1_shape=tuple(w1.shape[1:]), w2_shape=tuple(w2.shape[1:]),
             w1s_shape=tuple(w1s.shape[1:]), w2s_shape=tuple(w2s.shape[1:]),
             w1_dtype=w1.dtype, w2_dtype=w2.dtype, w1s_dtype=w1s.dtype, w2s_dtype=w2s.dtype,
-            template_outer_plan=prepared.plan, template_impl_plan=_effective_slab_impl_plan(impl), template_impl_type=type(impl),
+            template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
             template_rep_spec=rep_spec,
             template_a4_prefill_scales=template_a4_prefill_scales,
+            template_w13_normalized=template_w13_normalized,
             atoms_per_expert=C,
             atom_bytes=atom_bytes,
             sfb_aligned_bytes=sfb_aligned_bytes,
@@ -2005,14 +2003,15 @@ class TieredExpertExtentPacker:
         if csf_resident:
             src_w1s = getattr(impl, "w1_blockscale", None)
             src_w2s = getattr(impl, "w2_blockscale", None)
-            w1s_shape = (
-                tuple(src_w1s.shape[1:])
-                if src_w1s is not None
-                else (
-                    ((2 * self.config.intermediate_size + 127) // 128) * 128,
+            if src_w1s is not None:
+                w1s_shape = tuple(src_w1s.shape[1:])
+            else:
+                activation = str(getattr(getattr(impl, "plan", None), "activation", "silu"))
+                w1_rows = require_nvfp4_w1_rows(activation, self.config.intermediate_size)
+                w1s_shape = (
+                    ((w1_rows + 127) // 128) * 128,
                     ((self.config.hidden_size // 16 + 3) // 4) * 4,
                 )
-            )
             w2s_shape = (
                 tuple(src_w2s.shape[1:])
                 if src_w2s is not None
@@ -2192,6 +2191,7 @@ class TieredExpertExtentPacker:
         slab_bytes = _round_up(raw_total, ALIGN_4K)
 
         layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
+        layer_w13_normalized = bool(getattr(impl, "w13_normalized", False))
         want_canonical = (
             not csf_resident
             and self.lcm_shards is not None
@@ -2204,6 +2204,7 @@ class TieredExpertExtentPacker:
                     prepared=prepared, impl=impl, w1=w1, w2=w2, w1s=w1s, w2s=w2s,
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, rep_spec=rep_spec,
                     template_a4_prefill_scales=layer_a4_prefill_scales,
+                    template_w13_normalized=layer_w13_normalized,
                 )
             else:
                 w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
@@ -2215,9 +2216,10 @@ class TieredExpertExtentPacker:
                     w1s_shape=w1s_shape, w2s_shape=w2s_shape,
                     w1_dtype=w1.dtype, w2_dtype=w2.dtype,
                     w1s_dtype=w1s_dtype, w2s_dtype=w2s_dtype,
-                    template_outer_plan=prepared.plan, template_impl_plan=_effective_slab_impl_plan(impl), template_impl_type=type(impl),
+                    template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                     template_rep_spec=rep_spec,
                     template_a4_prefill_scales=layer_a4_prefill_scales,
+                    template_w13_normalized=layer_w13_normalized,
                     csf_resident_scales=csf_resident,
                 )
                 self._reuse_existing = self._check_existing(self.layout)
@@ -2238,6 +2240,11 @@ class TieredExpertExtentPacker:
             raise ValueError(
                 f"tiered MoE layer {layer_idx} a4_prefill_scales={layer_a4_prefill_scales} "
                 f"differs from layer 0 ({self.layout.template_a4_prefill_scales})"
+            )
+        elif layer_w13_normalized != self.layout.template_w13_normalized:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} w13_normalized={layer_w13_normalized} "
+                f"differs from layer 0 ({self.layout.template_w13_normalized})"
             )
 
         # Persist tiny FP32 per-expert scales (and optional resident NVFP4 CSF planes) in VRAM,
@@ -3049,6 +3056,7 @@ class TieredExpertExtentPacker:
         slab_bytes = _round_up(raw_total, ALIGN_4K)
 
         layer_a4_prefill_scales = bool(getattr(impl, "a4_prefill_scales", False))
+        layer_w13_normalized = bool(getattr(impl, "w13_normalized", False))
         want_canonical = (
             not csf_resident
             and self.lcm_shards is not None
@@ -3061,6 +3069,7 @@ class TieredExpertExtentPacker:
                     prepared=prepared, impl=impl, w1=w1, w2=w2, w1s=w1s, w2s=w2s,
                     b_w1=b_w1, b_w2=b_w2, b_w1s=b_w1s, b_w2s=b_w2s, rep_spec=None,
                     template_a4_prefill_scales=layer_a4_prefill_scales,
+                    template_w13_normalized=layer_w13_normalized,
                 )
             else:
                 w1s_shape, w2s_shape, w1s_dtype, w2s_dtype = self._scale_layout_metadata(
@@ -3072,8 +3081,9 @@ class TieredExpertExtentPacker:
                     w1s_shape=w1s_shape, w2s_shape=w2s_shape,
                     w1_dtype=w1.dtype, w2_dtype=w2.dtype,
                     w1s_dtype=w1s_dtype, w2s_dtype=w2s_dtype,
-                    template_outer_plan=prepared.plan, template_impl_plan=_effective_slab_impl_plan(impl), template_impl_type=type(impl),
+                    template_outer_plan=prepared.plan, template_impl_plan=impl.plan, template_impl_type=type(impl),
                     template_a4_prefill_scales=layer_a4_prefill_scales,
+                    template_w13_normalized=layer_w13_normalized,
                     csf_resident_scales=csf_resident,
                 )
                 self._reuse_existing = self._check_existing(self.layout)
@@ -3094,6 +3104,11 @@ class TieredExpertExtentPacker:
             raise ValueError(
                 f"tiered MoE layer {layer_idx} a4_prefill_scales={layer_a4_prefill_scales} "
                 f"differs from layer 0 ({self.layout.template_a4_prefill_scales})"
+            )
+        elif layer_w13_normalized != self.layout.template_w13_normalized:
+            raise ValueError(
+                f"tiered MoE layer {layer_idx} w13_normalized={layer_w13_normalized} "
+                f"differs from layer 0 ({self.layout.template_w13_normalized})"
             )
 
         live_scales_cpu = {

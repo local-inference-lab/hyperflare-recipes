@@ -32,6 +32,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_wait_only,
     precompile_staged_csf_scales,
     register_pred_params,
+    require_nvfp4_w1_rows,
     validate_and_slice_resident_csf,
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
@@ -40,7 +41,9 @@ from hyperflare_recipes.components.tiered_moe.packer import (
 )
 from hyperflare_recipes.components.tiered_moe.runtime import (
     TieredMoeRuntime,
+    direct_pool_nvfp4_probe_kwargs,
     direct_pool_nvfp4_slab_compatible,
+    direct_pool_nvfp4_w13_layout,
 )
 
 # Positional tail arguments appended to ``_op_wait_and_bind_p8``:
@@ -242,7 +245,7 @@ class PreparedTieredRoutedExperts:
         inter = int(runtime.config.intermediate_size)
         impl_plan = getattr(runtime.layout, "template_impl_plan", None)
         activation = str(getattr(impl_plan, "activation", "silu"))
-        w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
+        w13_layout = direct_pool_nvfp4_w13_layout(runtime.layout)
         swiglu_limit = getattr(impl_plan, "swiglu_limit", None)
         swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
         swiglu_alpha = getattr(impl_plan, "swiglu_alpha", None)
@@ -289,21 +292,9 @@ class PreparedTieredRoutedExperts:
             )
         )
 
-        csf_kwargs: dict[str, Any] = {"csf_inline_scales": True} if self._csf_resident else {}
-        decode_probe_kwargs = dict(csf_kwargs)
-        if swiglu_limit is not None:
-            decode_probe_kwargs["swiglu_limit"] = swiglu_limit
-        if swiglu_clamp_after_silu:
-            decode_probe_kwargs["swiglu_clamp_after_silu"] = swiglu_clamp_after_silu
-        if swiglu_alpha is not None:
-            decode_probe_kwargs["swiglu_alpha"] = swiglu_alpha
-        if swiglu_beta is not None:
-            decode_probe_kwargs["swiglu_beta"] = swiglu_beta
-        prefill_probe_kwargs = dict(csf_kwargs)
-        if swiglu_alpha is not None:
-            prefill_probe_kwargs["swiglu_alpha"] = swiglu_alpha
-        if swiglu_beta is not None:
-            prefill_probe_kwargs["swiglu_beta"] = swiglu_beta
+        prefill_probe_kwargs, decode_probe_kwargs = direct_pool_nvfp4_probe_kwargs(
+            impl_plan, csf_resident=self._csf_resident
+        )
         self._use_direct_pool_decode = (
             not self.is_tiled_prefill
             and allow_direct_pool
@@ -338,6 +329,7 @@ class PreparedTieredRoutedExperts:
         )
         if self._csf_resident:
             assert self._csf_w1s is not None and self._csf_w2s is not None
+            self._csf_w1_rows = require_nvfp4_w1_rows(activation, inter)
             self._csf_w1s_view, self._csf_w2s_view = validate_and_slice_resident_csf(
                 self._csf_w1s,
                 self._csf_w2s,
@@ -348,6 +340,7 @@ class PreparedTieredRoutedExperts:
                 activation=activation,
             )
         else:
+            self._csf_w1_rows = 0
             self._csf_w1s_view = None
             self._csf_w2s_view = None
 
@@ -630,6 +623,7 @@ class PreparedTieredRoutedExperts:
             rt.config.num_experts,
             self._direct_pool_hidden,
             self._direct_pool_inter,
+            self._csf_w1_rows,
             self.s_active,
             rt.cache_dir,
         )

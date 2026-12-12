@@ -133,6 +133,7 @@ class ModelWeights:
     allocated_bytes: int
     vision: object = None
     draft: object = None
+    scale_scratch: tuple[torch.Tensor, ...] = ()
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, draft_checkpoint=None,
@@ -146,6 +147,7 @@ class ModelWeights:
             norm = loader.load_tensor(PREFIX + ".norm_f.weight")
             head = loader.load_linear("language_model.lm_head", rows=shard.partition(config.vocabulary))
             layers = tuple(loader.load_layer(i) for i in range(len(config.layers)))
+            scale_scratch = loader.scale_scratch
         from .vision import VisionWeights
         vision = VisionWeights.load(manifest, device, progress=progress)
         draft = None
@@ -159,7 +161,11 @@ class ModelWeights:
                 draft_checkpoint, config.draft, device, shard=shard, progress=progress,
                 draft_body_quantization=draft_body_quantization,
             )
-        return cls(config, shard, embedding, norm, head, layers, allocated_tensor_bytes(device) - before, vision=vision, draft=draft)
+        return cls(
+            config, shard, embedding, norm, head, layers,
+            allocated_tensor_bytes(device) - before,
+            vision=vision, draft=draft, scale_scratch=scale_scratch,
+        )
 
 
 class NemotronWeightLoader(DirectWeightLoader):
@@ -177,6 +183,10 @@ class NemotronWeightLoader(DirectWeightLoader):
         self.expert_scale_scratch = {}
         self.config, self.shard = ModelConfig.load(manifest.snapshot), shard
         self.config.validate_shard(shard)
+
+    @property
+    def scale_scratch(self) -> tuple[torch.Tensor, ...]:
+        return tuple(tensor for pair in self.expert_scale_scratch.values() for tensor in pair)
 
     @cached_property
     def quantization(self):

@@ -20,6 +20,7 @@ from hyperflare_recipes.components.tiered_moe.ops import (
     _op_join_predict,
     _op_set_tok_surv,
     _op_shadow_init_ctx,
+    nvfp4_w1_rows,
 )
 from hyperflare_recipes.components.tiered_moe.packer import (
     ALIGN_4K,
@@ -50,18 +51,37 @@ from ignition.preparation.runtime_core import record_export_graph
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 
-_UNGATED_MOE_ACTIVATIONS = frozenset({"relu2"})
-_GATED_MOE_ACTIVATIONS = frozenset({"silu", "situ", "geglu", "swigluoai_uninterleave"})
+def direct_pool_nvfp4_w13_layout(layout: ExpertSlabLayout) -> str:
+    """Return effective FC1 gate/up layout for direct-pool kernels ('w13' when slabs were normalized in place)."""
+    impl_plan = getattr(layout, "template_impl_plan", None)
+    w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
+    if getattr(layout, "template_w13_normalized", False) and w13_layout == "w31":
+        return "w13"
+    return w13_layout
 
 
-def _nvfp4_w1_rows(activation: str, inter: int) -> int | None:
-    """Return FC1 weight row count for a supported MoE activation, or None when unknown."""
-    act = str(activation)
-    if act in _UNGATED_MOE_ACTIVATIONS:
-        return int(inter)
-    if act in _GATED_MOE_ACTIVATIONS:
-        return 2 * int(inter)
-    return None
+def direct_pool_nvfp4_probe_kwargs(
+    impl_plan: Any,
+    *,
+    csf_resident: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build ``(prefill_kwargs, decode_kwargs)`` for b12x direct-pool NVFP4 support probes."""
+    swiglu_limit = getattr(impl_plan, "swiglu_limit", None)
+    swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
+    swiglu_alpha = getattr(impl_plan, "swiglu_alpha", None)
+    swiglu_beta = getattr(impl_plan, "swiglu_beta", None)
+    base_kwargs: dict[str, Any] = {"csf_inline_scales": True} if csf_resident else {}
+    if swiglu_alpha is not None:
+        base_kwargs["swiglu_alpha"] = swiglu_alpha
+    if swiglu_beta is not None:
+        base_kwargs["swiglu_beta"] = swiglu_beta
+    prefill_kwargs = dict(base_kwargs)
+    decode_kwargs = dict(base_kwargs)
+    if swiglu_limit is not None:
+        decode_kwargs["swiglu_limit"] = swiglu_limit
+    if swiglu_clamp_after_silu:
+        decode_kwargs["swiglu_clamp_after_silu"] = swiglu_clamp_after_silu
+    return prefill_kwargs, decode_kwargs
 
 
 def direct_pool_nvfp4_slab_compatible(
@@ -82,7 +102,7 @@ def direct_pool_nvfp4_slab_compatible(
     impl_plan = getattr(layout, "template_impl_plan", None)
     quant_modes = getattr(impl_plan, "quant_modes", ())
     activation = str(getattr(impl_plan, "activation", "silu"))
-    w1_rows = _nvfp4_w1_rows(activation, inter)
+    w1_rows = nvfp4_w1_rows(activation, inter)
     if w1_rows is None:
         return False
     b_w1 = int(layout.b_w1)
@@ -128,17 +148,10 @@ def supports_direct_pool_nvfp4(
         return False
     impl_plan = getattr(layout, "template_impl_plan", None)
     activation = str(getattr(impl_plan, "activation", "silu"))
-    w13_layout = str(getattr(impl_plan, "w13_layout", "w13"))
-    swiglu_limit = getattr(impl_plan, "swiglu_limit", None)
-    swiglu_clamp_after_silu = bool(getattr(impl_plan, "swiglu_clamp_after_silu", False))
-    swiglu_alpha = getattr(impl_plan, "swiglu_alpha", None)
-    swiglu_beta = getattr(impl_plan, "swiglu_beta", None)
-    probe_kwargs: dict[str, Any] = {"csf_inline_scales": True} if csf_resident else {}
-    prefill_kwargs = dict(probe_kwargs)
-    if swiglu_alpha is not None:
-        prefill_kwargs["swiglu_alpha"] = swiglu_alpha
-    if swiglu_beta is not None:
-        prefill_kwargs["swiglu_beta"] = swiglu_beta
+    w13_layout = direct_pool_nvfp4_w13_layout(layout)
+    prefill_kwargs, decode_kwargs = direct_pool_nvfp4_probe_kwargs(
+        impl_plan, csf_resident=csf_resident
+    )
     if fused_moe.nvfp4_prefill_direct_pool_supported(
         k=hidden,
         inter=inter,
@@ -150,15 +163,6 @@ def supports_direct_pool_nvfp4(
         **prefill_kwargs,
     ):
         return True
-    decode_kwargs = dict(probe_kwargs)
-    if swiglu_limit is not None:
-        decode_kwargs["swiglu_limit"] = swiglu_limit
-    if swiglu_clamp_after_silu:
-        decode_kwargs["swiglu_clamp_after_silu"] = swiglu_clamp_after_silu
-    if swiglu_alpha is not None:
-        decode_kwargs["swiglu_alpha"] = swiglu_alpha
-    if swiglu_beta is not None:
-        decode_kwargs["swiglu_beta"] = swiglu_beta
     return bool(
         fused_moe.nvfp4_decode_tc_direct_pool_supported(
             k=hidden,
@@ -769,6 +773,7 @@ class TieredMoeRuntime:
             a2_gscale=self.stg_a2g, w2_fp4=self.stg_w2, w2_blockscale=self.stg_w2s, w2_alphas=self.stg_w2a,
             representation=stg_rep,
             **({"a4_prefill_scales": True} if getattr(self.layout, "template_a4_prefill_scales", False) else {}),
+            **({"w13_normalized": True} if getattr(self.layout, "template_w13_normalized", False) else {}),
         )
         self.staged_experts_weights = fused_moe.PreparedExperts(plan=stg_outer_plan, _impl=stg_impl)
         return self.staged_experts_weights
