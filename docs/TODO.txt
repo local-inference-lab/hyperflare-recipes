@@ -506,3 +506,17 @@
     or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
     exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
     hardware checks pass.
+
+[ ] Qualify `inkling-2-mini` and `tml-d24-varloop-research` on SM120 against
+    `local-inference-lab/flashinfer` `main` (tracked by `pyproject.toml`, which
+    includes the SM120 operators from revision `1a4ac8ba` onward). Run
+    `ignition export` and `flare run` with `tests/server/test_inkling2_mini.py`
+    (plain decode, fixed draft, and adaptive draft) covering the SM120
+    relative-attention, vectorized residual-mix, and split-K router paths, and
+    update `docs/models/inkling2.md` with the qualification result. Close when
+    exported native cores pass the service suite on SM120.
+
+[ ] Qualify `inkling-2-small-nvfp4` on SM120 with the shared SM120
+    relative-attention (`hyperflare_recipes/recipes/inkling2/attention.py`)
+    path against `local-inference-lab/flashinfer` `main`. Close when a
+    single-host SM120 export passes `tests/server/test_inkling2.py`.
