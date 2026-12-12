@@ -295,6 +295,7 @@ class PreparedDecoder:
                 coordinator=coordinator,
                 name=name + ".prompt",
                 logits_dtype=torch.float32,
+                workspace=workspace,
             )
         )
         if self.sample:

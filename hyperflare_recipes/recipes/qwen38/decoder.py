@@ -1482,7 +1482,8 @@ class PreparedDecoder:
                 activation_mode="auto", workspace=workspaces)
             self.local_logits = scratch.local_logits
         self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, lm_head_weight,
-            vocabulary=g.vocab_size, session=session, coordinator=coordinator, name=name + ".prompt")
+            vocabulary=g.vocab_size, session=session, coordinator=coordinator, name=name + ".prompt",
+            workspace=workspaces)
         self.sampler = None
         self.completion_recorder = None
         if not verification:
