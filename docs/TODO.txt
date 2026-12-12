@@ -506,3 +506,20 @@
     or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
     exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
     hardware checks pass.
+
+[ ] Run live GPU qualification for the uniform K4 TrellisMX overlay alias
+    (`glm-5.3-flash-trellismx`,
+    `brandonmusic/glm-5.3-flash-tr3-fp8@80cbe535eabbeddfbd567e376a09ac559bcbac75`,
+    schema `trellismx.hf-overlay-release.v1`) via `qualify/glm53_trellismx.py`.
+    Live SM120 qualification has been executed only against the per-expert
+    2.375 bpw QEC overlay alias (`glm-5.3-flash-trellismx-2375-qec`). Close
+    when `qualify/glm53_trellismx.py` passes against the pinned uniform K4
+    release or the alias is removed.
+
+[ ] Consolidate TrellisMX overlay and sidecar-loading conventions across
+    `hyperflare_recipes/components/trellismx_release.py` (declarative
+    `CheckpointOverlay` used by `recipes/glm53/`) and
+    `hyperflare_recipes/recipes/deepseek41/trellismx.py` (recipe-local
+    guarded-import loader). Close once both recipes share a single overlay
+    manifest/validation contract and duplicate sidecar-parsing helpers are
+    removed.

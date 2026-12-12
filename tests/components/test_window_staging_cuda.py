@@ -318,32 +318,37 @@ def test_window_stage_zero_spills_and_mutated_tensors():
             hv = torch.empty_like(hk)
             key = torch.empty((rows * 8, heads, dim), dtype=torch.bfloat16, device=device)
             val = torch.empty_like(key)
-            ok = torch.empty((rows, capacity, heads, dim), dtype=torch.float8_e4m3fn, device=device)
-            ov = torch.empty_like(ok)
             starts = torch.zeros(rows, dtype=torch.int64, device=device)
             states = torch.zeros(rows, dtype=torch.int64, device=device)
             offsets = torch.zeros(rows + 1, dtype=torch.int32, device=device)
             lengths = torch.full((rows,), 8, dtype=torch.int32, device=device)
-            for zero_pad in (False, True):
-                args = (
-                    hk, hv, key, val, ok, ov,
-                    starts, states, offsets, lengths, lengths,
-                    hk.stride(0), hk.stride(1), hk.stride(2),
-                    hv.stride(0), hv.stride(1), hv.stride(2),
-                    key.stride(0), key.stride(1), val.stride(0), val.stride(1),
-                    ok.stride(0), ok.stride(1), ok.stride(2),
-                    ov.stride(0), ov.stride(1), ov.stride(2),
-                    hk.shape[0], key.shape[0],
-                    capacity, window, 0, heads, dim, dim_block, block_p, hist_fp8, zero_pad,
-                )
-                grid = ((capacity + block_p - 1) // block_p, rows * heads, 2)
-                compiled = _window_stage_kernel[grid](*args, num_warps=num_warps)
-                assert compiled.n_spills == 0, (
-                    f"spills={compiled.n_spills} for {(rows, heads, dim, hist_fp8, zero_pad)}"
-                )
-                if not checked_mutation and (rows, heads, dim, hist_fp8, zero_pad) == (8, 8, 128, True, False):
-                    assert triton_mutated_tensors(_window_stage_kernel, args) == {"OK", "OV"}
-                    checked_mutation = True
+            for out_bf16 in (False, True):
+                out_dtype = torch.bfloat16 if out_bf16 else torch.float8_e4m3fn
+                ok = torch.empty((rows, capacity, heads, dim), dtype=out_dtype, device=device)
+                ov = torch.empty_like(ok)
+                for zero_pad in (False, True):
+                    args = (
+                        hk, hv, key, val, ok, ov,
+                        starts, states, offsets, lengths, lengths,
+                        hk.stride(0), hk.stride(1), hk.stride(2),
+                        hv.stride(0), hv.stride(1), hv.stride(2),
+                        key.stride(0), key.stride(1), val.stride(0), val.stride(1),
+                        ok.stride(0), ok.stride(1), ok.stride(2),
+                        ov.stride(0), ov.stride(1), ov.stride(2),
+                        hk.shape[0], key.shape[0],
+                        capacity, window, 0, heads, dim, dim_block, block_p, hist_fp8, zero_pad, out_bf16,
+                    )
+                    grid = ((capacity + block_p - 1) // block_p, rows * heads, 2)
+                    compiled = _window_stage_kernel[grid](*args, num_warps=num_warps)
+                    assert compiled.n_spills == 0, (
+                        f"spills={compiled.n_spills} for {(rows, heads, dim, hist_fp8, zero_pad, out_bf16)}"
+                    )
+                    if (
+                        not checked_mutation
+                        and (rows, heads, dim, hist_fp8, zero_pad, out_bf16) == (8, 8, 128, True, False, False)
+                    ):
+                        assert triton_mutated_tensors(_window_stage_kernel, args) == {"OK", "OV"}
+                        checked_mutation = True
     assert checked_mutation
 
 
@@ -568,3 +573,66 @@ def test_window_staging_nonzero_first_position_parity(zero_pad):
                 assert torch.equal(fv[row_idx, :live].view(torch.uint8), ref_v[row_idx, :live].view(torch.uint8))
             assert bool((out_k[row_idx, live:].view(torch.uint8) == 0x5A).all())
             assert bool((out_v[row_idx, live:].view(torch.uint8) == 0x5A).all())
+
+
+@pytest.mark.parametrize('history_dtype', [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize(
+    'heads,dim,batch,window,capacity',
+    [
+        (4, 128, 1, 2048, 2176),
+        (4, 128, 4, 2048, 2176),
+        (8, 128, 2, 2048, 2176),
+        # capacity=65 exercises the BLOCK_P=32 tile tail guard on the third tile.
+        (3, 128, 1, 64, 65),
+    ],
+)
+def test_compiled_mutable_staging_bf16_lossless(history_dtype, heads, dim, batch, window, capacity):
+    torch.manual_seed(941)
+    device = torch.device("cuda:0")
+    backing = torch.randn((batch + 1, 2, window, heads, dim), device=device).to(history_dtype)
+    history = backing[:, 0], backing[:, 1]
+    values = tuple(torch.randn((batch * 8, heads, dim), device=device).bfloat16() * 100.0 for _ in range(2))
+    # Include magnitudes beyond FP8 E4M3 range (448) to verify lossless BF16 preservation.
+    special = torch.tensor([float('nan'), float('inf'), -float('inf'), -0., 0., 1.0625, 1024., -2048.],
+                           device=device).bfloat16()
+    for t in values:
+        t[0].flatten()[:8].copy_(special)
+    if history_dtype == torch.bfloat16:
+        for h in history:
+            h[0, 0].flatten()[:8].copy_(special)
+    output_storage = torch.full((2, batch, capacity, heads, dim + 4), 17., device=device, dtype=torch.bfloat16)
+    outputs = output_storage[0, ..., :dim], output_storage[1, ..., :dim]
+    padding = output_storage[..., dim:].view(torch.uint16).clone()
+    m = SimpleNamespace(starts=torch.zeros(batch, device=device, dtype=torch.int64),
+        state_rows=torch.arange(batch, device=device, dtype=torch.int64),
+        query_start_loc=torch.arange(batch + 1, device=device, dtype=torch.int32) * 8,
+        lengths=torch.full((batch,), 8, device=device, dtype=torch.int32))
+    counts = m.lengths.clone()
+    live = torch.ones_like(m.lengths)
+    references = tuple(torch.empty_like(t) for t in outputs)
+    with RecordedPreparationSession(device=device, checkpoint="paired-window-staging-bf16",
+            workload_schema="paired-window-staging-bf16", numerical_policy="exact", compile_workers=1) as session:
+        operation = PreparedWindowStaging(*history, *values, *outputs, m, counts=counts,
+            first_position=0, session=session, name="staging_bf16")
+        session.tune()
+
+        def forward():
+            m.lengths.copy_(live * 8)
+            operation()
+
+        compiled = compile_forward(forward)
+        compiled()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            compiled()
+        for mode in range(5):
+            m.starts.fill_((0, 1, 2047, 2048, 4096)[mode])
+            m.state_rows.copy_(torch.arange(batch - 1, -1, -1, device=live.device) - (batch + 1 if mode == 4 else 0))
+            live.copy_(torch.tensor([int(mode != 0 and not (mode == 3 and r % 2)) for r in range(batch)], device=live.device))
+            counts.fill_((0, 8, 3, 7, 8)[mode])
+            graph.replay()
+            torch.cuda.synchronize()
+            for h, v, out, ref in zip(history, values, outputs, references):
+                stage_windows(h, v, ref, m, counts=counts)
+                torch.testing.assert_close(out.view(torch.uint16), ref.view(torch.uint16), rtol=0, atol=0)
+            torch.testing.assert_close(output_storage[..., dim:].view(torch.uint16), padding, rtol=0, atol=0)

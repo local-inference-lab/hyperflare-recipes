@@ -1118,6 +1118,8 @@ def test_recipe_prepare_resolves_default_learned_predictor_before_rank_launch(tm
         draft_checkpoint: object = None
         sm103: object = None
         lcm_shards: object = None
+        online_mxfp8: bool = False
+        draft_is_embedded: bool = False
 
     def _fake_resolve(mode, weights, *, model_tag=None, hub_cache=None):
         assert mode == "learned"
@@ -1519,6 +1521,8 @@ def test_unified_resident_child_expands_scales_and_separates_checkpoint_extents(
         minimum_pages: int = 0
         expert_activation: str = "a16"
         expand_expert_scales: bool = False
+        online_mxfp8: bool = False
+        draft_snapshot: object = None
         chat_template: object = None
 
     monkeypatch.setattr(

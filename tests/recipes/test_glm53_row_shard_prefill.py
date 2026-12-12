@@ -718,3 +718,41 @@ def test_kda_split_mxfp8_zero_copy_segment_and_stride_contract(monkeypatch):
     }
     assert bf16_op.zero_copy_segment is True
     assert bf16_op.segment_projected_width == 24768
+
+
+def test_glm53_dflash2_supports_draft_head_quantization(monkeypatch):
+    """_convert_dflash_draft_head dispatches mxfp8/nvfp4/projection converters and validates inputs."""
+    import hyperflare_recipes.components.vocabulary as vocab_mod
+    from hyperflare_recipes.recipes.glm53.bootstrap import _convert_dflash_draft_head
+
+    bf16_head = torch.zeros((64, 128), dtype=torch.bfloat16)
+    fp16_head = torch.zeros((64, 128), dtype=torch.float16)
+    quantized_head = SimpleNamespace(kind="quantized")
+
+    # Alignment and dtype validation on the real draft-head converters rejects bad layouts on CPU.
+    with pytest.raises(ValueError, match="64-aligned rows and 128-aligned columns"):
+        vocab_mod.mxfp8_draft_head(torch.zeros((65, 128), dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="64-aligned rows and 128-aligned columns"):
+        vocab_mod.nvfp4_draft_head(torch.zeros((65, 128), dtype=torch.bfloat16))
+
+    calls = []
+    monkeypatch.setattr(vocab_mod, "mxfp8_draft_head", lambda w: calls.append(("mxfp8", w)) or ("mxfp8_out", w))
+    monkeypatch.setattr(vocab_mod, "nvfp4_draft_head", lambda w: calls.append(("nvfp4", w)) or ("nvfp4_out", w))
+    monkeypatch.setattr(
+        vocab_mod,
+        "nvfp4_draft_projection",
+        lambda w: calls.append(("nvfp4_proj", w)) or ("nvfp4_proj_out", w),
+    )
+
+    assert _convert_dflash_draft_head(bf16_head, None) is None
+    assert _convert_dflash_draft_head(bf16_head, "mxfp8") == ("mxfp8_out", bf16_head)
+    assert _convert_dflash_draft_head(bf16_head, "nvfp4") == ("nvfp4_out", bf16_head)
+    assert _convert_dflash_draft_head(quantized_head, "nvfp4") == ("nvfp4_proj_out", quantized_head)
+    assert calls == [("mxfp8", bf16_head), ("nvfp4", bf16_head), ("nvfp4_proj", quantized_head)]
+
+    with pytest.raises(ValueError, match="MXFP8 draft head conversion requires BF16"):
+        _convert_dflash_draft_head(fp16_head, "mxfp8")
+    with pytest.raises(ValueError, match="MXFP8 draft head conversion requires BF16"):
+        _convert_dflash_draft_head(quantized_head, "mxfp8")
+    with pytest.raises(ValueError, match="unsupported draft head quantization"):
+        _convert_dflash_draft_head(bf16_head, "fp8")
