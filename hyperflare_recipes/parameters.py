@@ -265,6 +265,15 @@ class ExpertScaleCompressionParameters(ParameterGroup):
         status_label=lambda v: f"expert scales {v or 'native'}",
     )
 
+    def adjust_resolved(self, root: Any, context: ParameterContext) -> Any:
+        if (
+            self.encoding is not None
+            and not _has_scale_compression(self, context)
+            and "--expert-scale-compression" not in context.explicit_flags
+        ):
+            return replace(root, expert_scale_compression=replace(self, encoding=None))
+        return root
+
     def validate(self, context: ParameterContext) -> None:
         if self.encoding is not None:
             checkpoint = context.checkpoint

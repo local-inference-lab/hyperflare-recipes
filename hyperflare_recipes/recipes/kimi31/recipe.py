@@ -112,10 +112,12 @@ RECIPE = Recipe(
             revision="d9e99b0792a5e93b78ea9bea62a68167e36ddd9e",
             architecture="KimiK31ForConditionalGeneration",
             stored_bytes=1_561_217_377_280,
-            # K3's matching target layout plus 357,052,416 BF16 indexer bytes replicated on sixteen ranks.
-            device_bytes=1_491_026_420_236 + 16 * 357_052_416 + 8_558_149_632,
+            # K3's matching native-scale target layout plus one stored BF16 indexer copy; the fifteen
+            # additional replicated rank copies are counted in expansion_bytes.
+            device_bytes=1_560_860_324_864 + 357_052_416 + 8_558_149_632,
             draft_bytes=8_558_149_632,
-            scale_compressed_device_bytes={"csf": 1_491_026_420_236 + 16 * 357_052_416 + 8_558_149_632},
+            expansion_bytes=15 * 357_052_416,
+            scale_compressed_device_bytes={"csf": 1_491_026_420_236 + 357_052_416 + 8_558_149_632},
         ),
     ),
     context=1048576,

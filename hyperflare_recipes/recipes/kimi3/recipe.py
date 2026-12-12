@@ -41,7 +41,7 @@ class Kimi3Parameters(RecipeParameters):
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
     context_parallel: ContextParallelParameters = ContextParallelParameters()
-    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters()
+    expert_scale_compression: ExpertScaleCompressionParameters = ExpertScaleCompressionParameters(encoding="csf")
     online_mxfp8: OnlineMXFP8Parameters = OnlineMXFP8Parameters(
         default_scope="all",
         supported_scopes=("all", "kda-input", "kda-all"),
@@ -70,6 +70,20 @@ class Kimi3Parameters(RecipeParameters):
 
     def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
         weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if (
+            self.tiered_moe_offload.enabled
+            and (self.tiered_moe_offload.offload_only or getattr(context, "command", None) != "export")
+            and self.expert_scale_compression.encoding is None
+            and context.checkpoint is not None
+            and "csf" in context.checkpoint.scale_compressed_device_bytes
+            and context.world_size is not None
+        ):
+            # offloaded_expert_bytes counts CSF-compressed experts; offload-only with native
+            # scales also offloads the uncompressed scale overhead above the CSF estimate.
+            native_scale_overhead = max(
+                0, context.checkpoint.device_bytes - context.checkpoint.scale_compressed_device_bytes["csf"]
+            )
+            weights_bytes = max(0, weights_bytes - native_scale_overhead // context.world_size)
         if not self.online_mxfp8.enabled or context.checkpoint is None or context.world_size is None:
             return weights_bytes
         savings = _exl3_scope_savings_for(context.checkpoint)
@@ -292,17 +306,21 @@ RECIPE = Recipe(
         ranges={"top_p": SamplingRange(.95, 1.)},
     ),
     checkpoints=(
+        # On-disk CSF checkpoints expand scales by 69,833,904,628 bytes under --expert-scale-compression native;
+        # the default CSF encoding avoids that load-time expansion.
         Checkpoint(
             alias="kimi-k3-mxfp4-csf", repository="/data/models/Kimi-K3-MXFP4-CSF",
             revision="local", architecture="KimiK3ForConditionalGeneration",
             stored_bytes=1_491_026_420_236, device_bytes=1_498_926_420_236, draft_bytes=7_900_000_000,
-            scale_compressed_device_bytes={"csf": 1_498_926_420_236},
+            expansion_bytes=69_833_904_628,
+            scale_compressed_device_bytes={"csf": 1_498_926_420_236 - 69_833_904_628},
         ),
-        # The native checkpoint's block scales are compressed while loading, as resident as the CSF copy's.
+        # Native-scale checkpoints keep all 1,560,860,324,864 target bytes under native mode and save
+        # 69,833,904,628 bytes under the default CSF scale compression.
         Checkpoint(
             alias="kimi-k3", repository="moonshotai/Kimi-K3",
             revision="2496450e92e425c886db095102a52a6682ca3970", architecture="KimiK3ForConditionalGeneration",
-            stored_bytes=1_560_860_324_864, device_bytes=1_498_926_420_236, draft_bytes=7_900_000_000,
+            stored_bytes=1_560_860_324_864, device_bytes=1_568_760_324_864, draft_bytes=7_900_000_000,
             scale_compressed_device_bytes={"csf": 1_498_926_420_236},
         ),
         # A local target checkpoint carrying Red Hat's DSpark weights in dspark/.
@@ -310,7 +328,8 @@ RECIPE = Recipe(
             alias="kimi-k3-dspark", repository="/data/kimi-k3-dspark", revision="local",
             architecture="KimiK3ForConditionalGeneration", stored_bytes=1_500_516_228_062,
             device_bytes=1_498_926_420_236, draft_bytes=7_900_000_000,
-            scale_compressed_device_bytes={"csf": 1_498_926_420_236},
+            expansion_bytes=69_833_904_628,
+            scale_compressed_device_bytes={"csf": 1_498_926_420_236 - 69_833_904_628},
         ),
     ),
     context=1048576,

@@ -84,7 +84,7 @@ def _default_parameters() -> Kimi3Parameters:
 
 
 def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="all", context_parallel_size=None,
-                           extra_fields=None):
+                           expert_scale_compression="csf", extra_fields=None):
     """Scope kernel selections to target geometry, independently of attached drafts.
 
     The target-only descriptor retains its empty draft field. Each operator's
@@ -99,6 +99,8 @@ def target_tuning_identity(config, headers, world_size, *, online_mxfp8_scope="a
         value["online_mxfp8_scope"] = online_mxfp8_scope
     if context_parallel_size is not None and context_parallel_size != world_size:
         value["context_parallel_size"] = context_parallel_size
+    if expert_scale_compression != "csf":
+        value["expert_scale_compression"] = "native" if expert_scale_compression is None else expert_scale_compression
     if extra_fields:
         value.update(extra_fields)
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
@@ -154,6 +156,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.online_mxfp8.effective_scope
 
     @property
+    def expert_scale_compression(self) -> str | None:
+        return self.parameters.expert_scale_compression.encoding
+
+    @property
     def stream_overlap(self) -> bool:
         return self.parameters.stream_overlap.enabled
 
@@ -196,6 +202,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Kimi draft body conversion must be omitted or mxfp8")
         if self.draft_body_quantization is not None and not self.drafting:
             raise ValueError("Kimi draft body conversion requires draft weights")
+        if self.expert_scale_compression not in (None, "csf"):
+            raise ValueError("Kimi expert scale compression must be None or 'csf'")
         if self.online_mxfp8_scope not in ("all", "kda-input", "kda-all"):
             raise ValueError("online MXFP8 scope must be all, kda-input, or kda-all")
         if self.online_mxfp8_scope != "all" and not self.online_mxfp8:
@@ -373,6 +381,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     with core_storage.transient():
         peers = None if group is None or core_storage.peer_storage is None else (group, core_storage.peer_storage)
         weights = ModelWeights.load(manifest, device, shard=shard, progress=progress, online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
+                                    expert_scale_compression=config.expert_scale_compression,
                                     draft_checkpoint=config.draft_checkpoint if config.drafting else None, peers=peers,
                                     vision=config.vision,
                                     draft_head_quantization=config.draft_head_quantization,
@@ -558,9 +567,11 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                                      head_dim=-(-latent // 8) * 8, ipc=core_storage.peer_storage)
                                 for rows in sorted({min(8, max_tokens), channel_rows}))
         tuning_identity = target_tuning_identity(weights.config, headers, shard.world_size,
-            online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size)
+            online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
+            expert_scale_compression=config.expert_scale_compression)
         identity = target_tuning_identity(weights.config, headers, shard.world_size,
             online_mxfp8_scope=config.online_mxfp8_scope, context_parallel_size=config.context_parallel_size,
+            expert_scale_compression=config.expert_scale_compression,
             extra_fields=tiered.identity_fields())
         session = RecordedPreparationSession(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
@@ -875,6 +886,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         else tiered.runtime.config.num_layers * tiered.runtime.config.num_experts * tiered.runtime.layout.slab_bytes
     )
     memory = dict(rank=rank, world_size=shard.world_size, device=config.devices[rank], weights_bytes=weights.allocated_bytes,
+        expert_scale_compression=config.expert_scale_compression,
         mapped_host_bytes=0, offloaded_bytes=offloaded_bytes, continuation_bytes=pool.backing.nbytes, state_rows=state_rows,
         preparation_state_rows=int(pool.memory_capacity[0].item()),
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes,

@@ -86,11 +86,24 @@ def test_kimi31_exl3_replacement_inspection_and_csf_rejection(tmp_path):
     with pytest.raises(UsageError, match="--expert-scale-compression csf"):
         planning.fit(KIMI31, resolved.checkpoint, gpus, parameters=csf_params, reserve_bytes=0)
 
+    # CLI resolution on an EXL3 checkpoint clears the recipe's default CSF scale compression.
+    from ignition.cli.config import Configuration
+    from ignition.cli import parse_args
+    from ignition.cli import preparation
+
+    cfg_path = tmp_path / "flare.toml"
+    cfg_path.write_text("")
+    configuration = Configuration.load(cfg_path)
+    exl3_args = parse_args(["export", str(ckpt_dir), "--gpus", "0-7"], recipes=(KIMI31,))
+    resolved_params = preparation.resolve_parameters(resolved, exl3_args, configuration)
+    assert resolved_params.expert_scale_compression.encoding is None
+
     # TP8/DCP8 EXL3 planning succeeds with kda-all MXFP8 and DSpark draft-body MXFP8.
     kda_all_params = replace(
         base_params,
         max_concurrency=4,
         speculation=replace(base_params.speculation, draft_tokens=7, method="dspark"),
+        expert_scale_compression=ExpertScaleCompressionParameters(encoding=None),
         online_mxfp8=replace(base_params.online_mxfp8, enabled=True, scope="kda-all"),
         draft_quantization=replace(base_params.draft_quantization, draft_body_quantization="mxfp8"),
         context_parallel=replace(base_params.context_parallel, enabled=True, size=8),
