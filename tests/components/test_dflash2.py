@@ -1617,8 +1617,8 @@ def test_dflash2_config_final_norm_tap_and_selector_softcap_validation():
         )
 
 
-def test_fused_selector_walk_guards_post_softcap_and_narrowed_valid_vocabulary(monkeypatch):
-    """Fused selector walk declines post_softcap and valid_vocabulary < succ_vocab while keeping full-vocab selectors eligible."""
+def test_fused_selector_walk_guards_post_softcap_and_invalid_valid_vocabulary(monkeypatch):
+    """Fused selector walk declines post_softcap and non-positive/boolean valid_vocabulary while accepting narrowed positive valid_vocabulary."""
     from hyperflare_recipes.components import draft_sampling
 
     succ_vocab, rank_dim = 64, 16
@@ -1636,10 +1636,11 @@ def test_fused_selector_walk_guards_post_softcap_and_narrowed_valid_vocabulary(m
     ) is False
     assert draft_sampling.can_prepare_fused_selector_walk(
         SimpleNamespace(top_k=16, weights=weights, post_softcap=None, valid_vocabulary=succ_vocab - 1), 2, 4, None
-    ) is False
-    assert draft_sampling.can_prepare_fused_selector_walk(
-        SimpleNamespace(top_k=16, weights=weights, post_softcap=None, valid_vocabulary=True), 2, 4, None
-    ) is False
+    ) is True
+    for bad_vocab in (0, -1, True):
+        assert draft_sampling.can_prepare_fused_selector_walk(
+            SimpleNamespace(top_k=16, weights=weights, post_softcap=None, valid_vocabulary=bad_vocab), 2, 4, None
+        ) is False
 
     requests = SimpleNamespace(generation=torch.zeros(4, dtype=torch.int64))
     batch, depth, support = 2, 4, 16
@@ -1671,7 +1672,11 @@ def test_fused_selector_walk_guards_post_softcap_and_narrowed_valid_vocabulary(m
     ) is False
     assert draft_sampling.can_fused_selector_draft_walk(
         *walk_args, post_softcap=None, valid_vocabulary=succ_vocab - 1
-    ) is False
+    ) is True
+    for bad_vocab in (0, -1, True):
+        assert draft_sampling.can_fused_selector_draft_walk(
+            *walk_args, post_softcap=None, valid_vocabulary=bad_vocab
+        ) is False
 
 
 

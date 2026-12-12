@@ -25,7 +25,7 @@ from .model import create_model_tree
 from .moe import QwenMoeWeights
 from .vision import VisionWeights
 from hyperflare_recipes.components.steering import gather_token_steering_scale
-from .weights import QwenWeightLoader, allocate_expert_scale_scratch
+from .weights import QwenWeightLoader, allocate_expert_scale_scratch, excluded_weight_components
 from .steering import SteeringSidecar, steer_attention
 from ignition.preparation.rebuild_manifest import weight_container
 
@@ -84,7 +84,7 @@ class ModelWeights:
 
     tree: torch.nn.Module
     layers: tuple[DecoderLayerWeights, ...]
-    vision: VisionWeights
+    vision: VisionWeights | None
     allocated_bytes: int
     shard: TensorParallelShard = TensorParallelShard(0, 1)
     geometry: QwenGeometry = QWEN38_GEOMETRY
@@ -104,7 +104,8 @@ class ModelWeights:
              tiered_packer=None, include_replicated_row_shard: bool | None = None,
              steering_sidecar: str | None = None,
              online_mxfp8: bool = False,
-             target_head_quantization: str | None = None) -> ModelWeights:
+             target_head_quantization: str | None = None,
+             language_model_only: bool = False) -> ModelWeights:
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("model weights require a CUDA device")
@@ -120,8 +121,9 @@ class ModelWeights:
             if tiered_packer is not None and force_moe_decode_a16:
                 raise ValueError("expert_scale_compression cannot accompany force_moe_decode_a16 with tiered MoE offload")
         free_bytes, _ = device_memory_info(device)
+        excluded = excluded_weight_components(language_model_only=language_model_only)
         stored = sum(tensor.nbytes for tensor in manifest.tensors.values()
-                     if tensor.component not in ("mtp", "ple_tables"))
+                     if tensor.component not in excluded)
         if tiered_packer is not None:
             # Routed experts stream one layer at a time to external extent segments; only resident
             # dense, attention, and embedding weights plus one layer of transient staging occupy VRAM.
@@ -148,7 +150,8 @@ class ModelWeights:
         with QwenWeightLoader(manifest, device, progress=progress, shard=shard,
                               force_moe_decode_a16=force_moe_decode_a16,
                               expert_scale_compression=expert_scale_compression,
-                              online_mxfp8=online_mxfp8) as loader:
+                              online_mxfp8=online_mxfp8,
+                              language_model_only=language_model_only) as loader:
             def parameters(paths, extents=None, *, temporary=False):
                 for path, value in zip(paths, loader.load_tensors(paths, extents=extents, temporary=temporary), strict=True):
                     parent, _, attribute = path.rpartition(".")
@@ -232,7 +235,7 @@ class ModelWeights:
             parameters(tuple(f"{prefix}.{name}" for name in
                 ("key_proj.weight", "value_proj.weight", "conv1d.weight", "norm_key.weight",
                  "norm_query.weight", "norm_conv.weight")))
-            vision = VisionWeights.load(tree.model.visual, loader)
+            vision = None if language_model_only else VisionWeights.load(tree.model.visual, loader)
         torch.cuda.synchronize(device)
         steering = None if steering_sidecar is None else SteeringSidecar.load(
             steering_sidecar, device, hidden_size=g.hidden_size, layer_count=len(layers)
@@ -1482,7 +1485,8 @@ class PreparedDecoder:
                 activation_mode="auto", workspace=workspaces)
             self.local_logits = scratch.local_logits
         self.scoring = None if scoring is None else scoring.prepare(scratch.hidden, lm_head_weight,
-            vocabulary=g.vocab_size, session=session, coordinator=coordinator, name=name + ".prompt")
+            vocabulary=g.vocab_size, valid_vocabulary=getattr(g, "valid_vocab_size", g.vocab_size),
+            session=session, coordinator=coordinator, name=name + ".prompt")
         self.sampler = None
         self.completion_recorder = None
         if not verification:
