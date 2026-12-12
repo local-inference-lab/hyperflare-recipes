@@ -216,9 +216,13 @@ class PreparedMTP:
             replace(scratch.hyperconnection, block_input=scratch.hidden),
             priming_state=scratch.residual, session=session, name=f"{name}.final_mixer",
             runtime=runtime, coordinator=coordinator)
+        from hyperflare_recipes.components.hyperconnection_decode_pdl import (
+            decode_combine_mix_pdl_max_tokens,
+        )
+
         self.attn_hc.prepare_combine_norm(self.mlp_hc, priming_state=scratch.residual,
             session=session, name=f"{name}.attn_combine_norm",
-            allow_combine_mix=scratch.residual.shape[0] <= 32)
+            allow_combine_mix=scratch.residual.shape[0] <= decode_combine_mix_pdl_max_tokens(scratch.residual.device))
         self.reductions = ()
         if runtime is not None:
             from hyperflare_recipes.components.collectives import PreparedAllReduce

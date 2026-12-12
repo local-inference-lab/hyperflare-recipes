@@ -237,19 +237,30 @@ def test_qwen4_and_future_width_eligibility_guards(monkeypatch):
     cpu_dev = torch.device("cpu")
 
     # Non-SM12x GPUs opt out across every kernel; SM121 opts into the Triton gate
-    # (through rank=320), fused PLE, and rank=256 tiled_combine_down while keeping
-    # standalone combine_norm SM120-only.
+    # (through rank=320), fused PLE, tiled_combine_down (rank 256/320, tokens>=4096),
+    # and standalone combine_norm at its measured GB10 thresholds (1024/2048).
     for cap in ((10, 3), (12, 1)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev, c=cap: c)
-        assert supports_triton_combine_norm(4096, cuda_dev, hidden=2048, fuse_mlp=False) is False
-        assert supports_triton_combine_norm(4096, cuda_dev, hidden=2048, fuse_mlp=True) is False
-        assert supports_triton_combine_norm(8192, cuda_dev, hidden=2560, fuse_mlp=False) is False
-        assert supports_triton_combine_norm(8192, cuda_dev, hidden=2560, fuse_mlp=True) is False
+        assert supports_triton_combine_norm(1024, cuda_dev, hidden=2048, fuse_mlp=False) is False
+        assert supports_triton_combine_norm(2048, cuda_dev, hidden=2048, fuse_mlp=False) is (cap == (12, 1))
+        assert supports_triton_combine_norm(1024, cuda_dev, hidden=2048, fuse_mlp=True) is False
+        assert supports_triton_combine_norm(2048, cuda_dev, hidden=2048, fuse_mlp=True) is (cap == (12, 1))
+        assert supports_triton_combine_norm(1024, cuda_dev, hidden=2560, fuse_mlp=False) is False
+        assert supports_triton_combine_norm(2048, cuda_dev, hidden=2560, fuse_mlp=False) is (cap == (12, 1))
+        assert supports_triton_combine_norm(512, cuda_dev, hidden=2560, fuse_mlp=True) is False
+        assert supports_triton_combine_norm(1024, cuda_dev, hidden=2560, fuse_mlp=True) is (cap == (12, 1))
+        assert supports_triton_combine_norm(8192, cuda_dev, hidden=2560, fuse_mlp=True) is (cap == (12, 1))
         assert supports_tiled_combine_down(
-            8192, 8192, 256, torch.empty((272, 8192), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
+            4095, 4095, 256, torch.empty((272, 8192), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
+        ) is False
+        assert supports_tiled_combine_down(
+            4096, 4096, 256, torch.empty((272, 8192), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
         ) is (cap == (12, 1))
         assert supports_tiled_combine_down(
-            8192, 8192, 320, torch.empty((336, 10240), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
+            4096, 4096, 320, torch.empty((336, 10240), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
+        ) is (cap == (12, 1))
+        assert supports_tiled_combine_down(
+            8192, 8192, 384, torch.empty((388, 12288), dtype=torch.bfloat16), cuda_dev, has_next_injection=True
         ) is False
         assert supports_triton_gate(64, 128, 2048, 4, cuda_dev) is (cap == (12, 1))
         assert supports_triton_gate(64, 256, 2048, 4, cuda_dev) is (cap == (12, 1))
@@ -1138,13 +1149,26 @@ def test_sm121_triton_gate_options_and_mxfp8_rejection(monkeypatch):
     monkeypatch.setattr(gate_mod, "warmup_triton", fake_warmup)
 
     class _FakeCudaTensor:
-        def __init__(self, shape):
+        def __init__(self, shape, dtype=torch.bfloat16):
             self.shape = tuple(shape)
-            self.dtype = torch.bfloat16
+            self.dtype = dtype
             self.device = torch.device("cuda:0")
 
         def is_contiguous(self):
             return True
+
+    orig_ones = torch.ones
+    orig_empty = torch.empty
+
+    def _fake_alloc(orig_fn):
+        def _wrapped(size, *args, dtype=None, device=None, **kwargs):
+            if device is not None and torch.device(device).type == "cuda":
+                return _FakeCudaTensor(size, dtype=dtype or torch.float32)
+            return orig_fn(size, *args, dtype=dtype, device=device, **kwargs)
+        return _wrapped
+
+    monkeypatch.setattr(torch, "ones", _fake_alloc(orig_ones))
+    monkeypatch.setattr(torch, "empty", _fake_alloc(orig_empty))
 
     # SM121 rank<=320 uses BM=64 and EVICT_NORM=True while keeping emit_mxfp8 SM120-only.
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 1))
@@ -1165,7 +1189,8 @@ def test_sm121_triton_gate_options_and_mxfp8_rejection(monkeypatch):
             assert gate._options["BM"] == 64
             assert gate._options["EVICT_NORM"] is True
             assert gate._grid == (((rows + 63) // 64) * (hidden // 32), 1, 1)
-            assert len(warmed) == 1
+            expected_warmups = 2 if (rows >= 4096 and rank in (256, 320)) else 1
+            assert len(warmed) == expected_warmups
 
     # SM121 rank > 320 (including first excluded aligned rank 352 and rank 384) falls back to b12x.
     declared = []
@@ -1219,3 +1244,253 @@ def test_sm121_triton_gate_options_and_mxfp8_rejection(monkeypatch):
         assert gate.implementation == "triton_bptr_4acc"
         assert gate._options["BM"] == exp_bm
         assert gate._options["EVICT_NORM"] is exp_evict
+
+
+def test_prepared_gdn_mixed_mxfp8_qkvz_bf16_ba_input_encoding(monkeypatch):
+    """Real PreparedGDN enables partial input_encoded for MXFP8 in_proj_qkvz + BF16 in_proj_ba
+    only when ba_shard_tokens is None, preserving row-shard DMA's all-or-nothing fallback."""
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    import b12x.gemm.blockscaled as blockscaled_mod
+    import hyperflare_recipes.components.gated_delta as gdn_mod
+
+    class _FakeMXFP8Weight:
+        pass
+
+    class _FakeCudaTensor:
+        def __init__(self, shape, dtype=torch.bfloat16):
+            self.shape = tuple(shape)
+            self.ndim = len(self.shape)
+            self.dtype = dtype
+            self.device = torch.device("cuda:0")
+            s = []
+            acc = 1
+            for dim in reversed(self.shape):
+                s.append(acc)
+                acc *= dim
+            self._stride = tuple(reversed(s))
+
+        def stride(self, dim=None):
+            return self._stride if dim is None else self._stride[dim]
+
+        def is_contiguous(self):
+            return True
+
+        def numel(self):
+            acc = 1
+            for d in self.shape:
+                acc *= d
+            return acc
+
+        def narrow(self, dim, start, length):
+            sh = list(self.shape)
+            sh[dim] = length
+            return _FakeCudaTensor(sh, self.dtype)
+
+        def view(self, *shape):
+            return _FakeCudaTensor(shape, self.dtype)
+
+        def item(self):
+            return 0
+
+        def split(self, sizes, dim=-1):
+            return tuple(_FakeCudaTensor((*self.shape[:-1], s), self.dtype) for s in sizes)
+
+        def chunk(self, n, dim=-1):
+            return tuple(_FakeCudaTensor((*self.shape[:-1], self.shape[-1] // n), self.dtype) for _ in range(n))
+
+    monkeypatch.setattr(blockscaled_mod, "MXFP8LinearWeight", _FakeMXFP8Weight)
+    monkeypatch.setattr(gdn_mod.sm103, "is_sm103", lambda _dev: False)
+    monkeypatch.setattr(gdn_mod, "declare", lambda *_a, **_kw: None)
+    monkeypatch.setattr(gdn_mod, "register_finalizer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(gdn_mod, "prepare_sequence_binding", lambda *_a, **_kw: None)
+    monkeypatch.setattr(gdn_mod, "PreparedGatedRMSNorm", lambda *_a, **_kw: SimpleNamespace(output=None))
+    monkeypatch.setattr(gdn_mod.short_conv, "Caps", lambda **_kw: SimpleNamespace())
+    monkeypatch.setattr(
+        gdn_mod.short_conv,
+        "plan",
+        lambda *_a, **_kw: SimpleNamespace(request=lambda **_rkw: None, scratch_specs={}),
+    )
+    monkeypatch.setattr(gdn_mod.gdn_prefill, "Caps", lambda **_kw: SimpleNamespace())
+    monkeypatch.setattr(
+        gdn_mod.gdn_prefill,
+        "plan",
+        lambda *_a, **_kw: SimpleNamespace(request=lambda **_rkw: None, scratch_specs={}),
+    )
+
+    proj_calls = []
+
+    class _RecordingQuantProj:
+        def __init__(self, inputs, weight, output, *, encoded=None, name="", **_kw):
+            self.name = name
+            self.encoded = encoded
+            self.output = output
+
+        def __call__(self, source, *, encoded_bases=None):
+            proj_calls.append((self.name, encoded_bases is not None))
+            return self.output
+
+    class _RecordingUnquantProj:
+        def __init__(self, inputs, weight, output, *, name="", **_kw):
+            self.name = name
+            self.output = output
+
+        def __call__(self, source):
+            proj_calls.append((self.name, False))
+            return self.output
+
+    monkeypatch.setattr(gdn_mod, "QuantizedProjection", _RecordingQuantProj)
+    monkeypatch.setattr(gdn_mod, "UnquantizedProjection", _RecordingUnquantProj)
+
+    tokens, hidden = 64, 2560
+    kh, vh = 8, 24
+    conv_dim = (2 * kh + vh) * 128
+    v_dim = vh * 128
+    qkvz_dim = conv_dim + v_dim
+    ba_dim = 2 * vh
+
+    @dataclass
+    class _FakeScratch:
+        qkv: object
+        conv_out: object
+        z: object
+        b: object
+        a: object
+        core_out: object
+        gated: object
+        output: object
+        projected_qkvz: object
+        projected_ba: object
+
+        mxfp8_output = None
+
+        def allocate_mxfp8_output(self, **_kw):
+            return None
+
+    module = SimpleNamespace(
+        hidden_size=hidden,
+        num_k_heads=kh,
+        num_v_heads=vh,
+        head_k_dim=128,
+        head_v_dim=128,
+        key_dim=kh * 128,
+        value_dim=v_dim,
+        conv_dim=conv_dim,
+        conv_kernel_size=4,
+        rms_norm_eps=1e-6,
+        activation="silu",
+        conv1d=SimpleNamespace(weight=_FakeCudaTensor((conv_dim, 1, 4), torch.bfloat16), bias=None),
+        A_log=_FakeCudaTensor((vh,), torch.float32),
+        dt_bias=_FakeCudaTensor((vh,), torch.float32),
+        norm=SimpleNamespace(weight=_FakeCudaTensor((128,), torch.float32), eps=1e-6, activation="silu"),
+    )
+
+    def _make_gdn(weights, *, input_encoded, ba_shard_tokens=None, allow_partial_input_encoded=False):
+        source = _FakeCudaTensor((tokens, hidden), torch.bfloat16)
+        qkvz_buf = _FakeCudaTensor((tokens, qkvz_dim), torch.bfloat16)
+        ba_buf = _FakeCudaTensor((tokens, ba_dim), torch.bfloat16)
+        scratch = _FakeScratch(
+            qkv=_FakeCudaTensor((tokens, conv_dim), torch.bfloat16),
+            conv_out=_FakeCudaTensor((tokens, conv_dim), torch.bfloat16),
+            z=_FakeCudaTensor((tokens, v_dim), torch.bfloat16),
+            b=_FakeCudaTensor((tokens, vh), torch.bfloat16),
+            a=_FakeCudaTensor((tokens, vh), torch.bfloat16),
+            core_out=_FakeCudaTensor((tokens, v_dim), torch.bfloat16),
+            gated=_FakeCudaTensor((tokens, v_dim), torch.bfloat16),
+            output=_FakeCudaTensor((tokens, hidden), torch.bfloat16),
+            projected_qkvz=qkvz_buf,
+            projected_ba=ba_buf,
+        )
+        # Override qkv / z / b / a strides to match packed qkvz / ba row strides
+        scratch.qkv._stride = (qkvz_dim, 1)
+        scratch.z._stride = (qkvz_dim, 1)
+        scratch.b._stride = (ba_dim, 1)
+        scratch.a._stride = (ba_dim, 1)
+        state = SimpleNamespace(
+            convolution=_FakeCudaTensor((2, conv_dim, 3), torch.bfloat16),
+            recurrent=_FakeCudaTensor((2, vh, 128, 128), torch.float32),
+        )
+        meta = SimpleNamespace(
+            max_seqs=2,
+            cu_seqlens=_FakeCudaTensor((3,), torch.int32),
+            initial_state_indices=_FakeCudaTensor((2,), torch.int32),
+            final_state_indices=_FakeCudaTensor((2,), torch.int32),
+            checkpoint_state_indices=_FakeCudaTensor((0,), torch.int32),
+            checkpoint_offsets=_FakeCudaTensor((0,), torch.int32),
+            num_seqs=_FakeCudaTensor((1,), torch.int32),
+            num_tokens=_FakeCudaTensor((1,), torch.int32),
+            slot_indices=_FakeCudaTensor((tokens,), torch.int32),
+            query_start_loc=_FakeCudaTensor((3,), torch.int32),
+            cache_indices=_FakeCudaTensor((2,), torch.int32),
+            has_initial_state=_FakeCudaTensor((2,), torch.bool),
+            state_indices=_FakeCudaTensor((2, 1), torch.int32),
+        )
+        return gdn_mod.PreparedGDN(
+            module,
+            weights,
+            source,
+            scratch,
+            state,
+            meta,
+            mode="prefill",
+            session=None,
+            name="gdn_test",
+            input_encoded=input_encoded,
+            ba_shard_tokens=ba_shard_tokens,
+            allow_partial_input_encoded=allow_partial_input_encoded,
+            partitions=SimpleNamespace(parts=()),
+        )
+
+    mixed_weights = {
+        "in_proj_qkvz": _FakeMXFP8Weight(),
+        "in_proj_ba": torch.empty((ba_dim, hidden), dtype=torch.bfloat16),
+        "out_proj": _FakeMXFP8Weight(),
+    }
+
+    # 1. Explicit allow_partial_input_encoded=True (ba_shard_tokens=None): accepts partial encoded input for in_proj_qkvz only.
+    gdn_mixed = _make_gdn(
+        mixed_weights, input_encoded=("fake_enc",), ba_shard_tokens=None, allow_partial_input_encoded=True
+    )
+    assert gdn_mixed.accepts_input_encoded is True
+    assert gdn_mixed.all_inputs_encoded is False
+    assert gdn_mixed._input_encoded_keys == frozenset(("in_proj_qkvz",))
+    assert gdn_mixed.projections["in_proj_qkvz"].encoded == ("fake_enc",)
+    assert not hasattr(gdn_mixed.projections["in_proj_ba"], "encoded")
+    gdn_mixed._functional_ready = True
+    proj_calls.clear()
+    gdn_mixed.project_input_runtime(
+        _FakeCudaTensor((tokens, hidden), torch.bfloat16),
+        input_encoded_bases=("v", "sr", "sm"),
+    )
+    assert ("gdn_test.in_proj_qkvz", True) in proj_calls
+    assert ("gdn_test.in_proj_ba", False) in proj_calls
+
+    # 2. Default allow_partial_input_encoded=False with ba_shard_tokens=None (row-shard DMA fallback
+    # when att_mxfp8_ba_buffers is None): keeps in_proj_qkvz unencoded so BF16 fallback runs cleanly.
+    gdn_default_fallback = _make_gdn(
+        mixed_weights, input_encoded=("fake_enc",), ba_shard_tokens=None, allow_partial_input_encoded=False
+    )
+    assert gdn_default_fallback.accepts_input_encoded is False
+    assert gdn_default_fallback.all_inputs_encoded is False
+    assert gdn_default_fallback._input_encoded_keys == frozenset()
+    assert gdn_default_fallback.projections["in_proj_qkvz"].encoded is None
+
+    # 3. Row-sharded without in_proj_ba_replicated (ba_shard_tokens=32): preserves all-or-nothing fallback.
+    gdn_sharded = _make_gdn(
+        mixed_weights, input_encoded=("fake_enc",), ba_shard_tokens=32, allow_partial_input_encoded=True
+    )
+    assert gdn_sharded.accepts_input_encoded is False
+    assert gdn_sharded.all_inputs_encoded is False
+    assert gdn_sharded._input_encoded_keys == frozenset()
+
+    # 4. Reversed partial mix (BF16 in_proj_qkvz + MXFP8 in_proj_ba): stays False even when allow_partial_input_encoded=True.
+    reversed_weights = {
+        **mixed_weights,
+        "in_proj_qkvz": torch.empty((qkvz_dim, hidden), dtype=torch.bfloat16),
+        "in_proj_ba": _FakeMXFP8Weight(),
+    }
+    gdn_rev = _make_gdn(
+        reversed_weights, input_encoded=("fake_enc",), ba_shard_tokens=None, allow_partial_input_encoded=True
+    )
+    assert gdn_rev.accepts_input_encoded is False
+    assert gdn_rev.all_inputs_encoded is False

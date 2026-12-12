@@ -33,8 +33,8 @@ def _require_sm121(rank: int):
     cap = torch.cuda.get_device_capability(device)
     if cap != (12, 1):
         pytest.skip("from-combined no-norm HC path is scoped to SM121")
-    if rank != 256:
-        pytest.skip("SM121 Triton hyperconnection gate is scoped to rank=256")
+    if rank not in (256, 320):
+        pytest.skip("SM121 Triton hyperconnection gate is scoped to rank in (256, 320)")
     return device
 
 
@@ -43,7 +43,10 @@ def _require_sm121(rank: int):
     [
         (2048, 256, 256),
         (2048, 256, 1024),
+        (2048, 256, 4096),
         (2048, 256, 8192),
+        (2560, 320, 4096),
+        (2560, 320, 8192),
     ],
 )
 @pytest.mark.parametrize("fuse_mlp", [False, True])
@@ -230,9 +233,10 @@ def test_no_norm_combine_down_and_from_combined_gate_match_reference(
         )
 
 
-def test_no_norm_combine_down_preserves_cancellation_boundaries():
-    device = _require_sm121(256)
-    rows, hidden, streams, rank, eps = 1024, 2048, 4, 256, 1e-6
+@pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])
+def test_no_norm_combine_down_preserves_cancellation_boundaries(hidden: int, rank: int):
+    device = _require_sm121(rank)
+    rows, streams, eps = 1024, 4, 1e-6
 
     comb_d = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device)
     norm_d = torch.empty_like(comb_d)
@@ -375,7 +379,7 @@ def test_decoder_can_stage_excludes_mxfp8_hc_and_sm120_skips_from_combined(monke
     assert gate_sm121._fc_options["WRITE_MXFP8"] is False
     assert gate_sm121._fc_options["WRITE_BF16"] is True
 
-    # Small SM121 buckets (<= 4096) without MXFP8 skip unused from-combined warmup.
+    # Small SM121 buckets (< 4096) without MXFP8 skip unused from-combined warmup.
     gate_sm121_small = PreparedHyperconnectionGate(
         _FakeCudaTensor((128, 256)), weight, _FakeCudaTensor((128, 4 * 512)),
         _FakeCudaTensor((128, 512)), _FakeCudaTensor((128, 4 * 512)),
@@ -768,3 +772,423 @@ def test_prepared_decoder_sm121_hc_mxfp8_dispatch_and_capture_context(monkeypatc
             w3, s3, st3, [None] * 4, None, None, SimpleNamespace(overlap=False),
             None, None, None, session=None, name="dec3", sample=False,
         )
+
+
+def test_decoder_sm121_r320_single_gpu_and_mixed_gdn_hc_mxfp8_wiring(monkeypatch):
+    """SM121 rank=320 at tokens>=4096 enables HC-MXFP8 on TP=1 (including mixed-precision GDN)
+    while rejecting unsupported partial mixes and keeping TP>1 disabled."""
+    import b12x.gemm.blockscaled as blockscaled_mod
+    import b12x.quantization.mxfp8 as b12x_mxfp8
+    import hyperflare_recipes.components.collectives as coll_mod
+    import hyperflare_recipes.components.embedding as emb_mod
+    import hyperflare_recipes.components.gated_delta as gdn_mod
+    import hyperflare_recipes.components.hyperconnection_gate as gate_mod
+    import hyperflare_recipes.components.tiered_moe_offload as tiered_mod
+    import hyperflare_recipes.recipes.qwen38.attention as attn_mod
+    import hyperflare_recipes.recipes.qwen38.decoder as dec_mod
+    import hyperflare_recipes.recipes.qwen38.hyperconnection as hc_mod
+    import hyperflare_recipes.recipes.qwen38.moe as moe_mod
+    import hyperflare_recipes.recipes.qwen38.ple as ple_mod
+    import ignition.components.sampling as sampling_mod
+    import ignition.preparation.examples as examples_mod
+
+    class _FakeMXFP8Weight:
+        pass
+
+    monkeypatch.setattr(blockscaled_mod, "MXFP8LinearWeight", _FakeMXFP8Weight)
+    monkeypatch.setattr(gate_mod, "_is_sm121", lambda _dev: True)
+    monkeypatch.setattr(dec_mod, "_is_dma_runtime", lambda _rt: False)
+    monkeypatch.setattr(
+        b12x_mxfp8,
+        "dense_rows_storage_shapes",
+        lambda rows, cols: ((rows, cols), (rows, cols // 32), (rows, cols // 32)),
+    )
+    monkeypatch.setattr(b12x_mxfp8, "dense_rows_from_bases", lambda v, sr, sm: ("mxfp8_example", v.shape))
+    monkeypatch.setattr(tiered_mod.TieredMoeRuntime, "from_weights", staticmethod(lambda _w: None))
+
+    records: dict[str, list] = {"hc": [], "attn": []}
+
+    class _FakeHC:
+        def __init__(self, _mod, _sc, *, name, mxfp8_output_mode=None, **_kw):
+            self.name = name
+            self.norm_gain = torch.ones(512)
+            self.eps = 1e-6
+            self.gate = SimpleNamespace(outputs_mxfp8=mxfp8_output_mode is not None, mode=mxfp8_output_mode)
+            records["hc"].append((name, mxfp8_output_mode))
+
+        def prepare_combine_norm(self, following, **_kw):
+            self.following = following
+
+        def prepare_embed_init(self):
+            return False
+
+        def prepare_combine_only_mlp(self):
+            return False
+
+    class _FakeAttn:
+        """Mirrors real PreparedGDN / PreparedAttention input-encoding contract."""
+
+        def __init__(
+            self,
+            _mod,
+            weights,
+            *_a,
+            name,
+            input_encoded=None,
+            ba_shard_tokens=None,
+            allow_partial_input_encoded=False,
+            **_kw,
+        ):
+            assert _mod is not None, f"{name}: received None attention module"
+            if "qkv_proj" in weights:
+                all_mx = (
+                    isinstance(weights.get("qkv_proj"), _FakeMXFP8Weight)
+                    and isinstance(weights.get("indexer.index_qk_proj"), _FakeMXFP8Weight)
+                )
+                self.all_inputs_encoded = input_encoded is not None and all_mx
+                self.accepts_input_encoded = self.all_inputs_encoded
+            else:
+                main_keys = ("in_proj_qkvz",) if "in_proj_qkvz" in weights else ("in_proj_qkv", "in_proj_z")
+                can_main = input_encoded is not None and all(
+                    isinstance(weights.get(k), _FakeMXFP8Weight) for k in main_keys
+                )
+                ba_mx = isinstance(weights.get("in_proj_ba"), _FakeMXFP8Weight)
+                self.all_inputs_encoded = can_main and ba_mx
+                self.accepts_input_encoded = self.all_inputs_encoded or (
+                    allow_partial_input_encoded and can_main and not ba_mx and ba_shard_tokens is None
+                )
+            self.scratch = SimpleNamespace(output=None)
+            records["attn"].append((name, input_encoded is not None, self.accepts_input_encoded, self.all_inputs_encoded))
+
+    class _FakeMoe:
+        def __init__(self, *_a, **_kw):
+            self.experts = SimpleNamespace(reduces_into_shared=False)
+            self.output = torch.zeros((1, 1))
+
+    class _FakePLE:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def prepare_residual_down_mix(self, *_a, **_kw):
+            return False
+
+        def prepare_residual_norm(self, *_a, **_kw):
+            return False
+
+    monkeypatch.setattr(hc_mod, "PreparedHyperconnection", _FakeHC)
+    monkeypatch.setattr(attn_mod, "PreparedAttention", _FakeAttn)
+    monkeypatch.setattr(gdn_mod, "PreparedGDN", _FakeAttn)
+    monkeypatch.setattr(moe_mod, "PreparedQwenMoe", _FakeMoe)
+    monkeypatch.setattr(ple_mod, "PreparedPLE", _FakePLE)
+    monkeypatch.setattr(emb_mod, "PreparedEmbedding", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(sampling_mod, "PreparedCompletion", lambda *_a, **_kw: SimpleNamespace(prepare=lambda: None))
+    monkeypatch.setattr(coll_mod, "PreparedAllReduce", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(
+        examples_mod,
+        "declaration_tensor",
+        lambda _ex, _k, shape, dtype, dev: torch.zeros(shape, dtype=dtype, device=dev),
+    )
+
+    def _build_decoder(runtime):
+        records["hc"].clear()
+        records["attn"].clear()
+        hidden, tokens, lowrank = 2560, 4096, 320
+        geometry = SimpleNamespace(
+            num_hidden_layers=6,
+            hidden_size=hidden,
+            residual_width=4 * hidden,
+            hc_lowrank=lowrank,
+            hc_count=4,
+            linear_num_value_heads=24,
+            num_experts_per_tok=8,
+            shared_expert_intermediate_size=128,
+            vocab_size=256,
+            dflash_capture_mixed_input=False,
+        )
+        # PreparedDecoder sets is_qsa = (index % 4 == 3), so layer 3 is QSA and layer 4 is GDN.
+        # Layers 0/1 skip HC-MXFP8 for rank=320 (supports_sm121_hc_mxfp8_layer01 is False);
+        # Layer 2: mixed GDN (MXFP8 in_proj_qkvz + BF16 in_proj_ba) -> bf16_and_mxfp8 on TP=1
+        # Layer 3: full QSA (all MXFP8) -> mxfp8_only on TP=1
+        # Layer 4: reversed partial GDN (BF16 in_proj_qkvz + MXFP8 in_proj_ba) -> None (must not crash)
+        # Layer 5: all-MXFP8 GDN -> mxfp8_only on TP=1
+        layer_attn_weights = [
+            {"in_proj_qkvz": _FakeMXFP8Weight(), "in_proj_ba": _FakeMXFP8Weight(), "out_proj": _FakeMXFP8Weight()},
+            {"in_proj_qkvz": _FakeMXFP8Weight(), "in_proj_ba": _FakeMXFP8Weight(), "out_proj": _FakeMXFP8Weight()},
+            {"in_proj_qkvz": _FakeMXFP8Weight(), "in_proj_ba": torch.empty(1), "out_proj": _FakeMXFP8Weight()},
+            {"qkv_proj": _FakeMXFP8Weight(), "indexer.index_qk_proj": _FakeMXFP8Weight(), "out_proj": _FakeMXFP8Weight()},
+            {"in_proj_qkvz": torch.empty(1), "in_proj_ba": _FakeMXFP8Weight(), "out_proj": _FakeMXFP8Weight()},
+            {"in_proj_qkvz": _FakeMXFP8Weight(), "in_proj_ba": _FakeMXFP8Weight(), "out_proj": _FakeMXFP8Weight()},
+        ]
+        fake_layers = []
+        fake_layer_weights = []
+        for idx in range(6):
+            hc_stub = SimpleNamespace(input_mix_weight_down=SimpleNamespace(weight=torch.zeros((lowrank, 4 * hidden))))
+            ple_stub = SimpleNamespace(
+                key_proj=SimpleNamespace(weight=torch.zeros((1, 1))),
+                value_proj=SimpleNamespace(weight=torch.zeros((1, 1))),
+            )
+            fake_layers.append(
+                SimpleNamespace(
+                    attn_hyper_connection=hc_stub,
+                    mlp_hyper_connection=hc_stub,
+                    linear_attn=None if idx == 3 else SimpleNamespace(),
+                    self_attn=SimpleNamespace() if idx == 3 else None,
+                    mlp=SimpleNamespace(),
+                    ple=ple_stub,
+                )
+            )
+            fake_layer_weights.append(
+                SimpleNamespace(
+                    attention=layer_attn_weights[idx],
+                    moe=SimpleNamespace(shared=SimpleNamespace(gate_up=_FakeMXFP8Weight()), tiered=None),
+                )
+            )
+        weights = SimpleNamespace(
+            geometry=geometry,
+            shard=None,
+            layers=fake_layer_weights,
+            tree=SimpleNamespace(
+                model=SimpleNamespace(
+                    language_model=SimpleNamespace(
+                        layers=fake_layers,
+                        embed_tokens=SimpleNamespace(weight=torch.zeros((16, hidden))),
+                        hyper_connection_mixer=SimpleNamespace(),
+                    )
+                ),
+                lm_head=SimpleNamespace(weight=torch.zeros((16, hidden))),
+            ),
+        )
+        scratch = SimpleNamespace(
+            hidden=torch.zeros((tokens, hidden), dtype=torch.bfloat16),
+            sample_hidden=torch.zeros((1, hidden), dtype=torch.bfloat16),
+            residual=torch.zeros((tokens, 4 * hidden), dtype=torch.bfloat16),
+            embedding=SimpleNamespace(),
+            ple=SimpleNamespace(),
+            qsa=SimpleNamespace(),
+            gdn=SimpleNamespace(),
+            moe=SimpleNamespace(),
+            hyperconnection=SimpleNamespace(block_input=torch.zeros((tokens, hidden), dtype=torch.bfloat16)),
+        )
+        state = SimpleNamespace(
+            mode="prefill",
+            tokens=tokens,
+            rows=1,
+            ple=SimpleNamespace(
+                token_ids=torch.zeros((tokens,), dtype=torch.int32),
+                query_start_loc=torch.tensor([0, tokens], dtype=torch.int32),
+            ),
+            gdn=SimpleNamespace(num_tokens=torch.tensor([tokens], dtype=torch.int32)),
+            qsa=SimpleNamespace(),
+            pool=SimpleNamespace(
+                gdn=[None] * 6,
+                ple_convolution=None,
+                layout=SimpleNamespace(speculative_tokens=0),
+            ),
+            requests=None,
+            inputs=SimpleNamespace(
+                row_slot_ids=torch.zeros((1,), dtype=torch.int32),
+                row_generations=torch.zeros((1,), dtype=torch.int32),
+                live_rows=torch.ones((1,), dtype=torch.int32),
+                sample_enabled=torch.zeros((1,), dtype=torch.int32),
+            ),
+            prepare_rope_delta=lambda: None,
+            prepare_residual=lambda *_a, **_kw: None,
+        )
+        dec_mod.PreparedDecoder(
+            weights, scratch, state, [None] * 6, None, None, SimpleNamespace(overlap=False),
+            None, None, None, runtime=runtime, session=None, name="dec_r320", sample=False,
+        )
+        return dict(records["hc"])
+
+    hc_tp1 = _build_decoder(runtime=None)
+    assert hc_tp1["dec_r320.layer2.attn_hc"] == "bf16_and_mxfp8"
+    assert hc_tp1["dec_r320.layer3.attn_hc"] == "mxfp8_only"
+    assert hc_tp1["dec_r320.layer4.attn_hc"] is None
+    assert hc_tp1["dec_r320.layer5.attn_hc"] == "mxfp8_only"
+
+    hc_tp2 = _build_decoder(runtime=SimpleNamespace(world_size=2, rank=0, supports_row_shard_dma=False))
+    assert all(mode is None for mode in hc_tp2.values())
+
+
+@pytest.mark.skipif(
+    os.environ.get("FLARE_RUN_CUDA_TESTS") != "1",
+    reason="CUDA tests require FLARE_RUN_CUDA_TESTS=1",
+)
+def test_sm121_hc_gate_bf16_and_mxfp8_feeds_real_prepared_gdn_parity_and_graph():
+    """Real-CUDA SM121 parity & CUDAGraph replay: HC gate (bf16_and_mxfp8, scale_rows=False) -> mixed PreparedGDN."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
+        pytest.skip("SM121 (GB10) CUDA required")
+
+    from types import SimpleNamespace
+
+    from b12x.gemm.blockscaled import pack_mxfp8_linear_weight
+    from b12x.quantization import mxfp8
+    from hyperflare_recipes.components.gated_delta import GDNScratch, GDNState, PreparedGDN
+    from hyperflare_recipes.components.hyperconnection_gate import PreparedHyperconnectionGate
+    from hyperflare_recipes.components.recurrent import DeltaMetadata
+    from ignition.preparation.compilation import compile_forward
+    from ignition.preparation.scratch import ScratchArena
+    from b12x.preparation import PreparationSession
+
+    device = torch.device("cuda", 0)
+    rows, hidden, rank, streams, eps = 4096, 2560, 320, 4, 1e-6
+    k_heads, v_heads = 8, 24
+    conv_dim = (2 * k_heads + v_heads) * 128
+    v_dim = v_heads * 128
+    qkvz_dim = conv_dim + v_dim
+    ba_dim = 2 * v_heads
+
+    g = torch.Generator(device="cpu").manual_seed(32201)
+
+    def _make_mxfp8_weight(out_f: int, in_f: int):
+        w_bf16 = (torch.randn((out_f, in_f), generator=g) * 0.04).bfloat16().to(device)
+        enc = mxfp8.quantize_mxfp8_rows_torch(w_bf16)
+        return pack_mxfp8_linear_weight(enc.values, enc.scale_rows.reshape(out_f, in_f // 32).view(torch.uint8))
+
+    gdn_module = SimpleNamespace(
+        hidden_size=hidden,
+        num_k_heads=k_heads,
+        num_v_heads=v_heads,
+        key_dim=k_heads * 128,
+        value_dim=v_dim,
+        conv_dim=conv_dim,
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel_size=4,
+        rms_norm_eps=eps,
+        activation="silu",
+        A_log=(torch.randn((v_heads,), generator=g) * 0.1 - 1.0).float().to(device),
+        dt_bias=(torch.randn((v_heads,), generator=g) * 0.1).float().to(device),
+        norm=SimpleNamespace(
+            weight=torch.ones((128,), dtype=torch.float32, device=device),
+            eps=eps,
+            variance_epsilon=eps,
+            activation="silu",
+        ),
+        conv1d=SimpleNamespace(
+            weight=(torch.randn((conv_dim, 1, 4), generator=g) * 0.1).bfloat16().to(device),
+            bias=None,
+        ),
+    )
+    w_qkvz = _make_mxfp8_weight(qkvz_dim, hidden)
+    w_ba = (torch.randn((ba_dim, hidden), generator=g) * 0.04).bfloat16().to(device)
+    w_out = _make_mxfp8_weight(hidden, v_dim)
+    projections = {"in_proj_qkvz": w_qkvz, "in_proj_ba": w_ba, "out_proj": w_out}
+
+    bottleneck = (torch.randn((rows, rank), generator=g) * 0.25).bfloat16().to(device)
+    hc_weight = (torch.randn((streams * hidden, rank), generator=g) * 0.05).bfloat16().to(device)
+    combined = (torch.randn((rows, streams * hidden), generator=g) * 0.35).bfloat16().to(device)
+    norm_gain = (1.0 + 0.1 * torch.randn((streams * hidden,), generator=g)).float().to(device)
+    inv_rms = torch.rsqrt(combined.float().view(rows, streams, hidden).square().mean(dim=-1) + eps).contiguous()
+
+    hc_out = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    hc_ws = torch.empty((rows, streams * hidden), dtype=torch.bfloat16, device=device)
+    source = torch.zeros((rows, hidden), dtype=torch.bfloat16, device=device)
+    gdn_state = GDNState.allocate(2, device, world_size=2)
+    gdn_meta = DeltaMetadata.allocate(1, device)
+    gdn_scratch = GDNScratch.allocate(rows, device, world_size=2)
+    values_shape, row_shape, mma_shape = mxfp8.dense_rows_storage_shapes(rows, hidden)
+    input_encoded = mxfp8.dense_rows_from_bases(
+        torch.zeros(values_shape, dtype=torch.float8_e4m3fn, device=device),
+        torch.zeros(row_shape, dtype=torch.uint8, device=device),
+        torch.zeros(mma_shape, dtype=torch.uint8, device=device),
+    )
+
+    arena = ScratchArena(device)
+    with torch.inference_mode(), PreparationSession(device=device, autotune=False, compile_workers=1) as session:
+        hc_gate = PreparedHyperconnectionGate(
+            bottleneck,
+            hc_weight,
+            combined,
+            hc_out,
+            hc_ws,
+            session=session,
+            name="sm121_r320_mixed_gdn_gate",
+            allow_triton_gate=True,
+            mxfp8_output_mode="bf16_and_mxfp8",
+            emit_mxfp8_scale_rows=False,
+        )
+        assert hc_gate.supports_from_combined is True
+        assert hc_gate.outputs_mxfp8 is True
+        assert hc_gate._mxfp8_options["BM"] == 64
+        assert hc_gate._mxfp8_options["BH"] == 128
+
+        gdn_fused = PreparedGDN(
+            gdn_module,
+            projections,
+            source,
+            gdn_scratch,
+            gdn_state,
+            gdn_meta,
+            mode="prefill",
+            session=session,
+            name="sm121_r320_mixed_gdn_fused",
+            workspace=arena,
+            projection_workspace=arena,
+            input_encoded=input_encoded,
+            allow_partial_input_encoded=True,
+        )
+        gdn_ref = PreparedGDN(
+            gdn_module,
+            projections,
+            source,
+            gdn_scratch,
+            gdn_state,
+            gdn_meta,
+            mode="prefill",
+            session=session,
+            name="sm121_r320_mixed_gdn_ref",
+            workspace=arena,
+            projection_workspace=arena,
+        )
+        assert gdn_fused.accepts_input_encoded is True
+        assert gdn_fused.all_inputs_encoded is False
+        assert gdn_fused._input_encoded_keys == frozenset(("in_proj_qkvz",))
+        assert gdn_fused.projections["in_proj_qkvz"].quantizer_plan is None
+        assert gdn_ref.accepts_input_encoded is False
+
+        hc_gate.functional(session=session)
+        gdn_fused.functional(session=session)
+        gdn_ref.functional(session=session)
+        session.prepare(())
+        session.freeze()
+
+        out_qkvz_fused = torch.full((rows, qkvz_dim), float("nan"), dtype=torch.bfloat16, device=device)
+        out_ba_fused = torch.full((rows, ba_dim), float("nan"), dtype=torch.bfloat16, device=device)
+
+        def fused_step():
+            bf16_x, encoded_bases = hc_gate.call_from_combined_mxfp8(
+                bottleneck, combined, inv_rms, norm_gain
+            )
+            assert encoded_bases[1] is None
+            _, _, _, _, p_qkvz, p_ba = gdn_fused.project_input_runtime(
+                bf16_x, input_encoded_bases=encoded_bases
+            )
+            out_qkvz_fused.copy_(p_qkvz)
+            out_ba_fused.copy_(p_ba)
+
+        compiled = compile_forward(fused_step)
+        compiled()
+        torch.cuda.synchronize(device)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            compiled()
+        torch.cuda.synchronize(device)
+
+        out_qkvz_fused.fill_(float("nan"))
+        out_ba_fused.fill_(float("nan"))
+        before_allocs = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize(device)
+        assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before_allocs
+
+        bf16_ref, _ = hc_gate.call_from_combined_mxfp8(bottleneck, combined, inv_rms, norm_gain)
+        _, _, _, _, ref_qkvz, ref_ba = gdn_ref.project_input_runtime(bf16_ref)
+        torch.cuda.synchronize(device)
+
+        assert torch.isfinite(out_qkvz_fused).all()
+        assert torch.isfinite(out_ba_fused).all()
+        torch.testing.assert_close(out_ba_fused, ref_ba, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(out_qkvz_fused, ref_qkvz, rtol=5e-2, atol=5e-2)
+        graph.reset()
