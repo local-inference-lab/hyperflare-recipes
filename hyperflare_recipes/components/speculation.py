@@ -48,11 +48,15 @@ _SCORE_BLOCK = 4096
 @triton.jit
 def _target_scores_kernel(
     Logits, Histogram, Candidates, Slots, Params, GrammarMask, GrammarEnabled,
+    RowOffsets, RowMaskIndex, CompactMasks,
     Scores, BlockMax,
     hist_stride, mask_row_stride, mask_col_stride, candidate_stride,
     CAPACITY: tl.constexpr, WIDTH: tl.constexpr, V: tl.constexpr,
     PREFIX_OFFSET: tl.constexpr, MAX_PREFIX: tl.constexpr,
-    HAS_3D_GRAMMAR: tl.constexpr, BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
+    HAS_3D_GRAMMAR: tl.constexpr, HAS_ASYNC_GRAMMAR: tl.constexpr, HAS_ROW_OFFSETS: tl.constexpr,
+    MAX_PACKED_ROWS: tl.constexpr, ASYNC_MASK_WORDS: tl.constexpr, MAX_MASK_ROWS: tl.constexpr,
+    COL_OFFSET: tl.constexpr, TOTAL_WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr, BLOCKS: tl.constexpr,
 ):
     pid0 = tl.program_id(0)
     block = tl.program_id(1)
@@ -82,7 +86,34 @@ def _target_scores_kernel(
         score = tl.where(count > 0, adjusted, score)
         score = score - (count > 0).to(tl.float32) * presence - count.to(tl.float32) * frequency
     score = tl.math.div_rn(score, tl.where(temperature > 0, temperature, 1.))
-    if tl.load(GrammarEnabled + safe) != 0:
+    if HAS_ASYNC_GRAMMAR:
+        global_col = col + COL_OFFSET
+        row_base = (
+            tl.load(RowOffsets + row).to(tl.int64)
+            if HAS_ROW_OFFSETS
+            else row.to(tl.int64) * (TOTAL_WIDTH if TOTAL_WIDTH > 0 else WIDTH)
+        )
+        packed_row = row_base + global_col
+        in_packed = (packed_row >= 0) & (packed_row < MAX_PACKED_ROWS)
+        mask_idx = tl.load(RowMaskIndex + packed_row, mask=in_packed, other=-1)
+        if mask_idx >= 0:
+            in_mask = inside & (mask_idx < MAX_MASK_ROWS)
+            word = tl.load(
+                CompactMasks + mask_idx.to(tl.int64) * ASYNC_MASK_WORDS + token // 32,
+                mask=in_mask,
+                other=0,
+            ).to(tl.uint32)
+            score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+        elif tl.load(GrammarEnabled + safe) != 0:
+            if HAS_3D_GRAMMAR:
+                word = tl.load(
+                    GrammarMask + safe * mask_row_stride + prefix.to(tl.int64) * mask_col_stride + token // 32,
+                    mask=inside, other=0,
+                )
+            else:
+                word = tl.load(GrammarMask + safe * mask_row_stride + token // 32, mask=inside, other=0)
+            score = tl.where(((word >> (token % 32)) & 1) != 0, score, -float("inf"))
+    elif tl.load(GrammarEnabled + safe) != 0:
         if HAS_3D_GRAMMAR:
             word = tl.load(
                 GrammarMask + safe * mask_row_stride + prefix.to(tl.int64) * mask_col_stride + token // 32,
@@ -609,7 +640,7 @@ class PreparedSpeculativeDistributions:
 
     def __init__(self, logits, requests, slots, generations, live_rows, candidate_prefix_ids,
                  *, prefix_offset=0, grammar_masks=None, grammar_mask_count=None, token_limits=None,
-                 workspace=None, chunk_width=None):
+                 workspace=None, chunk_width=None, grammar_delivery=None):
         batch, width, vocab = logits.shape
         _geometry(batch, width)
         device = logits.device
@@ -637,6 +668,18 @@ class PreparedSpeculativeDistributions:
             if width + prefix_offset > grammar_masks.shape[1]:
                 raise ValueError("conditional grammar prefix exceeds prepared mask rows")
         self.grammar_masks, self.grammar_mask_count = grammar_masks, grammar_mask_count
+        if grammar_delivery is False:
+            grammar_delivery = None
+        elif grammar_delivery is None:
+            grammar_delivery = getattr(requests, "grammar_delivery", None)
+        if grammar_delivery is not None and grammar_delivery.mask_words != (vocab + 31) // 32:
+            raise ValueError("grammar_delivery.mask_words must cover verification vocabulary")
+        self.grammar_delivery = grammar_delivery
+        self._grammar_wait = None
+        if grammar_delivery is not None:
+            from ignition.components.grammar_delivery import PreparedGrammarWait
+
+            self._grammar_wait = PreparedGrammarWait(grammar_delivery)
         self.rows = torch.arange(batch, device=device)
         self.columns = torch.arange(width, device=device)
         self.vocab_ids = requests.vocab_ids if (self._needs_vocab_ids and device.type != "cuda") else None
@@ -661,7 +704,7 @@ class PreparedSpeculativeDistributions:
         return self._prepare_scores({name: getattr(self, name) for name in self.layout}, self.logits)
 
     def _prepare_scores(self, scratch, logits, *, candidates=None, slots=None, generations=None,
-                        live_rows=None, token_limits=None, col_offset=0, total_width=None):
+                        live_rows=None, token_limits=None, col_offset=0, total_width=None, row_offsets=None):
         state = self.state
         candidates = self.candidates if candidates is None else candidates
         slots = self.slots if slots is None else slots
@@ -683,14 +726,27 @@ class PreparedSpeculativeDistributions:
             g_row_stride = gmask.stride(0)
             g_col_stride = gmask.stride(1) if has_3d else 0
             g_rows = gmask.shape[1] if has_3d else 0
+            gd = self.grammar_delivery
+            has_async = gd is not None
+            has_offsets = has_async and row_offsets is not None
+            row_offsets_arg = row_offsets if has_offsets else slots
+            rmi_arg = gd.row_mask_index if has_async else slots
+            compact_arg = gd.masks if has_async else state.grammar_mask
+            max_packed_rows = gd.max_packed_rows if has_async else 1
+            async_words = gd.mask_words if has_async else 1
             block_max = torch.empty((batch * width, blocks), dtype=torch.float32, device=logits.device)
             torch.library.wrap_triton(_target_scores_kernel)[(batch * width, blocks)](
                 logits, state.histogram, candidates, slots, state.parameters,
-                gmask, state.grammar_enabled, scratch["scores"], block_max,
+                gmask, state.grammar_enabled,
+                row_offsets_arg, rmi_arg, compact_arg,
+                scratch["scores"], block_max,
                 state.histogram.stride(0), g_row_stride, g_col_stride, candidates.stride(0),
                 CAPACITY=state.capacity, WIDTH=width, V=vocab,
                 PREFIX_OFFSET=eff_prefix_offset, MAX_PREFIX=max_prefix,
-                HAS_3D_GRAMMAR=has_3d, BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
+                HAS_3D_GRAMMAR=has_3d, HAS_ASYNC_GRAMMAR=has_async, HAS_ROW_OFFSETS=has_offsets,
+                MAX_PACKED_ROWS=max_packed_rows, ASYNC_MASK_WORDS=async_words, MAX_MASK_ROWS=max_packed_rows,
+                COL_OFFSET=col_offset, TOTAL_WIDTH=eff_total_width,
+                BLOCK=_SCORE_BLOCK, BLOCKS=blocks,
                 enable_fp_fusion=False,
             )
             torch.library.wrap_triton(_target_scores_finish)[(batch * width,)](
@@ -784,9 +840,12 @@ class PreparedSpeculativeDistributions:
         self.candidates = self.rows = self.columns = None
         return self
 
-    def run(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None, token_limits=None):
+    def run(self, scratch, logits, *, candidates=None, slots=None, generations=None, live_rows=None, token_limits=None,
+            row_offsets=None):
         if not self._prepared:
             raise RuntimeError("probability filtering requires prepare() before capture")
+        if self._grammar_wait is not None:
+            self._grammar_wait(logits)
         batch, width, vocab = logits.shape
         cw = scratch["scores"].shape[1]
         probabilities = scratch["probabilities"]
@@ -836,7 +895,7 @@ class PreparedSpeculativeDistributions:
             _, params = self._prepare_scores(
                 chunk_scratch, logits_c, candidates=candidates, slots=slots,
                 generations=generations, live_rows=live_rows, token_limits=token_limits,
-                col_offset=c0, total_width=width,
+                col_offset=c0, total_width=width, row_offsets=row_offsets,
             )
             if logits.device.type == "cuda":
                 torch.library.wrap_triton(_mask_invalid_scores)[(batch * cur_w, triton.cdiv(vocab, _SCORE_BLOCK))](
@@ -1145,7 +1204,7 @@ class PreparedSpeculativeStateCommit:
     def __init__(self, requests: DeviceRequestState, acceptance: SpeculativeAcceptance,
                  input_ids, slots, generations, live_rows, completion, frame_index,
                  submission_sequence, *, logits=None, logprobs=None, rng=None, draft_context_lag=1, token_limits=None, buffers=None,
-                 verification_width=None):
+                 verification_width=None, grammar_delivery=None):
         records = None if completion is None else completion.records
         batch, width = input_ids.shape
         tokens = width if completion is None else completion.token_capacity
@@ -1202,6 +1261,11 @@ class PreparedSpeculativeStateCommit:
                         if logprobs is None else logprobs)
         self.state, self.acceptance, self.inputs, self.slots = requests, acceptance, input_ids, slots
         self.generations, self.live, self.records, self.frame, self.sequence = generations, live_rows, records, frame_index, submission_sequence
+        if grammar_delivery is False or completion is None:
+            grammar_delivery = None
+        elif grammar_delivery is None:
+            grammar_delivery = getattr(requests, "grammar_delivery", None)
+        self.grammar_delivery = grammar_delivery
         self.rng = rng
         self.rows, self.columns = torch.arange(batch, device=device), torch.arange(width, device=device)
         self.eos_columns = torch.arange(requests.eos_token_ids.shape[1], device=device)
@@ -1387,6 +1451,7 @@ class PreparedSpeculativeStateCommit:
                     -1 if self.draft_context_lag is None else int(self.draft_context_lag),
                 )
                 self._run_logprobs(logits, slots, generations, live_rows, sample_indices)
+                self._record_grammar_commit(slots, generations, live_rows, out)
                 return out
         if self._can_fuse_triton(state, inputs, out):
             batch, width = inputs.shape
@@ -1472,6 +1537,7 @@ class PreparedSpeculativeStateCommit:
                 if has_history:
                     self.history.copy_(history_stage)
             self._run_logprobs(logits, slots, generations, live_rows, sample_indices)
+            self._record_grammar_commit(slots, generations, live_rows, out)
             return out
         if functional:
             if self.history is None:
@@ -1640,7 +1706,27 @@ class PreparedSpeculativeStateCommit:
         if self.records is not None:
             self.records.index_copy_(0, self.frame.long(), record_output.unsqueeze(0))
             self._run_logprobs(logits, slots, generations, live_rows, sample_indices)
+        self._record_grammar_commit(slots, generations, live_rows, out)
         return out
+
+    def _record_grammar_commit(self, slots, generations, live_rows, out):
+        gd = self.grammar_delivery
+        if gd is None:
+            return
+        from ignition.components.grammar_delivery import record_grammar_commit
+
+        record_grammar_commit(
+            slots,
+            generations,
+            live_rows,
+            self.state.generation,
+            out.emitted_count,
+            out.emitted_ids,
+            self.sequence,
+            gd.last_commit_seq,
+            gd.last_emitted_count,
+            gd.last_emitted_tokens,
+        )
 
 
 class PreparedSpeculativeCommit(PreparedSpeculativeStateCommit):
