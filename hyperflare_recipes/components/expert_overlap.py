@@ -79,6 +79,8 @@ def _run_shared_expert(source, weights, scales, gains, activation_scales, scale_
                 gate_up, bases[0], bases[1], bases[2], weights[1], scales[1],
                 projected, plans[1], stream=auxiliary,
             )
+        elif plans[-1] == 0:
+            raise ValueError("missing shared-expert activation plan")
         else:
             if activation == "relu2":
                 torch.ops.b12x.hyperconnection_relu2(gate_up, intermediate, plans[-1])

@@ -22,7 +22,7 @@ from b12x.preparation.types import plan_from_handle
 from b12x.quantization import mxfp8
 from ignition.preparation.scratch import ScratchArena, prime_owners
 from ignition.preparation.tensor_metadata import record_numeric_tensor
-from ignition.preparation.tuning import declare, register_finalizer
+from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 from hyperflare_recipes.components import sm103_projection
 from hyperflare_recipes.components.rotary import _rotate_grouped
@@ -30,7 +30,8 @@ from hyperflare_recipes.components.rotary import _rotate_grouped
 # Measured SM120 row-count cutoffs for DenseGemmKernel tail-64 Q-RoPE.
 # Beyond these thresholds the epilogue proxy-fence and shared-memory read-modify-write
 # cost more than a standalone Triton grouped rotary kernel.
-DENSE_ROPE_MAX_ROWS_QB = 1024
+# 1280 covers TP3 PREFILL=7680 row-sharded attention shards (st = 7680 / (2 * 3) = 1280).
+DENSE_ROPE_MAX_ROWS_QB = 1280
 DENSE_ROPE_MAX_ROWS_INDEX_Q = 128
 
 # In auto activation mode, M <= 28 uses MXFP8 A16 TC-GEMV without quantizing activations.
@@ -187,8 +188,10 @@ def register_dense_gemm_rope(
             _DENSE_ROPE_RUNNERS.pop(key, None)
         return False
     lowering = blockscaled.dense_rope_lowering(plan)
-    if lowering is None or not should_fuse_dense_rope(
-        int(lowering.m), head_dim=head_dim, rope_dim=rope_dim
+    if (
+        lowering is None
+        or tuple(getattr(lowering, "mma_tiler_mn", ()) or ()) == (128, 256)
+        or not should_fuse_dense_rope(int(lowering.m), head_dim=head_dim, rope_dim=rope_dim)
     ):
         if key is not None:
             _DENSE_ROPE_RUNNERS.pop(key, None)
@@ -388,6 +391,7 @@ def run_encoded_projection_rope(
     head_dim: int,
     rope_dim: int = 64,
     rope_split: bool = True,
+    weight=None,
 ) -> torch.Tensor:
     """Run a functional preencoded MXFP8 projection with fused Q-RoPE when registered."""
     shape, stride, dtype = projection.output_layout
@@ -395,11 +399,21 @@ def run_encoded_projection_rope(
     workspace = torch.empty(
         projection.workspace_nbytes, dtype=torch.uint8, device=values_base.device
     )
+    if weight is None:
+        w_values, w_scales = projection.parts[0], projection.parts[1]
+    else:
+        from hyperflare_recipes.components.linear import mxfp8_scale_mma_storage
+
+        packed = weight.weight
+        w_values = packed.values
+        w_scales = mxfp8_scale_mma_storage(packed.scale_mma)
+        if not w_scales.is_contiguous():
+            raise ValueError("dense MXFP8 MMA scales must be contiguous in F8_128x4 layout")
     _mxfp8_encoded_projection_rope(
         values_base,
         mma_base,
-        projection.parts[0],
-        projection.parts[1],
+        w_values,
+        w_scales,
         output,
         workspace,
         projection.plan.handle,
@@ -721,12 +735,14 @@ class PreparedFusedSwiGLUDown:
             if tensor is not None:
                 record_numeric_tensor(tensor)
 
-        val_shape, row_shape, mma_shape = dense_rows_storage_shapes_aligned(
+        val_shape, _, mma_shape = dense_rows_storage_shapes_aligned(
             self.rows, self.padded_k, k_alignment=self.k_alignment
         )
+        # Downstream DenseGemm consumes scale_mma exclusively, so scale_rows writes are
+        # disabled explicitly (flashinfer#342) and only a (1, 1) placeholder is allocated.
         self.encoded_layout = (
             (val_shape, torch.float8_e4m3fn),
-            (row_shape, torch.uint8),
+            ((1, 1), torch.uint8),
             (mma_shape, torch.uint8),
         )
         device = gate_up.device
@@ -747,6 +763,7 @@ class PreparedFusedSwiGLUDown:
             swiglu_alpha=float(swiglu_alpha),
             swiglu_beta=float(swiglu_beta),
             residual_capable=self.supports_residual,
+            write_scale_rows=False,
         )
         self.plan = blockscaled.plan_swiglu_down(
             query, device=device, scratch_bytes=bases_nbytes
@@ -785,7 +802,82 @@ class PreparedFusedSwiGLUDown:
                 ),
             )
 
-        declare(session, (self.plan.request(name=name, prepare_call=_prepare_call),))
+        def _benchmark_call(state):
+            ref_gate_up, ref_output, ref_workspace, ref_parts = decl_refs
+            if ref_gate_up is None:
+                raise RuntimeError(
+                    "fused SwiGLU down declaration examples were already released"
+                )
+            bench_residual = self.supports_residual and ref_output.is_contiguous()
+
+            def make_inputs():
+                gen = torch.Generator(device=device).manual_seed(4123)
+                seed = (
+                    torch.randn(
+                        ref_gate_up.shape,
+                        dtype=ref_gate_up.dtype,
+                        device=device,
+                        generator=gen,
+                    )
+                    * 0.125
+                )
+                res_buf = (
+                    torch.randn(
+                        ref_output.shape,
+                        dtype=ref_output.dtype,
+                        device=device,
+                        generator=gen,
+                    )
+                    * 0.125
+                    if bench_residual
+                    else None
+                )
+                return seed, torch.empty_like(ref_gate_up), torch.empty_like(ref_output), res_buf
+
+            seed, inp, out_buf, res_buf = benchmark_resource(
+                session, ("swiglu_down", name), make_inputs
+            )
+            active_bases = _mxfp8_bases_from_workspace(
+                ref_workspace, encoded_layout, rows, device
+            )
+            run_kw = {"residual": res_buf} if res_buf is not None else {}
+            return PreparedCall(
+                run=lambda: state.run(
+                    inp,
+                    active_bases[0],
+                    active_bases[1],
+                    active_bases[2],
+                    ref_parts[0],
+                    ref_parts[1],
+                    out_buf,
+                    **run_kw,
+                ),
+                output=out_buf,
+                produce=lambda: inp.copy_(seed),
+                owners=(
+                    seed,
+                    inp,
+                    out_buf,
+                    *((res_buf,) if res_buf is not None else ()),
+                    *prime_owners(
+                        ref_workspace,
+                        *active_bases,
+                        ref_parts[0],
+                        ref_parts[1],
+                    ),
+                ),
+            )
+
+        declare(
+            session,
+            (
+                self.plan.request(
+                    name=name,
+                    prepare_call=_prepare_call,
+                    benchmark_call=_benchmark_call,
+                ),
+            ),
+        )
         self.output_layout = None
 
         def _finalize_preparation() -> None:
