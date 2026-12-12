@@ -77,6 +77,7 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     minimum_pages: int = 8
     draft_checkpoint: str | None = None
+    draft_is_embedded: bool = False
 
     @property
     def kv_cache_dtype(self) -> str:
@@ -182,7 +183,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
         headers = [s.header_sha256 for s in manifest.shards]
     draft_snapshot = None
     if config.drafting:
-        from hyperflare_recipes.components.weights import resolve_draft_snapshot
+        from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
         from .dspark_config import DRAFT_DIRECTORY, DSPARK_ALLOW_PATTERNS, DSPARK_REPOSITORY, DSPARK_REVISION
 
         draft_snapshot = resolve_draft_snapshot(
@@ -194,6 +195,7 @@ def prepare_rank(snapshot, config: PreparationConfig, *, rank=0, group=None, pro
             allow_patterns=DSPARK_ALLOW_PATTERNS,
             allow_sharded=True,
             local_subdir=snapshot / DRAFT_DIRECTORY,
+            expect_local_subdir=config.draft_is_embedded,
         ).resolve()
     weights = ModelWeights.load(
         manifest,

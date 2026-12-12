@@ -162,6 +162,7 @@ class PreparationConfig(BasePreparationConfig):
     # An explicit cache capacity makes memory comparisons independent of automatic sizing.
     kv_pages: int | None = None
     draft_checkpoint: str | None = None
+    draft_is_embedded: bool = False
     speculation_reference_graphs: bool = False
     sm103: SM103Config | None = None
     lcm_shards: int | None = None
@@ -1632,8 +1633,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                                     lcm_shards=lcm_shards,
                                     trellismx_source=tmx_source)
         if config.is_dfly2:
-            from hyperflare_recipes.components.weights import resolve_draft_snapshot
-            from .config import DFLY2_ALLOW_PATTERNS, DFLY2_REPOSITORY, DFLY2_REVISION
+            from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot
+            from .config import (
+                DFLY2_ALLOW_PATTERNS,
+                DFLY2_DRAFT_DIRECTORY,
+                DFLY2_REPOSITORY,
+                DFLY2_REVISION,
+            )
 
             dfly_snapshot = resolve_draft_snapshot(
                 config.draft_checkpoint,
@@ -1643,7 +1649,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
                 hosts=config.hosts,
                 allow_patterns=DFLY2_ALLOW_PATTERNS,
                 allow_sharded=True,
-                local_subdir=snapshot / "dfly2",
+                local_subdir=snapshot / DFLY2_DRAFT_DIRECTORY,
+                expect_local_subdir=config.draft_is_embedded,
             ).resolve()
             dfly_manifest = inspect_indexed_checkpoint(dfly_snapshot)
             dfly_identity = {

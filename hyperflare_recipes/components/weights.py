@@ -12,8 +12,12 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from math import prod
 import json
-import os
 from pathlib import Path
+
+from hyperflare_recipes.components.draft_snapshot import (
+    has_draft_checkpoint_files as has_draft_checkpoint_files,
+    resolve_draft_snapshot as resolve_draft_snapshot,
+)
 import sys
 import weakref
 from time import monotonic
@@ -2179,60 +2183,3 @@ def _aligned_range(selected, extent, alignment):
             or start % alignment or end % alignment):
         raise ValueError("weight partition must be aligned, nonempty and in range")
     return start, end
-
-
-
-def _has_draft_checkpoint_files(path: Path, *, allow_sharded: bool = False) -> bool:
-    if not (path / "config.json").is_file():
-        return False
-    if (path / "model.safetensors").is_file():
-        return True
-    return allow_sharded and (path / "model.safetensors.index.json").is_file()
-
-
-def resolve_draft_snapshot(
-    draft_snapshot: Path | str,
-    *,
-    repository: str,
-    revision: str,
-    rank: int,
-    hosts: tuple[str, ...] | None = None,
-    cache_dir: Path | str | None = None,
-    allow_patterns: tuple[str, ...] = ("config.json", "model.safetensors"),
-    allow_sharded: bool = False,
-    local_subdir: Path | str | None = None,
-) -> Path:
-    """Return a readable local draft checkpoint directory on this rank.
-
-    Rank zero resolves the pinned external draft checkpoint before dispatching
-    multi-host preparation. When a peer rank runs on another host whose
-    filesystem does not contain rank zero's path (for example, when rank zero
-    caches checkpoints on a host-local mount), check ``local_subdir`` under the
-    peer's own model snapshot if supplied, and otherwise fetch the pinned
-    ``(repository, revision)`` into the peer's local Hugging Face cache.
-    """
-    local = Path(draft_snapshot)
-    if _has_draft_checkpoint_files(local, allow_sharded=allow_sharded):
-        return local
-    if (
-        rank == 0
-        or hosts is None
-        or len(set(hosts)) < 2
-        or (0 <= rank < len(hosts) and hosts[rank] == hosts[0])
-    ):
-        return local
-    if local_subdir is not None:
-        candidate = Path(local_subdir)
-        if _has_draft_checkpoint_files(candidate, allow_sharded=allow_sharded):
-            return candidate
-    from huggingface_hub import snapshot_download
-
-    resolved_cache = cache_dir if cache_dir is not None else os.environ.get("HF_HUB_CACHE")
-    return Path(
-        snapshot_download(
-            repository,
-            revision=revision,
-            cache_dir=resolved_cache,
-            allow_patterns=allow_patterns,
-        )
-    )

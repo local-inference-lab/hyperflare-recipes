@@ -302,14 +302,17 @@ def test_residual_coefficients_match_fp64_without_cancellation():
         residual_coefficients(torch.zeros((2, 2), dtype=torch.float32))
 
 
-@pytest.mark.parametrize("case", ["peer_download", "peer_local_subdir", "rank0_no_download"])
+@pytest.mark.parametrize(
+    "case",
+    ["peer_download", "peer_local_subdir", "peer_embedded_missing", "rank0_no_download"],
+)
 def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch, case):
+    import fnmatch
     from types import SimpleNamespace
     from ignition.parameters import SpeculationParameters
     from hyperflare_recipes.recipes.ergo import bootstrap as ergo_bootstrap
     from hyperflare_recipes.recipes.ergo.dspark_config import (
         DRAFT_DIRECTORY,
-        DSPARK_ALLOW_PATTERNS,
         DSPARK_REPOSITORY,
         DSPARK_REVISION,
     )
@@ -319,13 +322,17 @@ def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch,
 
     model_snapshot = tmp_path / "ergo_model"
     model_snapshot.mkdir()
-    rank0_only = tmp_path / "rank0_mount" / "dspark_cache"
+    rank0_real = tmp_path / "rank0_mount" / "dspark_cache"
+    rank0_link = tmp_path / "rank0_symlink"
+    rank0_link.symlink_to(rank0_real)
     peer_hub_draft = tmp_path / "peer_hub_dspark"
     peer_hub_draft.mkdir()
+    peer_hub_link = tmp_path / "peer_hub_link"
+    peer_hub_link.symlink_to(peer_hub_draft)
     peer_hub_cache = str(tmp_path / "peer_hf_cache")
     monkeypatch.setenv("HF_HUB_CACHE", peer_hub_cache)
 
-    if case == "peer_local_subdir":
+    if case in ("peer_local_subdir", "peer_download"):
         bundled = model_snapshot / DRAFT_DIRECTORY
         bundled.mkdir()
         (bundled / "config.json").write_text("{}")
@@ -334,7 +341,7 @@ def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch,
     downloads = []
     monkeypatch.setattr(
         "huggingface_hub.snapshot_download",
-        lambda repo, **kw: downloads.append((repo, kw)) or str(peer_hub_draft),
+        lambda repo, **kw: downloads.append((repo, kw)) or str(peer_hub_link),
     )
     monkeypatch.setattr(torch.cuda, "set_device", lambda _d: None)
     monkeypatch.setattr(
@@ -359,8 +366,15 @@ def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch,
         parameters=params,
         devices=(0, 0),
         hosts=("spark-0", "spark-1"),
-        draft_checkpoint=str(rank0_only),
+        draft_checkpoint=str(rank0_link),
+        draft_is_embedded=(case in ("peer_local_subdir", "peer_embedded_missing")),
     )
+    if case == "peer_embedded_missing":
+        with pytest.raises(FileNotFoundError, match="embedded draft checkpoint"):
+            ergo_bootstrap.prepare_rank(model_snapshot, config, rank=1, group=object())
+        assert downloads == []
+        return
+
     with pytest.raises(_StopAfterLoad):
         ergo_bootstrap.prepare_rank(
             model_snapshot,
@@ -371,20 +385,23 @@ def test_ergo_prepare_rank_resolves_peer_draft_checkpoint(tmp_path, monkeypatch,
 
     assert len(seen_draft) == 1
     if case == "peer_download":
-        assert seen_draft[0] == peer_hub_draft
-        assert downloads == [
-            (
-                DSPARK_REPOSITORY,
-                {
-                    "revision": DSPARK_REVISION,
-                    "cache_dir": peer_hub_cache,
-                    "allow_patterns": DSPARK_ALLOW_PATTERNS,
-                },
-            )
-        ]
+        assert seen_draft[0] == peer_hub_draft.resolve()
+        assert len(downloads) == 1
+        repo, kw = downloads[0]
+        assert repo == DSPARK_REPOSITORY
+        assert kw["revision"] == DSPARK_REVISION
+        assert kw["cache_dir"] == peer_hub_cache
+        patterns = kw["allow_patterns"]
+        for fname in (
+            "config.json",
+            "model.safetensors",
+            "model.safetensors.index.json",
+            "model-00001-of-00002.safetensors",
+        ):
+            assert any(fnmatch.fnmatch(fname, pat) for pat in patterns), fname
     elif case == "peer_local_subdir":
-        assert seen_draft[0] == (model_snapshot.resolve() / DRAFT_DIRECTORY)
+        assert seen_draft[0] == (model_snapshot / DRAFT_DIRECTORY).resolve()
         assert downloads == []
     else:
-        assert seen_draft[0] == rank0_only
+        assert seen_draft[0] == rank0_real.resolve()
         assert downloads == []

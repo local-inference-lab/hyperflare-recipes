@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
-from hyperflare_recipes.components.weights import resolve_draft_snapshot as resolve_draft_snapshot
+from hyperflare_recipes.components.draft_snapshot import resolve_draft_snapshot as resolve_draft_snapshot
 
 
 def _matches(actual, expected) -> bool:

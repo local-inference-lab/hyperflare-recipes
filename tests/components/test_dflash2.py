@@ -1806,22 +1806,47 @@ def test_resolve_draft_snapshot_fetches_when_peer_directory_missing_weights(tmp_
 
 
 def test_resolve_draft_snapshot_accepts_sharded_index_when_allowed(tmp_path, monkeypatch):
-    from hyperflare_recipes.components.weights import resolve_draft_snapshot
-
-    sharded = tmp_path / "sharded"
-    sharded.mkdir()
-    (sharded / "config.json").write_text("{}")
-    (sharded / "model.safetensors.index.json").write_text("{}")
-
-    downloaded = tmp_path / "downloaded"
-    downloaded.mkdir()
-    calls = []
-    monkeypatch.setattr(
-        "huggingface_hub.snapshot_download",
-        lambda *a, **kw: calls.append((a, kw)) or str(downloaded),
+    import json
+    from hyperflare_recipes.components.draft_snapshot import (
+        has_draft_checkpoint_files,
+        resolve_draft_snapshot,
     )
 
-    # Sharded index satisfies allow_sharded=True without downloading.
+    sharded = tmp_path / "sharded_draft"
+    sharded.mkdir()
+    (sharded / "config.json").write_text("{}")
+    (sharded / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model-00001-of-00002.safetensors"}})
+    )
+    # Missing referenced shard file must be rejected even with allow_sharded=True.
+    assert not has_draft_checkpoint_files(sharded, allow_sharded=True)
+
+    # Corrupt index JSON or empty weight_map must also be rejected.
+    corrupt = tmp_path / "corrupt_draft"
+    corrupt.mkdir()
+    (corrupt / "config.json").write_text("{}")
+    (corrupt / "model.safetensors.index.json").write_text("{not-json")
+    assert not has_draft_checkpoint_files(corrupt, allow_sharded=True)
+
+    empty_map = tmp_path / "empty_map_draft"
+    empty_map.mkdir()
+    (empty_map / "config.json").write_text("{}")
+    (empty_map / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
+    assert not has_draft_checkpoint_files(empty_map, allow_sharded=True)
+
+    # Adding the referenced shard completes the sharded checkpoint.
+    (sharded / "model-00001-of-00002.safetensors").write_text("")
+    assert has_draft_checkpoint_files(sharded, allow_sharded=True)
+    assert not has_draft_checkpoint_files(sharded, allow_sharded=False)
+
+    calls = []
+    downloaded = tmp_path / "downloaded_draft"
+    downloaded.mkdir()
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download",
+        lambda repo, **kw: calls.append((repo, kw)) or str(downloaded),
+    )
+
     assert (
         resolve_draft_snapshot(
             sharded,
@@ -1849,16 +1874,21 @@ def test_resolve_draft_snapshot_accepts_sharded_index_when_allowed(tmp_path, mon
     assert len(calls) == 1
 
 
-def test_resolve_draft_snapshot_checks_peer_local_subdir_and_forwards_allow_patterns(
-    tmp_path, monkeypatch
-):
-    from hyperflare_recipes.components.weights import resolve_draft_snapshot
+def test_resolve_draft_snapshot_embedded_vs_hub_peer_guards(tmp_path, monkeypatch):
+    import json
+    from hyperflare_recipes.components.draft_snapshot import (
+        SHARDED_DRAFT_ALLOW_PATTERNS,
+        resolve_draft_snapshot,
+    )
 
     rank0_only = tmp_path / "rank0_only" / "draft"
     peer_subdir = tmp_path / "peer_model" / "dfly2"
     peer_subdir.mkdir(parents=True)
     (peer_subdir / "config.json").write_text("{}")
-    (peer_subdir / "model.safetensors.index.json").write_text("{}")
+    (peer_subdir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model-00001-of-00001.safetensors"}})
+    )
+    (peer_subdir / "model-00001-of-00001.safetensors").write_text("")
 
     calls = []
     peer_downloaded = tmp_path / "peer_hub_draft"
@@ -1869,32 +1899,51 @@ def test_resolve_draft_snapshot_checks_peer_local_subdir_and_forwards_allow_patt
     )
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "peer_cache"))
 
-    # When peer_subdir has valid checkpoint files, resolve locally without downloading.
+    # When rank 0 used an embedded local_subdir (expect_local_subdir=True), peer resolves
+    # its own local_subdir without downloading.
     resolved_local = resolve_draft_snapshot(
         rank0_only,
         repository="org/dfly2",
         revision="rev2",
         rank=1,
         hosts=("spark-0", "spark-1"),
-        allow_patterns=("config.json", "model.safetensors*", "*.index.json"),
+        allow_patterns=SHARDED_DRAFT_ALLOW_PATTERNS,
         allow_sharded=True,
         local_subdir=peer_subdir,
+        expect_local_subdir=True,
     )
     assert resolved_local == peer_subdir
     assert calls == []
 
-    # When peer_subdir is missing, download pinned (repository, revision) with allow_patterns.
+    # When expect_local_subdir=True but peer lacks a valid local_subdir, fail fast instead of
+    # silently downloading a potentially different Hub checkpoint.
     missing_subdir = tmp_path / "peer_model" / "missing_dfly2"
-    patterns = ("config.json", "model.safetensors*", "*.index.json")
+    with pytest.raises(FileNotFoundError, match="embedded draft checkpoint"):
+        resolve_draft_snapshot(
+            rank0_only,
+            repository="org/dfly2",
+            revision="rev2",
+            rank=1,
+            hosts=("spark-0", "spark-1"),
+            allow_patterns=SHARDED_DRAFT_ALLOW_PATTERNS,
+            allow_sharded=True,
+            local_subdir=missing_subdir,
+            expect_local_subdir=True,
+        )
+    assert calls == []
+
+    # When rank 0 resolved the pinned Hub revision (expect_local_subdir=False), peer MUST NOT
+    # let a stale local_subdir shadow Hub; it downloads the pinned (repository, revision).
     resolved_remote = resolve_draft_snapshot(
         rank0_only,
         repository="org/dfly2",
         revision="rev2",
         rank=1,
         hosts=("spark-0", "spark-1"),
-        allow_patterns=patterns,
+        allow_patterns=SHARDED_DRAFT_ALLOW_PATTERNS,
         allow_sharded=True,
-        local_subdir=missing_subdir,
+        local_subdir=peer_subdir,
+        expect_local_subdir=False,
     )
     assert resolved_remote == peer_downloaded
     assert calls == [
@@ -1903,7 +1952,20 @@ def test_resolve_draft_snapshot_checks_peer_local_subdir_and_forwards_allow_patt
             {
                 "revision": "rev2",
                 "cache_dir": str(tmp_path / "peer_cache"),
-                "allow_patterns": patterns,
+                "allow_patterns": SHARDED_DRAFT_ALLOW_PATTERNS,
             },
         )
     ]
+
+
+def test_dflash2_geometry_import_stays_lightweight():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "import hyperflare_recipes.components.dflash2_geometry as g; "
+        "assert hasattr(g, 'resolve_draft_snapshot'); "
+        "assert 'hyperflare_recipes.components.weights' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
