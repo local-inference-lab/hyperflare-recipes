@@ -524,3 +524,11 @@
     or MTP), plus a non-regression run on discrete SM120/SM103 GPUs. Close once
     exported-core SM121 parity/throughput at `M in 33..64` and SM120/SM103
     hardware checks pass.
+
+[ ] Qualify remaining multi-TP canonical MXFP4 CSF topologies in `deepseek41`
+    (`--enable-offload --tp 1,2,4` / `--tp 2,4` multi-GPU offload coexistence
+    smoke, plus `--tp 4,6` / `--tp 3,6` on SM120 and `--tp 3,4` on SM121).
+    Unified `TP=3 + TP=4` (`LCM=12`) SM120 canonical resident export and live
+    `flare run` Gate A parity/throughput qualification completed; close once
+    multi-GPU `--enable-offload` coexistence smoke and remaining target
+    topologies pass exported-core serving.
