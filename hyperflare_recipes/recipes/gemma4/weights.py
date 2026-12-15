@@ -17,6 +17,7 @@ from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.persistent import persistent_copy, persistent_empty, persistent_zeros, allocated_tensor_bytes
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
+from .audio import Gemma4AudioWeights
 from .config import DraftConfig, ModelConfig
 from ignition.preparation.rebuild_manifest import weight_container
 
@@ -204,9 +205,10 @@ class ModelWeights:
     ple: PLEWeights | None = None
     shard: TensorParallelShard = TensorParallelShard(0, 1)
     draft: DraftWeights | None = None
+    audio: Gemma4AudioWeights | None = None
 
     @classmethod
-    def load(cls, manifest, device, *, shard: TensorParallelShard = TensorParallelShard(0, 1), progress=None, draft_checkpoint=None):
+    def load(cls, manifest, device, *, shard: TensorParallelShard = TensorParallelShard(0, 1), progress=None, draft_checkpoint=None, language_model_only: bool = False):
         config = ModelConfig.load(manifest.snapshot)
         if draft_checkpoint is not None:
             config = replace(config, draft=DraftConfig.load(draft_checkpoint, config))
@@ -231,6 +233,11 @@ class ModelWeights:
                 raise ValueError("Gemma 4 vocabulary projection shape differs from the model")
             ple = loader.load_ple() if config.ple_dim > 0 else None
             layers = tuple(loader.load_layer(index) for index in range(config.num_layers))
+        audio = (
+            None
+            if language_model_only or config.audio is None
+            else Gemma4AudioWeights.load(manifest, config.audio, device, progress=progress)
+        )
         draft = (
             None
             if config.draft is None
@@ -246,6 +253,7 @@ class ModelWeights:
             ple=ple,
             shard=shard,
             draft=draft,
+            audio=audio,
         )
 
 

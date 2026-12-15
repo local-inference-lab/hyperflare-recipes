@@ -259,6 +259,8 @@ class SoftcappedResume(PreparedResume):
 class PreparedDecoder:
     sample: bool = True
     mode: str = "prefill"
+    audio_state = None
+    ple_pad_token_id: int = 0
 
     def __init__(
         self,
@@ -276,16 +278,18 @@ class PreparedDecoder:
         coordinator=None,
         vocabulary_runtime=None,
         scoring=None,
+        audio_state=None,
         sample: bool = True,
     ):
         if not sample and mode != "prefill":
             raise ValueError("Gemma 4 non-sampling decoder requires prefill mode")
+        self.mode = mode
         self.weights = weights
         self.scratch = scratch
         self.metadata = metadata
         self.pool = pool
+        self.audio_state = audio_state if mode == "prefill" else None
         self.sample = bool(sample)
-        self.mode = mode
         self.auxiliary = None
         config = weights.config
         self.config = config
@@ -307,7 +311,15 @@ class PreparedDecoder:
         self.embed_scale = persistent_copy(torch.tensor(config.hidden**0.5, dtype=torch.bfloat16, device=device))
 
         self.ple_embedding = None
+        self.ple_pad_token_id = 0
         if weights.ple is not None:
+            raw_pad = config.text.get("pad_token_id")
+            pad_token_id = 0 if raw_pad is None else raw_pad
+            if type(pad_token_id) is not int or not 0 <= pad_token_id < config.ple_vocabulary:
+                raise ValueError(
+                    f"Gemma 4 pad_token_id {pad_token_id!r} must be an integer in [0, {config.ple_vocabulary})"
+                )
+            self.ple_pad_token_id = pad_token_id
             total_ple = config.num_layers * config.ple_dim
             self.ple_token_ids = torch.zeros_like(metadata.token_ids)
             self.ple_tok_raw = declaration_tensor(examples, "target.ple_embedding", (tokens, total_ple), torch.bfloat16, device)
@@ -414,10 +426,26 @@ class PreparedDecoder:
 
         hidden = self.embedding(token_ids=m.token_ids, num_rows=m.live_counts[:1]) * self.embed_scale
 
+        audio_mask = None
+        if self.audio_state is not None:
+            index = self.audio_state.prefill.audio_token_indices[: hidden.shape[0]]
+            audio_mask = (
+                (m.positions >= 0)
+                & (index >= 0)
+                & (index < self.audio_state.arena.shape[1])
+                & (self.audio_state.feature_slot >= 0)
+                & (self.audio_state.feature_slot < self.audio_state.arena.shape[0])
+            )
+            slot = self.audio_state.feature_slot.long().clamp(0, self.audio_state.arena.shape[0] - 1)
+            indices = index.long().clamp(0, self.audio_state.arena.shape[1] - 1)
+            hidden.copy_(torch.where(audio_mask[:, None], self.audio_state.arena[slot, indices], hidden))
+
         ple_inputs = None
         if self.ple_embedding is not None:
             valid_ple = (m.token_ids >= 0) & (m.token_ids < self.config.ple_vocabulary)
-            ple_ids = torch.where(valid_ple, m.token_ids, 0)
+            if audio_mask is not None:
+                valid_ple = valid_ple & ~audio_mask
+            ple_ids = torch.where(valid_ple, m.token_ids, self.ple_pad_token_id)
             ple_tok = (self.ple_embedding(token_ids=ple_ids, num_rows=m.live_counts[:1]) * self.ple_embed_scale).view(
                 tokens, self.config.num_layers, self.config.ple_dim
             )

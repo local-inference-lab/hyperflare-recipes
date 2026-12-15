@@ -3,7 +3,8 @@
 ## `gemma4`
 
 - **Checkpoints and topology:** TP1, TP2, or TP4, 262,144-token context,
-  128-token pages, text-only (no vision), default concurrency 4 (max 64),
+  128-token pages, text plus default USM Conformer audio input on E2B/E4B
+  (no vision), default concurrency 4 (max 64),
   4,096-token prefill chunks, `--prompt-logprobs`, and
   `SamplingDefaults(temperature=1.0, top_p=0.95, top_k=64)`:
   - BF16 (`google/`): `gemma-4-e2b` (9.5 GiB), `gemma-4-e4b` (14.9 GiB),
@@ -21,6 +22,13 @@
 - **Templates:** Always fetches Google's canonical templates by hidden size
   rather than publisher-bundled templates (see
   [sampling and frontend assets](../model-development.md#sampling-and-frontend-assets)).
+- **Audio input (`E2B`/`E4B`):** Checkpoints carrying `audio_config`
+  (`gemma-4-e2b`, `gemma-4-e4b`, `gemma-4-e4b-nvfp4`) prepare the BF16 USM
+  Conformer encoder and `audio256`/`audio1000`/`audio3000` graphs by default
+  (qualified on SM120 TP1 for `gemma-4-e2b` and `gemma-4-e4b-nvfp4`). Pass
+  `--language-model-only` to omit the audio encoder and feature arena so that
+  device memory becomes KV pages; non-audio checkpoints (`12b[-nvfp4]`,
+  `26b-a4b[-nvfp4]`, `31b[-nvfp4]`) reject `--language-model-only`.
 - **Flags and sliding KV storage:** Non-shared sliding-window layers store
   history in fixed-size per-continuation circular rings (`405 MiB`/row in FP8
   E4M3 or `810 MiB`/row in BF16 on 31B TP1), keeping paged KV storage
@@ -31,7 +39,8 @@
   (on 31B NVFP4 TP1 at ~62.8 GiB cache: `6,108` pages / `781,824` tokens /
   `75` snapshot slots in BF16 vs `12,544` / `1,605,632` / `154` in FP8).
   `--packed-prefill` and `--mixed-prefill` are rejected with circular
-  sliding-window KV; `--native-dense-activations` remains available.
+  sliding-window KV; `--native-dense-activations` and `--language-model-only`
+  (E2B/E4B) remain available.
 - **Checkpoint admission:** Nonempty `baseten_modeling_overrides` are rejected
   during replacement resolution and configuration validation. The causal recipe
   does not support slot-decision or other custom modeling semantics.

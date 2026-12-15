@@ -117,6 +117,11 @@ def _gemma4_12b_raw():
     layer_types = ["full_attention" if (i + 1) % 6 == 0 else "sliding_attention" for i in range(48)]
     return {
         "architectures": ["Gemma4UnifiedForConditionalGeneration"],
+        "audio_config": {
+            "model_type": "gemma4_unified_audio",
+            "hidden_size": 1024,
+            "num_hidden_layers": 12,
+        },
         "text_config": {
             "model_type": "gemma4_unified_text",
             "hidden_activation": "gelu_pytorch_tanh",
@@ -1118,11 +1123,12 @@ def test_rank_costs_match_circular_pool_for_all_variants_and_tp():
             assert costs.page_bytes == page_bytes(config, shard), f"{alias} TP{ws}"
 
 
+@pytest.mark.parametrize("alias", ["gemma-4-e2b", "gemma-4-31b-nvfp4"])
 @pytest.mark.parametrize("flag", ["packed_prefill", "mixed_prefill"])
-def test_gemma4_parameters_reject_packed_and_mixed_prefill_with_usage_error(flag):
+def test_gemma4_parameters_reject_packed_and_mixed_prefill_with_usage_error(alias, flag):
     from ignition.parameters import ParameterContext, UsageError
 
-    model = resolve("gemma-4-31b-nvfp4")
+    model = resolve(alias)
     group = replace(getattr(model.recipe.parameters, flag), enabled=True)
     params = replace(model.recipe.parameters, **{flag: group})
     context = ParameterContext(recipe=model.recipe, checkpoint=model.checkpoint)

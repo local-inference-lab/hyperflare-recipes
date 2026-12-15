@@ -2,13 +2,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Gemma 4 text preparation across dense, MoE, and Assistant MTP checkpoints."""
+"""Gemma 4 text and E2B/E4B audio preparation across dense, MoE, and Assistant MTP checkpoints."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 import json
+import math
 from pathlib import Path
 from typing import Any
 
+from ignition.components.capacity import audio_capacity
 from ignition.declaration import (
     Checkpoint,
     RankCosts,
@@ -19,10 +21,12 @@ from ignition.declaration import (
 from ignition.parameters import (
     MixedPrefillParameters,
     ParameterContext,
+    ParameterScope,
     PromptLogprobsParameters,
     RecipeParameters,
     SpeculationParameters,
     UsageError,
+    param,
 )
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
@@ -33,6 +37,27 @@ from hyperflare_recipes.parameters import (
 )
 
 
+# Replicated per-rank BF16 audio tower + embedder bytes and per-slot feature arena bytes
+# (`750 * hidden * 2` BF16). Kept out of sharded `Checkpoint.device_bytes` so TP>1 budgets
+# full per-rank audio storage and `--language-model-only` reclaims it in `planning.fit`.
+_E2B_AUDIO_WEIGHT_BYTES = 614_368_768
+_E2B_AUDIO_SLOT_BYTES = 750 * 1536 * 2
+_E4B_AUDIO_WEIGHT_BYTES = 617_514_496
+_E4B_AUDIO_SLOT_BYTES = 750 * 2560 * 2
+
+
+@dataclass(frozen=True)
+class Gemma4Checkpoint(Checkpoint):
+    """Gemma 4 checkpoint carrying explicit per-rank audio weight and feature-arena byte budgets."""
+
+    audio_weight_bytes: int = 0
+    audio_slot_bytes: int = 0
+
+
+def _audio_bytes(checkpoint: Checkpoint | None) -> tuple[int, int]:
+    if isinstance(checkpoint, Gemma4Checkpoint):
+        return (checkpoint.audio_weight_bytes, checkpoint.audio_slot_bytes)
+    return (0, 0)
 _GRAPH_BYTES = 4 << 30
 
 
@@ -92,6 +117,15 @@ class Gemma4Parameters(RecipeParameters):
         supported_dtypes=("fp8", "bf16"),
         bf16_rank_costs_fn=_gemma4_bf16_rank_costs,
     )
+    language_model_only: bool = param(
+        False,
+        flag="--language-model-only",
+        group="advanced options",
+        enabled_fn=lambda _group, ctx: ctx.checkpoint is None or _audio_bytes(ctx.checkpoint) != (0, 0),
+        scope=ParameterScope.COMBINE,
+        help="prepare no audio encoder and reject audio inputs; its weights and feature arena become KV pages",
+        status_label=lambda v: "language model only" if v else None,
+    )
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
@@ -99,6 +133,38 @@ class Gemma4Parameters(RecipeParameters):
             raise UsageError(
                 "Gemma 4 circular sliding-window KV does not support --packed-prefill or --mixed-prefill"
             )
+        if (
+            self.language_model_only
+            and context.checkpoint is not None
+            and _audio_bytes(context.checkpoint) == (0, 0)
+        ):
+            raise UsageError(f"--language-model-only: {context.alias} prepares no separable audio encoder")
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if not self.language_model_only:
+            audio_weight_bytes, _ = _audio_bytes(context.checkpoint)
+            weights_bytes += audio_weight_bytes
+        return weights_bytes
+
+    def adjust_rank_costs(self, costs: RankCosts, context: ParameterContext) -> RankCosts:
+        costs = super().adjust_rank_costs(costs, context)
+        if not self.language_model_only:
+            _, audio_slot_bytes = _audio_bytes(context.checkpoint)
+            if audio_slot_bytes:
+                slots = audio_capacity((context.root or self).max_concurrency)
+                costs = replace(costs, graph_bytes=costs.graph_bytes + slots * audio_slot_bytes)
+        return costs
+
+    def capacity_relief_options(self, attempt, context: ParameterContext) -> list[str]:
+        options = super().capacity_relief_options(attempt, context)
+        if (
+            not self.language_model_only
+            and _audio_bytes(context.checkpoint) != (0, 0)
+            and attempt(replace(self, language_model_only=True)) is not None
+        ):
+            options.append("--language-model-only")
+        return options
 
 
 def _assistant_for(snapshot, checkpoint):
@@ -186,11 +252,28 @@ def usage(prepared):
 
 
 def inspect_replacement(metadata, replacement):
-    """Reject a replacement checkpoint whose custom modeling semantics would be ignored."""
-    del replacement
-    from .config import validate_modeling_overrides
+    """Validate custom modeling overrides and derive per-rank audio byte budgets from ``config.json``."""
+    from .config import (
+        AUDIO_MAX_TOKENS,
+        AudioConfig,
+        expected_audio_tensor_specs,
+        has_supported_audio_config,
+        validate_modeling_overrides,
+    )
 
-    validate_modeling_overrides(json.loads((metadata / "config.json").read_text()))
+    raw = json.loads((metadata / "config.json").read_text(encoding="utf-8"))
+    validate_modeling_overrides(raw)
+    if has_supported_audio_config(raw):
+        audio_cfg = AudioConfig.from_dict(raw)
+        weight_bytes = sum(math.prod(shape) * 2 for shape in expected_audio_tensor_specs(audio_cfg).values())
+        slot_bytes = AUDIO_MAX_TOKENS * audio_cfg.text_hidden_size * 2
+    else:
+        weight_bytes = 0
+        slot_bytes = 0
+    if _audio_bytes(replacement) == (weight_bytes, slot_bytes):
+        return None
+    values = {f.name: getattr(replacement, f.name) for f in fields(Checkpoint)}
+    return Gemma4Checkpoint(**values, audio_weight_bytes=weight_bytes, audio_slot_bytes=slot_bytes)
 
 
 RECIPE = Recipe(
@@ -210,7 +293,7 @@ RECIPE = Recipe(
         frequency_penalty=0.0,
     ),
     checkpoints=(
-        Checkpoint(
+        Gemma4Checkpoint(
             alias="gemma-4-e2b",
             repository="google/gemma-4-E2B-it",
             revision="3e22461f65e89153144f8adb70e3b8c2cc9845a7",
@@ -220,8 +303,10 @@ RECIPE = Recipe(
             draft_bytes=157_559_816,
             ranks=_E2B_RANKS,
             plain_ranks=_E2B_RANKS,
+            audio_weight_bytes=_E2B_AUDIO_WEIGHT_BYTES,
+            audio_slot_bytes=_E2B_AUDIO_SLOT_BYTES,
         ),
-        Checkpoint(
+        Gemma4Checkpoint(
             alias="gemma-4-e4b",
             repository="google/gemma-4-E4B-it",
             revision="ee0ef6023621cff504d758262d4e04895a5af4a2",
@@ -231,6 +316,8 @@ RECIPE = Recipe(
             draft_bytes=159_132_680,
             ranks=_E4B_RANKS,
             plain_ranks=_E4B_RANKS,
+            audio_weight_bytes=_E4B_AUDIO_WEIGHT_BYTES,
+            audio_slot_bytes=_E4B_AUDIO_SLOT_BYTES,
         ),
         Checkpoint(
             alias="gemma-4-12b",
@@ -265,7 +352,7 @@ RECIPE = Recipe(
             ranks=_31B_RANKS,
             plain_ranks=_31B_RANKS,
         ),
-        Checkpoint(
+        Gemma4Checkpoint(
             alias="gemma-4-e4b-nvfp4",
             repository="unsloth/gemma-4-E4B-it-NVFP4",
             revision="1c363766fcfe575ac17a6d544963201a0d9b24c3",
@@ -275,6 +362,8 @@ RECIPE = Recipe(
             draft_bytes=159_132_680,
             ranks=_E4B_RANKS,
             plain_ranks=_E4B_RANKS,
+            audio_weight_bytes=_E4B_AUDIO_WEIGHT_BYTES,
+            audio_slot_bytes=_E4B_AUDIO_SLOT_BYTES,
         ),
         Checkpoint(
             alias="gemma-4-12b-nvfp4",

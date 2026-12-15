@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepare a single- or multi-rank Gemma 4 text and Assistant MTP graph catalog."""
+"""Prepare a single- or multi-rank Gemma 4 text, E2B/E4B audio, and Assistant MTP graph catalog."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
 from pathlib import Path
@@ -12,7 +12,9 @@ from types import SimpleNamespace
 
 import torch
 
+from ignition.components.vision_state import AudioState, PrefillAudioInputs
 from ignition.components.capacity import (
+    audio_capacity,
     serving_modes,
     batch_capacities,
     prefill_capacities,
@@ -77,11 +79,15 @@ from ignition.preparation.model import PreparedModel
 from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
-from ignition.preparation.tuning_replicas import TuningReplica
 from ignition.progress import phase
 
-from .frontend import chat_template_asset
-from .config import PAGE_TOKENS
+from .audio import (
+    AudioGraphInputs,
+    Gemma4AudioEncoder,
+    PreparedAudioGeneration,
+)
+from .frontend import audio_frontend_settings, chat_template_asset
+from .config import AUDIO_FRAME_CAPACITIES, AUDIO_MAX_TOKENS, PAGE_TOKENS
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch, SoftcappedResume
 from .pool import ContinuationPool, continuation_layout, page_bytes, resolve_kv_dtype
@@ -114,6 +120,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill.enabled
+
+    @property
+    def language_model_only(self) -> bool:
+        return self.parameters.language_model_only
 
     @property
     def packed_prefill_shapes(self) -> tuple[tuple[int, int, int], ...]:
@@ -384,6 +394,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             shard=shard,
             progress=progress,
             draft_checkpoint=draft_checkpoint,
+            language_model_only=config.language_model_only,
         )
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
@@ -455,6 +466,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             "vocabulary_runtime": vocabulary_collective,
             "coordinator": coordinator,
         }
+        audio_config = weights.config.audio if weights.audio is not None else None
+        audio_fe = audio_frontend_settings(snapshot, audio_config) if audio_config is not None else None
+        audio_slots = audio_capacity(config.max_active) if audio_config is not None else 0
+        audio_frame_capacities = AUDIO_FRAME_CAPACITIES if audio_config is not None else ()
         identity_payload = {
             "architecture": weights.config.architecture,
             "config": weights.config.text,
@@ -462,8 +477,16 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             "headers": [s.header_sha256 for s in manifest.shards],
             "world_size": shard.world_size,
             "sliding_storage": "circular",
-            "contract": "gemma4.graph-inputs.v1",
+            "contract": (
+                "gemma4.graph-inputs.v1" if audio_config is None else "gemma4.graph-inputs.audio.v1"
+            ),
         }
+        if audio_config is not None:
+            identity_payload["audio"] = {
+                "audio_slots": audio_slots,
+                "config": asdict(audio_config),
+                "frame_capacities": audio_frame_capacities,
+            }
         if config.kv_cache_dtype != "fp8":
             identity_payload["kv_cache_dtype"] = config.kv_cache_dtype
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True).encode()).hexdigest()
@@ -489,6 +512,23 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         examples = {}
         arena = ScratchArena(device)
         session.register_scratch(arena)
+        audio_state = audio_inputs = audio_prefill = None
+        if audio_config is not None:
+            audio_inputs = AudioGraphInputs.allocate(
+                max(audio_frame_capacities),
+                device,
+                mel_bins=audio_config.input_mel_bins,
+            )
+            audio_prefill = PrefillAudioInputs.allocate(config.prefill_chunk_size, device)
+            audio_state = AudioState(
+                inputs,
+                audio_prefill,
+                requests,
+                audio_token=audio_config.audio_token_id,
+                features=AUDIO_MAX_TOKENS,
+                hidden=weights.config.hidden,
+                audio_slots=audio_slots,
+            )
         buffers = dict(
             inputs.buffers(),
             **commands.buffers(),
@@ -500,6 +540,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             frame_index=frame,
             submission_sequence=sequence,
             **completion.buffers(),
+            **({} if audio_state is None else {**audio_inputs.buffers(), **audio_prefill.buffers()}),
         )
         speculation = None
         if drafting:
@@ -544,6 +585,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         + (len(batch_sizes) if False in modes else 0)
         + len(config.speculative_shapes)
         + len(config.mixed_shapes)
+        + len(audio_frame_capacities)
     )
     with phase(progress, "Construct graph catalog", total=count) as stage:
         def add(name, forward, kind, rows, tokens_count, fields, *, enabled=False, packed=0, prefill=0):
@@ -576,6 +618,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                         name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
                         m = Metadata.allocate(capacity, rows, blocks, device)
                         scratch = Scratch.allocate(capacity, rows, weights.config, shard=shard, device=device, examples=examples)
+                        prefill_audio = audio_state if mode == "prefill" else None
                         decoder = PreparedDecoder(
                             mode_weights,
                             scratch,
@@ -583,6 +626,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             pool,
                             mode=mode,
                             scoring=scoring if graph_kind == "scored_prefill" else None,
+                            audio_state=prefill_audio,
                             runtime=_graph_all_reduce_runtime(kind=mode, tokens=capacity, collective=collective, prefill_collective=prefill_collective),
                             vocabulary_runtime=vocabulary_collective,
                             coordinator=coordinator,
@@ -592,7 +636,15 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             examples=examples,
                             sample=sample,
                         )
-                        batch = PreparedBatch(inputs, requests, m, mode=mode, shard=weights.shard, pool=pool)
+                        batch = PreparedBatch(
+                            inputs,
+                            requests,
+                            m,
+                            mode=mode,
+                            shard=weights.shard,
+                            pool=pool,
+                            validate_prefill=None if prefill_audio is None else prefill_audio.validate_prefill,
+                        )
                         forward = PreparedGeneration(
                             decoder,
                             batch,
@@ -614,7 +666,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                             graph_kind,
                             rows,
                             capacity if mode == "prefill" else 1,
-                            forward_inputs,
+                            (*forward_inputs, *(audio_prefill.buffers() if prefill_audio is not None else ())),
                             enabled=enabled,
                         )
             for batch_rows, req_tokens, packed_tokens in config.packed_prefill_shapes:
@@ -775,6 +827,20 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
                 enabled=enabled,
                 prefill=prefill_tokens,
             )
+        audio_owners = ()
+        if audio_state is not None:
+            audio_fields = (*audio_inputs.buffers(), "audio_feature_slot")
+            audio_owners = tuple(Gemma4AudioEncoder(weights.audio, frame_capacity=cap) for cap in reversed(audio_frame_capacities))
+            for encoder in audio_owners:
+                add(
+                    f"audio{encoder.frame_capacity}",
+                    PreparedAudioGeneration(encoder, audio_inputs, audio_state, completion, frame, sequence),
+                    "audio",
+                    1,
+                    encoder.frame_capacity,
+                    audio_fields,
+                    enabled=None,
+                )
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
         for enabled in modes:
             mode_weights = weights if enabled else replace(weights, draft=None)
@@ -855,7 +921,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         retain_graphs=config.retain_graphs,
         materialize=materialize,
         warmup_storage=core_storage,
-        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "init", "restore", "snapshot"),
+        compile_kinds=("prefill", "terminal_prefill", "scored_prefill", "decode", "resume", "speculative", "mixed", "init", "restore", "snapshot", "audio"),
     )
     session.freeze()
     pool.clear_for_preparation()
@@ -895,11 +961,22 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         state_rows=state_rows,
         snapshots=snapshots,
         page_tokens=PAGE_TOKENS,
-        frontend=prepare_frontend(snapshot, eos_token_ids=eos_ids),
+        frontend=prepare_frontend(
+            snapshot,
+            eos_token_ids=eos_ids,
+            audio=audio_fe,
+        ),
         sampling_defaults=RECIPE.sampling_defaults.as_dict(),
         assets=assets,
         model_contract=prepare_contract(
-            signatures, buffers, pool, vocabulary=vocabulary, world_size=shard.world_size, mtp=drafting
+            signatures,
+            buffers,
+            pool,
+            vocabulary=vocabulary,
+            world_size=shard.world_size,
+            mtp=drafting,
+            audio_config=audio_config,
+            audio_slots=audio_slots,
         ),
     )
     if drafting:
@@ -936,6 +1013,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         headroom_bytes=config.headroom_bytes,
         tuning=tuning,
         compiled_decoder=config.compile_decoder,
+        **({} if audio_state is None else {"audio_feature_bytes": audio_state.arena.nbytes}),
     )
     if drafting:
         memory.update(
@@ -951,7 +1029,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             seen_ids.add(id(res))
             close_resources.append(res)
     return PreparedModel(
-        rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'ple', 'draft'),
+        rebuild_weights=declare_weights(weights, components=('embedding', 'norm', 'head', 'ple', 'draft', 'audio'),
             aliases=(('weights.head', 'weights.embedding'),) if weights.head is weights.embedding else ()),
         device=device_id,
         graphs=graphs,
@@ -965,7 +1043,7 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
         close_resources=tuple(close_resources),
         export_zero_ranges=(
             *(() if scoring is None else scoring.zero_ranges()),
-            *storage_ranges([arena.tensor]),
+            *storage_ranges([arena.tensor, *(() if audio_state is None else (audio_state.arena,))]),
             *completion.zero_ranges(),
         ),
         resources=(
@@ -987,6 +1065,10 @@ def prepare_rank(snapshot, config, *, rank=0, group=None, progress=None, core_st
             prefill_collective,
             vocabulary_collective,
             speculation,
+            audio_state,
+            audio_inputs,
+            audio_prefill,
+            audio_owners,
         ),
     )
 

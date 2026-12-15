@@ -1,3 +1,13 @@
+[ ] Qualify Gemma 4 native audio input beyond SM120 TP1 (`gemma-4-e2b` BF16,
+    `gemma-4-e2b --language-model-only`, and `gemma-4-e4b-nvfp4` with Assistant
+    MTP are qualified on SM120 TP1): run signed export and native `flare run`
+    serving for `gemma-4-e4b` BF16, SM121/GB10, SM103, TP>1, concurrent packed
+    prefill with audio (blocked while Gemma 4 circular sliding-window KV
+    rejects `--packed-prefill` and `--mixed-prefill`), and simultaneous
+    Gemma 4 vision + audio in one request (blocked until E2B/E4B vision towers
+    are supported). Close when those configurations pass parity and serving
+    checks.
+
 [ ] Complete GPU core export and native `flare run` replay for remaining
     unqualified recipes: Step-5 (uncompressed and CSF `scale_scratch`), Ergo,
     Gemma 4, Inkling 2, Muse Spark, MiniMax M3 (uncompressed and CSF), MiMo V2

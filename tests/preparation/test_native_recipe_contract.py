@@ -50,7 +50,7 @@ def _vision_buffers(recipe):
     return values
 
 
-def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completion_capacity=None):
+def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completion_capacity=None, audio_config=None):
     from dataclasses import replace
     from ignition.parameters import MixedPrefillParameters, SpeculationParameters
 
@@ -109,12 +109,31 @@ def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completi
     if vision_buffers:
         from ignition.components.vision_state import PrefillVisionInputs
         buffers.update(PrefillVisionInputs.allocate(config.prefill_chunk_size, "cpu").buffers())
+    audio_buffers = {}
+    if audio_config is not None:
+        from ignition.components.vision_state import PrefillAudioInputs
+        from hyperflare_recipes.recipes.gemma4.audio import AudioGraphInputs
+
+        prefill_audio = PrefillAudioInputs.allocate(config.prefill_chunk_size, "cpu").buffers()
+        audio_buffers = {
+            **AudioGraphInputs.allocate(3000, "cpu", mel_bins=audio_config.input_mel_bins).buffers(),
+            "audio_feature_slot": prefill_audio["audio_feature_slot"],
+        }
+        buffers.update(audio_buffers)
+        buffers.update(prefill_audio)
     from hyperflare_recipes.components.prompt_logprobs import PromptOutputs
     buffers.update(PromptOutputs(config.prefill_chunk_size, "cpu").buffers())
     signatures = {}
 
     def add(kind, batch, width, *, packed=0, drafts=None, confidence=0, prefill=0, enabled=None):
-        fields = list(c.text_inputs(kind)) if kind != "vision" else list(vision_buffers)
+        if kind == "vision":
+            fields = list(vision_buffers)
+        elif kind == "audio":
+            fields = list(audio_buffers)
+        else:
+            fields = list(c.text_inputs(kind))
+            if audio_config is None:
+                fields = [f for f in fields if f not in ("audio_token_indices", "audio_feature_slot")]
         if recipe == "deepseek41" and kind != "vision":
             row_fields = ["request_state_rows", "row_slot_ids", "row_generations", "live_rows"]
             if kind in ("init", "restore", "snapshot"):
@@ -134,13 +153,19 @@ def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completi
             fields.append("speculative_prefix_limits")
         packed_fields = (
             "vision_token_indices", "vision_left", "vision_right",
+            "audio_token_indices",
             "lookahead_token_ids", "prompt_target_tokens",
         )
-        scalar_fields = ("vision_slot", "vision_generation", "vision_feature_slot", "prefill_row")
+        scalar_fields = (
+            "vision_slot", "vision_generation", "vision_feature_slot",
+            "audio_feature_slot", "prefill_row",
+        )
         int32_fields = (
             "speculative_prefix_limits", "prefill_row", "lookahead_query_lengths",
             "vision_slot", "vision_feature_slot", "vision_token_indices",
-            "vision_left", "vision_right", "prompt_target_tokens",
+            "vision_left", "vision_right",
+            "audio_feature_slot", "audio_token_indices",
+            "prompt_target_tokens",
         )
         for field in fields:
             if field not in buffers:
@@ -196,6 +221,15 @@ def _recipe_metadata(recipe, *, all_variants=True, config_options=None, completi
         kwargs["draft_lag"] = None
     if "frontend" in arguments:
         kwargs["frontend"] = importlib.import_module(f"hyperflare_recipes.recipes.{recipe}.frontend").FRONTEND
+    if audio_config is not None:
+        from hyperflare_recipes.recipes.gemma4.config import AUDIO_FRAME_CAPACITIES
+
+        for tokens in getattr(config, "prefill_capacities", prefill_capacities(config.prefill_chunk_size)):
+            add("terminal_prefill", 1, tokens)
+        for frames in AUDIO_FRAME_CAPACITIES:
+            add("audio", 1, frames)
+        kwargs["audio_config"] = audio_config
+        kwargs["audio_slots"] = min(capacity, 4)
     if vision_buffers:
         add("vision", 1, 1)
     contract = module.prepare(signatures, buffers, pool, **kwargs)
@@ -357,4 +391,29 @@ def test_native_capacity_one_omits_survival_without_narrowing_state_row_storage(
     assert fields["request_state_rows"] == [4, 8]
     assert "completion_speculative_survival" not in fields
     assert all(graph["kind"] != "speculative" for graph in manifest["graphs"])
+    _require_contract_validator()(manifest, json.dumps(contract))
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_gemma4_audio_enabled_catalog_passes_native_contract_validation(mtp):
+    from dataclasses import replace
+    from tests.recipes.test_gemma4 import _e2b_raw
+    from tests.recipes.test_gemma4_audio import _with_audio
+    from hyperflare_recipes.recipes.gemma4.config import ModelConfig
+    from hyperflare_recipes.recipes.gemma4.recipe import RECIPE
+
+    model_cfg = ModelConfig.from_dict(_with_audio(_e2b_raw()))
+    assert model_cfg.audio is not None
+    config_options = None if mtp else dict(
+        parameters=replace(RECIPE.parameters, speculation=None),
+        draft_checkpoint=None,
+    )
+    _, contract, manifest = _recipe_metadata("gemma4", config_options=config_options, audio_config=model_cfg.audio)
+    kinds = {graph["kind"] for graph in manifest["graphs"]}
+    assert {
+        "init", "restore", "snapshot", "resume",
+        "prefill", "terminal_prefill", "scored_prefill", "decode", "audio",
+    } <= kinds
+    assert ("speculative" in kinds) is mtp
+    assert contract["audio"]["frame_capacities"] == [256, 1000, 3000]
     _require_contract_validator()(manifest, json.dumps(contract))

@@ -6,6 +6,7 @@
 from dataclasses import dataclass
 import fnmatch
 import json
+import math
 from pathlib import Path
 import re
 
@@ -28,6 +29,13 @@ ASSISTANT_REPOSITORIES = {
 }
 DRAFT_DIRECTORY = "assistant"
 PAGE_TOKENS = 128
+AUDIO_MEL_BINS = 128
+AUDIO_TOKEN_ID = 258881
+AUDIO_MAX_TOKENS = 750
+AUDIO_MAX_CLIPS = 4
+AUDIO_FRAME_CAPACITIES = (256, 1000, 3000)
+AUDIO_WEIGHT_PREFIX = "model.audio_tower"
+EMBED_AUDIO_WEIGHT_PREFIX = "model.embed_audio"
 
 
 _PER_LAYER_OVERRIDE_KEYS = frozenset({"head_dim", "num_key_value_heads"})
@@ -313,6 +321,262 @@ class DraftConfig:
         return 1.0 / (theta ** (torch.arange(0, dim, 2, device=device, dtype=torch.float32) / dim))
 
 
+def _finite_float(value, name: str, *, positive: bool = False) -> float:
+    if type(value) not in (int, float):
+        raise ValueError(f"Gemma 4 audio {name} must be a finite number, got {value!r}")
+    result = float(value)
+    if not math.isfinite(result) or (positive and not result > 0.0):
+        qualifier = "positive finite" if positive else "finite"
+        raise ValueError(f"Gemma 4 audio {name} must be {qualifier}, got {value!r}")
+    return result
+
+
+@dataclass(frozen=True)
+class AudioConfig:
+    """Structural configuration for the Gemma 4 USM Conformer audio tower and projector."""
+
+    hidden_size: int
+    num_hidden_layers: int
+    num_attention_heads: int
+    subsampling_conv_channels: tuple[int, int]
+    conv_kernel_size: int
+    residual_weight: float
+    attention_chunk_size: int
+    attention_context_left: int
+    attention_logit_cap: float
+    attention_invalid_logits_value: float
+    use_clipped_linears: bool
+    rms_norm_eps: float
+    gradient_clipping: float
+    output_proj_dims: int
+    text_hidden_size: int
+    audio_token_id: int = AUDIO_TOKEN_ID
+    boa_token_id: int | None = None
+    eoa_token_id: int | None = None
+    input_mel_bins: int = AUDIO_MEL_BINS
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "AudioConfig":
+        """Parse ``audio_config`` and audio token metadata from a checkpoint ``config.json`` dict."""
+        audio = raw.get("audio_config")
+        if not isinstance(audio, dict):
+            raise ValueError("Gemma 4 audio preparation requires an audio_config dictionary")
+        text = raw.get("text_config")
+        if not isinstance(text, dict) or type(text.get("hidden_size")) is not int or text["hidden_size"] <= 0:
+            raise ValueError("Gemma 4 audio_config requires a text_config with positive integer hidden_size")
+        text_hidden_size = text["hidden_size"]
+        vocab_size = text.get("vocab_size")
+        if audio.get("model_type") != "gemma4_audio":
+            raise ValueError(f"unsupported Gemma 4 audio model_type: {audio.get('model_type')!r}")
+        hidden_act = audio.get("hidden_act", "silu")
+        if hidden_act != "silu":
+            raise ValueError(f"unsupported Gemma 4 audio hidden_act: {hidden_act!r}")
+        for name in (
+            "hidden_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "conv_kernel_size",
+            "attention_chunk_size",
+            "output_proj_dims",
+        ):
+            value = audio.get(name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"Gemma 4 audio_config requires a positive integer {name}")
+        if audio["hidden_size"] % 2 != 0:
+            raise ValueError("Gemma 4 audio hidden_size must be even")
+        if audio["hidden_size"] % audio["num_attention_heads"] != 0:
+            raise ValueError("Gemma 4 audio hidden_size must be divisible by num_attention_heads")
+        input_feat_size = audio.get("input_feat_size")
+        if input_feat_size is not None and (
+            type(input_feat_size) is not int or input_feat_size != AUDIO_MEL_BINS
+        ):
+            raise ValueError(
+                f"unsupported Gemma 4 audio input_feat_size: {input_feat_size!r} (expected {AUDIO_MEL_BINS})"
+            )
+        channels = audio.get("subsampling_conv_channels")
+        if (
+            not isinstance(channels, (list, tuple))
+            or len(channels) != 2
+            or any(type(c) is not int or c <= 0 for c in channels)
+        ):
+            raise ValueError("Gemma 4 audio subsampling_conv_channels must contain two positive integers")
+        context_left = audio.get("attention_context_left", 13)
+        context_right = audio.get("attention_context_right", 0)
+        if type(context_left) is not int or context_left < 2:
+            raise ValueError("Gemma 4 audio attention_context_left must be an integer >= 2")
+        if type(context_right) is not int or context_right != 0:
+            raise ValueError(
+                f"Gemma 4 audio requires causal attention_context_right == 0, got {context_right!r}"
+            )
+        if audio["attention_chunk_size"] != context_left - 1:
+            raise ValueError(
+                "Gemma 4 audio requires attention_chunk_size == attention_context_left - 1 "
+                f"(got chunk_size={audio['attention_chunk_size']}, context_left={context_left})"
+            )
+        logit_cap = _finite_float(audio.get("attention_logit_cap", 50.0), "attention_logit_cap", positive=True)
+        rms_norm_eps = _finite_float(audio.get("rms_norm_eps", 1e-6), "rms_norm_eps", positive=True)
+        gradient_clipping = _finite_float(audio.get("gradient_clipping", 1e10), "gradient_clipping", positive=True)
+        residual_weight = _finite_float(audio.get("residual_weight", 0.5), "residual_weight")
+        invalid_logits_value = _finite_float(
+            audio.get("attention_invalid_logits_value", -1.0e9), "attention_invalid_logits_value"
+        )
+        audio_token_id = raw.get("audio_token_id", AUDIO_TOKEN_ID)
+        boa_token_id = raw.get("boa_token_id")
+        eoa_token_id = raw["eoa_token_id"] if raw.get("eoa_token_id") is not None else raw.get("eoa_token_index")
+        if type(audio_token_id) is not int or audio_token_id < 0:
+            raise ValueError("Gemma 4 audio_token_id must be a nonnegative integer")
+        if boa_token_id is not None and (type(boa_token_id) is not int or boa_token_id < 0):
+            raise ValueError("Gemma 4 boa_token_id must be a nonnegative integer when set")
+        if eoa_token_id is not None and (type(eoa_token_id) is not int or eoa_token_id < 0):
+            raise ValueError("Gemma 4 eoa_token_id must be a nonnegative integer when set")
+        if (boa_token_id is None) != (eoa_token_id is None):
+            raise ValueError("Gemma 4 boa_token_id and eoa_token_id must either both be set or both be omitted")
+        token_ids = (audio_token_id,) if boa_token_id is None else (audio_token_id, boa_token_id, eoa_token_id)
+        if len(set(token_ids)) != len(token_ids):
+            raise ValueError("Gemma 4 audio_token_id, boa_token_id, and eoa_token_id must be pairwise distinct")
+        if type(vocab_size) is int and vocab_size > 0 and any(tid >= vocab_size for tid in token_ids):
+            raise ValueError("Gemma 4 audio token IDs must be strictly less than text_config.vocab_size")
+        use_clipped_linears = audio.get("use_clipped_linears", True)
+        if type(use_clipped_linears) is not bool:
+            raise ValueError("Gemma 4 audio use_clipped_linears must be a boolean")
+        return cls(
+            hidden_size=audio["hidden_size"],
+            num_hidden_layers=audio["num_hidden_layers"],
+            num_attention_heads=audio["num_attention_heads"],
+            subsampling_conv_channels=(channels[0], channels[1]),
+            conv_kernel_size=audio["conv_kernel_size"],
+            residual_weight=residual_weight,
+            attention_chunk_size=audio["attention_chunk_size"],
+            attention_context_left=context_left,
+            attention_logit_cap=logit_cap,
+            attention_invalid_logits_value=invalid_logits_value,
+            use_clipped_linears=use_clipped_linears,
+            rms_norm_eps=rms_norm_eps,
+            gradient_clipping=gradient_clipping,
+            output_proj_dims=audio["output_proj_dims"],
+            text_hidden_size=text_hidden_size,
+            audio_token_id=audio_token_id,
+            boa_token_id=boa_token_id,
+            eoa_token_id=eoa_token_id,
+        )
+
+    @property
+    def head_dim(self) -> int:
+        return self.hidden_size // self.num_attention_heads
+
+    @property
+    def max_past_horizon(self) -> int:
+        return self.attention_context_left - 1
+
+    @property
+    def context_size(self) -> int:
+        return self.attention_chunk_size + self.max_past_horizon
+
+    @property
+    def subsample_proj_input_dim(self) -> int:
+        return (self.input_mel_bins // 4) * self.subsampling_conv_channels[1]
+
+    def output_tokens_for_frames(self, mel_frames: int) -> int:
+        """Return the subsampled soft-token length produced by two stride-2 Conv2d layers."""
+        if mel_frames <= 0:
+            return 0
+        return (mel_frames + 3) // 4
+
+
+def has_supported_audio_config(raw: dict) -> bool:
+    """Return True iff ``raw`` declares a supported Gemma 4 Conformer ``gemma4_audio`` tower."""
+    audio = raw.get("audio_config")
+    return isinstance(audio, dict) and audio.get("model_type") == "gemma4_audio"
+
+
+def walk_audio_weights(config: AudioConfig, emit) -> dict:
+    """Walk the Gemma 4 audio tower and embedder weight layout once, calling ``emit(name, shape)``."""
+    h = config.hidden_size
+    c0, c1 = config.subsampling_conv_channels
+    k = config.conv_kernel_size
+    ap = AUDIO_WEIGHT_PREFIX
+    ep = EMBED_AUDIO_WEIGHT_PREFIX
+
+    def clipped(prefix: str, out_features: int, in_features: int) -> dict:
+        weight = emit(f"{prefix}.linear.weight", (out_features, in_features))
+        if not config.use_clipped_linears:
+            return {"weight": weight}
+        return {
+            "weight": weight,
+            "input_min": emit(f"{prefix}.input_min", ()),
+            "input_max": emit(f"{prefix}.input_max", ()),
+            "output_min": emit(f"{prefix}.output_min", ()),
+            "output_max": emit(f"{prefix}.output_max", ()),
+        }
+
+    def ffn(prefix: str) -> dict:
+        return {
+            "pre_norm": emit(f"{prefix}.pre_layer_norm.weight", (h,)),
+            "ffw1": clipped(f"{prefix}.ffw_layer_1", h * 4, h),
+            "ffw2": clipped(f"{prefix}.ffw_layer_2", h, h * 4),
+            "post_norm": emit(f"{prefix}.post_layer_norm.weight", (h,)),
+        }
+
+    subsample = {
+        "conv0_weight": emit(f"{ap}.subsample_conv_projection.layer0.conv.weight", (c0, 1, 3, 3)),
+        "norm0_weight": emit(f"{ap}.subsample_conv_projection.layer0.norm.weight", (c0,)),
+        "conv1_weight": emit(f"{ap}.subsample_conv_projection.layer1.conv.weight", (c1, c0, 3, 3)),
+        "norm1_weight": emit(f"{ap}.subsample_conv_projection.layer1.norm.weight", (c1,)),
+        "input_proj_weight": emit(
+            f"{ap}.subsample_conv_projection.input_proj_linear.weight",
+            (h, config.subsample_proj_input_dim),
+        ),
+    }
+
+    layers = []
+    for layer_idx in range(config.num_hidden_layers):
+        lp = f"{ap}.layers.{layer_idx}"
+        sp = f"{lp}.self_attn"
+        cp = f"{lp}.lconv1d"
+        layers.append(
+            {
+                "ffn1": ffn(f"{lp}.feed_forward1"),
+                "norm_pre_attn": emit(f"{lp}.norm_pre_attn.weight", (h,)),
+                "attn": {
+                    "q_proj": clipped(f"{sp}.q_proj", h, h),
+                    "k_proj": clipped(f"{sp}.k_proj", h, h),
+                    "v_proj": clipped(f"{sp}.v_proj", h, h),
+                    "post_proj": clipped(f"{sp}.post", h, h),
+                    "relative_k_proj": emit(f"{sp}.relative_k_proj.weight", (h, h)),
+                    "per_dim_scale": emit(f"{sp}.per_dim_scale", (config.head_dim,)),
+                },
+                "norm_post_attn": emit(f"{lp}.norm_post_attn.weight", (h,)),
+                "lconv1d": {
+                    "pre_norm": emit(f"{cp}.pre_layer_norm.weight", (h,)),
+                    "linear_start": clipped(f"{cp}.linear_start", h * 2, h),
+                    "depthwise_conv": emit(f"{cp}.depthwise_conv1d.weight", (h, 1, k)),
+                    "conv_norm": emit(f"{cp}.conv_norm.weight", (h,)),
+                    "linear_end": clipped(f"{cp}.linear_end", h, h),
+                },
+                "ffn2": ffn(f"{lp}.feed_forward2"),
+                "norm_out": emit(f"{lp}.norm_out.weight", (h,)),
+            }
+        )
+
+    return {
+        "subsample": subsample,
+        "layers": layers,
+        "output_proj_weight": emit(f"{ap}.output_proj.weight", (config.output_proj_dims, h)),
+        "output_proj_bias": emit(f"{ap}.output_proj.bias", (config.output_proj_dims,)),
+        "embed_projection_weight": emit(
+            f"{ep}.embedding_projection.weight",
+            (config.text_hidden_size, config.output_proj_dims),
+        ),
+    }
+
+
+def expected_audio_tensor_specs(config: AudioConfig) -> dict[str, tuple[int, ...]]:
+    """Return the exact checkpoint safetensors key-to-shape map for ``config`` without importing torch."""
+    specs: dict[str, tuple[int, ...]] = {}
+    walk_audio_weights(config, lambda name, shape: specs.__setitem__(name, shape))
+    return specs
+
+
 @dataclass(frozen=True)
 class ModelConfig:
     architecture: str
@@ -320,6 +584,7 @@ class ModelConfig:
     text: dict
     quantization: dict
     draft: DraftConfig | None = None
+    audio: AudioConfig | None = None
 
     @classmethod
     def load(cls, snapshot):
@@ -421,8 +686,9 @@ class ModelConfig:
         softcap = text.get("final_logit_softcapping")
         if softcap is not None and not 0 < float(softcap):
             raise ValueError("Gemma 4 final_logit_softcapping must be positive when set")
-        provisional = cls(architecture, text_prefix, text, {})
-        return cls(architecture, text_prefix, text, _parse_quantization(raw, provisional))
+        audio = AudioConfig.from_dict(raw) if has_supported_audio_config(raw) else None
+        provisional = cls(architecture, text_prefix, text, {}, audio=audio)
+        return cls(architecture, text_prefix, text, _parse_quantization(raw, provisional), audio=audio)
 
     def validate_shard(self, shard) -> None:
         if shard.world_size not in (1, 2, 4):
