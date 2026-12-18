@@ -896,7 +896,7 @@ def _attention_sig(attn) -> tuple:
         bool(getattr(attn, "use_attn_micro_tiling", False)),
         supports_split_wo,
         getattr(getattr(attn, "output_projection", None), "scratch", None) is None,
-        int(getattr(getattr(attn, "output_projection", None), "workspace_nbytes", 0) or 0),
+        tuple(getattr(getattr(attn, "output_projection", None), "scratch_layout", ()) or ()),
     )
 
 
@@ -1004,7 +1004,6 @@ def _layer_structural_signature(
         experts_precision.get("a4_prefill") if isinstance(experts_precision, dict) else None,
         bool(getattr(experts, "has_parked_experts", False)),
         None if shared is None else type(shared).__name__,
-        int(getattr(shared, "workspace_nbytes", 0) or 0),
         int(getattr(getattr(shared, "up_projection", None), "workspace_nbytes", 0) or 0),
         int(getattr(getattr(shared, "down_projection", None), "workspace_nbytes", 0) or 0),
         int(getattr(getattr(shared, "down_projection", None), "streamk_nbytes", 0) or 0),
