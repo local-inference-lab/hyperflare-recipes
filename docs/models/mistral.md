@@ -4,10 +4,11 @@
   `mistralai/NemoChonk-Nano-95B-A7B-Preview@9cd610c3` (58.9 GiB stored /
   55.8 GiB sharded text and draft device bytes plus 3.11 GiB replicated vision
   weights per rank; 1.75 GiB draft weights; declared TP1, TP2, or TP4;
-  1,048,576-token context; 64-token logical pages;
+  1,048,576-token context; 64-token logical pages on TP1 (`128` on TP2 / `256`
+  on TP4 with DCP);
   `SamplingDefaults(temperature=1.0, top_p=1.0, top_k=-1, min_p=0.005)`
   verified from the model card). Default preparation targets concurrency 8 (max
-  16), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
+  64), 4,096-token prefill chunks, 4 image slots, and 3 causal MTP drafts
   (rectangular shapes capped at 64 tokens; opt-in up to 7 recurrent drafts via
   `--mtp-draft-tokens`).
 - **Backbone architecture and precision:** 72 sublayers (`n_layers=72`,
@@ -80,6 +81,15 @@
   BF16-to-FP32 target verification logits. Continuation rows persist GDP
   recurrent and convolution state, target partial KV pages, and two trailing
   shifted MTP KV and index pages for prefix snapshot and restore.
+- **Decode Context Parallelism (DCP):** On TP2/TP4 (`--no-context-parallel` to
+  disable), Sparse MQA and MTP shard KV and DSA index caches across ranks
+  (logical `page_tokens = 64 * world_size`). Candidate merging exchanges
+  4-byte float32 scores only (2× lower collective volume than 8-byte keys) with
+  a device gate skipping cross-rank merge when `max(pos) < topk` (`2048`). For
+  multi-slice prefill (`tokens > 256`) on single-host TP with
+  `stream_overlap=true`, Sparse MQA double-buffers slices across a high-priority
+  `"mistral5-dcp-comm"` side stream to overlap candidate/query all-gather and
+  LSE reduce-scatter with local selected attention.
 - **Frontend and tokenizer:** `hyperflare_recipes/recipes/mistral5/tokenizer.py`
   converts the checkpoint's Tekken v15 vocabulary (`tekken.json`, 262,144
   tokens) offline into a standard `tokenizers` JSON asset.
@@ -89,8 +99,8 @@
   `[THINK]`/`[/THINK]` reasoning markers, and `MAX_SIDE_PATCH_MERGE` plus
   `ROW_BROKEN` image layout (`[IMG]`, `[IMG_BREAK]`, `[IMG_END]`).
 - **Flags (`Mistral5Parameters`):** `--native-dense-activations`,
-  `--no-stream-overlap`, `--draft-head-quantization {nvfp4,mxfp8}`,
-  `--gdp-quantization {mxfp8}`, plus
+  `--no-stream-overlap`, `--no-context-parallel`,
+  `--draft-head-quantization {nvfp4,mxfp8}`, `--gdp-quantization {mxfp8}`, plus
   standard vision and speculation flags
   (`--language-model-only`, `--image-concurrency`, `--no-mtp`,
   `--mtp-draft-tokens`, `--speculative-token-capacity`).

@@ -23,6 +23,7 @@ from ignition.parameters import (
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_recipes.parameters import (
+    ContextParallelParameters,
     DraftQuantizationParameters,
     NativeDenseActivationsParameters,
     StreamOverlapParameters,
@@ -71,13 +72,14 @@ def _draft_head_bytes(fmt: str, world_size: int) -> int:
     raise ValueError(f"unsupported Mistral 5 draft head quantization format: {fmt!r}")
 
 
-def _rank_costs(state_row_bytes: int, page_bytes: int) -> RankCosts:
+def _rank_costs(state_row_bytes: int, page_bytes: int, *, ranks: int = 1) -> RankCosts:
     return RankCosts(
         state_row_bytes=state_row_bytes,
         page_bytes=page_bytes,
         graph_bytes=_GRAPH_BYTES,
         vision_bytes=_VISION_BYTES,
         vision_slot_bytes=_VISION_SLOT_BYTES,
+        page_tokens=64 * ranks if ranks > 1 else None,
     )
 
 
@@ -133,6 +135,7 @@ class Mistral5Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     stream_overlap: StreamOverlapParameters = StreamOverlapParameters()
+    context_parallel: ContextParallelParameters = ContextParallelParameters()
     draft_quantization: DraftQuantizationParameters = DraftQuantizationParameters(
         draft_head_choices=("nvfp4", "mxfp8"),
         draft_head_help_extra=(
@@ -233,21 +236,21 @@ RECIPE = Recipe(
     # Reserve continuation memory for the supported eight-token verification capacity (max_draft_tokens=7).
     ranks=MappingProxyType(
         {
-            1: _rank_costs(36_471_552, _SPECULATIVE_PAGE_BYTES),
-            2: _rank_costs(18_481_920, _SPECULATIVE_PAGE_BYTES),
-            4: _rank_costs(9_487_104, _SPECULATIVE_PAGE_BYTES),
+            1: _rank_costs(36_471_552, _SPECULATIVE_PAGE_BYTES, ranks=1),
+            2: _rank_costs(18_481_920, _SPECULATIVE_PAGE_BYTES, ranks=2),
+            4: _rank_costs(9_487_104, _SPECULATIVE_PAGE_BYTES, ranks=4),
         }
     ),
     plain_ranks=MappingProxyType(
         {
-            1: _rank_costs(28_754_176, _PLAIN_PAGE_BYTES),
-            2: _rank_costs(14_549_248, _PLAIN_PAGE_BYTES),
-            4: _rank_costs(7_446_784, _PLAIN_PAGE_BYTES),
+            1: _rank_costs(28_754_176, _PLAIN_PAGE_BYTES, ranks=1),
+            2: _rank_costs(14_549_248, _PLAIN_PAGE_BYTES, ranks=2),
+            4: _rank_costs(7_446_784, _PLAIN_PAGE_BYTES, ranks=4),
         }
     ),
     parameters=Mistral5Parameters(
         max_concurrency=8,
-        max_concurrency_limit=16,
+        max_concurrency_limit=64,
         prefill_chunk=4096,
         speculation=SpeculationParameters(
             draft_tokens=3,
