@@ -4,18 +4,29 @@
 
 """Block drafts conditioned on accepted target states, with sequential Markov logits."""
 
+from collections.abc import Mapping
 import dataclasses
 from weakref import WeakKeyDictionary
 
 import torch
 
+from hyperflare_recipes.components.ds41_mxfp4_megakernel import (
+    select_pool_workspace_owner as _select_pool_workspace_owner,
+)
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.host_embedding import HostRowGather
 from hyperflare_recipes.components.vocabulary import PreparedVocabularyProjection
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 from ignition.preparation.tuning import register_finalizer
 
-from .attention import AttentionGeometry, AttentionIndices, Rotary, collapse_rmsnorm, resolve_split_swa_h24
+from .attention import (
+    AttentionGeometry,
+    AttentionIndices,
+    Rotary,
+    collapse_rmsnorm,
+    layer_attention_heads,
+    resolve_split_swa_h24,
+)
 from .decoder import (
     PreparedLayer,
     _link_cute_megakernel_post_norm_layers,
@@ -100,8 +111,29 @@ class PreparedDraft:
                 num_rows=metadata.live_counts[:1], session=session, name=name + ".embedding"
             ).functional(session=session, dynamic_inputs=True)
             rotary = Rotary(weights.config, scratch.embedding.device)
+            _attn_scratch = getattr(scratch, "attention", None)
+            _q_buf = None if _attn_scratch is None else getattr(_attn_scratch, "query", None)
+            _default_q_heads = int(_q_buf.shape[1]) if _q_buf is not None else 0
+            _cfg_num_heads = int(weights.config.text.get("num_attention_heads", 64))
+            _cfg_head_dim = int(weights.config.text.get("head_dim", 512))
+            _cfg_o_groups = int(weights.config.text.get("o_groups", 8))
+            _draft_heads = tuple(
+                layer_attention_heads(
+                    layer.attention,
+                    default_heads=_default_q_heads,
+                    head_dim=_cfg_head_dim,
+                    heads_per_group=_cfg_num_heads // _cfg_o_groups,
+                )
+                for layer in weights.draft.layers
+                if isinstance(getattr(layer, "attention", None), Mapping)
+            )
+            _uniform_q_heads = (
+                _draft_heads[0]
+                if (_draft_heads and len(set(_draft_heads)) == 1)
+                else (min(_draft_heads) if _draft_heads else _default_q_heads)
+            )
             self.split_swa_h24 = resolve_split_swa_h24(
-                scratch=scratch,
+                num_q_heads=_uniform_q_heads,
                 tokens=metadata.positions.numel(),
                 mode="draft",
                 max_query_tokens=metadata.max_query_tokens,
@@ -238,10 +270,17 @@ class PreparedDraft:
             if self._mma_pads is not None
             else allocate_mma_pads(self.mma_pad_layouts, embedding.device)
         )
+        mega_pool_owner = _select_pool_workspace_owner(self.layers)
+        mega_workspace = (
+            mega_pool_owner.allocate_pool_workspace(embedding.device)
+            if mega_pool_owner is not None
+            else None
+        )
         for layer in self.layers:
             incoming, pre_mix, _, selection = layer(
                 incoming, pre_mix, metadata, indices, selection,
                 **({} if mma_pads is None else {"mma_pads": mma_pads}),
+                **({} if mega_workspace is None else {"mega_workspace": mega_workspace}),
             )
         residual, = incoming
         rows = metadata.starts.numel()
