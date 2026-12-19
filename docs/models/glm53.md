@@ -46,22 +46,79 @@ reasoning effort is `max`.
   concurrency; exported-core Layer-3 qualification and A/B timing remain open
   in [docs/TODO.txt](../TODO.txt).
 - `--steering-sidecar PATH`: loads steering directions from a safetensors
-  sidecar. Schema v2 supports rank 1..3 orthonormal write bases, scalar or
-  per-direction vector `strength` with entries `<= 2.0`, and an optional unnormalized `read_basis`
-  for reduced-output reads (`post_o_proj`). Projections are scaled per request
-  by `core_parameters.steering_scale` in `[0, 1]`. Projection-input reads
-  (`pre_o_proj`) are designed, not implemented, and are rejected during sidecar
-  loading. Schema-v2 `post_o_proj` has CPU and component-level SM120 coverage.
+  sidecar. Schema v2 supports rank 1..3 orthonormal write bases and scalar or
+  per-direction vector `strength` (vector entries at most 2.0). Both read sites
+  use `core_parameters.steering_scale` in `[0, 1]`, defaulting to zero.
+  - `post_o_proj` (default) reads the reduced attention output using the write
+    basis or an optional unnormalized `read_basis` of the same shape.
+  - In a steering-only file, `pre_o_proj` requires `schema_version="2"`. Both
+    v2 and v3 require a `read_basis` for each `pre_o_proj` steering
+    layer. The checkpoint's `block_type` determines the width. KDA reads
+    `linear_num_heads * linear_head_dim`
+    (8,192) gated BF16 values and MLA reads `num_attention_heads * v_head_dim`
+    (16,384) expanded BF16 values. When KDA prefill uses fused MXFP8 encoding,
+    the gated norm writes both the encoded projection input and the BF16 values
+    for steering. Each head partition subtracts its contribution before the
+    existing output reduction. At TP2 and TP4 each
+    rank stores its read columns once in a contiguous persistent tensor with
+    storage offset zero so all ranks can bind one compiled forward. Row-sharded
+    attention uses the full basis for its own rows. Both paths use replicated
+    scale metadata. Disabled rows retain the projection output bits. BF16
+    rounding before reduction can differ from a single full-width projection.
+
+    `pre_o_proj` is implemented but not qualified for serving. CPU tests check
+    rank bindings and projection results, offline tests compile SM120 cubins,
+    and single-GPU SM120 CUDA tests (`FLARE_RUN_CUDA_TESTS=1`) cover compiled
+    forward reuse, `CUDAGraph` rebinding, cross-rank `pre_o_proj` AOT
+    rebinding, and functional dual-emit MXFP8 KDA steering. Multi-GPU TP2/TP4
+    reduction checks (`FLARE_RUN_TP_CUDA_TESTS=1`) and Layer-3 qualification
+    (`ignition export` and live `flare run` with a full GLM-5.3 checkpoint at
+    TP1, TP2 and TP4) remain open in [docs/TODO.txt](../TODO.txt).
+
+  Schema-v2 `post_o_proj` has CPU and component-level SM120 coverage.
   Independent qualification by `@k3wio` on `f80dadc9` passed SM120 TP1 and TP2
   `ignition export` and SM120 TP1 `--enable-offload` native `flare run`;
   `9e13ea1511` changes no steering implementation or test lines relative to
   that revision. Non-offload native serving, TP2 native serving, TP4, SM103,
   SM121, and rebuilding a preparation cache with a second sidecar remain open
-  in [docs/TODO.txt](../TODO.txt). The unimplemented design assigns
-  8,192-wide reads to hybrid KDA layers and 16,384-wide reads to MLA layers;
-  an implementation must derive those widths from each
-  checkpoint layer's `block_type` and complete exported-core qualification
-  before admission.
+  in [docs/TODO.txt](../TODO.txt).
+
+  Schema v3 Attention-LoRA (`format=flare-runtime-steering-v3`,
+  `schema_version=3`) targets any subset of decoder KDA `q_proj`, `k_proj`,
+  `v_proj`, `o_proj` and MLA `q_b_proj`, `kv_a_proj_with_mqa`, `o_proj`.
+  KDA gates and the MTP draft are outside the adapter. MLA preserves the
+  sparse indexer and its shared `q_a_proj` input; `kv_b_proj` is absorbed.
+  Supply FP32, FP16 or BF16 factors of rank 1..32 as `layers.L.PROJ.lora_a`
+  `[rank, input]` and `layers.L.PROJ.lora_b` `[output, rank]`. PEFT keys
+  end in `layers.L.self_attn.PROJ.lora_A.weight` and `lora_B.weight`
+  (optional `.default` before `.weight`). Each projection uses one naming
+  style. LoRA-only files also accept either v3 field alone, `format=3`,
+  `format=pt` or no schema header. Explicit formats and versions must agree.
+  If `lora_alpha` is present, the loader multiplies B by `lora_alpha / rank`
+  in FP32 before converting both factors to BF16. Set `scale_folded_into_b`
+  or `alpha_folded` to `true` to skip that multiplication. Both flags accept
+  `true` and `false` case-insensitively and must agree if both are present.
+
+  A single file can also include `layers.L.basis`, `layers.L.strength` and
+  `layers.L.read_basis` under the v2 rules. Mixed files require an explicit
+  `schema_version=3` or `format=flare-runtime-steering-v3`. The `read_site`
+  field applies only to steering. The file's SHA-256 identifies both sets of
+  weights. Both use the same per-token `core_parameters.steering_scale`.
+  Zero scale preserves projection bits. LoRA updates precede steering:
+  `pre_o_proj` reads the unchanged input and corrects each adapted partial,
+  while `post_o_proj` reads the reduced result.
+
+  Row owners use full factors and local token scales. At TP2 and TP4, head
+  owners use local B rows or `o_proj` A columns with full token scales.
+  MLA replicates `kv_a_proj_with_mqa` and adapts `q_b_proj` before query
+  absorption on the projection stream. KDA adapters for multiple Q/K/V
+  projections share one down projection. Fused MXFP8 prefill also writes
+  BF16 gated values when `o_proj` LoRA or `pre_o_proj` needs them.
+  Schema v3 has CPU, Triton-interpreter, and single-GPU SM120 CUDA coverage
+  (`FLARE_RUN_CUDA_TESTS=1`, including `QueryChain` auxiliary-stream graph
+  replay, cross-rank AOT guard rebinding, strided `CUDAGraph` replay, and
+  kernel parity/A-B), but is not qualified for serving. Layer-3 exported-core
+  and multi-GPU TP qualification remain open in [qualification](../TODO.txt).
 - `--no-context-parallel`, `--no-stream-overlap`, `--native-dense-activations`.
 
 ## Prefill context transport race

@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     import torch
     from b12x.moe.fused_moe import PreparedExperts
     from hyperflare_recipes.components.tiered_moe_offload import OffloadedLayerScales
+    from .lora import AttentionLoraSidecar
     from .steering import SteeringSidecar
 
 TEXT_PREFIX = "model.language_model"
@@ -55,6 +56,37 @@ class MTPWeights:
     draft_head: object | None = None
 
 
+def _load_sidecar(path, device, language, manifest, *, shard: TensorParallelShard = TensorParallelShard(0, 1)):
+    import hashlib
+    from safetensors.torch import load, save
+    from hyperflare_recipes.components.steering_header import is_schema_v3_sidecar, read_sidecar_bytes, read_sidecar_header
+    from .lora import AttentionLoraSidecar
+    from .recipe import pop_steering_tensors
+    from .steering import SteeringSidecar, projection_input_widths
+
+    def load_steering(image):
+        return SteeringSidecar.load(image, device, hidden_size=int(language.config.hidden_size),
+                                    pre_o_proj_widths=projection_input_widths(language), shard=shard)
+
+    # Dispatch, validate and hash the same image even if the file is replaced during preparation.
+    raw = read_sidecar_bytes(path)
+    metadata, header = read_sidecar_header(raw)
+    if not is_schema_v3_sidecar(metadata, header):
+        return load_steering(raw), None
+    tensors = load(raw)
+    directions = pop_steering_tensors(tensors)
+    adapter = AttentionLoraSidecar.parse(
+        tensors, metadata, hashlib.sha256(raw).digest(), config=language.config, manifest=manifest, shard=shard,
+        block_types=tuple(layer.block_type for layer in language.layers),
+    )
+    steering = None
+    if directions:
+        # Validate both namespaces before committing any persistent device storage.
+        fields = {"schema_version": "2", "read_site": metadata.get("read_site", "post_o_proj")}
+        steering = replace(load_steering(save(directions, metadata=fields)), sha256=adapter.sha256)
+    return steering, adapter.materialize(device)
+
+
 @dataclass(frozen=True)
 class ModelWeights:
     """One text rank's canonical modules and all packed decoder weights.
@@ -74,6 +106,7 @@ class ModelWeights:
     mtp: MTPWeights | None = None
     vision: object | None = None
     steering: SteeringSidecar | None = None
+    attention_lora: AttentionLoraSidecar | None = None
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, mtp=False, expert_activation="a4",
@@ -150,16 +183,10 @@ class ModelWeights:
                                     progress=progress if shard.rank == 0 else None,
                                     progress_label="Load vision weights") as loader:
                 vision = VisionWeights.load(tree.model.visual, loader)
-        steering = None
+        steering = attention_lora = None
         if steering_sidecar is not None:
-            from .steering import SteeringSidecar
-
-            steering = SteeringSidecar.load(
-                steering_sidecar,
-                device,
-                hidden_size=int(tree.model.language_model.config.hidden_size),
-                layer_count=len(tree.model.language_model.layers),
-            )
+            steering, attention_lora = _load_sidecar(steering_sidecar, device, tree.model.language_model, manifest,
+                                                      shard=shard)
         torch.cuda.synchronize(device)
         return cls(
             tree,
@@ -171,7 +198,14 @@ class ModelWeights:
             draft,
             vision,
             steering,
+            attention_lora,
         )
+
+
+def _validate_layer_types(layer_types):
+    if (not isinstance(layer_types, (list, tuple)) or len(layer_types) != 45
+            or any(kind not in ("linear_attention", "indexed_attention") for kind in layer_types)):
+        raise ValueError("GLM layer_types requires 45 entries of linear_attention or indexed_attention")
 
 
 class GlmWeightLoader(DirectWeightLoader):
@@ -196,9 +230,14 @@ class GlmWeightLoader(DirectWeightLoader):
         if (config.get("model_type") != "glm5_next"
                 or config.get("architectures") != ["Glm5NextForConditionalGeneration"]):
             raise ValueError("GLM weights require Glm5NextForConditionalGeneration")
+        raw_text = config.get("text_config")
+        if isinstance(raw_text, dict) and "layer_types" in raw_text:
+            _validate_layer_types(raw_text["layer_types"])
         from transformers.models.glm5_next.configuration_glm5_next import Glm5NextConfig
 
         text = Glm5NextConfig.from_dict(config).text_config.to_dict()
+        self.layer_types = text.get("layer_types")
+        _validate_layer_types(self.layer_types)
         for key, expected in {
             "hidden_size": 4096, "num_hidden_layers": 45, "intermediate_size": 12288,
             "moe_intermediate_size": 2048, "n_routed_experts": 288, "n_shared_experts": 1,
@@ -225,7 +264,7 @@ class GlmWeightLoader(DirectWeightLoader):
 
     def load_attention(self, layer, *, temporary_o_proj=False):
         prefix = self._layer(layer) + ".self_attn"
-        if layer < 45 and layer % 4 != 3:
+        if layer < len(self.layer_types) and self.layer_types[layer] == "linear_attention":
             return self._load_kda(prefix)
         head_channels = self.shard.partition(64 * 256, alignment=256)
         result = {"indexer.wq_b": self._projection(f"{prefix}.indexer.wq_b")}

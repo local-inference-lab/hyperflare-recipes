@@ -303,6 +303,13 @@ def _attention_format_key(attn: dict[str, object], keys: tuple[str, ...]):
     return tuple((k, _weight_format_key(attn[k])) for k in keys if k in attn)
 
 
+def _needs_owned_scale(layer, row_owned):
+    # Head partitions use all rows until reduce-scatter. Post-projection steering reads the reduced rows.
+    if layer.steering is not None:
+        return row_owned or not layer.steering.is_pre_o_proj
+    return row_owned and layer.attention_lora is not None
+
+
 class PreparedDecoder:
     """Prepare all 45 layers into a serial forward owned by one TP rank.
 
@@ -503,6 +510,7 @@ class PreparedDecoder:
             )
         self.layers = []
         n_layers = len(language.layers)
+        lora = getattr(weights, "attention_lora", None)
         for index, (module, layer_weights, layer_state) in enumerate(zip(
                 language.layers, weights.layers, state.layers, strict=True)):
             indexed = module.block_type == "indexed_attention"
@@ -528,6 +536,10 @@ class PreparedDecoder:
                         layer_template = full_kda_template(
                             layer_weights.attention, world_size=weights.shard.world_size, device=self.device)
                         kda_templates[fmt] = layer_template
+            steering = None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index)
+            if steering is not None:
+                steering = steering.for_attention(weights.shard, row_shard=layer_rs_attn)
+            adapter = None if lora is None else lora.layers.get(index)
             layer = PreparedGlmLayer(module, layer_weights.attention, layer_weights.mlp, layer_weights.residual,
                 scratch.residual if index == 0 else scratch.mlp_output, scratch.residual,
                 scratch.layer(module.block_type, sparse=isinstance(layer_weights.mlp, MoEWeights)), layer_state,
@@ -552,7 +564,8 @@ class PreparedDecoder:
                 mlp_quarters=self.mlp_quarters,
                 gathered_mlp=gathered_mlp,
                 num_valid_tokens=metadata.recurrent.num_tokens if gathered_input is None else None,
-                steering=None if getattr(weights, "steering", None) is None else weights.steering.layers.get(index))
+                steering=steering,
+                attention_lora=None if adapter is None else adapter.for_shard(weights.shard, row_owned=layer_rs_attn))
             self.layers.append(layer)
             if progress is not None:
                 progress(f"declared {mode} layer {index + 1}/45")
@@ -634,7 +647,9 @@ class PreparedDecoder:
                 layer.attention.rebind_pages()
 
     def __call__(self, metadata, *, records=None):
-        if getattr(self.weights, "steering", None) is not None and getattr(metadata, "steering_scale", None) is None:
+        full_scale = getattr(metadata, "steering_scale", None)
+        if full_scale is None and (getattr(self.weights, "steering", None) is not None
+                                   or getattr(self.weights, "attention_lora", None) is not None):
             raise ValueError("steering-enabled GLM decoder requires per-token scale metadata")
         language = self.weights.tree.model.language_model
         embedded = self.embedding(token_ids=metadata.token_ids, num_rows=metadata.recurrent.num_tokens)
@@ -645,13 +660,11 @@ class PreparedDecoder:
         if self.pipelined:
             return self._call_pipelined(language, embedded, metadata, records=records)
         pos_sh = None
-        token_scale = getattr(metadata, "steering_scale", None)
+        owned_scale = full_scale if self.shard_rows is None else None
         if self.shard_rows is not None:
             embedded = torch.index_select(embedded, 0, self.shard_rows)
             if metadata.indexed is not None:
                 pos_sh = torch.index_select(metadata.indexed.positions, 0, self.shard_rows)
-            if token_scale is not None:
-                token_scale = torch.index_select(token_scale, 0, self.shard_rows)
         value, carry = embedded[:, None, :].expand(-1, 4, -1).contiguous(), None
         use_channel_order = self.weight_gather is not None
         channel_token = torch.empty(1, dtype=torch.int32, device=self.device) if use_channel_order else None
@@ -670,6 +683,8 @@ class PreparedDecoder:
             indexed = layer.module.block_type == "indexed_attention"
             attention_metadata = metadata.indexed if indexed else metadata.recurrent
             layer_needs_w = getattr(layer, "row_shard_kda", False) or getattr(layer, "row_shard_mla", False)
+            if full_scale is not None and owned_scale is None and _needs_owned_scale(layer, layer_needs_w):
+                owned_scale = torch.index_select(full_scale, 0, self.shard_rows)
             if use_async_roce:
                 if pending_roce_w is not None:
                     cur_roce_w = self.weight_gather.finish_input(pending_roce_w, dependencies=(value,))
@@ -686,7 +701,7 @@ class PreparedDecoder:
                             weight_gather=self.weight_gather, layer_index=index,
                             next_layer_index=next_idx, channel_token=channel_token,
                             num_valid_tokens=metadata.recurrent.num_tokens,
-                            token_scale=token_scale)
+                            full_scale=full_scale, owned_scale=owned_scale)
                 if len(res) == 3:
                     value, carry, pending_roce_w = res
                 else:
@@ -698,7 +713,7 @@ class PreparedDecoder:
                                      pos_sh=pos_sh if indexed else None, attn_weights=attn_w,
                                      channel_token=channel_token,
                                      num_valid_tokens=metadata.recurrent.num_tokens,
-                                     token_scale=token_scale)
+                                     full_scale=full_scale, owned_scale=owned_scale)
         if channel_token is not None:
             order_barrier(value, [channel_token])
         if not self.need_final_norm:
@@ -748,10 +763,8 @@ class PreparedDecoder:
         if metadata.indexed is not None:
             pos_a = torch.index_select(metadata.indexed.positions, 0, self.shard_rows_a)
             pos_b = torch.index_select(metadata.indexed.positions, 0, self.shard_rows_b)
+        full_scale = getattr(metadata, "steering_scale", None)
         scale_a = scale_b = None
-        if getattr(metadata, "steering_scale", None) is not None:
-            scale_a = torch.index_select(metadata.steering_scale, 0, self.shard_rows_a)
-            scale_b = torch.index_select(metadata.steering_scale, 0, self.shard_rows_b)
         channel_token = torch.empty(1, dtype=torch.int32, device=self.device)
         order_barrier(channel_token, [embedded])
         pending_mlp_b = None
@@ -781,6 +794,9 @@ class PreparedDecoder:
                     and (getattr(self.layers[index + 1], "row_shard_kda", False) or getattr(self.layers[index + 1], "row_shard_mla", False)))
                 else None
             )
+            if full_scale is not None and scale_a is None and _needs_owned_scale(layer, layer_needs_w):
+                scale_a = torch.index_select(full_scale, 0, self.shard_rows_a)
+                scale_b = torch.index_select(full_scale, 0, self.shard_rows_b)
             result = layer.forward_pipelined(
                 incoming,
                 metadata.indexed if indexed else metadata.recurrent,
@@ -797,6 +813,7 @@ class PreparedDecoder:
                 channel_token=channel_token,
                 scale_a=scale_a,
                 scale_b=scale_b,
+                full_scale=full_scale,
             )
             cur_weights = None
             if len(result) == 3:
