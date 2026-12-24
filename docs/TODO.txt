@@ -1070,3 +1070,10 @@
     timings are verified. Close when exported-core multi-GPU decode, verify,
     and draft serving pass deadlock, numerical parity, and A/B throughput
     checks on target topologies.
+
+[ ] Extend `deepseek41` `ignition rebuild` (`PreparedWeightImporter`) beyond
+    resident MXFP4 / CSF DSpark cores to cover EXL3, TrellisMX / external-extent,
+    tiered MoE offload (`--enable-offload`), DFly2, and SM103 topologies, and
+    qualify unified multi-TP and discrete SM120 rebuilds alongside the existing
+    4x GB10 TP4 `--reuse-weights` verification. Close once those rebuild modes
+    and topologies pass exported-core parity and native serving checks.
