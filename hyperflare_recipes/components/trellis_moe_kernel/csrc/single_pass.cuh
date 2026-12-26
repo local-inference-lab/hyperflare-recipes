@@ -1,50 +1,75 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 // SPDX-License-Identifier: Apache-2.0
-// Claude designed the resident-first scheduler in g12v/src/fc_b.cu.
+// Claude designed the resident-first scheduler and software pipeline in g12v/src/fc_b.cu.
 // OpenAI GPT-6 Codex adapted the scheduler and completion protocol for Recipes.
 
 // Included in namespace trellis after the projection and rotation helpers.
+
 constexpr int MaxRoutes = K * MaxRows;
 static_assert(MaxRoutes <= INT16_MAX);
 constexpr int UpGroups = I / 128, DownGroups = H / 128;
 constexpr int Bands = H / 512;
+static_assert(UpGroups == 3 * DownChunks);
 
-template <bool Grouped> struct Schedule {
-    static constexpr int UpParts = Grouped ? 1 : GateChunks, DownParts = Grouped ? 1 : DownChunks;
+template <bool Grouped> struct Schedule;
+
+template <> struct Schedule<true> {
+    static constexpr int UpParts = 1, DownParts = 1;
     static constexpr int UpJobs = 2 * UpParts * UpGroups, DownJobs = DownParts * DownGroups;
-    static constexpr int Jobs = UpJobs + DownJobs, Batch = (Grouped ? 4 : 120) * I / 2304;
+    static constexpr int Jobs = UpJobs + DownJobs, Batch = 4 * I / 2304;
     static constexpr int UpBatches = UpJobs / Batch, DownBatches = DownJobs / Batch;
     static_assert(UpJobs % Batch == 0 && DownJobs % Batch == 0 && MaxRows <= 64);
 
-    // Each queue slot names Batch consecutive jobs of a single projection.
     int queue[MaxRoutes * (Jobs / Batch)], head, tail, total;
     int waiting[MaxRoutes], pending, poller;
     int gate_slices[MaxRoutes][UpGroups], hidden[MaxRoutes];
     int output_slices[MaxRows][Bands], target[MaxRows];
 };
 
-template <bool Grouped>
+template <> struct Schedule<false> {
+    static constexpr int UpParts = GateChunks, DownParts = DownChunks;
+    static constexpr int Batch = 2 * UpParts;
+    static constexpr int UpJobs = 2 * UpParts * UpGroups;
+    static constexpr int DownJobs = DownParts * DownGroups;
+    static constexpr int Jobs = UpJobs + DownJobs;
+    static constexpr int UpBatches = UpJobs / Batch, DownBatches = DownJobs / Batch;
+    static constexpr int DownBatchesPerDc = DownGroups / Batch;
+    static_assert(UpJobs % Batch == 0 && DownJobs % Batch == 0 && DownGroups % Batch == 0 && MaxRows <= 64);
+
+    int queue[MaxRoutes * (Jobs / Batch)], head, tail, total;
+    int waiting[MaxRoutes], pending, poller;
+    int gate_slices[MaxRoutes][UpGroups], hidden[MaxRoutes];
+    int hidden_chunk[MaxRoutes][DownChunks];
+    u32 down_state[MaxRoutes];
+    int output_slices[MaxRows][Bands], target[MaxRows];
+};
+
+template <bool Grouped, int TileW = PassTile::width>
 __global__ void plan_inputs(const __nv_bfloat16 *source, const u16 *rot, const int *ids,
                             const int64_t *arrivals, const int *rates, int routes, PassTile *tiles,
                             Schedule<Grouped> *s, Planes x, __nv_bfloat16 *out) {
     using S = Schedule<Grouped>;
+    using Lists = TileLists<MaxRoutes>;
+    union Smem {
+        float tile[512];
+        struct {
+            Lists lists;
+            int keys[MaxRoutes];
+        } sched;
+    };
+    __shared__ Smem smem;
     const int lane = threadIdx.x;
     if (blockIdx.x + 1 < gridDim.x) {
-        __shared__ float tile[512];
-        prepare_input(source, rot, x, tile);
+        prepare_input(source, rot, x, smem.tile);
         if constexpr (!Grouped) {
-            // Grouped passes share an accumulator cleared before the first demand.
             for (int j = 0; j < 4; j++)
                 out[blockIdx.x * 512 + lane * 4 + j] = __float2bfloat16(0.f);
         }
         return;
     }
-    using Lists = TileLists<MaxRoutes>;
-    __shared__ Lists lists;
+    Lists &lists = smem.sched.lists;
+    int *keys = smem.sched.keys;
     const int words = (routes + 31) / 32;
-    // A bit per route records every occurrence, including duplicates in
-    // the same row. Rank in this expert's mask picks the tile leader.
-    // The scratch is private to the CTA that constructs the schedule.
     extern __shared__ unsigned matches[];
     for (int i = lane; i < E * words; i += blockDim.x)
         matches[i] = 0;
@@ -55,9 +80,6 @@ __global__ void plan_inputs(const __nv_bfloat16 *source, const u16 *rot, const i
             atomicOr(matches + r / 32 * E + e, 1u << (r % 32));
     }
     __syncthreads();
-    __shared__ int keys[MaxRoutes];
-    // All lanes of the final warp vote, including padding. Each warp owns
-    // one word in every list and rate, including empty buckets.
     for (int r = lane; r / 32 < words; r += blockDim.x) {
         const int expert = r < routes ? ids[r] : -1;
         PassTile tile;
@@ -69,12 +91,13 @@ __global__ void plan_inputs(const __nv_bfloat16 *source, const u16 *rot, const i
             int rank = __popc(matches[r / 32 * E + expert] & below);
             for (int w = 0; w < r / 32; ++w)
                 rank += __popc(matches[w * E + expert]);
-            if (rank % PassTile::width == 0) {
+            if (rank % TileW == 0) {
                 int n = 0;
-                for (int w = r / 32; w < words && n < PassTile::width; ++w) {
+                for (int w = r / 32; w < words && n < TileW; ++w) {
                     unsigned bits = matches[w * E + expert];
-                    if (w == r / 32) bits &= ~below;
-                    while (bits && n < PassTile::width) {
+                    if (w == r / 32)
+                        bits &= ~below;
+                    while (bits && n < TileW) {
                         tile.route[n++] = 32 * w + __ffs(bits) - 1;
                         bits &= bits - 1;
                     }
@@ -91,8 +114,13 @@ __global__ void plan_inputs(const __nv_bfloat16 *source, const u16 *rot, const i
             const bool late = arrivals[e * tiered_moe::arrivals::stride] != tiered_moe::arrivals::ready;
             bucket = late * Lists::classes + Lists::priority(late, rate, tile);
             s->hidden[r] = 0;
+            if constexpr (!Grouped) {
+                s->down_state[r] = 0;
+                cfor<DownChunks>([&]<int dc>() { s->hidden_chunk[r][dc] = 0; });
+            }
         }
-        if (r < routes) keys[r] = bucket;
+        if (r < routes)
+            keys[r] = bucket;
 #pragma unroll
         for (int b = 0; b < 2 * Lists::classes; ++b) {
             const unsigned bits = __ballot_sync(0xffffffffu, bucket == b);
@@ -142,8 +170,23 @@ FI int increment(int *p) {
     asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(before) : "l"(p) : "memory");
     return before;
 }
+FI int increment_by(int *p, int delta) {
+    int before;
+    asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;" : "=r"(before) : "l"(p), "r"(delta) : "memory");
+    return before;
+}
+FI u32 atomic_or_acq_rel(u32 *p, u32 bits) {
+    u32 before;
+    asm volatile("atom.acq_rel.gpu.global.or.b32 %0, [%1], %2;" : "=r"(before) : "l"(p), "r"(bits) : "memory");
+    return before;
+}
 FI void publish(int *p, int value) {
     asm volatile("st.release.gpu.global.u32 [%0], %1;" :: "l"(p), "r"(value) : "memory");
+}
+FI int load_acquire_i32(const int *p) {
+    int v;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
 }
 FI bool take_poll_token(int *p) {
     int before;
@@ -157,39 +200,123 @@ template <bool Down, bool Grouped> FI void enqueue(Schedule<Grouped> *s, int r) 
     for (int j = 0; j < count; ++j)
         publish(s->queue + slot + j, r * S::Jobs + (Down ? S::UpJobs : 0) + j * S::Batch);
 }
+FI void enqueue_down_dc(Schedule<false> *s, int r, int dc) {
+    using S = Schedule<false>;
+    int slot = atomicAdd(&s->tail, S::DownBatchesPerDc);
+    cfor<S::DownBatchesPerDc>([&]<int b>() {
+        publish(s->queue + slot + b, r * S::Jobs + S::UpJobs + (S::DownBatchesPerDc * dc + b) * S::Batch);
+    });
+}
+
+// Release each down chunk dc as soon as its three gate/up groups finish
+// activation (and down weights are ready for split_device experts).
+template <bool Split>
+FI void release_down_after_up_group(const int *ids, const int64_t *arrivals, Schedule<false> *s, int r,
+                                    int group) {
+    namespace a = tiered_moe::arrivals;
+    const int dc = group / 3;
+    if (increment(&s->hidden_chunk[r][dc]) != 2)
+        return;
+    const int e = ids[r];
+    const bool is_split = Split && arrivals[e * a::stride + a::state] == a::split_device;
+    u32 add = 1u << dc;
+    if (!is_split) {
+        add |= 1u << 16;
+    } else {
+        const int st = tiered_moe::arrival<true>(arrivals, e, false, false);
+        if (st < 0)
+            __trap();
+        if (st > 0)
+            add |= 1u << 16;
+    }
+    const u32 old = atomic_or_acq_rel(&s->down_state[r], add);
+    const u32 now = old | add;
+    if (now & (1u << 16)) {
+        if (!(old & (1u << 16))) {
+            cfor<DownChunks>([&]<int d>() {
+                if (now & (1u << d))
+                    enqueue_down_dc(s, r, d);
+            });
+        } else {
+            enqueue_down_dc(s, r, dc);
+        }
+    } else if (now == ((1u << DownChunks) - 1u)) {
+        uint32_t spins = 0;
+        for (;;) {
+            const int st = tiered_moe::arrival<true>(arrivals, e, (++spins & 0x3ffffu) == 0, false);
+            if (st < 0)
+                __trap();
+            if (st > 0)
+                break;
+            __nanosleep(128);
+        }
+        atomic_or_acq_rel(&s->down_state[r], 1u << 16);
+        cfor<DownChunks>([&]<int d>() { enqueue_down_dc(s, r, d); });
+    }
+}
 
 struct Job {
-    int index, ticket;
+    int index, group, chunk;
     bool down;
 };
 
-// Claim tickets in order. A blocked ticket depends only on external DMA
-// or on jobs already claimed by running CTAs, never on an unlaunched CTA.
+template <bool Grouped> FI Job decode_job(int ticket, int base) {
+    using S = Schedule<Grouped>;
+    const int r = base / S::Jobs;
+    const int off = base - r * S::Jobs;
+    const int u = ticket % S::Batch;
+    if constexpr (Grouped) {
+        const int t = off + u;
+        const bool down = (t >= S::UpJobs);
+        const int lt = down ? (t - S::UpJobs) : t;
+        const int groups = down ? DownGroups : UpGroups;
+        return Job{r, lt % groups, lt / groups, down};
+    } else {
+        if (off < S::UpJobs) {
+            return Job{r, off / S::Batch, u, false};
+        } else {
+            const int d_batch = (off - S::UpJobs) / S::Batch;
+            const int dc = d_batch / S::DownBatchesPerDc;
+            const int b = d_batch % S::DownBatchesPerDc;
+            return Job{r, b * S::Batch + u, dc, true};
+        }
+    }
+}
+
 template <bool Grouped, bool Split>
-FI void reserve(const int *ids, const int64_t *arrivals, Schedule<Grouped> *s, Job *job) {
+FI void reserve(const int *ids, const int64_t *arrivals, Schedule<Grouped> *s, Job *job,
+                int &cached_slot, int &cached_base) {
     using S = Schedule<Grouped>;
     constexpr unsigned all = 0xffffffffu;
     const int lane = threadIdx.x;
     int ticket = 0;
+    // Claim every ticket in order, including the first. A CTA waiting for
+    // an unpublished slot must never depend on an unlaunched producer.
     if (lane == 0)
         ticket = atomicAdd(&s->head, 1);
     ticket = __shfl_sync(all, ticket, 0);
     if (ticket >= s->total) {
         if (lane == 0)
-            *job = {-1, 0, false};
+            *job = {-1, 0, 0, false};
+        return;
+    }
+    const int slot = ticket / S::Batch;
+    if (slot == cached_slot) {
+        if (lane == 0)
+            *job = decode_job<Grouped>(ticket, cached_base);
         return;
     }
     uint32_t poll_spins = 0;
     for (;;) {
         int base = -1;
         if (lane == 0)
-            asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
-                         : "=r"(base) : "l"(s->queue + ticket / S::Batch) : "memory");
-        if (__shfl_sync(all, base, 0) >= 0) {
-            if (lane == 0) {
-                int t = base % S::Jobs + ticket % S::Batch;
-                *job = {base / S::Jobs, t < S::UpJobs ? t : t - S::UpJobs, t >= S::UpJobs};
-            }
+            base = load_acquire_i32(s->queue + slot);
+        base = __shfl_sync(all, base, 0);
+        if (base >= 0) {
+            cached_slot = slot;
+            cached_base = base;
+            if (lane == 0)
+                *job = decode_job<Grouped>(ticket, base);
             return;
         }
         if (s->pending) {
@@ -216,39 +343,77 @@ FI void reserve(const int *ids, const int64_t *arrivals, Schedule<Grouped> *s, J
                     publish(&s->poller, 0);
             }
         }
-        __nanosleep(256);
+        __nanosleep(64);
     }
 }
 
-// The SM120 launch uses the full five-block register budget. No CTA waits
-// for an unassigned task or for a block in the directory wait kernel.
-template <bool Grouped, bool Split>
-__global__ void __launch_bounds__(128, 5)
+template <bool Grouped, bool Split, int MaxSets = 2, int Bps = 5>
+__global__ void __launch_bounds__(128, Bps)
 single_pass(const int *ids, const float *weights, const u32 *pool, const int64_t *w13,
             const int64_t *w2, const int *rates, const uint8_t *up_scales, const uint8_t *down_scales,
             const u16 *rot, const int64_t *pool_bytes, int64_t pool_words, int64_t up_bytes,
-            int64_t down_bytes, const int64_t *arrivals, int routes, const PassTile *tiles, Schedule<Grouped> *s,
-            Planes x, Planes mid, float *up, float *down, __nv_bfloat16 *out, const int *groups) {
+            int64_t down_bytes, const int64_t *arrivals, int routes, const PassTile *tiles,
+            Schedule<Grouped> *s, Planes x, Planes mid, float *up, float *down, __nv_bfloat16 *out,
+            const int *groups) {
     using S = Schedule<Grouped>;
-    __shared__ u32 scratch[4][32][4];
-    __shared__ float tile[512];
+    union alignas(16) WorkSmem {
+        u32 scratch[4][32][4];
+        float tile[512];
+    };
+    __shared__ WorkSmem smem;
     __shared__ Job job;
     __shared__ uint64_t last;
+
+    int cached_slot = -1, cached_base = -1;
+    if (threadIdx.x < 32) {
+        // Proactively enqueue any late experts whose DMA already landed before single_pass entered.
+        if (blockIdx.x == 0 && s->pending > 0) {
+            int owner = 0;
+            if (threadIdx.x == 0)
+                owner = take_poll_token(&s->poller);
+            if (__shfl_sync(0xffffffffu, owner, 0)) {
+                __syncwarp();
+                for (int i = threadIdx.x; i < s->pending; i += 32) {
+                    int rr = s->waiting[i];
+                    if (rr < 0)
+                        continue;
+                    int st = tiered_moe::arrival<Split>(arrivals, ids[rr], false, true);
+                    if (st < 0)
+                        __trap();
+                    if (st > 0) {
+                        s->waiting[i] = -1;
+                        enqueue<false>(s, rr);
+                    }
+                }
+                __syncwarp();
+                if (threadIdx.x == 0)
+                    publish(&s->poller, 0);
+            }
+        }
+        reserve<Grouped, Split>(ids, arrivals, s, &job, cached_slot, cached_base);
+    }
+    __syncthreads();
+
     for (;;) {
-        if (threadIdx.x < 32)
-            reserve<Grouped, Split>(ids, arrivals, s, &job);
-        __syncthreads();
-        int r = job.index, t = job.ticket;
+        const int r = job.index, group = job.group, chunk = job.chunk;
+        const bool is_down = job.down;
         if (r < 0)
             return;
-        if (!job.down) {
-            int group = t % UpGroups;
-            project_tile<false, true, Grouped>(x, ids, tiles, rates, w13, pool, up_scales,
-                                      up, pool_words, up_bytes, pool_bytes,
-                                      r, routes, group, t / UpGroups, scratch);
+
+        if (!is_down) {
+            project_tile<false, true, Grouped, MaxSets>(x, ids, tiles, rates, w13, pool, up_scales, up,
+                                                        pool_words, up_bytes, pool_bytes, r, routes, group,
+                                                        chunk, smem.scratch);
             __syncthreads();
-            if (threadIdx.x == 0)
-                last = increment(&s->gate_slices[r][group]) == 2 * S::UpParts - 1;
+            int fin = 0;
+            if (threadIdx.x == 0) {
+                fin = (increment(&s->gate_slices[r][group]) == 2 * S::UpParts - 1);
+                last = static_cast<uint64_t>(fin);
+            }
+            if (threadIdx.x < 32) {
+                if (!__shfl_sync(0xffffffffu, fin, 0))
+                    reserve<Grouped, Split>(ids, arrivals, s, &job, cached_slot, cached_base);
+            }
             __syncthreads();
             if (last) {
                 for (int j = threadIdx.x >> 5; j < PassTile::width; j += 4) {
@@ -257,68 +422,93 @@ single_pass(const int *ids, const float *weights, const u32 *pool, const int64_t
                         activate_group<Grouped>(up, ids, rot, mid, route, group);
                 }
                 __syncthreads();
-                if (threadIdx.x == 0 && increment(s->hidden + r) == UpGroups - 1) {
-                    // Both copies are already submitted. Only the last producer
-                    // needs to acquire the down weights before publishing jobs.
-                    namespace a = tiered_moe::arrivals;
-                    if (Split && arrivals[ids[r] * a::stride + a::state] == a::split_device) {
-                        uint32_t spins = 0;
-                        for (;;) {
-                            int state = tiered_moe::arrival<true>(arrivals, ids[r], (++spins & 0x3ffffu) == 0);
-                            if (state < 0)
-                                __trap();
-                            if (state > 0)
-                                break;
-                            __nanosleep(128);
+                if (threadIdx.x == 0) {
+                    if constexpr (!Grouped) {
+                        release_down_after_up_group<Split>(ids, arrivals, s, r, group);
+                    } else {
+                        if (increment(s->hidden + r) == UpGroups - 1) {
+                            namespace a = tiered_moe::arrivals;
+                            if (Split && arrivals[ids[r] * a::stride + a::state] == a::split_device) {
+                                uint32_t spins = 0;
+                                for (;;) {
+                                    int state =
+                                        tiered_moe::arrival<true>(arrivals, ids[r], (++spins & 0x3ffffu) == 0);
+                                    if (state < 0)
+                                        __trap();
+                                    if (state > 0)
+                                        break;
+                                    __nanosleep(128);
+                                }
+                            }
+                            enqueue<true>(s, r);
                         }
                     }
-                    enqueue<true>(s, r);
                 }
+                if (threadIdx.x < 32) {
+                    __syncwarp();
+                    reserve<Grouped, Split>(ids, arrivals, s, &job, cached_slot, cached_base);
+                }
+                __syncthreads();
             }
         } else {
-            int group = t % DownGroups;
-            project_tile<true, true, Grouped>(mid, ids, tiles, rates, w2, pool, down_scales,
-                                     down, pool_words, down_bytes, pool_bytes,
-                                     r, routes, group, t / DownGroups, scratch);
+            project_tile<true, true, Grouped, MaxSets>(mid, ids, tiles, rates, w2, pool, down_scales, down,
+                                                       pool_words, down_bytes, pool_bytes, r, routes, group,
+                                                       chunk, smem.scratch);
             __syncthreads();
             const int band = group / 4;
+            int has_fin = 0;
             if (threadIdx.x == 0) {
                 uint64_t mask = 0;
-                for (int j = 0; j < PassTile::width; j++) {
-                    int route = tiles[r].route[j];
+                const PassTile &pt = tiles[r];
+                for (int j = 0; j < PassTile::width;) {
+                    int route = pt.route[j];
                     if (route < 0)
                         break;
                     int row = route / K;
-                    if (increment(&s->output_slices[row][band]) == s->target[row] - 1)
+                    int cnt = 1;
+                    while (j + cnt < PassTile::width && pt.route[j + cnt] >= 0 &&
+                           pt.route[j + cnt] / K == row)
+                        ++cnt;
+                    if (increment_by(&s->output_slices[row][band], cnt) + cnt == s->target[row])
                         mask |= 1ULL << row;
+                    j += cnt;
                 }
                 last = mask;
+                has_fin = (mask != 0);
+            }
+            if (threadIdx.x < 32) {
+                if (!__shfl_sync(0xffffffffu, has_fin, 0))
+                    reserve<Grouped, Split>(ids, arrivals, s, &job, cached_slot, cached_base);
             }
             __syncthreads();
-            for (uint64_t mask = last; mask; mask &= mask - 1) {
-                int row = __ffsll(mask) - 1;
-                if constexpr (Grouped) {
-                    unsigned masks[3] = {};
-                    cfor<K>([&]<int j>() {
-                        int e = ids[row * K + j];
-                        if (unsigned(e) < E) {
-                            int g = groups[e];
-                            masks[g == 0 ? 0 : 2 - (g & 1)] |= 1u << j;
+            if (last) {
+                for (uint64_t mask = last; mask; mask &= mask - 1) {
+                    int row = __ffsll(mask) - 1;
+                    if constexpr (Grouped) {
+                        unsigned masks[3] = {};
+                        cfor<K>([&]<int j>() {
+                            int e = ids[row * K + j];
+                            if (unsigned(e) < E) {
+                                int g = groups[e];
+                                masks[g == 0 ? 0 : 2 - (g & 1)] |= 1u << j;
+                            }
+                        });
+                        for (unsigned routes_in_group : masks) {
+                            if (routes_in_group) {
+                                merge_group<true>(ids, weights, down, rot, nullptr, nullptr, out, row, band,
+                                                  smem.tile, routes_in_group);
+                                __syncthreads();
+                            }
                         }
-                    });
-                    for (unsigned routes_in_group : masks) {
-                        if (routes_in_group) {
-                            merge_group<true>(ids, weights, down, rot, nullptr, nullptr, out, row,
-                                              band, tile, routes_in_group);
-                            __syncthreads();
-                        }
+                    } else {
+                        merge_group(ids, weights, down, rot, nullptr, nullptr, out, row, band, smem.tile);
+                        __syncthreads();
                     }
-                } else {
-                    merge_group(ids, weights, down, rot, nullptr, nullptr, out, row, band, tile);
-                    __syncthreads();
                 }
+                if (threadIdx.x < 32)
+                    reserve<Grouped, Split>(ids, arrivals, s, &job, cached_slot, cached_base);
+                __syncthreads();
             }
         }
-        __syncthreads();
     }
 }

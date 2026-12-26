@@ -172,6 +172,11 @@ FI u64 evict_first() {
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
     return p;
 }
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+FI void acquire_compiler_fence() {
+    asm volatile("" ::: "memory");
+}
+#endif
 template <bool Arriving> FI u32 lgw(const u32 *p, u64 pol) {
     u32 r;
     // A command can complete while the kernel runs. Do not use the
@@ -180,6 +185,24 @@ template <bool Arriving> FI u32 lgw(const u32 *p, u64 pol) {
         asm volatile("ld.global.L2::cache_hint.b32 %0, [%1], %2;" : "=r"(r) : "l"(p), "l"(pol) : "memory");
     else
         asm volatile("ld.global.nc.L2::cache_hint.b32 %0, [%1], %2;" : "=r"(r) : "l"(p), "l"(pol));
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+    return r;
+}
+// Coherent pipelined weight load with compile-time byte offset. Callers must
+// establish an acquire edge (plus acquire_compiler_fence) before issuing loads
+// for a newly arrived expert.
+template <bool Arriving, int OFF> FI u32 lgw_off(const u32 *p, u64 pol) {
+    u32 r;
+    if constexpr (Arriving)
+        asm volatile("ld.global.L2::cache_hint.b32 %0, [%1+%3], %2;" : "=r"(r) : "l"(p), "l"(pol), "n"(OFF));
+    else
+        asm volatile("ld.global.nc.L2::cache_hint.b32 %0, [%1+%3], %2;" : "=r"(r) : "l"(p), "l"(pol), "n"(OFF));
+    return r;
+}
+template <int OFF> FI u32 lgx_off(const u32 *p) {
+    u32 r;
+    asm volatile("ld.global.b32 %0, [%1+%2];" : "=r"(r) : "l"(p), "n"(OFF));
+#endif
     return r;
 }
 // c += weights (16 outputs) x inputs (4 rows x 2 planes); BID: scale byte = block of 32 inputs, H: which 16
@@ -245,6 +268,35 @@ FI void scale_words(const Csf &cs, int L, int c, int k0, u32 (*sh)[4], u32 lane,
         __trap();
     u32 bound[KS + 1];
     cfor<KS + 1>([&]<int k>() { bound[k] = __shfl_sync(0xffffffff, idx, k); });
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+    uint4 init = make_uint4(0, 0, 0, 0);
+    cfor<KS>([&]<int k>() {
+        if (bound[k + 1] < bound[k])
+            __trap();
+        u32 bits = (cd[64 * k] >> sf) & 15u;
+        u32 val = b + ((bits * 0x204081u) & 0x01010101u);
+        if constexpr (k == 0) init.x = val;
+        if constexpr (k == 1) init.y = val;
+        if constexpr (k == 2) init.z = val;
+        if constexpr (k == 3) init.w = val;
+    });
+    *reinterpret_cast<uint4 *>(sh[lane]) = init;
+    __syncwarp();
+    for (u32 j = bound[0] + lane; j < bound[KS]; j += 32) {
+        u32 pos = cs.pos[j], d = (pos >> 2) - 32 * i32_;
+        if (d < 32) {
+            int slice = 0;
+            cfor<KS - 1>([&]<int k>() { slice += j >= bound[k + 1]; });
+            reinterpret_cast<u8 *>(&sh[4 * (d & 7) + (d >> 3)][slice])[pos & 3] = cs.val[j];
+        }
+    }
+    __syncwarp();
+    const uint4 r = *reinterpret_cast<const uint4 *>(sh[lane]);
+    if constexpr (KS > 0) out[0] = r.x;
+    if constexpr (KS > 1) out[1] = r.y;
+    if constexpr (KS > 2) out[2] = r.z;
+    if constexpr (KS > 3) out[3] = r.w;
+#else
     cfor<KS>([&]<int k>() {
         if (bound[k + 1] < bound[k])
             __trap();
@@ -262,6 +314,7 @@ FI void scale_words(const Csf &cs, int L, int c, int k0, u32 (*sh)[4], u32 lane,
     }
     __syncwarp();
     cfor<KS>([&]<int k>() { out[k] = sh[lane][k]; });
+#endif
 }
 #undef al16
 } // namespace trellis

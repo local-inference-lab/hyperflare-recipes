@@ -422,3 +422,98 @@ def test_single_pass_completion_cuda(data, projection_cache, n):
             assert torch.equal(out, ref)
             publisher.synchronize()
             assert all(completed[r].item() == 61 for r in delayed)
+
+
+@pytest.fixture(scope="module", params=(1, 2))
+def projection_width(request, data):
+    """Build synthetic sidecars at the complete and rank-local intermediate widths."""
+    world_size = request.param
+    return world_size, data if world_size == 1 else fixture(intermediate=I // world_size)
+
+
+def test_projection_half_offsets_cuda(projection_width, projection_cache):
+    """Exercise every half-element alignment of both the rotations and output."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("requires SM120 or SM121")
+    from hyperflare_recipes.components.tiered_moe.trellis import PreparedTrellisExperts, _project
+
+    world_size, sample = projection_width
+    p8 = sidecar(sample, torch)
+    p8.world_size = world_size
+    p8.intermediate = I // world_size
+    table = torch.zeros((E, 8), device="cuda", dtype=torch.int64)
+    table[:, 0] = 1
+    rotations = p8.scale_component_packed
+    storage = rotations.new_empty(rotations.numel() + 4)
+    for n in range(1, 17):
+        rot_shift, out_shift = divmod(n - 1, 4)
+        op = PreparedTrellisExperts(p8, n, projection_cache)
+        x = torch.from_numpy(sample.source[:n]).to("cuda", torch.bfloat16)
+        ids = torch.tensor([383, 1, 2, 0, 383, -1], device="cuda", dtype=torch.int32).repeat(n, 1)
+        weights = torch.from_numpy(sample.weights[:n]).cuda()
+        reference_out = op(x, ids, weights)
+        assert reference_out.count_nonzero().item()
+        shifted = storage[rot_shift:rot_shift + rotations.numel()]
+        shifted.copy_(rotations)
+        for arrivals, size in ((None, op.nbytes), (table, op.single_nbytes)):
+            scratch = torch.full((size + 32,), 255, dtype=torch.uint8, device="cuda")
+            guard = x.new_full((n * H + 16,), -123)
+            first = 4 + out_shift
+            out = guard[first:first + n * H].view_as(x)
+            assert shifted.data_ptr() % 8 == 2 * rot_shift
+            assert out.data_ptr() % 8 == 2 * out_shift
+            _project(x, ids, weights, p8.w13_stream, p8.w13_expert_base_upload, p8.w2_expert_base,
+                     p8.expert_rate, p8.w13_sfb, p8.w2_sfb, shifted, None, None, scratch[16:-16],
+                     out, False, projection_cache, None, None, arrivals, None, world_size)
+            assert torch.equal(out.view(torch.int16), reference_out.view(torch.int16))
+            assert (guard[:first] == -123).all() and (guard[first + n * H:] == -123).all()
+            assert (scratch[:16] == 255).all() and (scratch[-16:] == 255).all()
+
+
+def test_single_pass_split_wrap_cuda(projection_width, projection_cache):
+    """Delay just the down weights. The second ticket wraps to the start of its partition."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("requires SM120 or SM121")
+    from hyperflare_recipes.components.tiered_moe.trellis import PreparedTrellisExperts
+
+    world_size, sample = projection_width
+    stream = torch.cuda.Stream()
+    publisher = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        p8 = sidecar(sample, torch)
+        p8.world_size = world_size
+        p8.intermediate = I // world_size
+        start = int(sample.w2[3])
+        payload = torch.from_numpy(sample.pool[start:]).pin_memory()
+        cookie = torch.tensor([61], dtype=torch.int64, pin_memory=True)
+        completed = torch.full((4,), 61, dtype=torch.int64, device="cuda")
+        worker = torch.ones(1, dtype=torch.int32, device="cuda")
+        table = torch.zeros((E, 8), device="cuda", dtype=torch.int64)
+        table[:, 0] = 1
+        table[3::4] = torch.tensor([4, completed.data_ptr(), 61, 2, 2, 1, 3, worker.data_ptr()],
+                                   dtype=torch.int64, device="cuda")
+        snapshots = p8.w13_expert_base_upload.view(E, 2), p8.w2_expert_base, table
+        for n in (1, 2, 4, 5, 8, 12, 16):
+            op = PreparedTrellisExperts(p8, n, projection_cache)
+            x = torch.from_numpy(sample.source[:n]).to("cuda", torch.bfloat16)
+            ids = torch.tensor([3, 383, 3, 1, -1, 2], dtype=torch.int32, device="cuda").repeat(n, 1)
+            weights = torch.from_numpy(sample.weights[:n]).cuda()
+            expected = op(x, ids, weights)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                out = op(x, ids, weights, arrivals=snapshots)
+            completed[1] = 60
+            p8.w13_stream[start:].zero_()
+            assert not torch.equal(op(x, ids, weights), expected)
+            stream.synchronize()
+            with torch.cuda.stream(publisher):
+                torch.cuda._sleep(20_000_000)
+                p8.w13_stream[start:].copy_(payload, non_blocking=True)
+                completed[1:2].copy_(cookie, non_blocking=True)
+            assert not publisher.query()
+            graph.replay()
+            stream.synchronize()
+            publisher.synchronize()
+            assert torch.equal(out.view(torch.int16), expected.view(torch.int16))

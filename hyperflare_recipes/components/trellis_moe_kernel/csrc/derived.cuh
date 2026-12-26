@@ -58,9 +58,16 @@ FI float residual_words(const Derived<T> &cs, int section, int c, int k0, u32 (*
     cfor<KS>([&]<int k>() {
         if (bound[k + 1] < bound[k])
             __trap();
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+    });
+    const u32 fill = (bt & 255u) * 0x01010101u;
+    *reinterpret_cast<uint4 *>(sh[lane]) = make_uint4(fill, fill, fill, fill);
+    __syncwarp();
+#else
         sh[lane][k] = (bt & 255) * 0x01010101u;
     });
     __syncwarp();
+#endif
     for (u32 i = bound[0] + lane; i < bound[KS]; i += 32) {
         const u32 e = cs.entry(i), d = ((e & 511) >> 2) - 32 * (c & 3);
         if (d < 32) {
@@ -70,7 +77,15 @@ FI float residual_words(const Derived<T> &cs, int section, int c, int k0, u32 (*
         }
     }
     __syncwarp();
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+    const uint4 r = *reinterpret_cast<const uint4 *>(sh[lane]);
+    if constexpr (KS > 0) out[0] = r.x;
+    if constexpr (KS > 1) out[1] = r.y;
+    if constexpr (KS > 2) out[2] = r.z;
+    if constexpr (KS > 3) out[3] = r.w;
+#else
     cfor<KS>([&]<int k>() { out[k] = sh[lane][k]; });
+#endif
     return float(bt >> 8) * 0.5f;
 }
 } // namespace trellis

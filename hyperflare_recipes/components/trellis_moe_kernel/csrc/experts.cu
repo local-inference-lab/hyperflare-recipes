@@ -200,6 +200,198 @@ FI void multiply(Planes x, const u32 *stream, const u8 *scales, i64 scale_bytes,
     const u32 *sx = x.scales + scale_row * (inputs / 128) + k0;
     const u32 *weights = stream + ((8 * k0 + t) * nt + 2 * c) * tw;
     const Lc lc = lane_const<R>(lane);
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+#ifdef FLARE_DERIVED_SCALES
+    using ScaleLayout = Layout<outputs, inputs / 32, Down ? E : 2 * E>;
+    const Derived<ScaleLayout> table(scales, scale_bytes);
+#else
+    const auto table = csf<outputs, inputs / 32, Down ? E : 2 * E>(scales, scale_bytes);
+#endif
+    float acc[Sets][2][4] = {};
+    const u64 policy = evict_first();
+    constexpr int st = 2 * nt * tw;
+    auto lw = [&]<int j, int h>(const u32 *pa, const u32 *pb, Raw<R> &dst) {
+        constexpr int o = 4 * (j * st + h * tw);
+        dst.w[0] = lgw_off<Arriving, o>(pa, policy);
+        dst.w[1] = lgw_off<Arriving, o>(pb, policy);
+        if constexpr (R > 0)
+            dst.w[2] = lgw_off<Arriving, o + 4>(pb, policy);
+    };
+    acquire_compiler_fence();
+    auto accumulate = [&](int base) {
+        const u32 *pa = weights + (base * 8 * nt) * tw + lc.oa;
+        const u32 *pb = weights + (base * 8 * nt) * tw + lc.ob;
+        const u32 *xv[Sets];
+        cfor<Sets>([&]<int s>() { xv[s] = values[s] + 32 * base; });
+        const u32 *sxp = sx + base;
+
+        if constexpr (Sets == 2 && !Grouped) {
+            // 2-slot ring buffer (12 regs instead of 24) keeps Sets==2 low-spill at 72 regs.
+            u32 sw[slices];
+#ifdef FLARE_DERIVED_SCALES
+            const float threshold = residual_words<slices>(table, section, c, k0 + base, scratch, lane, sw);
+#else
+            scale_words<outputs, inputs / 32, slices>(table, section, c, k0 + base, scratch, lane, sw);
+#endif
+            Raw<R> raw[2][2];
+            cfor<2>([&]<int j>() { cfor<2>([&]<int h>() { lw.template operator()<j, h>(pa, pb, raw[j][h]); }); });
+            u32 sxc = *sxp;
+            cfor<slices>([&]<int slice>() {
+                constexpr bool has_next = (slice + 1 < slices);
+                const u32 sx_cur = sxc;
+                if constexpr (has_next) {
+                    sxp += 1;
+                    sxc = *sxp;
+                }
+                cfor<4>([&]<int j>() {
+                    constexpr int slot = j & 1;
+#ifdef FLARE_DERIVED_SCALES
+                    u32 pair[2][2][2];
+                    cfor<2>([&]<int h>() { decode16s<R>(raw[slot][h], lc, pair[h]); });
+                    if constexpr (j < 2 || has_next) {
+                        cfor<2>([&]<int h>() { lw.template operator()<j + 2, h>(pa, pb, raw[slot][h]); });
+                    }
+                    u32 xc[Sets][2];
+                    cfor<Sets>([&]<int s>() {
+                        xc[s][0] = lgx_off<32 * j>(xv[s]);
+                        xc[s][1] = lgx_off<32 * j + 8>(xv[s]);
+                    });
+                    u32 scale = sw[slice];
+                    scale += u32(magnitude<R>(pair, lane) < threshold) << (8 * j);
+                    cfor<2>([&]<int h>() {
+                        const auto &b = pair[h];
+                        cfor<Sets>([&]<int s>() {
+                            mmaw<R == 3, j, h, s>(acc[s][h], b[0][0], b[1][0], b[0][1], b[1][1],
+                                                  xc[s][0], xc[s][1], scale, sx_cur);
+                        });
+                    });
+#else
+                    u32 xc[Sets][2];
+                    cfor<Sets>([&]<int s>() {
+                        xc[s][0] = lgx_off<32 * j>(xv[s]);
+                        xc[s][1] = lgx_off<32 * j + 8>(xv[s]);
+                    });
+                    cfor<2>([&]<int h>() {
+                        u32 b[2][2];
+                        decode16s<R>(raw[slot][h], lc, b);
+                        if constexpr (j < 2 || has_next)
+                            lw.template operator()<j + 2, h>(pa, pb, raw[slot][h]);
+                        cfor<Sets>([&]<int s>() {
+                            mmaw<R == 3, j, h, s>(acc[s][h], b[0][0], b[1][0], b[0][1], b[1][1],
+                                                  xc[s][0], xc[s][1], sw[slice], sx_cur);
+                        });
+                    });
+#endif
+                });
+                if constexpr (has_next) {
+                    pa += 4 * st;
+                    pb += 4 * st;
+                    cfor<Sets>([&]<int s>() { xv[s] += 32; });
+                }
+            });
+        } else if constexpr (Grouped) {
+            u32 sw[slices];
+#ifdef FLARE_DERIVED_SCALES
+            const float threshold = residual_words<slices>(table, section, c, k0 + base, scratch, lane, sw);
+#else
+            scale_words<outputs, inputs / 32, slices>(table, section, c, k0 + base, scratch, lane, sw);
+#endif
+            for (int slice = 0; slice < slices; slice++) {
+                Raw<R> raw[4][2];
+                const u32 *p0 = weights + ((base + slice) * 8 * nt) * tw;
+                cfor<4>([&]<int j>() {
+                    cfor<2>([&]<int h>() {
+                        const u32 *p = p0 + (j * 2 * nt + h) * tw;
+                        raw[j][h].w[0] = lgw<Arriving>(p + lc.oa, policy);
+                        raw[j][h].w[1] = lgw<Arriving>(p + lc.ob, policy);
+                        if constexpr (R > 0)
+                            raw[j][h].w[2] = lgw<Arriving>(p + lc.ob + 1, policy);
+                    });
+                });
+                const u32 sx_cur = sx[base + slice];
+                cfor<4>([&]<int j>() {
+#ifdef FLARE_DERIVED_SCALES
+                    u32 pair[2][2][2];
+                    cfor<2>([&]<int h>() { decode16s<R>(raw[j][h], lc, pair[h]); });
+                    u32 scale = sw[slice];
+                    scale += u32(magnitude<R>(pair, lane) < threshold) << (8 * j);
+                    cfor<2>([&]<int h>() {
+                        const auto &b = pair[h];
+                        cfor<Sets>([&]<int s>() {
+                            const u32 *v = values[s] + 32 * (base + slice) + 8 * j;
+                            mmaw<R == 3, j, h, s>(acc[s][h], b[0][0], b[1][0], b[0][1], b[1][1],
+                                                  v[0], v[2], scale, sx_cur);
+                        });
+                    });
+#else
+                    cfor<2>([&]<int h>() {
+                        u32 b[2][2];
+                        decode16s<R>(raw[j][h], lc, b);
+                        cfor<Sets>([&]<int s>() {
+                            const u32 *v = values[s] + 32 * (base + slice) + 8 * j;
+                            mmaw<R == 3, j, h, s>(acc[s][h], b[0][0], b[1][0], b[0][1], b[1][1],
+                                                  v[0], v[2], sw[slice], sx_cur);
+                        });
+                    });
+#endif
+                });
+            }
+        } else {
+            // 4-wide per-slice prefetch with immediate-offset lgw_off (zero cross-slice register pressure).
+            u32 sw[slices];
+#ifdef FLARE_DERIVED_SCALES
+            const float threshold = residual_words<slices>(table, section, c, k0 + base, scratch, lane, sw);
+#else
+            scale_words<outputs, inputs / 32, slices>(table, section, c, k0 + base, scratch, lane, sw);
+#endif
+            cfor<slices>([&]<int slice>() {
+                Raw<R> raw[4][2];
+                cfor<4>([&]<int j>() { cfor<2>([&]<int h>() { lw.template operator()<j, h>(pa, pb, raw[j][h]); }); });
+                const u32 sx_cur = *sxp;
+                cfor<4>([&]<int j>() {
+#ifdef FLARE_DERIVED_SCALES
+                    u32 pair[2][2][2];
+                    cfor<2>([&]<int h>() { decode16s<R>(raw[j][h], lc, pair[h]); });
+                    u32 xc[Sets][2];
+                    cfor<Sets>([&]<int s>() {
+                        xc[s][0] = lgx_off<32 * j>(xv[s]);
+                        xc[s][1] = lgx_off<32 * j + 8>(xv[s]);
+                    });
+                    u32 scale = sw[slice];
+                    scale += u32(magnitude<R>(pair, lane) < threshold) << (8 * j);
+                    cfor<2>([&]<int h>() {
+                        const auto &b = pair[h];
+                        cfor<Sets>([&]<int s>() {
+                            mmaw<R == 3, j, h, s>(acc[s][h], b[0][0], b[1][0], b[0][1], b[1][1],
+                                                  xc[s][0], xc[s][1], scale, sx_cur);
+                        });
+                    });
+#else
+                    u32 xc[Sets][2];
+                    cfor<Sets>([&]<int s>() {
+                        xc[s][0] = lgx_off<32 * j>(xv[s]);
+                        xc[s][1] = lgx_off<32 * j + 8>(xv[s]);
+                    });
+                    cfor<2>([&]<int h>() {
+                        u32 b[2][2];
+                        decode16s<R>(raw[j][h], lc, b);
+                        cfor<Sets>([&]<int s>() {
+                            mmaw<R == 3, j, h, s>(acc[s][h], b[0][0], b[1][0], b[0][1], b[1][1],
+                                                  xc[s][0], xc[s][1], sw[slice], sx_cur);
+                        });
+                    });
+#endif
+                });
+                if constexpr (slice + 1 < slices) {
+                    pa += 4 * st;
+                    pb += 4 * st;
+                    sxp += 1;
+                    cfor<Sets>([&]<int s>() { xv[s] += 32; });
+                }
+            });
+        }
+    };
+#else
 #ifdef FLARE_DERIVED_SCALES
     const Derived<Layout<outputs, inputs / 32, Down ? E : 2 * E>> table(scales, scale_bytes);
 #else
@@ -254,6 +446,7 @@ FI void multiply(Planes x, const u32 *stream, const u8 *scales, i64 scale_bytes,
             cfor<slices - 1>([&]<int j>() { sw[j] = sw[j + 1]; });
         }
     };
+#endif
     if constexpr (Grouped) {
         // Grouped P8 uses one FP8 plane and carries the MMA accumulator across K.
 #pragma unroll 1
@@ -274,7 +467,11 @@ FI void multiply(Planes x, const u32 *stream, const u8 *scales, i64 scale_bytes,
     });
 }
 
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+template <bool Down, bool Arriving, bool Grouped = false, int MaxSets = 2, class T>
+#else
 template <bool Down, bool Arriving, bool Grouped = false, class T>
+#endif
 FI void project_tile(Planes x, const int *ids, const T *tiles, const int *rates, const i64 *bases,
                      const u32 *pool, const u8 *scales, float *partial, i64 pool_words, i64 scale_bytes,
                      const i64 *pool_bytes, int index, int routes, int group, int chunk,
@@ -302,6 +499,17 @@ FI void project_tile(Planes x, const int *ids, const T *tiles, const int *rates,
     const auto *w = pool + offset;
     auto *sh = scratch[threadIdx.x >> 5];
     auto run = [&]<int R>() {
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+        if constexpr (T::width == 8 && MaxSets == 2) {
+            if (tile.route[4] >= 0) {
+                multiply<Down, R, Arriving, Grouped, 2>(x, w, scales, scale_bytes, e, tile, partial, sh,
+                                                        group, chunk);
+                return;
+            }
+        }
+        multiply<Down, R, Arriving, Grouped, 1>(x, w, scales, scale_bytes, e, tile, partial, sh, group,
+                                                chunk);
+#else
         if constexpr (T::width == 8) {
             if (tile.route[4] >= 0) {
                 multiply<Down, R, Arriving, Grouped, 2>(x, w, scales, scale_bytes, e, tile, partial, sh, group, chunk);
@@ -309,6 +517,7 @@ FI void project_tile(Planes x, const int *ids, const T *tiles, const int *rates,
             }
         }
         multiply<Down, R, Arriving, Grouped, 1>(x, w, scales, scale_bytes, e, tile, partial, sh, group, chunk);
+#endif
     };
     switch (rate) {
     case 0:
@@ -332,11 +541,31 @@ template <bool Down>
 __global__ void project(Planes x, const int *ids, const Tile *tiles, const int *rates, const i64 *bases,
                         const u32 *pool, const u8 *scales, float *partial, i64 pool_words, i64 scale_bytes,
                         const i64 *pool_bytes) {
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+    alignas(16) __shared__ u32 scratch[4][32][4];
+#else
     __shared__ u32 scratch[4][32][4];
+#endif
     project_tile<Down, false>(x, ids, tiles, rates, bases, pool, scales, partial, pool_words, scale_bytes,
                               pool_bytes, blockIdx.z, gridDim.z, blockIdx.x, blockIdx.y, scratch);
 }
 
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+template <int N, int Width> FI void reduce_chunks(const float *p, float *result) {
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    cfor<N>([&]<int i>() {
+        const float4 v = *reinterpret_cast<const float4 *>(p + i * Width);
+        s0 += v.x;
+        s1 += v.y;
+        s2 += v.z;
+        s3 += v.w;
+    });
+    result[0] = f16rt(s0);
+    result[1] = f16rt(s1);
+    result[2] = f16rt(s2);
+    result[3] = f16rt(s3);
+}
+#else
 template <int N, int Width> FI void reduce_chunks(const float *p, float *result) {
     cfor<4>([&]<int j>() {
         float sum = 0;
@@ -344,6 +573,7 @@ template <int N, int Width> FI void reduce_chunks(const float *p, float *result)
         result[j] = f16rt(sum);
     });
 }
+#endif
 
 template <bool Grouped> FI float sigmoid(float g) {
     if constexpr (!Grouped)
@@ -392,11 +622,34 @@ __global__ void activate(const float *partial, const int *ids, const u16 *rot, P
     activate_group(partial, ids, rot, mid, blockIdx.y, blockIdx.x);
 }
 
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+FI void load_rot4(const u16 *p, float *dst) {
+    // Contiguous views can start at any half-element offset.
+    if (reinterpret_cast<uintptr_t>(p) % alignof(uint2)) {
+        cfor<4>([&]<int j>() { dst[j] = ph(p[j]); });
+        return;
+    }
+    const uint2 u = *reinterpret_cast<const uint2 *>(p);
+    dst[0] = ph(u16(u.x));
+    dst[1] = ph(u16(u.x >> 16));
+    dst[2] = ph(u16(u.y));
+    dst[3] = ph(u16(u.y >> 16));
+}
+
+FI void finish_route(const float *partial, const u16 *rot, int r, int col, float (&v)[1][4]) {
+    reduce_chunks<DownChunks, H>(partial + r * DownChunks * H + col, v[0]);
+    had128<1>(v, threadIdx.x & 31);
+    float sc[4];
+    load_rot4(rot + H + E * 3 * I + col, sc);
+    cfor<4>([&]<int j>() { v[0][j] *= sc[j]; });
+}
+#else
 FI void finish_route(const float *partial, const u16 *rot, int r, int col, float (&v)[1][4]) {
     reduce_chunks<DownChunks, H>(partial + r * DownChunks * H + col, v[0]);
     had128<1>(v, threadIdx.x & 31);
     cfor<4>([&]<int j>() { v[0][j] *= ph(rot[H + E * 3 * I + col + j]); });
 }
+#endif
 
 // Preserve the resident contributions by original route, including holes.
 // Only the split execution needs this intermediate.
@@ -441,6 +694,38 @@ FI void merge_group(const int *ids, const float *weights, const float *partial, 
     cfor<4>([&]<int j>() { tile[4 * threadIdx.x + j] = a[0][j]; });
     __syncthreads();
 
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+    if constexpr (!Grouped) {
+        __nv_bfloat16 vals[4];
+        cfor<4>([&]<int j>() {
+            const float *p = tile + 4 * lane + j;
+            float y = p[0] + ((q & 1) ? -p[128] : p[128]);
+            y += ((q & 2) ? -p[256] : p[256]);
+            y += ((q == 1 || q == 2) ? -p[384] : p[384]);
+            vals[j] = __float2bfloat16_rn(y * 0.5f);
+        });
+        auto *dst = output + token * H + col;
+        if (reinterpret_cast<uintptr_t>(dst) % alignof(uint2)) {
+            cfor<4>([&]<int j>() { dst[j] = vals[j]; });
+        } else {
+            auto pack = [&](int j) {
+                return u32(__bfloat16_as_ushort(vals[j])) | (u32(__bfloat16_as_ushort(vals[j + 1])) << 16);
+            };
+            *reinterpret_cast<uint2 *>(dst) = make_uint2(pack(0), pack(2));
+        }
+    } else {
+        cfor<4>([&]<int j>() {
+            const float *p = tile + 4 * lane + j;
+            float y = p[0] + ((q & 1) ? -p[128] : p[128]);
+            y += ((q & 2) ? -p[256] : p[256]);
+            y += ((q == 1 || q == 2) ? -p[384] : p[384]);
+            auto &dst = output[token * H + col + j];
+            auto value = __float2bfloat16_rn(y * 0.5f);
+            value = __float2bfloat16_rn(__bfloat162float(dst) + __bfloat162float(value));
+            dst = value;
+        });
+    }
+#else
     cfor<4>([&]<int j>() {
         const float *p = tile + 4 * lane + j;
         float y = p[0] + ((q & 1) ? -p[128] : p[128]);
@@ -452,6 +737,7 @@ FI void merge_group(const int *ids, const float *weights, const float *partial, 
             value = __float2bfloat16_rn(__bfloat162float(dst) + __bfloat162float(value));
         dst = value;
     });
+#endif
 }
 
 __global__ void merge(const int *ids, const float *weights, const float *partial, const u16 *rot,
@@ -460,7 +746,13 @@ __global__ void merge(const int *ids, const float *weights, const float *partial
     merge_group(ids, weights, partial, rot, resident_ids, saved, output, blockIdx.y, blockIdx.x, tile);
 }
 
+// Full experts have six down chunks. Each tensor-parallel shard has three.
+// Keep the sharded schedule and its scratch layout paired at compile time.
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
 #include "single_pass.cuh"
+#else
+#include "sharded_pass.cuh"
+#endif
 
 int single_scratch_bytes(int rows, bool grouped) {
     // Down partials stay live alongside gate/up until each row's last reduction.
@@ -477,6 +769,9 @@ cudaError_t launch(Inputs input, int rows, void *scratch, void *output, bool sav
     Planes x{values, scales}, mid{values + 2 * rows * H / 4, scales + 2 * rows * H / 128};
     auto *partial = reinterpret_cast<float *>(mid.scales + 2 * routes * I / 128);
     static_assert(sizeof(Tile) == 16 && 2 * GateChunks * I >= DownChunks * H);
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+    static_assert(plane_bytes(1) % alignof(float4) == 0);
+#endif
 
     auto arriving = [&]<bool Grouped>() {
         auto *pass_tiles = static_cast<PassTile *>(scratch);
@@ -486,6 +781,40 @@ cudaError_t launch(Inputs input, int rows, void *scratch, void *output, bool sav
         auto *schedule = reinterpret_cast<S *>(down + routes * S::DownParts * H);
         auto *out = static_cast<__nv_bfloat16 *>(output);
         const int occurrence_bytes = ((rows * K + 31) / 32) * E * sizeof(unsigned);
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+        auto run_pass = [&](auto kernel) {
+            kernel<<<input.blocks, 128, 0, stream>>>(
+                input.ids, input.weights, input.pool, input.w13, input.w2, input.rates, input.up_scales,
+                input.down_scales, input.rot, input.pool_bytes, input.pool_words, input.up_bytes,
+                input.down_bytes, input.arrivals, routes, pass_tiles, schedule, x, mid, partial, down, out,
+                input.groups);
+            return cudaGetLastError();
+        };
+        if constexpr (!Grouped) {
+            if (rows <= 4) {
+                plan_inputs<false, 4><<<rows * H / 512 + 1, 128, occurrence_bytes, stream>>>(
+                    static_cast<const __nv_bfloat16 *>(input.source), input.rot, input.ids, input.arrivals,
+                    input.rates, routes, pass_tiles, schedule, x, out);
+                if (auto err = cudaGetLastError())
+                    return err;
+                return run_pass(rows == 1 ? single_pass<false, true, 1, 6> : single_pass<false, true, 1, 7>);
+            }
+            plan_inputs<false, PassTile::width><<<rows * H / 512 + 1, 128, occurrence_bytes, stream>>>(
+                static_cast<const __nv_bfloat16 *>(input.source), input.rot, input.ids, input.arrivals,
+                input.rates, routes, pass_tiles, schedule, x, out);
+            if (auto err = cudaGetLastError())
+                return err;
+            return run_pass(rows <= MaxSplitRows ? single_pass<false, true, 2, 7>
+                                                 : single_pass<false, false, 2, 7>);
+        } else {
+            plan_inputs<true, PassTile::width><<<rows * H / 512 + 1, 128, occurrence_bytes, stream>>>(
+                static_cast<const __nv_bfloat16 *>(input.source), input.rot, input.ids, input.arrivals,
+                input.rates, routes, pass_tiles, schedule, x, out);
+            if (auto err = cudaGetLastError())
+                return err;
+            return run_pass(single_pass<true, false, 2, 5>);
+        }
+#else
         plan_inputs<Grouped><<<rows * H / 512 + 1, 128, occurrence_bytes, stream>>>(
             static_cast<const __nv_bfloat16 *>(input.source), input.rot, input.ids, input.arrivals,
             input.rates, routes, pass_tiles, schedule, x, out);
@@ -499,6 +828,7 @@ cudaError_t launch(Inputs input, int rows, void *scratch, void *output, bool sav
             input.down_scales, input.rot, input.pool_bytes, input.pool_words, input.up_bytes,
             input.down_bytes, input.arrivals, routes, pass_tiles, schedule, x, mid, partial, down, out, input.groups);
         return cudaGetLastError();
+#endif
     };
     if (input.arrivals)
         return input.groups ? arriving.operator()<true>() : arriving.operator()<false>();

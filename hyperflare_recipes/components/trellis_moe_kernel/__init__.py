@@ -39,7 +39,8 @@ def initialize(cache_dir: str, device: int, world_size: int = 1, derived: bool =
             cflags.append("-DFLARE_DERIVED_SCALES")
         digest = hashlib.sha256()
         routes = root.parents[1] / "tiered_moe_kernel" / "csrc" / "routes.cuh"
-        for path in [*sources, *headers, root / "launch.cuh", root / "decode.cuh", root / "single_pass.cuh",
+        scheduler = "single_pass.cuh" if world_size == 1 else "sharded_pass.cuh"
+        for path in [*sources, *headers, root / "launch.cuh", root / "decode.cuh", root / scheduler,
                      routes, routes.with_name("arrival.cuh")]:
             digest.update(path.name.encode() + b"\0" + path.read_bytes())
         digest.update(f"{torch.__version__}|{torch.version.cuda}|{flags}".encode())

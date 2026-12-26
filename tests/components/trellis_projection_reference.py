@@ -105,7 +105,7 @@ def scales(rng, rows, columns, sections):
     return np.frombuffer(blob, dtype="<i4"), np.exp2(plain.astype(np.float32) - 127)
 
 
-def fixture():
+def fixture(*, intermediate=I):
     rng = np.random.default_rng(817)
     rates = np.arange(E, dtype=np.int32) % 4
     w13 = np.empty((4, 2), dtype=np.int64)
@@ -117,7 +117,7 @@ def fixture():
     for rate, length in enumerate(WORDS):
         for proj in range(3):
             tiles = rng.integers(0, 1 << 32, (128, length), dtype=np.uint32)
-            indices = rng.integers(0, len(tiles), H * I // 256)
+            indices = rng.integers(0, len(tiles), H * intermediate // 256)
             decoded[rate, proj] = (decode(tiles, rate), indices)
             if proj == 2:
                 w2[rate] = words
@@ -128,9 +128,9 @@ def fixture():
     pool = np.concatenate(chunks).view(np.int32)
     del chunks
 
-    up, gu = scales(rng, I, H // 32, 2 * E)
-    down, d = scales(rng, H, I // 32, E)
-    rotations = rng.choice(np.array([-1, 1], dtype=np.float16), 2 * H + (E + 1) * 3 * I)
+    up, gu = scales(rng, intermediate, H // 32, 2 * E)
+    down, d = scales(rng, H, intermediate // 32, E)
+    rotations = rng.choice(np.array([-1, 1], dtype=np.float16), 2 * H + (E + 1) * 3 * intermediate)
     source = rng.integers(-64, 65, (64, H)).astype(np.float32) / 64
     weights = rng.integers(1, 65, (64, K)).astype(np.float32) / 256
     return SimpleNamespace(

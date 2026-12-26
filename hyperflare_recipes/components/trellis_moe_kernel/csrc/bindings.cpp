@@ -77,12 +77,28 @@ void run(View x, View ids, View weights, View pool, View w13, View w2, View rate
         check(*arrivals, at::kLong, {E, 8}, "arrivals", 8);
         int sms;
         C10_CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, x.get_device()));
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+        // On SM120 the persistent pass hides HBM weight latency. Pending tickets
+        // depend only on the copy stream.
+        int major, minor;
+        C10_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, x.get_device()));
+        C10_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, x.get_device()));
+        const bool sm120 = (major == 12 && minor == 0);
+        if (groups) {
+            blocks = (sm120 ? 5 : 4) * sms;
+        } else if (rows == 1) {
+            blocks = (sm120 ? 6 : 4) * sms;
+        } else {
+            blocks = (sm120 ? 7 : 4) * sms;
+        }
+#else
         // On SM120 the fifth 128-thread block hides the latency of fetching
         // weights. Its pending tickets depend only on the copy stream.
         int major, minor;
         C10_CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, x.get_device()));
         C10_CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, x.get_device()));
         blocks = (major == 12 && minor == 0 ? 5 : 4) * sms;
+#endif
     }
     const int bytes = arrivals ? trellis::single_scratch_bytes(rows, groups.has_value()) : trellis::scratch_bytes(rows);
     TORCH_CHECK(scratch.numel() >= bytes, "TrellisMX workspace too small");

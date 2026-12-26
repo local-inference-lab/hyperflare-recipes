@@ -41,7 +41,11 @@ __global__ void observe(const u32 *bank, const int *sections, const u8 *source, 
         __trap();
     const auto *weights = bank + blockIdx.y * (T::rows * T::cols / 8) * TWR<R>;
     const auto table = csf<T::rows, T::cols, T::sections>(source, bytes);
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+    alignas(16) __shared__ u32 sh[4][32][4];
+#else
     __shared__ u32 sh[4][32][4];
+#endif
     u32 word;
     scale_words<T::rows, T::cols, 1>(table, section, c, col / 4, sh[threadIdx.x / 32], lane, &word);
     const int r = 32 * c + 8 * (lane & 3) + (lane >> 2);
@@ -138,7 +142,11 @@ template <class T> __global__ void verify(const u16 *samples, const u8 *data, i6
     const int section = blockIdx.y, g = blockIdx.x;
     const int c = 4 * (g / T::cg) + threadIdx.x / 32, lane = threadIdx.x & 31;
     const int row = 32 * c + 8 * (lane & 3) + (lane >> 2);
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+    alignas(16) __shared__ u32 sh[4][32][4];
+#else
     __shared__ u32 sh[4][32][4];
+#endif
     const Derived<T> table(data, bytes);
     u32 word;
     const float threshold =
