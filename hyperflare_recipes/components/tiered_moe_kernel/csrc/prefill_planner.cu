@@ -888,7 +888,7 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
     int32_t* wave_rslots,
     uint8_t* wave_n_cmds,
     int layer, int E, int w_start, int w_cnt, int buf_idx, int wave_cap, uint64_t step_clock,
-    CanonicalAtomConfig atom_cfg, int issued = 0
+    CanonicalAtomConfig atom_cfg, int issued = 0, uint64_t occupied = 0
 ) {
     if (w_cnt <= issued) return;
     const int64_t bypass_base = dir_meta[5];
@@ -906,6 +906,7 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
     uint64_t tail = start_tail;
     uint64_t cached_head = ld_acquire_sys_u64(&hdr->cmd_head);
 
+    int available = 0;
     for (int i = issued; i < w_cnt; ++i) {
         const int e = cold_experts[w_start + i];
         const int idx = layer * E + e;
@@ -932,7 +933,15 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
             continue;
         }
 
-        const int32_t dst_slot = static_cast<int32_t>(bypass_base + slot_off + (i % bypass_cap));
+        // A compacted descriptor still names its original physical slot.
+        // Fill holes in ascending order without changing the routed order.
+        int lane = i;
+        if (occupied) {
+            while (available < stream_ring::lead && (occupied & (1ULL << available))) ++available;
+            if (available >= wave_cap) __trap();
+            lane = available++;
+        }
+        const int32_t dst_slot = static_cast<int32_t>(bypass_base + slot_off + (lane % bypass_cap));
         int32_t prev_cs = vram_slot_comp[dst_slot];
         if (prev_cs >= 0) {
             if (tail > start_tail) {
@@ -1017,6 +1026,7 @@ __device__ __forceinline__ void issue_trellis_wave_dma(
     }
 }
 
+template <int Lead>
 __global__ void tiered_moe_trellis_tiled_plan_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -1246,12 +1256,13 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
             wave_cap, dir_meta[6], m_ram_cap(dir_meta, layer), E, atom_cfg.atoms_per_expert,
             hdr->ring_capacity, comp_slots) ? 2 : 1;
         int issued = 0;
+        uint64_t occupied = 0;
         if (ahead && ahead[1] > 0) {
-            if (ahead[1] != stream_ring::lead) __trap();
+            if (ahead[1] != Lead) __trap();
             // Never reinterpret the predicted set as the routed set. Change
             // neither the summation order nor the boundary between waves.
-            bool keep = banks == 2 && stream_ring::same_prefix(ahead, layer, cold_experts, n_cold);
-            for (int u = 0; u < stream_ring::lead; ++u) {
+            const bool matches = banks == 2 && ahead[0] == layer;
+            for (int u = 0; u < Lead; ++u) {
                 const int slot = wave_slots[u], cs = wave_comp[u], rs = wave_rslots[u];
                 if (slot < 0 || slot != dir_meta[5] + u || rs < 0 || rs >= dir_meta[4] || cs < 0 ||
                     cs >= comp_slots / 2 || (wave_n_cmds && wave_n_cmds[u] != 1) ||
@@ -1260,15 +1271,38 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
                     !comp_slot_expected || comp_slot_expected[cs] != wave_cookies[u] ||
                     vram_slot_comp[slot] != cs || vram_slot_cookie[slot] != wave_cookies[u] ||
                     ram_slot_comp[rs] != cs || ram_slot_cookie[rs] != wave_cookies[u]) __trap();
-                if (keep && ram_slot[layer * E + cold_experts[u]] != rs) keep = false;
+                if (!wave_cookies[u]) __trap();
+                if (matches && issued < n_cold && cold_experts[issued] == ahead[u + 2] &&
+                    ram_slot[layer * E + cold_experts[issued]] == rs) {
+                    occupied |= 1ULL << u;
+                    ++issued;
+                }
             }
-            if (keep) {
-                issued = stream_ring::lead;
-            } else {
-                // Drain before reusing *any* completion or destination,
-                // even if this layer turned out to have no cold experts.
-                for (int u = 0; u < stream_ring::lead; ++u) {
-                    const int slot = wave_slots[u], cs = wave_comp[u], rs = wave_rslots[u];
+            // A shard only keeps a complete match. Its two-bank
+            // eligibility check already reserves all needed completions.
+            const bool keep = Lead == stream_ring::shard_lead
+                ? issued == Lead
+                : stream_ring::fits_handoff(comp_slots, wave_cap, issued);
+            if (!keep) {
+                issued = 0;
+                occupied = 0;
+            }
+            // Copy descriptors towards lower indices only. The original
+            // order makes this safe in place. Drain every unretained DMA
+            // before a new command can reuse its slot or completion.
+            int write = 0;
+            for (int u = 0; u < Lead; ++u) {
+                const int slot = wave_slots[u], cs = wave_comp[u], rs = wave_rslots[u];
+                if (occupied & (1ULL << u)) {
+                    if (write != u) {
+                        wave_slots[write] = slot;
+                        wave_comp[write] = cs;
+                        wave_cookies[write] = wave_cookies[u];
+                        wave_rslots[write] = rs;
+                        if (wave_n_cmds) wave_n_cmds[write] = 1;
+                    }
+                    ++write;
+                } else {
                     if (!wait_cookie_group(hdr, comp, comp_slots, cs, 1, wave_cookies[u], is_dev)) __trap();
                     vram_slot_comp[slot] = -1;
                     ram_slot_comp[rs] = -1;
@@ -1290,7 +1324,8 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
                 comp_slot_expected,
                 vram_slot_byte_off, ram_slot_byte_off, expert_rate_all, rate_bytes,
                 cold_experts, wave_slots, wave_comp, wave_cookies, wave_rslots, wave_n_cmds,
-                layer, E, start, count, bank, wave_cap, step_clock, atom_cfg, bank == 0 ? issued : 0);
+                layer, E, start, count, bank, wave_cap, step_clock, atom_cfg,
+                bank == 0 ? issued : 0, bank == 0 ? occupied : 0);
         }
     }
     __syncthreads();
@@ -1309,6 +1344,7 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     }
 }
 
+template <int Lead>
 __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -1371,7 +1407,7 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     // this wave has no work: the next layer's attention is still ahead.
     if (!tid && ahead && !dir_meta[12] && comp_slot_expected &&
         stream_ring::next_layer(layer, dir_meta[0], n_tok, wave_idx, wave_cap, E) &&
-        stream_ring::same_graph(layer, dir_meta[0], ahead[stream_ring::boundary]) &&
+        stream_ring::same_graph(layer, dir_meta[0], ahead[Lead + 2]) &&
         m_vram_base(dir_meta, layer + 1) >= NO_VRAM_VICTIMS) {
         auto* channel = reinterpret_cast<ControlHeader*>(control_raw);
         if (ahead[1] > 0) __trap();
@@ -1379,14 +1415,14 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
         if (stream_ring::queue_both(wave_cap, dir_meta[6], m_ram_cap(dir_meta, next), E,
                                     atom_cfg.atoms_per_expert, channel->ring_capacity, channel->completion_slots)) {
             int count = 0;
-            for (int e = 0; e < E && count < stream_ring::lead; ++e) {
+            for (int e = 0; e < E && count < Lead; ++e) {
                 const int idx = next * E + e;
                 if (vram_slot[idx] >= 0) continue;
                 const int rs = ram_slot[idx];
                 if (rs < 0 || rs >= dir_meta[4] || ram_slot_comp[rs] >= 0 || inflight_slot[idx] >= 0) break;
                 ahead[2 + count++] = e;
             }
-            if (count == stream_ring::lead) {
+            if (count == Lead) {
                 const bool dev = is_dev_completions(channel, dev_comp);
                 issue_trellis_wave_dma(
                     channel, dev ? dev_comp : completions_ptr(channel, dev_comp), dev,
@@ -1631,7 +1667,11 @@ void tiered_moe_trellis_tiled_plan(
     int T_cap = static_cast<int>(route_ids.size(0));
     int top_k = static_cast<int>(route_ids.size(1));
     const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
-    tiered_moe_trellis_tiled_plan_kernel<<<1, 256, 0, stream>>>(
+    const int lead = stream_ring::handoff_width(wave_slots.numel() - 2LL * wave_cap);
+    auto kernel = lead == stream_ring::lead
+        ? tiered_moe_trellis_tiled_plan_kernel<stream_ring::lead>
+        : tiered_moe_trellis_tiled_plan_kernel<stream_ring::shard_lead>;
+    kernel<<<1, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(),
         reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
         dir_meta.data_ptr<int64_t>(),
@@ -1664,7 +1704,7 @@ void tiered_moe_trellis_tiled_plan(
         expert_rate_all.data_ptr<int32_t>(), rate_bytes.data_ptr<int64_t>(),
         layer_w13_base_upload.data_ptr<int64_t>(), layer_w2_base.data_ptr<int64_t>(),
         layer, E, T_cap, top_k, wave_cap, atom_cfg,
-        wave_slots.numel() == 2LL * wave_cap + stream_ring::lead_words && E == 384 &&
+        lead && E == 384 &&
         (wave_cap == 48 || wave_cap == 64) && atoms_per_expert <= 1
             ? wave_slots.data_ptr<int32_t>() + 2 * wave_cap : nullptr);
 }
@@ -1714,7 +1754,11 @@ void tiered_moe_trellis_tiled_wave_prepare(
     int T_cap = static_cast<int>(route_ids.size(0));
     int top_k = static_cast<int>(route_ids.size(1));
     const int32_t* nv_ptr = num_valid_tokens.has_value() ? num_valid_tokens->data_ptr<int32_t>() : nullptr;
-    tiered_moe_trellis_tiled_wave_prepare_kernel<<<1, 256, 0, stream>>>(
+    const int lead = stream_ring::handoff_width(wave_slots.numel() - 2LL * wave_cap);
+    auto kernel = lead == stream_ring::lead
+        ? tiered_moe_trellis_tiled_wave_prepare_kernel<stream_ring::lead>
+        : tiered_moe_trellis_tiled_wave_prepare_kernel<stream_ring::shard_lead>;
+    kernel<<<1, 256, 0, stream>>>(
         control.data_ptr<uint8_t>(),
         reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
         dir_meta.data_ptr<int64_t>(),
@@ -1744,7 +1788,7 @@ void tiered_moe_trellis_tiled_wave_prepare(
         expert_rate_all.data_ptr<int32_t>(), rate_bytes.data_ptr<int64_t>(),
         layer_w13_base_upload.data_ptr<int64_t>(), layer_w2_base.data_ptr<int64_t>(),
         layer, E, T_cap, top_k, wave_idx, wave_cap, atom_cfg,
-        wave_slots.numel() == 2LL * wave_cap + stream_ring::lead_words && E == 384 &&
+        lead && E == 384 &&
         (wave_cap == 48 || wave_cap == 64) && atoms_per_expert <= 1
             ? wave_slots.data_ptr<int32_t>() + 2 * wave_cap : nullptr);
 

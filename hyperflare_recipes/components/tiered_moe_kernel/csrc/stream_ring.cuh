@@ -25,9 +25,13 @@ RING_INLINE bool queue_both(int width, int64_t slots, int64_t in_ram, int expert
 // A long prompt normally touches every expert. Only the first part of
 // the next cold bank is predictable, so the directory is authoritative
 // on the next visit. There is no handoff on the final target layer.
-constexpr int lead = 16;
-constexpr int boundary = 2 + lead;  // layer, count, then the predicted local expert IDs
-constexpr int lead_words = boundary + 1;  // immutable encoder stop after the handoff
+constexpr int lead = 32, shard_lead = 16;
+// The target layer, count, predicted expert IDs and immutable encoder stop.
+RING_INLINE int handoff_width(int64_t words) {
+    if (words == lead + 3) return lead;
+    if (words == shard_lead + 3) return shard_lead;
+    return 0;
+}
 
 RING_INLINE bool same_graph(int layer, int64_t layers, int encoder_stop) {
     return encoder_stop > 0 && encoder_stop < layers && layer + 1 != encoder_stop;
@@ -38,11 +42,13 @@ RING_INLINE bool next_layer(int layer, int64_t layers, int rows, int wave, int w
         && (width == 48 || width == 64) && wave == experts / width - 1 && (wave & 1);
 }
 
-RING_INLINE bool same_prefix(const int32_t* tag, int layer, const int32_t* cold, int count) {
-    if (tag[0] != layer || tag[1] != lead || count < lead) return false;
-    for (int i = 0; i < lead; ++i)
-        if (tag[i + 2] != cold[i]) return false;
-    return true;
+// The new plan must only consume a prefix of the *actual* ordered misses.
+// Consecutive matches in that order need not be contiguous in bank zero.
+static_assert(shard_lead > 0 && shard_lead < lead && lead <= 48);
+RING_INLINE bool fits_handoff(uint32_t completions, int width, int matched) {
+    // Old demand cookies occupy consecutive slots. Draining a hole does
+    // not advance the ring cursor. Never wrap back onto a retained cookie.
+    return completions / 2 >= 2ULL * width + (lead - matched);
 }
 
 RING_INLINE bool streaming_width(int width) {

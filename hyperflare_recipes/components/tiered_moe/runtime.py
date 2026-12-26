@@ -780,18 +780,19 @@ class TieredMoeRuntime:
         self.prefill_active_flag = persistent_zeros((1,), dtype=torch.int32, device=self.device)
         self.prefill_cold_experts = persistent_zeros((E,), dtype=torch.int32, device=self.device)
         self.prefill_cold_count = persistent_zeros((1,), dtype=torch.int32, device=self.device)
-        # Bank zero can carry an ordered prefix into the next layer. Append
-        # the target layer, count and 16 expert IDs only on the long-prompt path.
+        # Bank zero can carry an ordered prefix into the next layer.
+        # Retain the exact 16-expert handoff for tensor-parallel shards.
         read_ahead = (
             self.has_size_classes and config.prefill_workspace and self.prefill_wave_cap in (48, 64)
             and 0 < config.decoder_start < config.num_layers
         )
         # Dynamo can trace one stage with a symbolic layer number. The GPU
         # decides whether the next layer belongs to the same graph. Keep
-        # the encoder boundary outside the 18 mutable handoff words.
+        # the encoder boundary outside the mutable handoff words.
         slots = [-1] * wave_buf_len
         if read_ahead:
-            slots.extend([-1] * 18 + [config.decoder_start])
+            lead = 32 if config.world_size == 1 else 16
+            slots.extend([-1] * (lead + 2) + [config.decoder_start])
         self.prefill_wave_slots = persistent_copy(torch.tensor(slots, dtype=torch.int32, device=self.device))
         self.prefill_wave_comp = persistent_copy(torch.full((wave_buf_len,), -1, dtype=torch.int32, device=self.device))
         self.prefill_wave_cookies = persistent_zeros((wave_buf_len,), dtype=torch.int64, device=self.device)
