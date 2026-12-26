@@ -1158,12 +1158,16 @@ class PreparedStochasticVerification:
 
     def __init__(self, draft_probs, draft_token_ids, target_probs, requests, slots, generations,
                  live_rows, *, rng, draft_valid=None, target_valid=None, output=None, token_limits=None,
-                 workspace=None, dummy=None, consume_inputs=False, inplace_mask=False, fuse_chain_checks=False):
+                 workspace=None, dummy=None, consume_inputs=False, inplace_mask=False, fuse_chain_checks=False,
+                 target_offset_in_blocks=False):
         batch, width, vocab = target_probs.shape
         # OpenAI Codex GPT-6: dispatch for the Triton port of Claude's samp.cu.
         if type(fuse_chain_checks) is not bool:
             raise TypeError("fuse_chain_checks must be a boolean")
         self.fuse_chain_checks = fuse_chain_checks and 2 <= width <= 8 and token_limits is not None
+        if target_offset_in_blocks and width != 1:
+            raise ValueError("block offsets require a width-one chain")
+        self.target_offset_in_blocks = target_offset_in_blocks
         _geometry(batch, width)
         device = target_probs.device
         for value, shape, dtype, name in ((draft_probs, (batch, width - 1, vocab), torch.float32, "draft_probs"),
@@ -1380,7 +1384,13 @@ class PreparedStochasticVerification:
             safe_draft_probs, safe_target_probs = scratch["safe_draft_probs"], scratch["safe_target_probs"]
         scratch["safe_ids"].copy_(torch.where(valid[:, None], ids, 0))
         scratch["seed_bits"].copy_(self.state.seed.view(torch.int64)[safe] ^ TARGET_RNG_DOMAIN)
-        scratch["offset"].copy_(torch.where(self.rng.generation[safe] == generations, self.rng.target_offset[safe], 0))
+        offset = torch.where(self.rng.generation[safe] == generations, self.rng.target_offset[safe], 0)
+        if self.target_offset_in_blocks:
+            # The packed verifier reserves Philox4x32 blocks. FlashInfer counts
+            # scalar draws. Convert only the call argument so the next packed
+            # round still sees a block offset in the shared request state.
+            offset = 4 * offset
+        scratch["offset"].copy_(offset)
         scratch["independent_accepted"].zero_()
         scratch["emitted_drafts"].zero_()
         tokens, _, _ = verify_chain(safe_draft_probs, scratch["safe_ids"], safe_target_probs,

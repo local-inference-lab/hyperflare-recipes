@@ -1129,7 +1129,8 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         packed.append((name, forward, batch, logical_width, packed_tokens, eff_drafts))
     for batch, _ in reversed(config.speculative_shapes):
         name = f"speculative{batch}x1"
-        forward = glue(PreparedParallelDraftRound(speculation, batch, 1, name))
+        forward = glue(PreparedParallelDraftRound(speculation, batch, 1, name,
+            target_offset_in_blocks=config.parameters.draft_block_verification))
         forward.prepare()
         add(name, forward, "speculative", batch, 1, forward_inputs, enabled=True)
     for name, forward, batch, logical_width, packed_tokens, eff_drafts in packed:
@@ -3570,7 +3571,7 @@ def _prepare_rank_impl(
             compile_workers=config.compile_workers, autotune_effort=config.autotune_effort, tuning_replica=config.tuning_replica,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
             device=device, checkpoint=tuning_identity,
-            forward_namespace=({**forward_ns, "draft_block_verification": True}
+            forward_namespace=({**forward_ns, "draft_block_verification": True, "chain_offset_in_blocks": True}
                                if config.parameters.draft_block_verification else forward_ns),
             workload_schema="deepseek41-text", numerical_policy="default", coordinator=coordinator,
             race_budget=(1 if tight_tp3_resident else None),

@@ -422,7 +422,7 @@ class PreparedParallelDraftRound:
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
                  reported_verification_width=None, point_mass_proposal=False,
                  fuse_decode_prologue=None, deferred_vocab_norm=None, draft_block_size=None, block_verification=False,
-                 priced_limits=None):
+                 priced_limits=None, target_offset_in_blocks=False):
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         policy = getattr(owner, "policy", None)
@@ -454,6 +454,9 @@ class PreparedParallelDraftRound:
             or owner.weights.shard.world_size != 1
         ):
             raise ValueError("dense block verification requires a single-rank target with draft rows")
+        if target_offset_in_blocks and (width != 1 or self.vocabulary_parallel or self.sparse_verification):
+            raise ValueError("block offsets require a dense width-one chain")
+        self.target_offset_in_blocks = target_offset_in_blocks
         self.block_verification = block_verification
         if priced_limits is not None and (not 1 <= batch <= 8 or generate_proposals or proposal_only
                 or point_mass_proposal or owner.weights.shard.world_size != 1
@@ -905,6 +908,7 @@ class PreparedParallelDraftRound:
                 workspace=None,
                 dummy=self.verification_dummy,
                 fuse_chain_checks=self.fuse_chain_checks,
+                target_offset_in_blocks=self.target_offset_in_blocks,
             )
             verify.prepare()
             prepare_sampling_broadcasts(broadcast_proposals, verify, collectives=o.collectives, session=o.session,
