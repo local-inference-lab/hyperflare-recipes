@@ -9,6 +9,10 @@
 int main() {
     namespace ring = tiered_moe::stream_ring;
 
+    for (int words = -1; words <= 64; ++words) {
+        const int expected = words == 35 ? 32 : words == 19 ? 16 : 0;
+        assert(ring::handoff_width(words) == expected);
+    }
     for (int width : {48, 64}) {
         const int wave = 384 / width - 1;
         assert(ring::next_layer(18, 40, 4096, wave, width, 384));
