@@ -5,6 +5,7 @@
 
 #include "abi_ring.cuh"
 #include "kernels_decl.cuh"
+#include "prefill_workspace.cuh"
 #include "rate_slabs.cuh"
 #include "trellis_residency.cuh"
 #include "unpack_trellismx.cuh"
@@ -636,7 +637,7 @@ __global__ void tiered_moe_init_varrate_kernel(
     int draft_refs, const int32_t* pinned_draft_ids,
     CanonicalAtomConfig atom_cfg,
     int hidden_size, int64_t* pool_bytes_out, const int32_t* residency_plan, int64_t plan_words,
-    RateSlabs slabs
+    RateSlabs slabs, int64_t workspace_end
 ) {
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
 
@@ -874,6 +875,12 @@ __global__ void tiered_moe_init_varrate_kernel(
             l_tot += cap;
         }
         m_vram_cap(dir_meta, l) = l_tot;
+    }
+    if (workspace_end) {
+        const uint64_t placed = spread_prefix(
+            workspace_end, targets, E, num_rates, priority_order, expert_rate_all, admit_score, rate_bytes,
+            &m_r_vram_base(dir_meta, L, num_rates, 0, 0), vram_slot_byte_off);
+        if (placed != v_byte_cur) { *status_out = 16; return; }
     }
     // The draft slots belong to no target rate span or saved victim list.
     const int64_t draft_base = v_slot_cur;
@@ -1751,7 +1758,7 @@ void tiered_moe_init_varrate(
     int atoms_per_expert, int hidden_size, int canonicalize_ram,
     c10::optional<torch::Tensor> comp_slot_expected, c10::optional<torch::Tensor> pool_bytes_out,
     c10::optional<torch::Tensor> residency_plan, c10::optional<torch::Tensor> rate_slabs,
-    c10::optional<torch::Tensor> pinned_draft_ids
+    c10::optional<torch::Tensor> pinned_draft_ids, int64_t workspace_end
 ) {
     static_assert(MAX_RATES == RateSlabs::max_rates);
     if (rate_slabs) {
@@ -1762,6 +1769,8 @@ void tiered_moe_init_varrate(
                     && vram_slot.numel() == max_vram_slots && history_stride(admit_score, max_vram_slots),
                     "cross-layer slabs require mutable single-extent size classes and demand history without a lease");
     }
+    TORCH_CHECK(!workspace_end || (workspace_end > 0 && rate_slabs && layer_weights.numel() == L && !residency_plan),
+                "a prefill workspace requires shared target slabs without tiered draft experts");
     if (residency_plan.has_value()) {
         TORCH_CHECK(atoms_per_expert <= 1 && residency_plan->is_cuda() && residency_plan->is_contiguous()
                     && residency_plan->device() == control.device() && residency_plan->dim() == 1
@@ -1865,7 +1874,7 @@ void tiered_moe_init_varrate(
         pinned_draft_ids ? pinned_draft_ids->data_ptr<int32_t>() : nullptr,
         atom_cfg, hidden_size, pool_bytes_out ? pool_bytes_out->data_ptr<int64_t>() : nullptr,
         residency_plan.has_value() ? residency_plan->data_ptr<int32_t>() : nullptr,
-        residency_plan.has_value() ? residency_plan->numel() : 0, RateSlabs::bind(rate_slabs, vram_slot));
+        residency_plan.has_value() ? residency_plan->numel() : 0, RateSlabs::bind(rate_slabs, vram_slot), workspace_end);
 
     if (atoms_per_expert > 1) {
         tiered_moe_init_unpack_trellismx_kernel<<<scratch_slots, 1024, 0, stream>>>(

@@ -116,7 +116,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("pool_bytes_out") = c10::nullopt,
         py::arg("residency_plan") = c10::nullopt,
         py::arg("rate_slabs") = c10::nullopt,
-        py::arg("pinned_draft_ids") = c10::nullopt);
+        py::arg("pinned_draft_ids") = c10::nullopt, py::arg("workspace_end") = 0);
 
     m.def(
         "tiered_moe_demand_and_remap", &tiered_moe::tiered_moe_demand_and_remap,

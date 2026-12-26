@@ -101,14 +101,14 @@ def init_varrate(
     min_bypass: int | tuple[int, int, int], s_active_max: int, device_pool: torch.Tensor,
     unpack_scratch: torch.Tensor | None, atoms_per_expert: int, hidden_size: int, *,
     pool_bytes_out: torch.Tensor | None, residency_plan: torch.Tensor | None,
-    rate_slabs: torch.Tensor | None = None, pinned_draft_ids: torch.Tensor | None = None,
+    rate_slabs: torch.Tensor | None = None, pinned_draft_ids: torch.Tensor | None = None, workspace_end: int = 0,
 ) -> None:
     mod.tiered_moe_init_varrate(
         *state[:3], layer_weights, priority_order, expert_rate_all, rate_bytes, vram_offsets, ram_offsets,
         *state[3:22], status, layers, experts, num_rates, max_vram_slots, max_ram_slots, min_bypass, s_active_max,
         *state[22:28], device_pool, unpack_scratch, atoms_per_expert, hidden_size, 1,
         comp_slot_expected=state[28], pool_bytes_out=pool_bytes_out, residency_plan=residency_plan,
-        rate_slabs=rate_slabs, pinned_draft_ids=pinned_draft_ids,
+        rate_slabs=rate_slabs, pinned_draft_ids=pinned_draft_ids, workspace_end=workspace_end,
     )
 
 

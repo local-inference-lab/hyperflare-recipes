@@ -134,7 +134,7 @@ void tiered_moe_init_varrate(
     c10::optional<torch::Tensor> pool_bytes_out = c10::nullopt,
     c10::optional<torch::Tensor> residency_plan = c10::nullopt,
     c10::optional<torch::Tensor> rate_slabs = c10::nullopt,
-    c10::optional<torch::Tensor> pinned_draft_ids = c10::nullopt
+    c10::optional<torch::Tensor> pinned_draft_ids = c10::nullopt, int64_t workspace_end = 0
 );
 
 void tiered_moe_demand_and_remap(

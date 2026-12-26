@@ -1265,6 +1265,9 @@ class TieredMoeRuntime:
         i_atom = self.i_atom
         n64_repack = self.n64_repack
         canonical_presplit = self.canonical_presplit
+        workspace_end = 0
+        if self.config.prefill_workspace:
+            from .prefill_workspace import END as workspace_end
 
         def _launch():
             if self.config.early_router:
@@ -1284,6 +1287,7 @@ class TieredMoeRuntime:
                     atoms_per_expert, self.config.hidden_size,
                     pool_bytes_out=self.trellis_pool_bytes, residency_plan=self.residency_plan,
                     rate_slabs=self.rate_slabs, pinned_draft_ids=self.pinned_draft_ids,
+                    workspace_end=workspace_end,
                 )
                 if atoms_per_expert > 1 and getattr(self.config, "single_pass_trellis_experts", False):
                     # Raw multi-atom loads require unpacking after DMA. Polling the completion

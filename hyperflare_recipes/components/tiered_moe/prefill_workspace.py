@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Use the cold end of the P8 expert cache for prefill graph allocations."""
+"""Use the start of the P8 expert pool for prefill graph allocations."""
 
 from contextlib import contextmanager
 
@@ -13,6 +13,7 @@ from .macro import GUARD
 # During export, placeholder weights can read [0, GUARD). During serving,
 # the expert pool starts at offset zero and the staging ring follows the
 # last resident. Cap it below full residency so every expert has a RAM copy.
+# Directory startup keeps the lowest ranked residents of all layers in this range.
 CAPACITY = 2 << 30
 END = GUARD + CAPACITY
 _ALLOWED = {

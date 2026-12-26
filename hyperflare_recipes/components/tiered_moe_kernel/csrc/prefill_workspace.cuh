@@ -75,5 +75,53 @@ struct PrefillRange {
     }
 };
 
+// Place the lowest ranked startup resident of each layer in turn below `end`,
+// then every other target slot. A prefill graph discards all slots in that
+// prefix, so no layer may lose its whole share. Slot IDs keep their layer and
+// size, and residents of one size fill their span in rank order. `spans` has
+// four words per layer and size, starting with the first slot and the count.
+PREFILL_INLINE uint64_t spread_prefix(
+    int64_t end, int layers, int experts, int rates, const int32_t* order, const int32_t* rate,
+    const int32_t* placement, const int64_t* bytes, const int64_t* spans, int64_t* offsets
+) {
+    for (int l = 0; l < layers; ++l) {
+        for (int r = 0; r < rates; ++r) {
+            const int64_t* span = spans + 4 * (l * rates + r);
+            for (int64_t k = 0; k < span[1]; ++k) offsets[span[0] + k] = -1;
+        }
+    }
+    int64_t cursor = 0;
+    for (bool placed = true; placed && cursor < end;) {
+        placed = false;
+        for (int l = 0; l < layers && cursor < end; ++l) {
+            int64_t seen[8] = {};
+            for (int i = experts - 1; i >= 0; --i) {
+                const int index = l * experts + order[l * experts + i];
+                if (!(placement[index] & 2)) continue;
+                const int r = rate[index];
+                const int64_t* span = spans + 4 * (l * rates + r);
+                const int64_t slot = span[0] + span[1] - ++seen[r];
+                if (offsets[slot] >= 0) continue;
+                offsets[slot] = cursor;
+                cursor += bytes[r];
+                placed = true;
+                break;
+            }
+        }
+    }
+    for (int l = 0; l < layers; ++l) {
+        for (int r = 0; r < rates; ++r) {
+            const int64_t* span = spans + 4 * (l * rates + r);
+            for (int64_t k = 0; k < span[1]; ++k) {
+                int64_t& offset = offsets[span[0] + k];
+                if (offset >= 0) continue;
+                offset = cursor;
+                cursor += bytes[r];
+            }
+        }
+    }
+    return cursor;
+}
+
 #undef PREFILL_INLINE
 }  // namespace tiered_moe
