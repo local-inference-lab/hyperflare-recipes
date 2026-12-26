@@ -103,6 +103,20 @@ def calibration():
         assert not valid.any() and not lengths.any() and not expected.any()
         flat[0] = saved
 
+    # With a measured slope of 5, a token every eight cost units sets
+    # the usual threshold to 0.5 and the lone request's lower price to 0.4.
+    history.zero_()
+    history[1:3, :7] = torch.tensor([1., 0., 0., 0., 0., 1., 8.])
+    confidence.fill_(.45)
+    costs.fill_(1.)
+    for count in (1, 2):
+        live[1] = count == 2
+        for cheap in (False, True):
+            _allocate[(1,)](confidence, slots, live, live, limits, lengths, valid, None,
+                            2, 1, 3, 2, 3, 3, 4, None, history, costs, expected, cheap)
+            assert lengths.tolist() == [1 + int(cheap and count == 1), int(count == 2), 0]
+            assert torch.equal(valid, live)
+
     # The first draw may affect the second position, never the first.
     p = torch.tensor([[.2, .5, .2, .1], [.25, .25, .25, .25]])
     partial = torch.empty(2, 1, 3)
