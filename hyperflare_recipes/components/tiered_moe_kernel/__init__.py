@@ -55,10 +55,16 @@ def _build(kernel_cache: Path, major: int, minor: int):
     sources = [
         str(csrc_dir / "directory_init.cu"),
         str(csrc_dir / "demand_and_wait.cu"),
+        str(csrc_dir / "idle_refill.cu"),
+        str(csrc_dir / "resident.cu"),
+        str(csrc_dir / "arrival.cu"),
         str(csrc_dir / "prefill_planner.cu"),
+        str(csrc_dir / "stream_ring.cu"),
         str(csrc_dir / "predictor_int8.cu"),
+        str(csrc_dir / "early_router.cu"),
         str(csrc_dir / "unpack_w4a8.cu"),
         str(csrc_dir / "unpack_trellismx.cu"),
+        str(csrc_dir / "draft_routes.cu"),
         str(csrc_dir / "bindings.cpp"),
     ]
     return load(
@@ -68,6 +74,7 @@ def _build(kernel_cache: Path, major: int, minor: int):
         extra_cuda_cflags=[
             "-O3",
             "-std=c++20",
+            "--expt-relaxed-constexpr",
             "-lineinfo",
             "--use_fast_math",
             "-DCCCL_DISABLE_CTK_COMPATIBILITY_CHECK",

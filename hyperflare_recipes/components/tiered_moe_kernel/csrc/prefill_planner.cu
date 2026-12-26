@@ -5,6 +5,7 @@
 // pipelining, and legacy staged-tile prefill prefetch.
 #include "abi_ring.cuh"
 #include "kernels_decl.cuh"
+#include "stream_ring.cuh"
 
 namespace tiered_moe {
 
@@ -1094,6 +1095,7 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
         if (tid == 0) *cold_count = 0;
         return;
     }
+    if (layer < 0 || layer >= dir_meta[0] || m_vram_base(dir_meta, layer) < NO_VRAM_VICTIMS) __trap();
 
     __shared__ uint8_t s_active[SMEM_CAP];
     __shared__ uint8_t s_is_hit[SMEM_CAP];
@@ -1235,16 +1237,8 @@ __global__ void tiered_moe_trellis_tiled_plan_kernel(
     __syncthreads();
 
     if (tid == 0) {
-        int n_cold = 0;
-        int n_hits = 0;
-        for (int e = 0; e < E; ++e) {
-            if (s_active[e] == 0) continue;
-            if (s_is_hit[e] != 0) {
-                ++n_hits;
-            } else {
-                cold_experts[n_cold++] = e;
-            }
-        }
+        int n_hits;
+        const int n_cold = stream_ring::partition(s_active, s_is_hit, E, cold_experts, n_hits);
         dir_meta[13] += n_hits;
         *cold_count = n_cold;
         const int w0_cnt = min(n_cold, wave_cap);
@@ -1333,6 +1327,7 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     const int valid_rk = n_tok * top_k;
 
     const int n_cold = (dir_meta[0] <= 0 || dir_meta[12] != 0) ? 0 : *cold_count;
+    if (n_cold > 0 && (layer < 0 || layer >= dir_meta[0] || m_vram_base(dir_meta, layer) < NO_VRAM_VICTIMS)) __trap();
     const int w_start = wave_idx * wave_cap;
     const int w_cnt = min(wave_cap, max(0, n_cold - w_start));
     if (w_cnt <= 0) {
@@ -1384,8 +1379,7 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
     uint64_t* comp = s_comp;
     const uint32_t comp_slots = s_comp_slots;
     const int64_t slab_bytes = dir_meta[2];
-    const int buf_idx = (s_double_buf != 0) ? (wave_idx & 1) : 0;
-    const int base_off = buf_idx * wave_cap;
+    const int base_off = s_double_buf ? stream_ring::offset(wave_idx, wave_cap) : 0;
 
     for (int u = tid; u < w_cnt; u += 256) {
         const int e = cold_experts[w_start + u];
@@ -1394,6 +1388,11 @@ __global__ void tiered_moe_trellis_tiled_wave_prepare_kernel(
         const int32_t cs = wave_comp[base_off + u];
         const uint64_t ck = wave_cookies[base_off + u];
         const int32_t rs = wave_rslots[base_off + u];
+        if (stream_ring::streaming_width(wave_cap) && s_double_buf && vram_slot[idx] < 0) {
+            if (s < dir_meta[5] || s >= dir_meta[5] + dir_meta[6] || cs < 0 ||
+                (dir_meta[META_HEADER] == NO_VRAM_VICTIMS && rs < 0) ||
+                !stream_ring::owns(s, dir_meta[5], wave_idx, wave_cap, u, ck, vram_slot_cookie[s])) __trap();
+        }
         bool ok = (s >= 0);
         if (ok && cs >= 0) {
             ok = wait_cookie_group(
