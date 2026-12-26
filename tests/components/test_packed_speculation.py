@@ -37,6 +37,7 @@ def test_host_gets_raw_confidence_and_device_uses_calibration(monkeypatch, broad
 
     source, target = operands()
     target.width = source.width
+    target.priced_limits = None
     owner = source.owner
     owner.inputs.row_slot_ids = torch.arange(4)
     owner.inputs.row_generations = owner.requests.generation = torch.ones(4)
@@ -72,7 +73,11 @@ def test_host_gets_raw_confidence_and_device_uses_calibration(monkeypatch, broad
     head.offset = 0
     op.confidence_head = head
     op.allocator = allocate
-    monkeypatch.setattr(ps, "price_features", lambda *args: (adjusted, torch.ones_like(raw)))
+    def features(*args, realized=False, draw_limits=None):
+        assert not realized and draw_limits is None
+        return adjusted, torch.ones_like(raw)
+
+    monkeypatch.setattr(ps, "price_features", features)
     monkeypatch.setattr(torch.library, "wrap_triton", lambda kernel: {(1,): lambda *a, **kw: None})
     admitted, survival, _ = op()
     assert admitted.tolist() == [True, False, False, False]

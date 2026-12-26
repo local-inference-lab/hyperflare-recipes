@@ -421,7 +421,8 @@ class PreparedParallelDraftRound:
     def __init__(self, owner, batch, width, name, *, generate_proposals=True, proposal_only=False,
                  target_token_capacity=None, forwards=None, verification_dummy=None, draft_backbone=None,
                  reported_verification_width=None, point_mass_proposal=False,
-                 fuse_decode_prologue=None, deferred_vocab_norm=None, draft_block_size=None, block_verification=False):
+                 fuse_decode_prologue=None, deferred_vocab_norm=None, draft_block_size=None, block_verification=False,
+                 priced_limits=None):
         self.owner, self.batch, self.width = owner, batch, width
         self.vocabulary_parallel = getattr(owner, "vocabulary_parallel_sampling", False)
         policy = getattr(owner, "policy", None)
@@ -454,6 +455,11 @@ class PreparedParallelDraftRound:
         ):
             raise ValueError("dense block verification requires a single-rank target with draft rows")
         self.block_verification = block_verification
+        if priced_limits is not None and (not 1 <= batch <= 8 or generate_proposals or proposal_only
+                or point_mass_proposal or owner.weights.shard.world_size != 1
+                or not (self.vocabulary_parallel or block_verification)):
+            raise ValueError("draw pricing requires a TP1 block verifier")
+        self.priced_limits = priced_limits
         self.name = name
         self.verification_dummy = verification_dummy
         tokens = batch * width if target_token_capacity is None else target_token_capacity
@@ -883,7 +889,7 @@ class PreparedParallelDraftRound:
                 rng=o.rng, draft_valid=self.valid, target_valid=target.valid,
                 token_limits=o.inputs.query_lengths[:b], workspace=None,
                 start=0, runtime=None, session=o.session, coordinator=o.collectives["coordinator"],
-                name=self.name + ".verification",
+                name=self.name + ".verification", priced_limits=self.priced_limits,
             )
             verify.prepare()
         else:
@@ -1075,7 +1081,7 @@ class PreparedParallelDraftRound:
             target_valid=target.valid, token_limits=o.inputs.query_lengths[:b], workspace=None,
             draft_tile_masses=self.draft_tile_masses, target_tile_masses=retained.get("tile_masses"),
             draft_norm_stats=self.draft_norm_stats, target_norm_stats=retained.get("norm_stats"),
-            point_mass_proposal=self.point_mass_proposal, **index_kwargs)
+            point_mass_proposal=self.point_mass_proposal, priced_limits=self.priced_limits, **index_kwargs)
         verify.prepare()
         from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
 

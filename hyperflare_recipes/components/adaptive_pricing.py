@@ -4,9 +4,9 @@
 """Online verification cost for serialized TP1 DSpark rounds.
 
 Claude designed the fading fit and confidence model. GPT-6 Codex ported
-them to Recipes. The verifier consumes the last paid row as a bonus, so
-admission uses the *expected* price under the proposal, never its draw.
-Learning uses actual IDs only after verification.
+them to Recipes. A verifier that tests the last inspected draw may charge
+its learned cost directly. Other rounds use the proposal mean, since the
+decision to test a draft must precede any inspection of its value.
 """
 
 import torch
@@ -14,6 +14,38 @@ import triton
 import triton.language as tl
 
 from .draft_row_pricing import _now_ns
+from .speculation import DRAFT_RNG_DOMAIN, TARGET_RNG_DOMAIN
+
+
+@triton.jit
+def _price_limits(Slots, Submitted, Seeds, Cap, Out, B: tl.constexpr, N: tl.constexpr,
+                  CAPACITY: tl.constexpr, PAIR_XOR: tl.constexpr):
+    # Shared seeds with different counter offsets can still alias in later
+    # steps. Reject reused keys without making assumptions about offsets.
+    i = tl.arange(0, N)
+    live = tl.load(Submitted + i, i < B, other=False)
+    slot = tl.load(Slots + i, live, other=-1)
+    valid = live & (slot >= 0) & (slot < CAPACITY)
+    key = tl.load(Seeds + slot, valid, other=0).to(tl.int64)
+    xor = key[:, None] ^ key[None, :]
+    pair = valid[:, None] & valid[None, :] & (i[:, None] < i[None, :])
+    clash = pair & ((xor == 0) | (xor == PAIR_XOR))
+    invalid = tl.sum((live & ~valid).to(tl.int32), 0)
+    shared = (tl.sum(tl.sum(clash.to(tl.int32), 1), 0) + invalid) > 0
+    limit = tl.load(Cap + i, valid, other=0)
+    # Negative original caps request the proposal mean and ordinary
+    # verification throughout the cohort. Zero belongs to inactive lanes.
+    tl.store(Out + i, tl.where(shared, -limit, limit), i < B)
+
+
+def price_limits(slots, submitted, seeds, cap, out):
+    b = submitted.numel()
+    if (not 1 < b <= 8 or seeds.ndim != 1 or not seeds.is_contiguous()
+            or seeds.dtype not in (torch.int64, torch.uint64) or seeds.device != cap.device):
+        raise ValueError("multi-request pricing requires per-request 64-bit seeds")
+    torch.library.wrap_triton(_price_limits)[(1,)](
+        slots, submitted, seeds, cap, out, b, triton.next_power_of_2(b), seeds.numel(),
+        DRAFT_RNG_DOMAIN ^ TARGET_RNG_DOMAIN, num_warps=1)
 
 
 @triton.jit
@@ -35,7 +67,7 @@ def _moments(Scores, Norm, Prices, Partial, V: tl.constexpr, TILE: tl.constexpr)
     pos, part = tl.program_id(0), tl.program_id(1)
     token = part * TILE + tl.arange(0, TILE)
     p = _law(Scores, Norm, pos, token, token < V, V)
-    delta = tl.load(Prices + token, token < V, other=0.)
+    delta = tl.load(Prices + token, token < V, other=0.) if Prices is not None else 0.
     dst = Partial + (pos * tl.num_programs(1) + part) * 3
     tl.store(dst, tl.sum(p * delta, 0))
     tl.store(dst + 1, tl.max(p, 0))
@@ -51,7 +83,8 @@ def _logit(p):
 @triton.jit
 def _features(Scores, Norm, Drafts, Hidden, Coeff, Partial, Submitted, Raw, Out, Cost,
               B: tl.constexpr, D: tl.constexpr, V: tl.constexpr, PARTS: tl.constexpr,
-              HROW: tl.constexpr, HCOL: tl.constexpr, N: tl.constexpr, T: tl.constexpr):
+              HROW: tl.constexpr, HCOL: tl.constexpr, N: tl.constexpr, T: tl.constexpr,
+              Realized=None, DrawLimits=None):
     q = tl.program_id(0)
     lane, i = q // D, q % D
     rows = tl.arange(0, N)
@@ -60,7 +93,22 @@ def _features(Scores, Norm, Drafts, Hidden, Coeff, Partial, Submitted, Raw, Out,
     raw = tl.load(Raw + q)
     pieces = tl.arange(0, T)
     src = Partial + (q * PARTS + pieces) * 3
-    cost = 1. + tl.sum(tl.load(src, pieces < PARTS, other=0.), 0)
+    if Realized is not None:
+        take = True
+        if DrawLimits is not None:
+            take = tl.load(DrawLimits + lane) > 0
+        candidate = tl.load(Drafts + q, take, other=-1)
+        cost = 1. + tl.load(Realized + candidate, (candidate >= 0) & (candidate < V), other=0.)
+        if DrawLimits is not None:
+            # A later Markov score can reveal a peer's unverified draw
+            # on a shared stream. Freeze both bids at the pre-draw inputs.
+            first = lane * D
+            baseline = Partial + (first * PARTS + pieces) * 3
+            mean = 1. + tl.sum(tl.load(baseline, pieces < PARTS, other=0.), 0)
+            raw = tl.where(take, raw, tl.load(Raw + first))
+            cost = tl.where(take, cost, mean)
+    else:
+        cost = 1. + tl.sum(tl.load(src, pieces < PARTS, other=0.), 0)
     tl.store(Cost + q, tl.where(count <= 8, tl.maximum(.15, cost), 1.))
     # The calibration was fitted to the single-writer distribution.
     if (count == 1) & tl.load(Submitted + lane) & (raw >= 0.) & (raw <= 1.):
@@ -88,24 +136,27 @@ def _features(Scores, Norm, Drafts, Hidden, Coeff, Partial, Submitted, Raw, Out,
     tl.store(Out + q, tl.where(tl.load(Submitted + lane), raw, 0.))
 
 
-def price_features(state, proposal, scores, confidence, submitted, offset):
+def price_features(state, proposal, scores, confidence, submitted, offset, *, realized=False, draw_limits=None):
     _, prices, coeff = state
     b, d, v = scores.shape
     hidden = proposal.features["head_hidden"][:, offset:offset + d]
     if (hidden.shape != (b, d, 5120) or hidden.stride(2) != 1 or coeff.numel() != 5323
             or v != prices.numel() or not 1 <= d <= 7 or not scores.is_contiguous()):
         raise ValueError("adaptive pricing requires TP1 DSpark scores and matching 5120-wide hidden states")
+    if (realized and b > 1) != (draw_limits is not None):
+        raise ValueError("multi-request draw pricing requires the independent stream check")
     parts = triton.cdiv(v, 2048)
     scratch = scores.new_empty((b * d, parts, 3))
     adjusted = scores.new_empty((b, d))
     costs = torch.empty_like(adjusted)
     torch.library.wrap_triton(_moments)[(b * d, parts)](
-        scores, proposal.norm_stats, prices, scratch, v, 2048, num_warps=4)
+        scores, proposal.norm_stats, None if realized and draw_limits is None else prices, scratch, v, 2048, num_warps=4)
     torch.library.wrap_triton(_features)[(b * d,)](
         scores, proposal.norm_stats, proposal.drafts.contiguous(), hidden, coeff,
         scratch, submitted, confidence.contiguous(), adjusted, costs, b, d, v, parts,
         hidden.stride(0), hidden.stride(1), triton.next_power_of_2(b),
-        triton.next_power_of_2(parts), num_warps=8)
+        triton.next_power_of_2(parts),
+        prices if realized else None, draw_limits, num_warps=8)
     return adjusted, costs
 
 

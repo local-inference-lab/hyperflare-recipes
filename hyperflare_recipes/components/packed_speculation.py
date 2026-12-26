@@ -28,7 +28,7 @@ from hyperflare_recipes.components.collectives import (
     _roce,
     packed_broadcast_layout,
 )
-from .adaptive_pricing import _finish, price_features
+from .adaptive_pricing import _finish, price_features, price_limits
 from .causal_prefix import PreparedCausalPrefixAllocation
 from .draft_row_pricing import _finish_price_sample, _start_price_sample
 from .paged_batch import pack_engram_metadata
@@ -361,6 +361,17 @@ class PreparedPackedSpeculativeRound:
                 if (tensor.shape != shape or tensor.dtype != dtype or tensor.device != device
                         or not tensor.is_contiguous()):
                     raise ValueError("adaptive pricing state does not match the packed graph")
+        if getattr(t, "priced_limits", None) is not None:
+            begin = t.priced_limits.data_ptr()
+            end = begin + t.priced_limits.numel() * t.priced_limits.element_size()
+            alias = (begin < prefix_begin + prefix_limits.numel() * prefix_limits.element_size()
+                     and prefix_begin < end)
+            if (adaptive is None or not 1 <= b <= 8 or t.width != s.width
+                    or tuple(t.priced_limits.shape) != (b,) or alias != (b == 1)
+                    or (b == 1 and begin != prefix_begin)
+                    or (begin < query_begin + query_lengths.numel() * query_lengths.element_size()
+                        and query_begin < end)):
+                raise ValueError("draw pricing requires matching depth and separate multi-request scratch")
         self.adaptive = adaptive
         decode_pol = getattr(getattr(o, "policy", None), "decode", None)
         default_fuse_decode_prologue = bool(getattr(decode_pol, "fuse_decode_prologue", False))
@@ -591,8 +602,12 @@ class PreparedPackedSpeculativeRound:
         if adaptive is not None:
             # The host schedules from the head's own confidence. Only the
             # allocator and row survival estimates use the calibrated copy.
+            draw_limits = t.priced_limits if batch > 1 else None
+            if draw_limits is not None:
+                price_limits(slots, submitted, o.requests.seed, prefix_lim, draw_limits)
             adjusted, costs = price_features(
                 adaptive, proposal, probabilities, confidence, submitted, self.confidence_head.offset,
+                realized=t.priced_limits is not None, draw_limits=draw_limits,
             )
             expected = torch.empty((batch,), device=slots.device, dtype=torch.float64)
             started = torch.empty((1,), device=slots.device, dtype=torch.int64)

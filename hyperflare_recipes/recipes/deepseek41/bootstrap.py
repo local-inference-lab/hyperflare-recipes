@@ -1096,7 +1096,10 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         vocab = max(source.probability_shape[-1] for source in proposals.values())
         history = persistent_zeros((9, 9), torch.float64, device)
         prices = persistent_zeros((vocab,), torch.float32, device)
-        price_states.extend((history, prices))
+        # The serialized packed forwards share one per-request scratch
+        # vector. Unpublished rows must never carry over to the next round.
+        draw_limits = persistent_zeros(slots, torch.int32, device)
+        price_states.extend((history, prices, draw_limits))
         fit = persistent_copy(torch.tensor(COEFFICIENTS, dtype=torch.float32, device=device))
         adaptive = history, prices, fit
     packed = []
@@ -1108,6 +1111,10 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
         target = glue(PreparedParallelDraftRound(speculation, batch, eff_width, target_name,
             generate_proposals=False, target_token_capacity=packed_tokens,
             reported_verification_width=logical_width,
+            # The host cap is immutable. Multi-request graphs need scratch
+            # to signal whether their random streams allow charging a draw.
+            priced_limits=((prefix_limits if batch == 1 else draw_limits)[:batch]
+                           if adaptive is not None and batch <= 8 else None),
             block_verification=config.parameters.draft_block_verification))
         target.prepare()
         name = f"packed-speculative{batch}x{logical_width}-drafts{eff_drafts}-tokens{packed_tokens}"
