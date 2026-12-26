@@ -17,6 +17,70 @@ from .draft_row_pricing import _now_ns
 from .speculation import DRAFT_RNG_DOMAIN, TARGET_RNG_DOMAIN
 
 
+# The request key stays unchanged. Adaptive pricing retains information about
+# prior samples, so two generations using that key need disjoint speculative
+# draws even after slot reuse, a cache hit or preemption. Bucket collisions
+# spend an extra range without sharing a draw. Range zero remains available
+# to ordinary sampling, even for keys separated by the target domain mask.
+STREAM_BUCKETS = 1 << 16
+STREAM_SPAN = 1 << 25
+STREAM_LIMIT = (1 << 36) - 1
+
+
+@triton.jit
+def _admit_streams(Totals, Slots, Epochs, Seeds, Counts, DraftEpoch, DraftOffset,
+                   TargetEpoch, TargetOffset, N: tl.constexpr, SPAN: tl.constexpr, LIMIT: tl.constexpr):
+    # One program, ordered after validation and before the maintenance commit.
+    row = tl.arange(0, N)
+    active = (tl.load(Totals + row) == 0.) & (tl.load(Totals + N + row) == 1.)
+    key = tl.load(Seeds + row, active, other=0).to(tl.uint64)
+    folded = key ^ (key >> 32)
+    bucket = ((folded ^ (folded >> 16)) & 65535).to(tl.int32)
+    before = tl.load(Counts + bucket, active, other=0)
+    peers = active[:, None] & active[None, :] & (bucket[:, None] == bucket[None, :])
+    rank = tl.sum((peers & (row[:, None] >= row[None, :])).to(tl.int32), 1)
+    last = active & (rank == tl.sum(peers.to(tl.int32), 1))
+    ordinal = before + rank
+    # Every reader in this admission must see the same initial count.
+    tl.debug_barrier()
+    tl.store(Counts + bucket, tl.minimum(ordinal, LIMIT), last)
+    overflow = active & (ordinal > LIMIT)
+    tl.store(Totals + row, 1., overflow)
+    live = active & ~overflow
+    slot = tl.load(Slots + row, live, other=0)
+    epoch = tl.load(Epochs + row, live, other=0)
+    start = tl.where(live, ordinal, 0) * SPAN
+    tl.store(DraftEpoch + slot, epoch, live)
+    # Scalar fallback draws and target tests can have matching keys for
+    # different request seeds. Keep their block indices disjoint as well.
+    tl.store(DraftOffset + slot, start + (1 << 61), live)
+    tl.store(TargetEpoch + slot, epoch, live)
+    tl.store(TargetOffset + slot, start, live)
+
+
+class AdaptiveStreams:
+    """Assign fresh speculative offsets on serialized TP1 admissions and restores.
+
+    Each successful round emits at least one token. Its proposal walk
+    reserves at most 4 * 7 offsets and verification reserves at most 8 blocks.
+    Even the last block times four fits a signed FlashInfer scalar offset.
+    """
+
+    def __init__(self, admission, speculation, counts, *, context, drafts):
+        if (speculation.weights.shard.world_size != 1 or not 1 <= drafts <= 7
+                or not 0 < context <= 1 << 20 or counts.shape != (STREAM_BUCKETS,)
+                or counts.dtype != torch.int64 or not counts.is_contiguous()):
+            raise ValueError("adaptive streams require TP1 64-bit draft sampling within the context bound")
+        self.args = (admission.admission_slots, admission.admission_generations, admission.admission_seed_bits,
+                     counts, speculation.generation, speculation.offset,
+                     speculation.rng.generation, speculation.rng.target_offset)
+        self.slots = speculation.requests.capacity
+
+    def __call__(self, totals):
+        torch.library.wrap_triton(_admit_streams)[(1,)](
+            totals, *self.args, self.slots, STREAM_SPAN, STREAM_LIMIT, num_warps=1)
+
+
 @triton.jit
 def _price_limits(Slots, Submitted, Seeds, Cap, Out, B: tl.constexpr, N: tl.constexpr,
                   CAPACITY: tl.constexpr, PAIR_XOR: tl.constexpr):

@@ -738,7 +738,8 @@ class DeepSeek41Parameters(RecipeParameters):
         scope=ParameterScope.COMBINE,
         manifest_key="speculation.draft_adaptive_pricing",
         requires_speculation=True,
-        help="learn verification cost by token and live request count across TP1 DSpark graphs",
+        help="learn verification cost by token and live request count across TP1 DSpark graphs. "
+             "Each admission uses fresh speculative draws even when the seed repeats",
     )
     draft_row_pricing: bool = param(
         False,

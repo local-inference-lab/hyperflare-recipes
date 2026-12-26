@@ -1082,6 +1082,13 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             source = glue(PreparedParallelDraftRound(speculation, batch, depth + 1, name,
                 proposal_only=True, **options))
             source.prepare()
+            if getattr(config.parameters, "draft_adaptive_pricing", False):
+                from hyperflare_recipes.components.markov_sampling import PreparedMarkovProposals
+
+                if (source.selector is not None or source.markov is None
+                        or (source.full_proposal is not None
+                            and not isinstance(source.full_proposal, PreparedMarkovProposals))):
+                    raise ValueError("adaptive pricing requires 64-bit Markov or dense draft sampling")
             proposals[(batch, depth)] = source
             if not compact and not config.is_dfly2:
                 backbones.setdefault(batch, getattr(source, "draft", None))
@@ -3565,6 +3572,7 @@ def _prepare_rank_impl(
             forward_ns["dcp_degree"] = config.dcp_degree
         if config.parameters.draft_adaptive_pricing:
             forward_ns["draft_adaptive_pricing"] = True
+            forward_ns["adaptive_admission_streams"] = True
         if config.parameters.draft_row_pricing:
             forward_ns["draft_row_pricing"] = True
         session = RecordedPreparationSession(
@@ -3989,6 +3997,15 @@ def _prepare_rank_impl(
                 price_states=price_states,
                 forward_inputs=forward_inputs,
                 host_allocate=core_storage.host_allocate, device=device)
+        admission_streams = None
+        if config.parameters.draft_adaptive_pricing:
+            from hyperflare_recipes.components.adaptive_pricing import AdaptiveStreams, STREAM_BUCKETS
+
+            # Start a fresh stream ledger whenever the pricing history is reset.
+            counts = persistent_zeros((STREAM_BUCKETS,), torch.int64, device)
+            price_states.append(counts)
+            admission_streams = AdaptiveStreams(admission, speculation, counts, context=config.context,
+                                               drafts=config.draft_tokens)
         if vision_state is not None:
             stage_vision = bool(policy is not None and policy.memory.vision_stage)
             if stage_vision and not vision_host_parked(weights.vision, core_storage.host_regions):
@@ -4031,6 +4048,7 @@ def _prepare_rank_impl(
                     forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
                         runtime=collective, coordinator=coordinator, session=session, name=name,
                         capacity=capacity, admission_buffers=admission, draft_state=enabled,
+                        admission_streams=admission_streams if enabled and mode != "snapshot" else None,
                         page_tokens=page_tokens)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled=enabled)
