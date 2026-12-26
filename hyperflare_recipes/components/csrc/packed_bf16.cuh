@@ -5,6 +5,21 @@
 #pragma once
 
 namespace sg {
+// A direct gather must reject invalid rows before computing the address.
+// An absent position vector means that the caller already selected the angles.
+struct RotaryRows {
+    const int64_t* i64;
+    const int32_t* i32;
+    int64_t capacity;
+
+    __device__ __forceinline__ int64_t lookup(int row) const {
+        if (!i64 && !i32) return row;
+        const int64_t value = i64 ? i64[row] : i32[row];
+        if (static_cast<uint64_t>(value) >= static_cast<uint64_t>(capacity)) __trap();
+        return value;
+    }
+};
+
 static __global__ void clear_counts(uint32_t* counts, int tiles) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < tiles) counts[i] = 0;
@@ -58,8 +73,9 @@ static __device__ __forceinline__ void get4(float (&c)[4], const float* p) {
 // The eleven-warp WO-A schedule spans at most two activation groups.
 // Flatten (K quarter, output tile) so even a boundary between quarters
 // can share one block. Each group occupies its own shared-memory plane.
-template <class F, int WPB, int HV, int Depth, int Lead>
+template <class F, int WPB, int HV, int Depth, int Lead, bool SelfReset = false, bool Pdl = false>
 __device__ __forceinline__ void project_tiles(const uint8_t* x, const float* angles,
+                                             RotaryRows positions,
                                              const uint8_t* weights, uint16_t* out, int rows,
                                              float* part, uint32_t* cnt) {
     constexpr bool grouped = F::GROUPS > 1;
@@ -82,6 +98,7 @@ __device__ __forceinline__ void project_tiles(const uint8_t* x, const float* ang
         fd.init(weights, rho, HV == 2 ? 2 * cls : cls, HV == 2 ? 2 * cls + 1 : cls + 4, lane);
         fd.head();
     }
+    if constexpr (Pdl) cudaGridDependencySynchronize();
 
     W8 xv[NX];
     const int nr = rows * PR, pieces = planes * nr;
@@ -101,18 +118,37 @@ __device__ __forceinline__ void project_tiles(const uint8_t* x, const float* ang
     }
     if (live) fd.more();
     if constexpr (grouped) {
-        // The recipe supplies a split cosine/sine table already indexed by
-        // token, with the final 64 coordinates of each 512-wide head rotated.
+        // Rotate the final 64 coordinates of each 512-wide head using either pre-indexed
+        // angles or the full angle table indexed by token position. Touch one word of each
+        // cosine/sine pair first so all table lines arrive in L1 in one round trip.
         if (lane >= 28) {
+            auto tab = [&](int i) {
+                const int row_index = (i >= nr ? i - nr : i) / PR;
+                const int64_t p = positions.lookup(row_index);
+                return reinterpret_cast<const uint8_t*>(angles + p * 64 + (lane - 28) * 8);
+            };
+            uint32_t zz = 0, tc[2 * NX];
+#pragma unroll
+            for (int j = 0; j < NX; j++) {
+                const int i = t + j * T;
+                tc[2 * j] = tc[2 * j + 1] = 0;
+                if (i < pieces) {
+                    const uint32_t* rp = reinterpret_cast<const uint32_t*>(tab(i));
+                    tc[2 * j] = rp[0];
+                    tc[2 * j + 1] = rp[32];
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 2 * NX; j++) zz |= tc[j];
+            asm volatile("" : "+r"(zz));
 #pragma unroll
             for (int j = 0; j < NX; j++) {
                 const int i = t + j * T;
                 if (i < pieces) {
-                    const int row_index = (i >= nr ? i - nr : i) / PR;
-                    const float* rot = angles + row_index * 64 + (lane - 28) * 8;
                     W8 co, si;
-                    ldx(co, reinterpret_cast<const uint8_t*>(rot));
-                    ldx(si, reinterpret_cast<const uint8_t*>(rot + 32));
+                    const uint8_t* rp = tab(i);
+                    ldx(co, rp);
+                    ldx(si, rp + 128);
 #pragma unroll
                     for (int e = 0; e < 8; e++)
                         xv[j].v[e] = unrot(xv[j].v[e], __uint_as_float(co.v[e]), __uint_as_float(si.v[e]));
@@ -134,7 +170,10 @@ __device__ __forceinline__ void project_tiles(const uint8_t* x, const float* ang
     }
     if (live) fd.masks(xpb);
     __syncthreads();
-    if (!live) return;
+    if (!live) {
+        if constexpr (Pdl) cudaTriggerProgrammaticLaunchCompletion();
+        return;
+    }
     float c[HV][4], c0[HV][4];
 #pragma unroll
     for (int h = 0; h < HV; h++)
@@ -198,10 +237,14 @@ __device__ __forceinline__ void project_tiles(const uint8_t* x, const float* ang
     uint32_t n = 0;
     if (lane == 0) {
         asm volatile("atom.acq_rel.gpu.global.add.u32 %0,[%1],1;" : "=r"(n) : "l"(cnt + rho) : "memory");
+        if constexpr (SelfReset) {
+            if (n == 3u) asm volatile("st.release.gpu.global.u32 [%0],0;" ::"l"(cnt + rho) : "memory");
+        }
     }
     n = __shfl_sync(0xffffffffu, n, 0);
     asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
     if (n != 3u) {
+        if constexpr (Pdl) cudaTriggerProgrammaticLaunchCompletion();
         return;
     } // the barrier orders the reads of all lanes behind the atom of lane 0
     float p[HV][SL][4];
@@ -231,56 +274,71 @@ __device__ __forceinline__ void project_tiles(const uint8_t* x, const float* ang
             out[(u64)(c2 + 1) * F::N + row + 8] = to_bf(r[3]);
         }
     }
+    if constexpr (Pdl) cudaTriggerProgrammaticLaunchCompletion();
 }
 
-template <class F, int WPB, int HV, int Depth, int Lead>
+template <class F, int WPB, int HV, int Depth, int Lead, bool SelfReset = false, bool Pdl = false>
 __global__ __launch_bounds__(WPB * 32) void project(const uint8_t* x, const float* angles,
+                                                    RotaryRows positions,
                                                     const uint8_t* weights, uint16_t* out, int rows,
                                                     float* part, uint32_t* cnt) {
-    project_tiles<F, WPB, HV, Depth, Lead>(x, angles, weights, out, rows, part, cnt);
+    project_tiles<F, WPB, HV, Depth, Lead, SelfReset, Pdl>(x, angles, positions, weights, out, rows, part, cnt);
 }
 
 // With 11 warps, a partition can hold three WO-A warps and a preload warp.
 // Cap the 9–16 row projection at 152 registers so the three warps leave
 // 1,792 of the 16,384 registers for preload on SM120.
+template <bool SelfReset = false, bool Pdl = false>
 static __global__ __maxnreg__(152) void project_grouped_16(
-    const uint8_t* x, const float* angles, const uint8_t* weights, uint16_t* out, int rows,
-    float* part, uint32_t* cnt) {
-    project_tiles<pkf::A, 11, 2, 3, 1>(x, angles, weights, out, rows, part, cnt);
+    const uint8_t* x, const float* angles, RotaryRows positions,
+    const uint8_t* weights, uint16_t* out, int rows, float* part, uint32_t* cnt) {
+    project_tiles<pkf::A, 11, 2, 3, 1, SelfReset, Pdl>(x, angles, positions, weights, out, rows, part, cnt);
 }
 
-template <class F, int Warps, int Groups, int Depth = 4, int Lead = 2>
-void launch(const uint8_t* input, const float* angles, const uint8_t* stored, uint16_t* output, int rows,
-            cudaStream_t stream, float* scratch) {
+template <class F, int Warps, int Groups, int Depth = 4, int Lead = 2, bool SelfReset = false, bool Pdl = false>
+void launch(const uint8_t* input, const float* angles, RotaryRows positions,
+            const uint8_t* stored, uint16_t* output, int rows, cudaStream_t stream, float* scratch,
+            uint32_t* ext_counts = nullptr) {
     constexpr int tiles = F::N / 16, sums = Groups == 1 ? 4 : 7;
     constexpr bool grouped = F::GROUPS > 1;
     constexpr int smem = Warps * pkf::Feed<F, 2, Depth, Lead>::MB * 4 +
                          (grouped ? 2 : 1) * 8 * Groups * (4 * F::L + 16);
     constexpr auto kernel = [] {
         if constexpr (std::is_same_v<F, pkf::A> && Warps == 11 && Groups == 2 && Depth == 3 && Lead == 1)
-            return project_grouped_16;
+            return project_grouped_16<SelfReset, Pdl>;
         else
-            return project<F, Warps, Groups, Depth, Lead>;
+            return project<F, Warps, Groups, Depth, Lead, SelfReset, Pdl>;
     }();
-    auto counts = reinterpret_cast<uint32_t*>(scratch + sums * tiles * Groups * 128);
-    clear_counts<<<(tiles + 127) / 128, 128, 0, stream>>>(counts, tiles);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    uint32_t* counts = nullptr;
+    if constexpr (SelfReset) {
+        counts = ext_counts;
+    } else {
+        counts = reinterpret_cast<uint32_t*>(scratch + sums * tiles * Groups * 128);
+        clear_counts<<<(tiles + 127) / 128, 128, 0, stream>>>(counts, tiles);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
     if constexpr (smem > 48 * 1024) {
         C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     }
     const dim3 grid = grouped ? dim3((4 * tiles + Warps - 1) / Warps) : dim3((tiles + Warps - 1) / Warps, 4);
-    kernel<<<grid, Warps * 32, smem, stream>>>(input, angles, stored, output, rows, scratch, counts);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if constexpr (Pdl) {
+        gq::launch_pdl(grid, dim3(Warps * 32), smem, stream, kernel,
+                       input, angles, positions, stored, output, rows, scratch, counts);
+    } else {
+        kernel<<<grid, Warps * 32, smem, stream>>>(input, angles, positions, stored, output, rows, scratch, counts);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
 }
 
 // Stage the 64 rotary coordinates once per attention head in projection scratch.
 
 template <int Heads>
-__global__ void project_rotary(const uint8_t* x, const float* angles, uint8_t* tails) {
+__global__ void project_rotary(const uint8_t* x, const float* angles, RotaryRows positions, uint8_t* tails) {
     const int row = blockIdx.x, head = threadIdx.x / 4, part = threadIdx.x % 4;
     W8 v, co, si;
     ldx(v, x + ((row * Heads + head) * 512 + 448 + 16 * part) * 2);
-    const auto* rot = angles + row * 64 + part * 8;
+    const int64_t p = positions.lookup(row);
+    const auto* rot = angles + p * 64 + part * 8;
     ldx(co, reinterpret_cast<const uint8_t*>(rot));
     ldx(si, reinterpret_cast<const uint8_t*>(rot + 32));
 #pragma unroll
@@ -402,8 +460,8 @@ __global__ __launch_bounds__(256) void project_wide(const uint8_t* x, const uint
 }
 
 template <class F, int H, int N>
-void launch_wide(const uint8_t* x, const float* angles, const uint8_t* weights, uint16_t* out, int rows,
-                 cudaStream_t stream, float* scratch) {
+void launch_wide(const uint8_t* x, const float* angles, RotaryRows positions,
+                 const uint8_t* weights, uint16_t* out, int rows, cudaStream_t stream, float* scratch) {
     constexpr int masks = F::ST * 256 * 8, sums = H * 32 * sizeof(float4) * 8;
     constexpr int smem = N * (sums > masks ? sums : masks);
     auto kernel = project_wide<F, H, N>;
@@ -414,7 +472,7 @@ void launch_wide(const uint8_t* x, const float* angles, const uint8_t* weights, 
         constexpr int heads = F::GROUPS * 8;
         static_assert(H * 8 * heads * 128 + 16 <= (F::N / 16) * 4 * 128 * sizeof(float));
         tails = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(scratch) + 31) & ~uintptr_t(31));
-        project_rotary<heads><<<rows, heads * 4, 0, stream>>>(x, angles, tails);
+        project_rotary<heads><<<rows, heads * 4, 0, stream>>>(x, angles, positions, tails);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     kernel<<<F::N / 16 / N, 256, smem, stream>>>(x, tails, weights, out, rows);

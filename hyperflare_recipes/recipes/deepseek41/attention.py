@@ -4170,8 +4170,8 @@ class PreparedAttention:
         if self.output_projection is not None:
             if packed_wo is not None:
                 packed_output.bind(self.output_projection, packed_wo,
-                                   split_angles=self.angles is not None and self.angles.split)
-                self.output_projection.short_attention = short_attention
+                                   split_angles=self.angles is not None and self.angles.split,
+                                   short_rows=short_attention)
                 output_weight = packed_wo
             self.output_projection.functional(session=session, **rw_kw)
         self.cr_window_gather = None

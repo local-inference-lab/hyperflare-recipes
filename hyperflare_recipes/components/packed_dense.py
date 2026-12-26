@@ -91,7 +91,7 @@ def _build(major: int, minor: int):
         return None
 
     @torch.library.register_fake("flare::packed_bf16_out")
-    def bf16_meta(values, stored, kind, angles, scratch, output, short_rows=False):
+    def bf16_meta(values, stored, kind, angles, scratch, output, short_rows=False, positions=None, counts=None):
         return None
 
 
@@ -161,7 +161,7 @@ def unpack_mxfp8(weight: PackedMXFP8):
     return values.view(torch.float8_e4m3fn), scales
 
 
-def project_bf16(source, weight, angles=None, *, out=None, short_rows=False):
+def project_bf16(source, weight, angles=None, *, positions=None, counts=None, out=None, short_rows=False):
     """Project BF16 rows in passes of up to 64, reusing the same scratch for each pass."""
     rows = source.shape[0]
     columns = LAYOUTS[weight.kind].outputs
@@ -169,7 +169,9 @@ def project_bf16(source, weight, angles=None, *, out=None, short_rows=False):
     scratch = torch.empty((words,), dtype=torch.float32, device=source.device)
     if out is None:
         out = torch.empty((rows, columns), dtype=torch.bfloat16, device=source.device)
-    torch.ops.flare.packed_bf16_out(source, weight.stored, weight.kind, angles, scratch, out, short_rows)
+    torch.ops.flare.packed_bf16_out(
+        source, weight.stored, weight.kind, angles, scratch, out, short_rows, positions, counts
+    )
     return out
 
 

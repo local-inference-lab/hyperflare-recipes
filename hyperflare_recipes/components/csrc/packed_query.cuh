@@ -4,7 +4,23 @@
 // Codex (GPT-6) ported the query projection to stream-ordered execution,
 // shared the one- and two-group paths and made rotation optional.
 #pragma once
+#include <cuda_runtime.h>
 namespace gq {
+template <typename Kernel, typename... Args>
+inline void launch_pdl(dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
+                       Kernel kernel, Args... args) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, args...));
+}
 typedef unsigned long long u64;
 // Pad each row by 16 bytes to place the eight ldmatrix rows in distinct bank groups.
 constexpr int RS = 144;
@@ -99,7 +115,7 @@ static __device__ __forceinline__ void store(const float (&c)[Groups][4], const 
 // One warp decodes 16 consecutive output rows. The two row groups
 // share each decoded fragment. The down projection produces five FP32
 // slices for the b12x reducer. Only the up projection rounds before RoPE.
-template <int WPB, int Groups, class F, int Depth = 3, int Lead = 1>
+template <int WPB, int Groups, class F, int Depth = 3, int Lead = 1, bool Pdl = false>
 __global__ __launch_bounds__(WPB * 32) void project(const uint8_t* x, const uint8_t* xs, const uint8_t* W,
                                                     const float* rot, void* output, int rows, int64_t stride) {
     using FD = pkf::Feed<F, 1, Depth, Lead>;
@@ -118,6 +134,7 @@ __global__ __launch_bounds__(WPB * 32) void project(const uint8_t* x, const uint
     const uint32_t xpb = (uint32_t)__cvta_generic_to_shared(&xm[w][0]);
     uint32_t sb[Groups][KT];
     if (live) fd.head();
+    if constexpr (Pdl) cudaGridDependencySynchronize();
 
     constexpr int NX = (Groups * 8 * (K / 32) + 32 * WPB - 1) / (32 * WPB);
     W8 xv[NX];
@@ -150,6 +167,7 @@ __global__ __launch_bounds__(WPB * 32) void project(const uint8_t* x, const uint
     if (live) fd.masks(xpb);
     __syncthreads();
     if (!live) {
+        if constexpr (Pdl) cudaTriggerProgrammaticLaunchCompletion();
         return;
     }
     const uint8_t* tile = WPB == 11 ? exchange + w * 16 * RS : fixed_exchange + w * 16 * RS;
@@ -208,6 +226,134 @@ __global__ __launch_bounds__(WPB * 32) void project(const uint8_t* x, const uint
         }
     }
     store<Groups, F>(c, rot, output, rows, stride, r, lane);
+    if constexpr (Pdl) cudaTriggerProgrammaticLaunchCompletion();
+}
+
+// Flatten (slice, output tile) for the 5-slice Q/KV down projection so all 560 warps
+// fit in 187 blocks (one single wave on 188 SM120 SMs). Blocks crossing a slice boundary
+// stage both adjacent activation slices in shared memory.
+template <int WPB, int Groups, class F, int Depth = 4, int Lead = 2, bool Pdl = true>
+__global__ __launch_bounds__(WPB * 32) void project_flat(const uint8_t* x, const uint8_t* xs, const uint8_t* W,
+                                                         void* output, int rows, int64_t stride) {
+    static_assert(F::NSEG == 5);
+    using FD = pkf::Feed<F, 1, Depth, Lead>;
+    constexpr int K = F::L, M = F::N, KT = F::ST, R16 = M / 16;
+    __shared__ __align__(16) uint32_t xm[WPB][FD::MB];
+    __shared__ __align__(128) uint8_t sw[WPB][16 * RS];
+    __shared__ __align__(128) uint8_t sx[2][Groups * 8][K + 16];
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5, g = lane >> 2, q = lane & 3;
+    const int first = blockIdx.x * WPB, u = first + w;
+    const int sl0 = first / R16, slice = u / R16, r = u % R16;
+    const bool live = u < F::NSEG * R16;
+    const int ns = (first + WPB - 1) / R16 > sl0 && sl0 + 1 < F::NSEG ? 2 : 1;
+    FD fd;
+    if (live) fd.init(W, r, slice, slice, lane);
+    const uint32_t xpb = (uint32_t)__cvta_generic_to_shared(&xm[w][0]);
+    uint32_t sb[Groups][KT];
+    if (live) fd.head();
+    if constexpr (Pdl) cudaGridDependencySynchronize();
+
+    constexpr int NX = (2 * Groups * 8 * (K / 32) + 32 * WPB - 1) / (32 * WPB);
+    W8 xv[NX];
+    const int nr = rows * (K / 32), nx = ns * nr;
+#pragma unroll
+    for (int j = 0; j < NX; j++) {
+        const int i = t + j * 32 * WPB;
+        if (i < nx) {
+            const int z = i >= nr, e = z ? i - nr : i;
+            ldx(xv[j], x + (u64)(e / (K / 32)) * F::K + (sl0 + z) * K + (e % (K / 32)) * 32);
+        }
+    }
+    if (live) {
+        const int c0 = g < rows ? g : 0, c1 = g + 8 < rows ? g + 8 : 0;
+#pragma unroll
+        for (int s = 0; s < KT; s++) {
+            const uint8_t* scales = xs + (slice * KT + s) * 512;
+            sb[0][s] = ld32(scales + c0 * 16);
+            if constexpr (Groups == 2) sb[1][s] = ld32(scales + c1 * 16);
+        }
+        fd.more();
+    }
+#pragma unroll
+    for (int j = 0; j < NX; j++) {
+        const int i = t + j * 32 * WPB;
+        if (i < nx) {
+            const int z = i >= nr, e = z ? i - nr : i;
+            const uint32_t o = (uint32_t)__cvta_generic_to_shared(&sx[z][0][0]) +
+                               (e / (K / 32)) * (K + 16) + (e % (K / 32)) * 32;
+            st128(o, xv[j].v);
+            st128(o + 16, xv[j].v + 4);
+        }
+    }
+    if (live) fd.masks(xpb);
+    __syncthreads();
+    if (!live) {
+        if constexpr (Pdl) cudaTriggerProgrammaticLaunchCompletion();
+        return;
+    }
+    const int z = slice - sl0;
+    const uint32_t buf = (uint32_t)__cvta_generic_to_shared(&sw[w][0]),
+                   xb = (uint32_t)__cvta_generic_to_shared(&sx[z][0][0]);
+    const int mt = lane >> 3, mr = lane & 7;
+    const int source_row = mr >= rows ? 0 : mr;
+    const uint32_t aoff = (mr + 8 * (mt & 1)) * RS + 16 * (mt >> 1),
+                   boff = xb + source_row * (K + 16) + 16 * (mt & 1);
+    const uint32_t second = mr + 8 >= rows ? xb + 16 * (mt & 1) : boff + 8 * (K + 16);
+    float c[Groups][4] = {};
+#pragma unroll
+    for (int s = 0; s < KT; s++) {
+        W8 A, B;
+        fd.get(s, xpb, A, B);
+        const uint32_t bs = buf, o = bs + g * RS + q * 32;
+        const uint32_t za = fd.four(s), zb = sb[0][s];
+        if (s) asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
+        st128(o, A.v);
+        st128(o + 16, A.v + 4);
+        st128(o + 8 * RS, B.v);
+        st128(o + 8 * RS + 16, B.v + 4);
+        asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
+        fd.next(s);
+        uint32_t f[4], e[2], h[2];
+        ldm4(f, bs + aoff);
+        ldm2(e, boff + s * 128);
+        qmma<0>(c[0], f, e, za, zb);
+        if constexpr (Groups == 2) {
+            ldm2(h, second + s * 128);
+            qmma<0>(c[1], f, h, za, sb[1][s]);
+        }
+        ldm4(f, bs + aoff + 32);
+        ldm2(e, boff + s * 128 + 32);
+        qmma<1>(c[0], f, e, za, zb);
+        if constexpr (Groups == 2) {
+            ldm2(h, second + s * 128 + 32);
+            qmma<1>(c[1], f, h, za, sb[1][s]);
+        }
+        ldm4(f, bs + aoff + 64);
+        ldm2(e, boff + s * 128 + 64);
+        qmma<2>(c[0], f, e, za, zb);
+        if constexpr (Groups == 2) {
+            ldm2(h, second + s * 128 + 64);
+            qmma<2>(c[1], f, h, za, sb[1][s]);
+        }
+        ldm4(f, bs + aoff + 96);
+        ldm2(e, boff + s * 128 + 96);
+        qmma<3>(c[0], f, e, za, zb);
+        if constexpr (Groups == 2) {
+            ldm2(h, second + s * 128 + 96);
+            qmma<3>(c[1], f, h, za, sb[1][s]);
+        }
+    }
+    const int row = r * 16 + g;
+    auto out = static_cast<float*>(output) + (u64)slice * stride * M;
+#pragma unroll
+    for (int grp = 0; grp < Groups; grp++) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const int col = 8 * grp + 2 * q + (i & 1);
+            if (col < rows) out[(u64)col * M + row + (i >> 1) * 8] = c[grp][i];
+        }
+    }
+    if constexpr (Pdl) cudaTriggerProgrammaticLaunchCompletion();
 }
 
 // Stage 128 input columns at a time. After the block barrier all warps

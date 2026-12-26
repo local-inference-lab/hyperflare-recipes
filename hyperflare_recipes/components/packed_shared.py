@@ -39,9 +39,14 @@ def finalize(projection):
     direct = 1 <= rows <= 16 and getattr(getattr(state, "config", None), "mode", None) == "a16"
     projection.shared_kind = DIRECT if direct else EXPAND
     if direct:
+        from ignition.preparation.persistent import persistent_zeros
+
         if gate.kind == 4 and getattr(projection, "short_rows", False):
             projection.shared_kind = SHORT_DIRECT
         projection.workspace_nbytes = 4 * (columns // 16) * (1 + 128 * (4 if rows <= 8 else 14))
+        if projection.shared_kind == SHORT_DIRECT:
+            projection.persistent_flags = persistent_zeros((columns // 16,), torch.int32, gate.stored.device)
+            projection._persistent_flags_finalized = True
     else:
         projection.workspace_nbytes += columns * LAYOUTS[gate.kind].inputs * 33 // 32
     projection.weight = gate
@@ -53,7 +58,8 @@ def project(source, stored, output, workspace, kind, handle, flags):
     layout = 8 if output.shape[1] == LAYOUTS[8].outputs else 4
     if kind in (DIRECT, SHORT_DIRECT):
         torch.ops.flare.packed_bf16_out(
-            source, stored, layout, None, workspace.view(torch.float32), output, kind == SHORT_DIRECT
+            source, stored, layout, None, workspace.view(torch.float32), output,
+            kind == SHORT_DIRECT, None, flags if kind == SHORT_DIRECT else None
         )
     else:
         from b12x.gemm.blockscaled import out_workspace

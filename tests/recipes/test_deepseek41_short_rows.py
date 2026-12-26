@@ -145,10 +145,10 @@ def _kernel_launches(graph):
             yield (name.decode() if isinstance(name, bytes) else str(name)), shape
 
 
-def _check_projection(graph, kind, rows):
-    # QKV uses the same 38 x 5 grid of 96 threads for short rows and the 17-row fallback.
+def _check_projection(graph, kind, rows, *, expect_clear_counts=False):
+    launches = list(_kernel_launches(graph))
     projections = [
-        (name, shape) for name, shape in _kernel_launches(graph)
+        (name, shape) for name, shape in launches
         if "project" in name and "project_rotary" not in name
     ]
     assert len(projections) == 1, projections
@@ -157,8 +157,11 @@ def _check_projection(graph, kind, rows):
     # Both WO-A schedules use 11 warps. The grid alone cannot identify the register cap.
     assert ("project_grouped_16" in name) == (kind == 2 and 9 <= rows <= 16), (kind, rows, name)
     if rows <= 16:
-        grid_x, grid_y, threads = ((38, 5, 96), (187, 1, 352), (187, 1, 352), (46, 4, 224), (42, 4, 224))[kind]
+        grid_x, grid_y, threads = ((187, 1, 96), (187, 1, 352), (187, 1, 352), (46, 4, 224), (42, 4, 224))[kind]
         assert shape == (grid_x, grid_y, 1, threads, 1, 1), (kind, rows, name, shape)
+        if kind >= 2:
+            clears = [n for n, _ in launches if "clear_counts" in n]
+            assert bool(clears) == expect_clear_counts, (kind, rows, clears)
 
 
 def _attention_case(device, rows, weight, n, k, rotate, errors):
@@ -167,6 +170,9 @@ def _attention_case(device, rows, weight, n, k, rotate, errors):
                     dtype=torch.uint8 if kind < 2 else torch.bfloat16)
     scales = torch.empty((1, 1, k // 128, 32, 4, 4), device=device, dtype=torch.uint8)
     angles = torch.empty((rows, 64), device=device) if rotate else None
+    table = torch.empty((128, 64), device=device) if kind == 2 else None
+    pos64 = torch.empty((rows,), device=device, dtype=torch.int64) if kind == 2 else None
+    pos32 = torch.empty((rows,), device=device, dtype=torch.int32) if kind == 2 else None
     shape = (5, rows, n) if kind == 0 else (rows, n)
     dtype = torch.float32 if kind == 0 else torch.bfloat16
     ref = torch.empty(shape, device=device, dtype=dtype)
@@ -176,6 +182,7 @@ def _attention_case(device, rows, weight, n, k, rotate, errors):
     work = torch.full((words + 32,), 73.0, device=device)
     scratch = work[16:-16]
     baseline = torch.empty_like(scratch)
+    counts = torch.zeros((n // 16,), device=device, dtype=torch.int32) if kind >= 2 else None
 
     def change():
         if kind < 2:
@@ -187,6 +194,11 @@ def _attention_case(device, rows, weight, n, k, rotate, errors):
         if rotate:
             theta = torch.randn((rows, 32), device=device)
             angles.copy_(torch.cat((theta.cos(), theta.sin()), 1))
+        if kind == 2:
+            theta_t = torch.randn((128, 32), device=device)
+            table.copy_(torch.cat((theta_t.cos(), theta_t.sin()), 1))
+            pos64.random_(0, 128)
+            pos32.copy_(pos64.to(torch.int32))
 
     def run(out, short):
         if kind == 0:
@@ -194,7 +206,10 @@ def _attention_case(device, rows, weight, n, k, rotate, errors):
         elif kind == 1:
             torch.ops.flare.packed_query_out(x.view(torch.float8_e4m3fn), scales, weight.stored, angles, out, short)
         else:
-            torch.ops.flare.packed_bf16_out(x, weight.stored, kind, angles, scratch if short else baseline, out, short)
+            torch.ops.flare.packed_bf16_out(
+                x, weight.stored, kind, angles, scratch if short else baseline, out, short,
+                None, counts if short else None,
+            )
 
     graph = torch.cuda.CUDAGraph(keep_graph=True)
     for turn in range(3):
@@ -208,12 +223,25 @@ def _attention_case(device, rows, weight, n, k, rotate, errors):
         else:
             graph.replay()
         _compare(errors, f"{kind=} {rows=} {rotate=} {turn=}", actual, ref)
+        if counts is not None:
+            assert (counts == 0).all().item(), (kind, rows, turn)
+        if kind == 2 and turn == 0:
+            ref_pos = torch.empty_like(ref)
+            indexed = torch.index_select(table, 0, pos64)
+            torch.ops.flare.packed_bf16_out(x, weight.stored, kind, indexed, baseline, ref_pos, False)
+            for label, pos in (("pos64", pos64), ("pos32", pos32)):
+                out_pos = torch.empty_like(ref)
+                torch.ops.flare.packed_bf16_out(
+                    x, weight.stored, kind, table, scratch, out_pos, True, pos, counts
+                )
+                _compare(errors, f"{kind=} {rows=} {label}", out_pos, ref_pos)
+                assert (counts == 0).all().item(), (kind, rows, label)
         for buf, val in ((guard, 91), (work, 73)):
             assert (buf[:16] == val).all() and (buf[-16:] == val).all()
         if turn == 0:
             with torch.cuda.graph(graph):
                 run(actual, True)
-            _check_projection(graph, kind, rows)
+            _check_projection(graph, kind, rows, expect_clear_counts=False)
 
 
 def _check_split_residual(inputs, serial, split):
@@ -342,8 +370,10 @@ def test_cluster_mhc(rows):
     with torch.cuda.graph(graph, stream=stream):
         captured = step(cluster)
         fused = encode()
-    shapes = [shape for _, shape in _kernel_launches(graph)]
+    launches = list(_kernel_launches(graph))
+    shapes = [shape for _, shape in launches]
     assert (5 * rows, 1, 1, 256, 1, 1) in shapes and (80, 1, 1, 192, 1, 1) in shapes, shapes
+    assert not any("reset_count" in name for name, _ in launches), launches
 
     errors = []
     for turn in range(3):
@@ -375,4 +405,100 @@ def test_cluster_mhc(rows):
                                       (*bases[:2], expected_mma), strict=True):
             assert torch.equal(result.view(torch.uint8), ref.view(torch.uint8)), (rows, turn, label)
         _compare_mixing(errors, turn, inputs, captured, eager, expected, control)
+        assert int(cluster.arrive_counter.item()) == 0
+    assert not errors, "\n".join(errors)
+
+
+@cuda
+def test_short_row_concurrent_launches():
+    """Verify overlapping streams using per-invocation counters stay race-free and bit-exact."""
+    from hyperflare_recipes.components.cluster_mhc import _build as build_mhc
+    from hyperflare_recipes.components.packed_dense import LAYOUTS, pack_mxfp8
+
+    device = _device()
+    build_mhc()
+    torch.manual_seed(901)
+    s0, s1 = torch.cuda.Stream(device=device), torch.cuda.Stream(device=device)
+    errors = []
+
+    for kind in (2, 3, 4):
+        n, k = LAYOUTS[kind].outputs, LAYOUTS[kind].inputs
+        codes = torch.randint(64, 127, (n, k), device=device, dtype=torch.uint8)
+        codes[:, ::3] |= 128
+        scales = torch.randint(107, 123, (n * k // 32,), device=device, dtype=torch.uint8)
+        weight = pack_mxfp8(codes.view(torch.float8_e4m3fn), scales)
+        assert weight is not None
+        for rows in (1, 4, 16):
+            cols = k * (8 if kind == 2 else 1)
+            words = n // 16 * (1 + 128 * (4 if rows <= 8 else 14))
+            xs = [torch.randn((rows, cols), device=device, dtype=torch.bfloat16) for _ in range(2)]
+            table = None
+            positions = [None, None]
+            if kind == 2:
+                theta = torch.randn((64, 32), device=device)
+                table = torch.cat((theta.cos(), theta.sin()), 1)
+                positions = [torch.randint(0, 64, (rows,), device=device, dtype=torch.int64) for _ in range(2)]
+            scratches = [torch.empty((words,), device=device, dtype=torch.float32) for _ in range(2)]
+            counts = [torch.zeros((n // 16,), device=device, dtype=torch.int32) for _ in range(2)]
+            outs = [torch.empty((rows, n), device=device, dtype=torch.bfloat16) for _ in range(2)]
+            refs = [torch.empty((rows, n), device=device, dtype=torch.bfloat16) for _ in range(2)]
+            for idx in range(2):
+                ang = torch.index_select(table, 0, positions[idx]) if kind == 2 else None
+                torch.ops.flare.packed_bf16_out(
+                    xs[idx], weight.stored, kind, ang, scratches[idx], refs[idx], False
+                )
+            torch.cuda.synchronize()
+            for _ in range(16):
+                with torch.cuda.stream(s0):
+                    torch.ops.flare.packed_bf16_out(
+                        xs[0], weight.stored, kind, table, scratches[0], outs[0], True, positions[0], counts[0]
+                    )
+                with torch.cuda.stream(s1):
+                    torch.ops.flare.packed_bf16_out(
+                        xs[1], weight.stored, kind, table, scratches[1], outs[1], True, positions[1], counts[1]
+                    )
+            s0.synchronize()
+            s1.synchronize()
+            for idx in range(2):
+                _compare(errors, f"concurrent bf16 {kind=} {rows=} stream={idx}", outs[idx], refs[idx])
+                assert (counts[idx] == 0).all().item(), (kind, rows, idx)
+
+    fn = torch.randn(24, 20480, device=device) * 0.02
+    scale = torch.tensor([0.1, 0.07, 0.15], device=device)
+    bias = torch.randn(24, device=device) * 0.1
+    for rows in (1, 4, 16):
+        rs = [torch.randn(rows, 4, 5120, device=device, dtype=torch.bfloat16) for _ in range(2)]
+        parts = [torch.empty((rows, 16, 32), device=device, dtype=torch.float32) for _ in range(2)]
+        arrived = [torch.zeros((1,), device=device, dtype=torch.int32) for _ in range(2)]
+        pres = [torch.empty((rows, 4), device=device, dtype=torch.float32) for _ in range(2)]
+        posts = [torch.empty((rows, 4), device=device, dtype=torch.float32) for _ in range(2)]
+        combs = [torch.empty((rows, 4, 4), device=device, dtype=torch.float32) for _ in range(2)]
+        ref_pre = [torch.empty_like(pres[i]) for i in range(2)]
+        ref_post = [torch.empty_like(posts[i]) for i in range(2)]
+        ref_comb = [torch.empty_like(combs[i]) for i in range(2)]
+        for idx in range(2):
+            torch.ops.flare.cluster_coefficients_out(
+                rs[idx], fn, scale, bias, 1e-20, 1e-6, parts[idx], arrived[idx],
+                ref_pre[idx], ref_post[idx], ref_comb[idx], True,
+            )
+        torch.cuda.synchronize()
+        for _ in range(16):
+            with torch.cuda.stream(s0):
+                torch.ops.flare.cluster_coefficients_out(
+                    rs[0], fn, scale, bias, 1e-20, 1e-6, parts[0], arrived[0],
+                    pres[0], posts[0], combs[0], False,
+                )
+            with torch.cuda.stream(s1):
+                torch.ops.flare.cluster_coefficients_out(
+                    rs[1], fn, scale, bias, 1e-20, 1e-6, parts[1], arrived[1],
+                    pres[1], posts[1], combs[1], False,
+                )
+        s0.synchronize()
+        s1.synchronize()
+        for idx in range(2):
+            _compare(errors, f"concurrent mhc pre {rows=} stream={idx}", pres[idx], ref_pre[idx])
+            _compare(errors, f"concurrent mhc post {rows=} stream={idx}", posts[idx], ref_post[idx])
+            _compare(errors, f"concurrent mhc comb {rows=} stream={idx}", combs[idx], ref_comb[idx])
+            assert int(arrived[idx].item()) == 0, (rows, idx)
+
     assert not errors, "\n".join(errors)

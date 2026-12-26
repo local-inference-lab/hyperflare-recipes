@@ -8,7 +8,7 @@ from dataclasses import replace
 
 import torch
 
-from .packed_dense import PackedMXFP8, _example, _persist_rows, pack_mxfp8, project_bf16, unpack_mxfp8
+from .packed_dense import LAYOUTS, PackedMXFP8, _example, _persist_rows, pack_mxfp8, project_bf16, unpack_mxfp8
 
 
 def persist_output(weights, selected):
@@ -57,8 +57,10 @@ def restore(weights, *, tuning=False, examples=None):
     return replace(weights, wo_a=matrix(weights.wo_a, 2), wo_b=matrix(weights.wo_b, 3))
 
 
-def bind(projection, weights, *, split_angles):
+def bind(projection, weights, *, split_angles, short_rows=False):
     """Keep only the persisted operands in the callable projection."""
+    from ignition.preparation.persistent import persistent_zeros
+
     projection.weights = weights
     projection.operands = [
         tensor for rhs in (weights.wo_a, weights.wo_b)
@@ -67,6 +69,15 @@ def bind(projection, weights, *, split_angles):
     ]
     projection.packed_output = True
     projection.packed_split_angles = split_angles
+    projection.short_attention = short_rows and weights.groups == 8
+    projection.packed_woa_counts = (
+        persistent_zeros((LAYOUTS[weights.wo_a.kind].outputs // 16,), torch.int32, weights.wo_a.stored.device)
+        if projection.short_attention and isinstance(weights.wo_a, PackedMXFP8) else None
+    )
+    projection.packed_wob_counts = (
+        persistent_zeros((LAYOUTS[weights.wo_b.kind].outputs // 16,), torch.int32, weights.wo_b.stored.device)
+        if projection.short_attention and isinstance(weights.wo_b, PackedMXFP8) else None
+    )
 
 
 def supports_bf16(projection):
@@ -85,12 +96,14 @@ def run_bf16(projection, source, weights, positions, angles, output, scratch):
     from b12x.gemm import wo_projection
 
     rows = source.shape[0]
-    short_rows = getattr(projection, "short_attention", False)
+    short_rows = getattr(projection, "short_attention", False) and rows <= 16 and weights.groups == 8
     width = weights.groups * weights.rank
     intermediate = scratch[:rows * width * 2].view(torch.bfloat16).view(rows, width)
     if isinstance(weights.wo_a, PackedMXFP8):
-        rotation = torch.index_select(angles, 0, positions[:rows])
+        rotation = angles if short_rows else torch.index_select(angles, 0, positions[:rows])
         project_bf16(source.reshape(rows, weights.groups * weights.group_width), weights.wo_a, rotation,
+                     positions=positions[:rows] if short_rows else None,
+                     counts=getattr(projection, "packed_woa_counts", None) if short_rows else None,
                      out=intermediate, short_rows=short_rows)
         dep = scratch[:1]
     else:
@@ -99,7 +112,8 @@ def run_bf16(projection, source, weights, positions, angles, output, scratch):
             plan=projection.plan, flags=projection.woa_persistent_flags,
         )
     if isinstance(weights.wo_b, PackedMXFP8):
-        project_bf16(intermediate, weights.wo_b, out=output[:rows], short_rows=short_rows)
+        project_bf16(intermediate, weights.wo_b, counts=getattr(projection, "packed_wob_counts", None) if short_rows else None,
+                     out=output[:rows], short_rows=short_rows)
     else:
         wo_projection.run_wo_b(
             dep, weights.wo_b, out=output[:rows], scratch=scratch,

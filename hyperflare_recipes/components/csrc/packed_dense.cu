@@ -540,14 +540,15 @@ void query(const at::Tensor& values, const at::Tensor& scales, const at::Tensor&
         if (short_rows && rows <= 16 && !std::is_same_v<F, pkf::Q2>) {
             auto launch = [&]<int groups>() {
                 if constexpr (partials) {
-                    gq::project<3, groups, F, 4, 2><<<dim3((F::N / 16 + 2) / 3, F::NSEG), 96, 0, stream>>>(
-                        tile, scale, p, angle, dst, count, rows);
+                    gq::launch_pdl(dim3((F::NSEG * (F::N / 16) + 2) / 3), dim3(96), 0, stream,
+                                   gq::project_flat<3, groups, F, 4, 2, true>,
+                                   tile, scale, p, dst, count, rows);
                 } else if constexpr (std::is_same_v<F, pkf::Q>) {
                     constexpr int bytes = 11 * 16 * gq::RS;
-                    C10_CUDA_CHECK(cudaFuncSetAttribute(gq::project<11, groups, F>,
-                                                         cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-                    gq::project<11, groups, F><<<(F::N / 16 + 10) / 11, 352, bytes, stream>>>(
-                        tile, scale, p, angle, dst, count, rows);
+                    auto kernel = gq::project<11, groups, F, 3, 1, true>;
+                    C10_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+                    gq::launch_pdl(dim3((F::N / 16 + 10) / 11), dim3(352), bytes, stream,
+                                   kernel, tile, scale, p, angle, dst, count, rows);
                 }
             };
             if (count <= 8)
@@ -583,7 +584,8 @@ void qkv(const at::Tensor& values, const at::Tensor& scales, const at::Tensor& s
 }
 void bf16(const at::Tensor& values, const at::Tensor& stored, int64_t kind,
           const std::optional<at::Tensor>& angles, at::Tensor& scratch, at::Tensor& output,
-          bool short_rows) {
+          bool short_rows, const std::optional<at::Tensor>& positions,
+          const std::optional<at::Tensor>& counts) {
     TORCH_CHECK(values.is_cuda() && values.scalar_type() == at::kBFloat16 && values.dim() == 2 &&
                     values.size(0) > 0,
                 "expected nonempty BF16 rows");
@@ -604,11 +606,33 @@ void bf16(const at::Tensor& values, const at::Tensor& stored, int64_t kind,
     };
     input(values);
     input(stored);
+    const int64_t* pos64 = nullptr;
+    const int32_t* pos32 = nullptr;
+    if (positions) {
+        TORCH_CHECK(angles.has_value(), "positions require an angle table");
+        TORCH_CHECK(positions->dim() == 1 && positions->size(0) >= rows &&
+                        (positions->scalar_type() == at::kLong || positions->scalar_type() == at::kInt),
+                    "expected contiguous 1D int32 or int64 token positions");
+        const int align = positions->scalar_type() == at::kLong ? 8 : 4;
+        check(*positions, align);
+        at::assert_no_overlap(output, *positions);
+        at::assert_no_overlap(scratch, *positions);
+        if (positions->scalar_type() == at::kLong)
+            pos64 = positions->data_ptr<int64_t>();
+        else
+            pos32 = positions->data_ptr<int32_t>();
+    }
     const float* rot = nullptr;
     if (angles) {
         input(*angles);
-        TORCH_CHECK(angles->scalar_type() == at::kFloat && angles->sizes() == at::IntArrayRef({rows, 64}),
-                    "expected indexed cosine and sine pairs in separate halves");
+        if (positions) {
+            TORCH_CHECK(angles->scalar_type() == at::kFloat && angles->dim() == 2 &&
+                            angles->size(0) > 0 && angles->size(1) == 64,
+                        "expected [max_positions, 64] cosine and sine table");
+        } else {
+            TORCH_CHECK(angles->scalar_type() == at::kFloat && angles->sizes() == at::IntArrayRef({rows, 64}),
+                        "expected indexed cosine and sine pairs in separate halves");
+        }
         rot = angles->data_ptr<float>();
     }
     auto run = [&](auto format) {
@@ -621,43 +645,69 @@ void bf16(const at::Tensor& values, const at::Tensor& stored, int64_t kind,
         TORCH_CHECK(scratch.scalar_type() == at::kFloat &&
                         scratch.numel() >= (F::N / 16) * (1 + 128 * (rows <= 8 ? 4 : 14)),
                     "insufficient BF16 projection scratch");
+        uint32_t* ext_counts = nullptr;
+        if (counts) {
+            TORCH_CHECK(counts->dim() == 1 && counts->numel() == F::N / 16 &&
+                            (counts->scalar_type() == at::kInt || counts->scalar_type() == at::kUInt32),
+                        "expected contiguous 1D int32/uint32 per-tile counter buffer of length ", F::N / 16);
+            check(*counts, 4);
+            at::assert_no_overlap(output, *counts);
+            at::assert_no_overlap(scratch, *counts);
+            at::assert_no_overlap(values, *counts);
+            at::assert_no_overlap(stored, *counts);
+            if (angles) at::assert_no_overlap(*angles, *counts);
+            if (positions) at::assert_no_overlap(*positions, *counts);
+            ext_counts = reinterpret_cast<uint32_t*>(counts->data_ptr());
+        }
         auto stream = c10::cuda::getCurrentCUDAStream();
         auto x = reinterpret_cast<const uint8_t*>(values.data_ptr());
         auto p = stored.data_ptr<uint8_t>();
         auto out = reinterpret_cast<uint16_t*>(output.data_ptr());
         auto tmp = scratch.data_ptr<float>();
+        auto launch_seg = [&]<int Warps, int Groups, int Depth = 4, int Lead = 2, bool Pdl = false>(
+                              const uint8_t* tile, const float* angle, sg::RotaryRows rotary,
+                              uint16_t* dst, int count) {
+            if (ext_counts)
+                sg::launch<F, Warps, Groups, Depth, Lead, true, Pdl>(tile, angle, rotary, p, dst, count,
+                                                                     stream, tmp, ext_counts);
+            else
+                sg::launch<F, Warps, Groups, Depth, Lead, false, Pdl>(tile, angle, rotary, p, dst, count,
+                                                                      stream, tmp, nullptr);
+        };
         for (int64_t first = 0; first < rows; first += 64) {
             int count = std::min<int64_t>(64, rows - first);
             auto tile = x + first * values.size(1) * 2;
-            auto angle = rot ? rot + first * 64 : nullptr;
+            auto angle = rot ? (positions ? rot : rot + first * 64) : nullptr;
+            sg::RotaryRows rotary{pos64 ? pos64 + first : nullptr, pos32 ? pos32 + first : nullptr,
+                                  angles ? angles->size(0) : 0};
             auto dst = out + first * F::N;
             if (short_rows && rows <= 16 && (std::is_same_v<F, pkf::A> || std::is_same_v<F, pkf::O> ||
                                               std::is_same_v<F, pkf::S>)) {
                 if constexpr (std::is_same_v<F, pkf::A>) {
                     if (count <= 8)
-                        sg::launch<F, 11, 1>(tile, angle, p, dst, count, stream, tmp);
+                        launch_seg.template operator()<11, 1, 4, 2, true>(tile, angle, rotary, dst, count);
                     else
-                        sg::launch<F, 11, 2, 3, 1>(tile, angle, p, dst, count, stream, tmp);
+                        launch_seg.template operator()<11, 2, 3, 1, true>(tile, angle, rotary, dst, count);
                 } else if constexpr (std::is_same_v<F, pkf::O> || std::is_same_v<F, pkf::S>) {
                     if (count <= 8)
-                        sg::launch<F, 7, 1, 5>(tile, angle, p, dst, count, stream, tmp);
+                        launch_seg.template operator()<7, 1, 5, 2, true>(tile, angle, rotary, dst, count);
                     else
-                        sg::launch<F, 7, 2, 5>(tile, angle, p, dst, count, stream, tmp);
+                        launch_seg.template operator()<7, 2, 5, 2, true>(tile, angle, rotary, dst, count);
                 }
             } else if (count <= 8) {
                 if constexpr (F::K == 5120)
-                    sg::launch<F, 6, 1>(tile, angle, p, dst, count, stream, tmp);
+                    launch_seg.template operator()<6, 1>(tile, angle, rotary, dst, count);
                 else
-                    sg::launch_wide<F, 1, 1>(tile, angle, p, dst, count, stream, tmp);
+                    sg::launch_wide<F, 1, 1>(tile, angle, rotary, p, dst, count, stream, tmp);
             } else if (count <= 16) {
                 if constexpr (F::K == 5120)
-                    sg::launch<F, 6, 2>(tile, angle, p, dst, count, stream, tmp);
+                    launch_seg.template operator()<6, 2>(tile, angle, rotary, dst, count);
                 else
-                    sg::launch_wide<F, 2, 1>(tile, angle, p, dst, count, stream, tmp);
+                    sg::launch_wide<F, 2, 1>(tile, angle, rotary, p, dst, count, stream, tmp);
             } else if (count <= 32)
-                sg::launch_wide<F, 4, 2>(tile, angle, p, dst, count, stream, tmp);
+                sg::launch_wide<F, 4, 2>(tile, angle, rotary, p, dst, count, stream, tmp);
             else
-                sg::launch_wide<F, 8, 2>(tile, angle, p, dst, count, stream, tmp);
+                sg::launch_wide<F, 8, 2>(tile, angle, rotary, p, dst, count, stream, tmp);
         }
     };
     switch (kind) {
@@ -673,7 +723,8 @@ void bf16(const at::Tensor& values, const at::Tensor& stored, int64_t kind,
 }  // namespace
 TORCH_LIBRARY_FRAGMENT(flare, m) {
     m.def("packed_bf16_out(Tensor values, Tensor stored, int kind, Tensor? angles, "
-          "Tensor(a!) scratch, Tensor(b!) output, bool short_rows=False) -> ()");
+          "Tensor(a!) scratch, Tensor(b!) output, bool short_rows=False, Tensor? positions=None, "
+          "Tensor(c!)? counts=None) -> ()");
     m.def("dense_encode(Tensor values, Tensor scales, int kind) -> (Tensor, Tensor)");
     m.def("dense_decode(Tensor stored, int kind) -> (Tensor, Tensor)");
     m.def("dense_decode_into(Tensor stored, int kind, Tensor(a!) values, Tensor(b!) scales) -> ()");

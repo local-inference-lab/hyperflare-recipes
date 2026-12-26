@@ -9,6 +9,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cooperative_groups.h>
+#include <cuda_runtime.h>
 #include <torch/library.h>
 #include <optional>
 
@@ -90,6 +91,24 @@ static __device__ __forceinline__ Hf4 hc_lf(const float* p) {
 }
 
 constexpr int HC_CL = 5, HC_COL = 4, kHcS = 32, kHcQ = 8, kHcT = 256, kHcW = 2;
+
+template <typename Kernel, typename... Args>
+inline void launch_cluster_pdl(dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
+                               Kernel kernel, Args... args) {
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[2];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    attr[1].id = cudaLaunchAttributeClusterDimension;
+    attr[1].val.clusterDim = {HC_CL, 1u, 1u};
+    cfg.attrs = attr;
+    cfg.numAttrs = 2;
+    C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, args...));
+}
 struct alignas(8) HcW {
     uint32_t v[2];
 };
@@ -158,6 +177,9 @@ __global__ __launch_bounds__(256)
     __shared__ float ss[160];
     const int row = blockIdx.x / HC_CL, part = blockIdx.x % HC_CL, t = threadIdx.x, l = t & 31,
               col = part * kHcS * 32 + t * HC_COL;
+    // All mutable inputs, including the residual, may come from the preceding launch.
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     const uint16_t* rp = res + static_cast<size_t>(row) * 20480 + col;
     HcW r[4];
     Hf4 c[4];
@@ -310,6 +332,7 @@ __global__ __launch_bounds__(192)
             hc_tr(f[j], l);
         }
     }
+    cudaGridDependencySynchronize();
     Hc4 A[8];
     const uint16_t* ap = out + static_cast<size_t>(live ? rl : 0) * 20480 + col + (q & 1) * 8;
 #pragma unroll
@@ -405,13 +428,15 @@ __global__ __launch_bounds__(192)
     __syncthreads();
 
     if (threadIdx.x == 0) {
-        // The per-call counter publishes all prior writes to the last block.
+        // The arrival counter publishes all prior writes to the last block, which resets it.
         uint32_t k;
         asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], %2;"
                      : "=r"(k)
                      : "l"(arrived), "r"(1u)
                      : "memory");
-        fin = (k + 1u == gridDim.x);
+        const bool last = (k + 1u == gridDim.x);
+        if (last) asm volatile("st.release.gpu.global.u32 [%0], 0;" ::"l"(arrived) : "memory");
+        fin = last;
     }
     __syncthreads();
     if (!fin) return;
@@ -547,7 +572,9 @@ void mix(T x, T r, T post, T comb, T inc, T norm, double norm_eps, T out, T y,
     } else {
         separate({&x, &r, &post, &comb, &inc, &norm}, {&out, &y});
     }
-    post_norm<Encode><<<n * HC_CL, kHcT, 0, c10::cuda::getCurrentCUDAStream()>>>(
+    auto stream = c10::cuda::getCurrentCUDAStream();
+    launch_cluster_pdl(
+        dim3(n * HC_CL), dim3(kHcT), 0, stream, post_norm<Encode>,
         static_cast<const uint16_t*>(x.data_ptr()), static_cast<const uint16_t*>(r.data_ptr()),
         post.data_ptr<float>(), comb.data_ptr<float>(), inc.data_ptr<float>(),
         static_cast<uint16_t*>(out.data_ptr()), static_cast<const uint16_t*>(norm.data_ptr()),
@@ -555,7 +582,6 @@ void mix(T x, T r, T post, T comb, T inc, T norm, double norm_eps, T out, T y,
         Encode ? static_cast<uint8_t*>(values->data_ptr()) : nullptr,
         Encode ? compact->data_ptr<uint8_t>() : nullptr, Encode ? mma->data_ptr<uint8_t>() : nullptr,
         addend ? static_cast<const uint16_t*>(addend->data_ptr()) : nullptr);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void mix_out(T x, T r, T post, T comb, T inc, T norm, double norm_eps, T out, T y,
@@ -574,7 +600,7 @@ __global__ void reset_count(uint32_t* count) {
 }
 
 void coefficients_out(T r, T fn, T scale, T bias, double rms_eps, double eps, T partials, T arrived, T pre,
-                      T post, T comb) {
+                      T post, T comb, bool reset_arrived) {
     const int n = check_residual(r);
     c10::cuda::CUDAGuard guard(r.device());
     check(fn, r, fp, {24, 20480});
@@ -587,13 +613,15 @@ void coefficients_out(T r, T fn, T scale, T bias, double rms_eps, double eps, T 
     check(comb, r, fp, {n, 4, 4});
     separate({&r, &fn, &scale, &bias}, {&partials, &arrived, &pre, &post, &comb});
     auto stream = c10::cuda::getCurrentCUDAStream();
-    reset_count<<<1, 1, 0, stream>>>(static_cast<uint32_t*>(arrived.data_ptr()));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    coefficients<<<80, 192, 0, stream>>>(
+    if (reset_arrived) {
+        reset_count<<<1, 1, 0, stream>>>(static_cast<uint32_t*>(arrived.data_ptr()));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    launch_cluster_pdl(
+        dim3(80), dim3(192), 0, stream, coefficients,
         static_cast<const uint16_t*>(r.data_ptr()), fn.data_ptr<float>(), scale.data_ptr<float>(),
         bias.data_ptr<float>(), pre.data_ptr<float>(), post.data_ptr<float>(), comb.data_ptr<float>(), n,
         partials.data_ptr<float>(), static_cast<uint32_t*>(arrived.data_ptr()), float(rms_eps), float(eps));
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace
 
@@ -607,7 +635,8 @@ TORCH_LIBRARY_FRAGMENT(flare, m) {
         "Tensor? addend=None) -> ()");
     m.def(
         "cluster_coefficients_out(Tensor r, Tensor fn, Tensor scale, Tensor bias, float rms_eps, float eps, "
-        "Tensor(a!) partials, Tensor(b!) arrived, Tensor(c!) pre, Tensor(d!) post, Tensor(e!) comb) -> ()");
+        "Tensor(a!) partials, Tensor(b!) arrived, Tensor(c!) pre, Tensor(d!) post, Tensor(e!) comb, "
+        "bool reset_arrived=True) -> ()");
 }
 TORCH_LIBRARY_IMPL(flare, CUDA, m) {
     m.impl("cluster_mix_out", TORCH_FN(mix_out));

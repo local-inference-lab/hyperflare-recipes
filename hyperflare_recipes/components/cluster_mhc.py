@@ -5,9 +5,11 @@
 """Lagged residual mixing for a single SM120 device, one to sixteen tokens."""
 
 from functools import cache
+from hashlib import sha256
 from pathlib import Path
 
 import torch
+from ignition.preparation.persistent import persistent_zeros
 
 from hyperflare_recipes.components.collectives import order_barrier
 from hyperflare_recipes.components.mhc_overlap import PendingMHCSinkhorn, SplitLaggedMHC
@@ -17,9 +19,11 @@ from hyperflare_recipes.components.mhc_overlap import PendingMHCSinkhorn, SplitL
 def _build():
     from torch.utils.cpp_extension import load
 
+    source = Path(__file__).parent / "csrc/cluster_mhc.cu"
+    digest = sha256(source.read_bytes()).hexdigest()[:16]
     load(
-        name="flare_cluster_mhc",
-        sources=[str(Path(__file__).parent / "csrc/cluster_mhc.cu")],
+        name=f"flare_cluster_mhc_{digest}",
+        sources=[str(source)],
         extra_cuda_cflags=[
             "-O3",
             "-std=c++20",
@@ -38,7 +42,7 @@ def _build():
         return None
 
     @torch.library.register_fake("flare::cluster_coefficients_out")
-    def coefficients_meta(r, fn, scale, bias, rms_eps, eps, partials, arrived, pre, post, comb):
+    def coefficients_meta(r, fn, scale, bias, rms_eps, eps, partials, arrived, pre, post, comb, reset_arrived=True):
         return None
 
 
@@ -64,7 +68,7 @@ def _start(
     auxiliary.wait_stream(torch.cuda.current_stream(residual.device))
     with torch.cuda.stream(auxiliary):
         torch.ops.flare.cluster_coefficients_out(
-            residual, fn, scale, bias, rms_eps, eps, partials, arrived, pre, post, comb
+            residual, fn, scale, bias, rms_eps, eps, partials, arrived, pre, post, comb, False
         )
 
 
@@ -86,6 +90,7 @@ class ClusterLaggedMHC(SplitLaggedMHC):
                 or self.experts is not None or self.emit_mxfp8 or self.emit_done_flag
                 or torch.cuda.get_device_capability(self.device) != (12, 0)):
             raise ValueError("cluster mHC requires SM120 BF16 post/pre, 1..16 rows, 5120 columns, 20 iterations")
+        self.arrive_counter = persistent_zeros((1,), torch.int32, self.device)
         _build()
 
     def __setstate__(self, state):
@@ -112,8 +117,9 @@ class ClusterLaggedMHC(SplitLaggedMHC):
         self._finalized = True
 
     def post_y_norm(self, x, residual, prev_post, prev_comb, *, pre_mix, mma_pads=None, input_addend=None):
-        out = torch.empty_like(residual)
-        y = torch.empty_like(x)
+        # Avoid empty_like FX edges from inputs that later undergo mutation or order barriers.
+        out = torch.empty(residual.shape, dtype=residual.dtype, device=residual.device)
+        y = torch.empty(x.shape, dtype=x.dtype, device=x.device)
         if self.emit_mxfp8_dense:
             # The kernel fills every padded scale with 127. Keep these bases
             # private so a caller's shared zero-padded tiles stay intact.
@@ -133,9 +139,9 @@ class ClusterLaggedMHC(SplitLaggedMHC):
         rows = self.tokens
         device = residual_out.device
         partials = torch.empty((rows, 16, 32), dtype=torch.float32, device=device)
-        arrived = torch.empty((1,), dtype=torch.int32, device=device)
+        arrived = self.arrive_counter
         pre = torch.empty((rows, 4), dtype=torch.float32, device=device)
-        post = torch.empty_like(pre)
+        post = torch.empty((rows, 4), dtype=torch.float32, device=device)
         comb = torch.empty((rows, 4, 4), dtype=torch.float32, device=device)
         _start(
             residual_out, trigger, self.weights.fn, self.weights.scale, self.weights.base,
