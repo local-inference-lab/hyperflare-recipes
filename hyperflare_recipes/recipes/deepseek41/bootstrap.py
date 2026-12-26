@@ -3160,6 +3160,8 @@ def _prepare_rank_impl(
             )
         release_unused()
     release_integrated_page_cache((*manifest.shard_paths, *dfly_shard_paths), device=device)
+    if tiered.enabled and tiered.config.prefill_workspace:
+        tiered.config = replace(tiered.config, decoder_start=weights.config.decoder_start or 0)
     runtime = tiered.bind_weights(weights, device=device, core_storage=core_storage)
     pinned_draft_ids = config.parameters.pinned_draft_ids
     if pinned_draft_ids is not None:

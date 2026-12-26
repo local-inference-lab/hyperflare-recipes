@@ -780,7 +780,19 @@ class TieredMoeRuntime:
         self.prefill_active_flag = persistent_zeros((1,), dtype=torch.int32, device=self.device)
         self.prefill_cold_experts = persistent_zeros((E,), dtype=torch.int32, device=self.device)
         self.prefill_cold_count = persistent_zeros((1,), dtype=torch.int32, device=self.device)
-        self.prefill_wave_slots = persistent_copy(torch.full((wave_buf_len,), -1, dtype=torch.int32, device=self.device))
+        # Bank zero can carry an ordered prefix into the next layer. Append
+        # the target layer, count and 16 expert IDs only on the long-prompt path.
+        read_ahead = (
+            self.has_size_classes and config.prefill_workspace and self.prefill_wave_cap in (48, 64)
+            and 0 < config.decoder_start < config.num_layers
+        )
+        # Dynamo can trace one stage with a symbolic layer number. The GPU
+        # decides whether the next layer belongs to the same graph. Keep
+        # the encoder boundary outside the 18 mutable handoff words.
+        slots = [-1] * wave_buf_len
+        if read_ahead:
+            slots.extend([-1] * 18 + [config.decoder_start])
+        self.prefill_wave_slots = persistent_copy(torch.tensor(slots, dtype=torch.int32, device=self.device))
         self.prefill_wave_comp = persistent_copy(torch.full((wave_buf_len,), -1, dtype=torch.int32, device=self.device))
         self.prefill_wave_cookies = persistent_zeros((wave_buf_len,), dtype=torch.int64, device=self.device)
         self.prefill_wave_rslots = persistent_copy(torch.full((wave_buf_len,), -1, dtype=torch.int32, device=self.device))
@@ -1190,8 +1202,13 @@ class TieredMoeRuntime:
                 tensors.append(self.stg_csf_exp_w2s)
             if self.stg_csf_active_ids is not None:
                 tensors.append(self.stg_csf_active_ids)
+        for tensor in self.prefill_wave_tensors:
+            # Reset both banks and any mutable handoff at startup. The
+            # appended encoder boundary must survive the core snapshot.
+            if tensor is self.prefill_wave_slots and tensor.numel() > self.prefill_wave_comp.numel():
+                tensor = tensor[:-1]
+            tensors.append(tensor)
         tensors.extend((
-            *self.prefill_wave_tensors,
             self.wait_n_cmds,
             self.feat_scratch, self.logits_scratch, self.shadow_state, self.shadow_kv_cache,
             self.pred_num_valid, self.step_tok_surv,

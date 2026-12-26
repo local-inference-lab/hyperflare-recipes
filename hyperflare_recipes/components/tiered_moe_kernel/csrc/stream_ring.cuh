@@ -13,6 +13,38 @@ namespace tiered_moe::stream_ring {
 #define RING_INLINE inline
 #endif
 
+// Both DMA batches remain live until the first cold pass. Only demand
+// cookies, in the lower half of the completion array, can be used here.
+RING_INLINE bool queue_both(int width, int64_t slots, int64_t in_ram, int experts,
+                            int atoms, uint64_t commands, uint64_t completions) {
+    return width > 0 && width <= experts && slots >= 2LL * width &&
+        in_ram >= experts && atoms <= 1 && commands >= 2ULL * width &&
+        completions / 2 >= 2ULL * width;
+}
+
+// A long prompt normally touches every expert. Only the first part of
+// the next cold bank is predictable, so the directory is authoritative
+// on the next visit. There is no handoff on the final target layer.
+constexpr int lead = 16;
+constexpr int boundary = 2 + lead;  // layer, count, then the predicted local expert IDs
+constexpr int lead_words = boundary + 1;  // immutable encoder stop after the handoff
+
+RING_INLINE bool same_graph(int layer, int64_t layers, int encoder_stop) {
+    return encoder_stop > 0 && encoder_stop < layers && layer + 1 != encoder_stop;
+}
+
+RING_INLINE bool next_layer(int layer, int64_t layers, int rows, int wave, int width, int experts) {
+    return layer >= 0 && layer + 1 < layers && rows >= 4096 && experts == 384
+        && (width == 48 || width == 64) && wave == experts / width - 1 && (wave & 1);
+}
+
+RING_INLINE bool same_prefix(const int32_t* tag, int layer, const int32_t* cold, int count) {
+    if (tag[0] != layer || tag[1] != lead || count < lead) return false;
+    for (int i = 0; i < lead; ++i)
+        if (tag[i + 2] != cold[i]) return false;
+    return true;
+}
+
 RING_INLINE bool streaming_width(int width) {
     return width == 12 || width == 16;
 }
