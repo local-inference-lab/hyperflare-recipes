@@ -69,11 +69,48 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
   BF16 head; extra quantized copy not in initial weight estimate) and
   `--markov-head-quantization nvfp4|fp8` (row-scaled E4M3 with FP32 scales).
   Re-export fresh weights when first changing head quantization.
+  On one GPU, `--offload-draft-rcut N` with expert offload restricts
+  DSpark positions starting at N to the experts chosen by the first N
+  positions of every active request. `--draft-confidence-cutoff P` stops
+  verification after the first draft whose cumulative sampled probability
+  falls below P. Both default to zero (off). The target still verifies the
+  crossing token against the proposal distribution used to sample it.
+  With GPU prefix selection on TP1 offload-only exports, `--draft-row-pricing`
+  measures packed verification cost independently for each graph and live
+  request count. Two blocks of full, pending, pending, full rounds supply
+  eight valid samples. If the full rounds cost no more, the allocator
+  keeps the full budget. Independent rank timers cannot make a shared TP
+  prefix decision.
 - **Recipe-specific options (`DeepSeek41Parameters`):**
+  - `--prefill-tile 8192` or `4096` with `--prefill-chunk-size 32768`,
+    `65536` or `131072` enables experimental wide prefill on TP1 TrellisMX
+    offload-only exports. `--prefill-ring-slots 24` (default) or `32` sets
+    the two prefill banks' total width. Decode keeps its configured
+    `--offload-miss-slots`. With per-layer pools the graph waits for
+    outstanding transfers, saves the decoder prefix in mapped host
+    memory, and uses those device bytes for the encoder. It restores the
+    saved bytes before the decoder suffix. With cross-layer slabs, any
+    slot can hold a live encoder expert. In that case, serialized encoder
+    and terminal graphs share one workspace per rank (7,040 MiB at
+    32,768 rows). It holds residuals, normalized rows, routed rows, FC2
+    lanes and scratch outside the graph pool. All tile consumers must
+    finish before the next prefill. Tiling excludes prompt logprobs.
+    A placement profile sets initial
+    residency and still allows decode eviction between requests. A predictor
+    checkpoint with `knapsack.fixed_residency` instead pins its chosen
+    experts and cannot take a separate placement profile. With per-layer
+    pools, startup fails if placement cannot cover the prefix. Check both
+    host and device capacity before serving. DSpark can stay enabled.
   - `--packed-prefill`: prepares up to four text-only `TerminalPrefill` shapes
     (`W_req <= 128`, `P <= 2,048`, executing all 40 layers without bounded
     decoder-suffix truncation; see
     [`packed-prefill-design.md`](https://github.com/NVIDIA/hyperflare-inference/blob/main/docs/packed-prefill-design.md)).
+  - `--layer-stationary-prefill` additionally requires `--packed-prefill`,
+    `--prefill-tile` and at least two active requests. It prepares encoder
+    and terminal graphs for 2, 4, 8 and 16 text requests, up to concurrency,
+    when each lane has at least 8,192 rows. With the paired Helios scheduler
+    and `--scheduler-policy throughput`, ready full cohorts share the
+    prefill sweep. Each request retains its own KV pages and draft suffix.
   - `--vocabulary-parallel-sampling`: keeps proposal/verification probabilities
     on vocabulary-owning ranks (admits TP2, TP4, and TP6, plus TP3 on
     cross-host RoCE ranks, SM121, or when PCIe `DcpAllToAll` supports TP3; also admits
@@ -95,10 +132,200 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     and `--row-shard-attention` while resident entries retain them. Qualified for
     text serving at TP4 on single-host SM120 PCIe; SM103, SM121, TP2, TP3, TP6,
     RoCE, vision, and scored prefill remain open in [docs/TODO.txt](../TODO.txt).
+  - With expert offload, `--offload-decayed-eviction` ranks eligible VRAM
+    victims by recent demand and age. `--offload-decayed-admission` uses
+    the same history to retain misses with at least 3 uses including the
+    current visit. Counts halve every 1,024 layer sweeps. Select decayed
+    eviction explicitly or use cross-layer slabs, which maintain this history.
+    `--offload-window-eviction` counts distinct demand over the last 32
+    nonempty direct decode or verification visits. On inclusive TrellisMX
+    pools with at least eight live rows and enough bypass slots, this count
+    and recency determine admission and eviction. Other direct visits keep
+    the configured policy. Prefill and tiled waves do not advance the window.
+  - For TrellisMX decode and verification:
+    - `--dense-l2-prefetch-nonblocking` marks each layer entry and the
+      first demand submission on the compute stream. A dedicated
+      nonblocking stream at the lowest available priority reads persistent
+      weights until the next marker. The last layer stops the reads.
+      Compute joins the stream once after logits. This join can expose
+      unfinished reads; check node timings on the serving GPU.
+    - Add `--dense-l2-prefetch-fused` to `--dense-l2-prefetch-nonblocking`
+      to publish the position from the reads themselves. Dense and expert
+      phases use separate low-priority streams so that a later read can
+      stop an earlier one. Compute resets the position at entry and
+      joins both streams after logits. The schedule requires serialized
+      forwards and persistent read-only weights.
+      - On one rank with direct variable-rate TrellisMX and 1–16 rows,
+        attention can defer the shared weights until index selection.
+        Each demand records whether any of its first 64 slots needs a
+        transfer. Only a completely resident sample throttles reads of
+        the following layer on high load latency. These reads include
+        mixing and index weights. The last demand reads a prefix of
+        the paired or contiguous BF16 vocabulary projection, when
+        available. The projection still evaluates every vocabulary row.
+      - Other plans throttle reads during expert execution on high
+        load latency and stop at the last demand.
+    - `--pack-dense-mxfp8 qkv-down,q-up,output-down,output-up,shared-up`
+      requests scaled FP8 packing on TP1 and on TP2 cross-layer slabs.
+      TP2 replicates Q/KV down and packs each rank's local columns or rows
+      for the other four projections. An unrepresentable matrix retains
+      its original storage. TP2 preparation rejects different packing
+      choices between ranks before graph capture.
+    - `--offload-cross-layer-slabs` lets a demand replace an expert from
+      another layer in the same size class. The directory accepts one to
+      eight classes of 4 KiB aligned extents. Each expert supplies a class
+      ID. Each slot keeps its byte offset and class across replacements.
+      The store uses decayed eviction and reuses completed copies for one
+      trip around the bypass ring. With `--offload-reuse-bypass-slots`,
+      a copy in a slot skipped by the cursor stays usable until overwritten.
+      Tiered draft experts reserve up to 128 K4 slots. The default keeps separate
+      pools per layer and allows targets to reclaim draft loans.
+      Use `--enable-offload --offload-only` with single-extent K2/P25/K3/K4
+      weights and enough host RAM for every expert. Automatic prediction
+      resolves to `none`. For TP1 lookahead, select `--offload-predictor learned`
+      and `--offload-prefetch-policy single-strict` with a calibrated
+      one-layer DMA head. After demand pins its slots, the predictor can
+      request one expert for the following layer. It combines probabilities
+      of at least 0.99 across live rows and requires a union probability of
+      at least 0.85. Among idle, unpinned slots, it evicts residents with
+      probability below 0.30 first, then ranks by decayed use and age.
+      Embedding and far heads issue no transfers. On TP1 and TP2,
+      `--offload-predictor router` uses the following layer's gate without
+      predictor weights. Keep `--offload-prefetch-policy single-strict` and
+      the default router threshold of 1.1. Shared slots disable same-layer
+      copies. Only live rows with probability at least 0.99 contribute
+      to the union. At most one transfer can replace an idle, unpinned
+      resident whose decayed use does not exceed the candidate's.
+      On one host, add `--offload-early-router` and `--offload-defer-predict-join`
+      to forecast before the routed experts finish. This experimental option
+      applies to untiled decode and verification with at most 16 rows.
+      At attention, the gate estimates which residents to protect without
+      issuing copies. The feed-forward mix uses the following layer's mean
+      attention coefficients and pre weights from its preceding nonempty
+      step. History starts at zero. Both forecasts use sigmoid plus bias
+      and combine calibrated probabilities of at least 0.12 across live
+      rows. Only the following gate can request a transfer, at most one
+      at a union probability of at least 0.85. Among eligible slots of
+      the required size, the shared pool prefers to evict residents below
+      0.30 probability, then ranks them by decayed use and age. The
+      incoming expert needs no prior demand.
+      With `--offload-decayed-admission` and `--offload-idle-refill`,
+      `--offload-saved-victims` lets demand and refill reuse up to four
+      eviction candidates per layer and size class on each device.
+      The model's gate still selects the experts. The option defaults to off.
+      Direct prediction, window eviction and fixed residency are incompatible.
+      With `--tp 2`, each rank stores all 384 expert IDs with 1,152
+      intermediate channels per expert. The ranks check sizes, class IDs
+      and placement before capture. Each GPU then loads its own weights
+      and evicts locally. The router reads replicated residuals and mixing
+      coefficients. Each rank retains the feed-forward reduction, including
+      when it runs in the following layer's attention prologue.
+      TP2 can use grouped demand, early requests, resident-first and
+      single-pass execution. KV stays replicated unless you also select DCP.
+      `scripts/fit_offload_placement.py` fits global knapsack shares and
+      expert order for `--offload-placement-profile`. Add `--shares-only`
+      to keep the supplied predictor's order, or expert ID order without one.
+    - On TP1 and TP2 cross-layer slabs, `--offload-idle-refill` enables decayed eviction history and reuses
+      completed temporary copies. After direct demand, it can refill a
+      missed expert from RAM when it outranks an eligible resident of the
+      same rate. `--offload-refill-window-us` limits the estimated queue
+      time per rank at 54.1 GB/s, or 36.3 microseconds per MB with saved
+      victims. The default window is 2,800 microseconds.
+    - `--offload-grouped-demand` deduplicates routes in parallel.
+      `--offload-request-before-shared` submits transfers before forking a
+      concurrent shared expert.
+    - `--offload-resident-first` computes ready routes separately. It adds
+      two BF16 results, so the rounding can change. `--offload-concurrent-wait`
+      runs the transfer wait on another stream during the first projection.
+    - `--fuse-trellis-experts` decodes hybrid P8 weights during projection for
+      1 to 16 direct rows. It requires coupled rotations and inline scales.
+      With resident-first execution it retains individual FP32 route outputs
+      for a single reduction in routing order. Add `--single-pass-trellis-experts`
+      and `--offload-concurrent-wait` to poll each expert's transfer in the
+      projection. This kernel accepts up to 64 rows. Direct execution needs
+      six slots per row and must fit the predictor's row limit. Larger batches
+      use the tiled path. Multi-atom layouts need canonical backing for every expert.
+    - `--offload-single-prefill-bank` reserves 96 temporary expert slots
+      on TP1 or TP2. A 64-expert prompt wave finishes before the next
+      transfer reuses its slots. This trades transfer overlap for more
+      resident experts. Direct demand fits up to 16 top-six rows.
+      This option requires TrellisMX and `--offload-only`. It excludes
+      `--offload-miss-slots`, `--prefill-tile` and tiered draft experts.
+    - `--compact-expert-scales` encodes TP1 or TP2 TrellisMX scales for
+      the inline P8 reader at export. It requires `--offload-only`.
+      The encoder checks reconstructed bytes and rejects exponents above
+      247. An existing CSF table with minimal exceptions saves no space.
+    - `--draft-quantization int2` packs the three resident DSpark expert
+      layers on SM120 TP1 or TP2. Each row uses signed or ternary levels
+      with four-bit scales for blocks of 32 weights. This changes proposal
+      probabilities. The verifier consumes the distribution used to draw
+      each token. Use positive draft depth and resident MXFP4 weights.
+      On TP1 and TP2 cross-layer slabs, `--draft-resident-profile`
+      selects a subset by checkpoint ID. Without a fixed count, supply
+      lists of 100, 64 and 36 distinct IDs in JSON keys `"0"`, `"1"`
+      and `"2"`. Each TP2 rank packs the same experts in sorted order
+      with 1,152 intermediate channels. The 200 experts occupy 902.15 MiB
+      per GPU including scales. `--offload-draft-rcut` can further restrict
+      the routes for later positions within a proposal.
+      With `--draft-int2-tensor-cores`, up to eight routes that pick the
+      same expert share one read of its weights, multiplied in BF16 on
+      the tensor cores. Sums can differ in the last bits from the scalar
+      kernels, so proposals can differ. The option is off by default,
+      requires `--enable-offload` and new graphs, keeps the stored
+      weights and is unqualified on device.
+    - `--pack-vocabulary-head` uses an existing NVFP4 DSpark draft head
+      to reconstruct the BF16 target during projection. It requires
+      `--offload-only --draft-head-quantization nvfp4`. Each target row
+      stores 5,760 bytes including up to 160 exceptions. An overflow
+      retains the BF16 target. A decoding mismatch aborts preparation.
+      TP2 cross-layer slabs pair each rank's local target rows with its own
+      draft and scale. Summing logits in a different order can change the
+      last bits.
+    - With learned prediction, `--offload-wide-decode` keeps 9 to 16 rows on
+      the direct path. For shared slabs or per-layer pools, add
+      `--offload-wide-prediction` and `--offload-prefetch-policy single-strict`
+      to predict 9 to 16 rows too.
+      With calibrated scores and complete RAM coverage, this policy requests
+      at most one near expert above a 0.85 probability floor and no far expert.
+      `--offload-defer-predict-join` joins the predictor at the next demand
+      or at decoder exit.
+    - `--offload-predictor router` uses the target gates for up to 16
+      direct rows without a predictor checkpoint. With per-layer pools it
+      protects residents at probability 0.3 or higher. `--offload-router-threshold` defaults to
+      1.1, which disables same-layer copies. For the following layer it
+      requests at most one expert at probability 0.85 or higher. Use
+      `--offload-defer-predict-join` to overlap that request with attention.
   - `--enable-offload`: unified fixed-residency + 3-tier MoE offload export on
     SM120/SM121 (enables TP1 and TP2 on standard checkpoints, and rate-grouped
     TrellisMX P8 offload / canonical multi-TP LCM sharing when a snapshot-local
     TrellisMX sidecar is present).
+  - `--offload-miss-slots {64,72,96,128,192}`: reserve slots for expert misses on
+    TP1 TrellisMX or TP2 cross-layer slabs with `--enable-offload --offload-only`
+    (default 128 per rank). Each prompt wave uses half the slots. Smaller reservations leave more room for
+    resident experts but can split a batch into more waves.
+  - `--offload-draft-experts {1,2,3,tiered}`: choose where DSpark stores routed
+    MXFP4 values on SM120 TP1 TrellisMX with `--enable-offload --offload-only`.
+    The default keeps them on the GPU. A number maps the last N layers in host
+    memory, moving 2,160 MiB per layer. Draft steps read those values over PCIe.
+    `tiered` keeps all three layers in the host pool and caches active experts
+    in target K4 slots. It requires native scales, mutable residency and enough
+    host memory to back the resident target experts and all draft values.
+    Scales stay on the GPU in both modes. TP2 cross-layer slabs also support
+    `tiered`. Each rank stores the local slice of all three draft layers.
+  - `--offload-draft-profile PATH_OR_JSON`: restrict TP1 DSpark routing to a
+    fixed set of experts with `--offload-draft-experts tiered` and
+    `--offload-cross-layer-slabs`. Supply a JSON object or a file containing
+    it. Keys `"0"`, `"1"` and `"2"` must list respectively 100, 64 and 36
+    distinct local checkpoint IDs from 0 through 127. The export stores the
+    sorted lists in its manifest. Routing uses these IDs regardless of recent
+    demand. If enabled, `--offload-draft-rcut` further restricts later positions
+    to experts selected by the request prefixes.
+
+    The directory reserves and loads all 200 experts at startup and when a
+    change in KV cache loans rebuilds the directory. Their values occupy
+    3,375 MiB of the device expert pool, 1,215 MiB more than 128 borrowed K4
+    slots. The pinned slots cannot serve target experts. Initialization fails
+    if the pool cannot hold the reservation. This option is experimental.
   - `--resident-max-concurrency N`: decouple resident deployment max concurrency
     from offloaded deployment concurrency during unified multi-TP exports by
     preserving parent `--max-concurrency` and explicit speculative budgets on
@@ -106,6 +333,28 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     deployment (for example `--max-concurrency 16 --resident-max-concurrency 32`
     on unified TrellisMX 3.00 bpw TP1/2/3 exports; cannot accompany
     `--offload-max-concurrency`).
+  - `--offload-placement-profile PATH`: override startup layer shares and expert
+    priorities on TP1 TrellisMX or TP2 cross-layer slabs with
+    `--enable-offload --offload-only`. Each rank checks the full expert
+    byte sizes and rate indices in the profile against its local slices.
+    For TP2, pass one rank's extent directory and pool budget to the fitter.
+    Learned prediction uses the same model weights. The export binds both
+    the profile SHA-256 and the packed rate map to weight reuse and graph caching.
+    Fit a profile against an existing export's extents:
+
+    ```sh
+    python scripts/fit_offload_placement.py --extents "$EXTENTS" --pool-bytes "$MAPPED_BYTES" \
+        --train train.jsonl --heldout validation.jsonl --predictor "$PREDICTOR" --output placement.json
+    ```
+
+    Each JSON line describes a run: `sidecar_manifest_sha256` from the routed
+    checkpoint, `prompt_sha256` (a list of lowercase SHA-256 hashes of the
+    original UTF-8 prompts before templating), emitted `tokens`, and
+    `counts[layer][expert]` (one hit per distinct demand per step). Keep prompt
+    families in one split. The script rejects shared hashes and fits only on
+    training counts. It budgets 128 bypass slots by default. Compare static
+    misses for the predictor, fitted shares alone, and both tables. These
+    estimates exclude prediction, eviction, host-tier changes and queueing.
   - `--steering-sidecar PATH`: removes a layer direction from attention and
     shared-expert outputs scaled by `core_parameters.steering_scale` in `[0, 1]`
     (unsupported on reference SM103 preparation).
@@ -139,6 +388,33 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     while keeping `rs_only_dma=False` for 4-rank ring reduce-scatter safety),
     per-half resident Engram projection (`engram.projection_half`), and
     in-place prefill Engram residual mixing.
+  - *TrellisMX on one GPU:* A TP1-only offload export keeps the DSpark Markov
+    embedding on the GPU. The single-GPU sampler reads it directly without
+    row staging. Budget 63.125 MiB of device memory for the BF16 table.
+    Export fresh weights when changing placement.
+    With `--offload-split-mhc` (off by default), SM120 target decode and
+    verification can compute the next residual mixing coefficients on a
+    separate stream during attention and expert work. This requires stream
+    overlap, 1–16 rows and b12x split mHC support. Persistent decode,
+    DFly2 and unsupported layers keep their existing schedule. The split
+    reduction can change rounding. Re-export graphs when enabling the option.
+
+    Two experimental SM120 TP1 offload options select target decode and
+    verification kernels for 1–16 rows. Both default to off and require a
+    graph export without persistent decode or DFly2.
+    - `--offload-short-attention` changes the launch shapes for attention
+      and shared gate/up projections selected by `--pack-dense-mxfp8`.
+      At least one packed attention projection must be requested. Only
+      matrices that actually pack and support direct execution use these
+      kernels. Shared gate/up requires a BF16 activation plan.
+    - `--offload-cluster-mhc` replaces `--offload-split-mhc`; omit the
+      latter flag. It requires stream overlap and b12x split mHC support.
+      Five blocks mix each incoming BF16 residual row with 5,120 columns.
+      A separate stream computes coefficients with 20 Sinkhorn iterations.
+      Compatible QKV projections consume MXFP8 activations encoded during
+      normalization. Adjacent local layers can add the shared and routed
+      outputs during mixing if the predictor does not need their sum.
+      Pre-only calls retain b12x. The reduction can change rounding.
   - *SM120 persistent post-attention decode (`DecodeFusionPolicy.persistent_decode`):*
     fuses WO projection, lagged mHC residual updates, router, shared expert,
     routed experts (single-launch W4A8 MXFP4 dense or inline CSF, or 3-stage
@@ -146,7 +422,16 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
     normalization/MXFP8 handoff through `b12x.decode` (`persistent_decode_max_tokens=128`,
     `persistent_decode_wire_mode="bf16"`). Enabled by default on SM120 PCIe
     resident TP3/TP4 MXFP4 and SM120 resident TrellisMX (`TP=1..4`) profiles,
-    and disabled on SM103, SM121, RoCE, and tiered offload profiles.
+    and disabled on SM103, SM121, and RoCE. Offload keeps the standard path by
+    default. On SM120 TP1, `--enable-offload --offload-persistent-decode`
+    opts into persistent decode for unsplit TrellisMX target layers and resident
+    DSpark layers. Mapped and tiered draft experts use the standard path.
+    The persistent epilogue consumes each route before reduction. Omit
+    `--fuse-trellis-experts`, `--single-pass-trellis-experts`, `--offload-resident-first`,
+    `--offload-concurrent-wait`, `--offload-request-before-shared` and
+    `--offload-defer-predict-join` with this option.
+    Target graphs above 32 rows reuse the same scratch for successive tiles.
+    Prefill and graphs above 128 rows use the standard path.
   - *Unified TrellisMX (implemented; locked-environment qualification open in [docs/TODO.txt](../TODO.txt)):*
     2.35 bpw (`--tp 1,2`) and 3.00 bpw (`--tp 1,2,3`) exports share canonical
     atoms across offloaded and resident deployments, apply the same host-staging
