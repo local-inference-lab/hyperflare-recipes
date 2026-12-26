@@ -816,7 +816,9 @@ class TieredMoeRuntime:
             )
         elif router or config.predictor_mode == "direct":
             self.feat_scratch = persistent_zeros((1,), dtype=torch.bfloat16, device=self.device)
-            self.logits_scratch = persistent_zeros(((rows + 1 if router else 16) * E,), dtype=torch.float32, device=self.device)
+            # One private arrival counter after the scores and victim probabilities.
+            words = (rows + 1 if router else 16) * E + int(router and config.early_router)
+            self.logits_scratch = persistent_zeros((words,), dtype=torch.float32, device=self.device)
             # Router mode has no learned state. Each layer owns a mean 4x4 attention mix and four pre weights.
             state_shape = (L, 20) if config.early_router else (1,)
             self.shadow_state = persistent_zeros(state_shape, dtype=torch.float32, device=self.device)

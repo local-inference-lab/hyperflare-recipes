@@ -418,11 +418,12 @@ def test_router_shared_slot(kernel_cache_dir, kernel_mod):
 
 @pytest.mark.parametrize("rows", [8, 16])
 @pytest.mark.parametrize("saved", [False, True])
-def test_early_router_shared_slot(kernel_cache_dir, kernel_mod, rows, saved):
-    _check_router_shared_slot(kernel_cache_dir, kernel_mod, early_rows=rows, saved=saved)
+@pytest.mark.parametrize("combined", [False, True], ids=["split", "combined"])
+def test_early_router_shared_slot(kernel_cache_dir, kernel_mod, rows, saved, combined):
+    _check_router_shared_slot(kernel_cache_dir, kernel_mod, early_rows=rows, saved=saved, combined=combined)
 
 
-def _check_router_shared_slot(kernel_cache_dir, kernel_mod, early_rows=None, saved=False):
+def _check_router_shared_slot(kernel_cache_dir, kernel_mod, early_rows=None, saved=False, combined=False):
     from hyperflare_recipes.components.tiered_moe.ops import (
         _op_fork_direct_prefetch, _op_join_predict, _op_router_mix,
     )
@@ -471,7 +472,9 @@ def _check_router_shared_slot(kernel_cache_dir, kernel_mod, early_rows=None, sav
         count = torch.zeros(1, dtype=torch.int32, device=device)
         token = torch.empty(1, dtype=x.dtype, device=device)
         reads = [*d.state[:2], *d.state[3:], *d.canon, d.expected]
-        scratch = [torch.empty(17 * experts, device=device), gate, bias, torch.empty_like(count)]
+        # Legacy callers own exactly 17 rows. Keep a canary after either layout.
+        storage = torch.full((17 * experts + int(combined) + 1,), -17., device=device)
+        scratch = [storage[:-1], gate, bias, torch.empty_like(count)]
         branch = torch.cuda.Stream()
 
         def predict(kind=1, destination=1):
@@ -495,9 +498,14 @@ def _check_router_shared_slot(kernel_cache_dir, kernel_mod, early_rows=None, sav
 
         def replay(live):
             count.fill_(live)
+            if combined:
+                scratch[0][-1].fill_(float("nan"))
             graph.replay()
             stream.synchronize()
             d.worker.wait_idle()
+            assert storage[-1].item() == -17.
+            if combined:
+                assert scratch[0][-1].item() == experts // 8
             if early_rows:
                 scores = scratch[0][:rows * experts].view(rows, experts)
                 expected = torch.full_like(scores, -1e30)
@@ -529,6 +537,10 @@ def _check_router_shared_slot(kernel_cache_dir, kernel_mod, early_rows=None, sav
             stream.synchronize()
             assert 0.94 < scratch[0][16 * experts + 32].item() < 0.96
             assert scratch[0][16 * experts + 33].item() == 0
+            assert storage[-1].item() == -17.
+            if combined:
+                # Same-layer refresh uses a separate score launch.
+                assert torch.isnan(scratch[0][-1]).item()
 
         if early_rows:
             check_refresh()

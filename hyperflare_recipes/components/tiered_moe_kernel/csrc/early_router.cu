@@ -4,6 +4,7 @@
 // Claude wrote the four-stream forecast. OpenAI GPT-6 Codex adapted both
 // horizons to per-engine history, live-row masking and native CUDA streams.
 #include "kernels_decl.cuh"
+#include "early_router_score.cuh"
 
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -12,15 +13,10 @@
 namespace tiered_moe {
 namespace {
 
-constexpr int width = 5120;
-constexpr int experts = 384;
-
-__device__ __forceinline__ float reduce_warp(float value) {
-    #pragma unroll
-    for (int offset = 16; offset; offset >>= 1)
-        value += __shfl_down_sync(0xffffffffu, value, offset);
-    return value;
-}
+using forecast::width;
+using forecast::experts;
+using forecast::reduce_warp;
+using forecast::Bf16Group;
 
 // The main stream visits layers in order. Read the destination's previous mix
 // before that layer publishes its own live-row means. Empty steps preserve both.
@@ -84,45 +80,9 @@ __global__ void early_router_mix_kernel(
         estimate[lane + j * 256] = __float2bfloat16_rn(values[j] * inv);
 }
 
-struct alignas(16) Bf16Group {
-    __nv_bfloat16 elements[8];
-};
-
-// One warp per expert; reuse the norm-weighted gate across all live rows.
 template<int Rows>
-__global__ void early_router_score_kernel(
-    const Bf16Group* input, const Bf16Group* norm, const Bf16Group* weights,
-    const float* bias, const int* live, int rows, float* scores
-) {
-    constexpr int groups = width / 8;
-    int expert = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31;
-    int count = min(rows, max(0, *live));
-    float acc[Rows] = {};
-    if (count) {
-        for (int g = lane; g < groups; g += 32) {
-            auto w = weights[expert * groups + g], scale = norm[g];
-            float f[8];
-            #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                f[i] = __bfloat162float(w.elements[i]) * __bfloat162float(scale.elements[i]);
-            #pragma unroll
-            for (int r = 0; r < Rows; ++r) {
-                if (r < count) {
-                    auto h = input[r * groups + g];
-                    float dot = 0;
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) dot += f[i] * __bfloat162float(h.elements[i]);
-                    acc[r] += dot;
-                }
-            }
-        }
-    }
-    #pragma unroll
-    for (int r = 0; r < Rows; ++r) {
-        float v = reduce_warp(acc[r]);
-        if (!lane && r < rows)
-            scores[r * experts + expert] = r < count ? 1.f / (1.f + __expf(-v)) + bias[expert] : -1.e30f;
-    }
+__global__ void early_router_score_kernel(forecast::Gate gate, const int* live, int rows, float* scores) {
+    forecast::score<Rows>(gate.input, gate.norm, gate.weights, gate.bias, live, rows, scores);
 }
 
 void check(const torch::Tensor& t, const torch::Device& device, at::ScalarType dtype,
@@ -167,7 +127,7 @@ void tiered_moe_router_mix(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void early_router_scores(
+forecast::Gate forecast::checked_gate(
     torch::Tensor input, torch::Tensor norm, torch::Tensor weight, torch::Tensor bias,
     torch::Tensor live, torch::Tensor scores
 ) {
@@ -182,16 +142,23 @@ void early_router_scores(
     check(bias, device, at::kFloat, experts, "bias");
     check(live, device, at::kInt, 1, "live count");
     check(scores, device, at::kFloat, scores.numel(), "scores");
-    const c10::cuda::CUDAGuard guard(device);
+    return {groups_of(input), groups_of(norm), groups_of(weight), bias.data_ptr<float>()};
+}
+
+void early_router_scores(
+    torch::Tensor input, torch::Tensor norm, torch::Tensor weight, torch::Tensor bias,
+    torch::Tensor live, torch::Tensor scores
+) {
+    auto gate = forecast::checked_gate(input, norm, weight, bias, live, scores);
+    const int rows = input.size(0);
+    const c10::cuda::CUDAGuard guard(input.device());
     auto stream = c10::cuda::getCurrentCUDAStream();
     if (rows <= 8) {
         early_router_score_kernel<8><<<experts / 8, 256, 0, stream>>>(
-            groups_of(input), groups_of(norm), groups_of(weight),
-            bias.data_ptr<float>(), live.data_ptr<int>(), rows, scores.data_ptr<float>());
+            gate, live.data_ptr<int>(), rows, scores.data_ptr<float>());
     } else {
         early_router_score_kernel<16><<<experts / 8, 256, 0, stream>>>(
-            groups_of(input), groups_of(norm), groups_of(weight),
-            bias.data_ptr<float>(), live.data_ptr<int>(), rows, scores.data_ptr<float>());
+            gate, live.data_ptr<int>(), rows, scores.data_ptr<float>());
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
