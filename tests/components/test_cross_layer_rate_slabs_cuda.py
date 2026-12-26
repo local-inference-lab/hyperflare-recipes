@@ -21,8 +21,10 @@ SIZES = (4 * 12288, 5 * 12288, 6 * 12288, 8 * 12288)
 
 class Directory:
     def __init__(self, mod, rates, pool_bytes, capacity, *, shared, draft, sizes=SIZES, disk=None,
-                 worker_type=harness._VarRateHostTransferWorker, decayed=False, reuse=False, refill=False, saved=False):
+                 worker_type=harness._VarRateHostTransferWorker, decayed=False, reuse=False, refill=False, saved=False,
+                 workspace_end=0):
         self.mod = mod
+        self.workspace_end = workspace_end
         self.draft = draft
         self.decayed = decayed
         self.reuse = reuse
@@ -88,7 +90,7 @@ class Directory:
             *self.state[:3], self.weights, self.order, self.rates, self.sizes, self.vo, self.ro,
             *self.state[3:], self.status, self.order.shape[0], self.experts, self.sizes.numel(), n, n, self.capacity,
             self.capacity, *self.canon, comp_slot_expected=self.expected, rate_slabs=self.slabs,
-            pinned_draft_ids=pins,
+            pinned_draft_ids=pins, workspace_end=self.workspace_end,
         )
 
     def init(self, expected_status=0, *, pins=None):

@@ -7,6 +7,10 @@
 
 using namespace tiered_moe;
 
+extern "C" int64_t insert_ring(int64_t end, int64_t slots, int64_t used, int64_t bytes, int64_t* offsets) {
+    return insert_staging_ring(end, slots, used, bytes, offsets);
+}
+
 extern "C" uint64_t spread(int64_t end, int layers, int experts, int rates, const int32_t* order, const int32_t* rate,
                            const int32_t* placement, const int64_t* bytes, const int64_t* spans, int64_t* offsets) {
     return spread_prefix(end, layers, experts, rates, order, rate, placement, bytes, spans, offsets);

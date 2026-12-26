@@ -123,5 +123,19 @@ PREFILL_INLINE uint64_t spread_prefix(
     return cursor;
 }
 
+// The tail of a loan-backed pool is mapped a page at a time. Keep the
+// frequently overwritten staging ring together near the base, after all
+// slots touching prefill scratch. Slot IDs and resident capacity stay fixed.
+PREFILL_INLINE int64_t insert_staging_ring(int64_t end, int64_t slots, int64_t used,
+                                           int64_t bytes, int64_t* offsets) {
+    int64_t start = used;
+    for (int64_t i = 0; i < slots; ++i) {
+        if (offsets[i] < end) continue;
+        if (offsets[i] < start) start = offsets[i];
+        offsets[i] += bytes;
+    }
+    return start;
+}
+
 #undef PREFILL_INLINE
 }  // namespace tiered_moe

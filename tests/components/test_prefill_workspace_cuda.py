@@ -54,13 +54,18 @@ def _capture(directory, cache_dir):
     return lease, graphs
 
 
-def _forecast(d, cache_dir, branch):
+def _forecast(d, cache_dir, branch, offset, size):
     # Force a saved-victim replacement on layer 4, inside the poison span.
     device = d.pool.device
     layer, experts, rows, width = 4, 384, 16, 5120
-    resident = layer * experts
-    candidate = int(torch.where(d.state[3][resident:resident + experts:2] < 0)[0][0]) * 2
-    target = resident + candidate
+    base = layer * experts
+    slots = d.state[3][base:base + experts:2].long()
+    candidate = int(torch.where(slots < 0)[0][0]) * 2
+    target = base + candidate
+    # Physical order differs from resident rank after spreading the workspace.
+    starts = d.vo[slots.clamp_min(0)]
+    covered = (slots >= 0) & (starts >= offset) & (starts + d.sizes[0] <= offset + size)
+    resident = base + 2 * int(torch.where(covered)[0][0])
     slot = d.state[3][resident].item()
     assert slot >= 0 and d.state[3][target].item() < 0
     pins = d.state[15]
@@ -104,7 +109,7 @@ def test_prefill_workspace_drains_and_retires_forecast(kernel_mod, kernel_cache_
     monkeypatch.setattr(workspace, "END", workspace.GUARD + workspace.CAPACITY)
     rates = torch.arange(384).expand(40, 384) % 2
     d = slabs.Directory(kernel_mod, rates, 40 << 20, 96, shared=True, draft=False,
-                        sizes=(4096, 8192), saved=True, refill=True, decayed=True)
+                        sizes=(4096, 8192), saved=True, refill=True, decayed=True, workspace_end=workspace.END)
     lease, graphs = _capture(d, kernel_cache_dir)
     branch = torch.cuda.Stream()
     with d.live() as stream:
@@ -112,7 +117,13 @@ def test_prefill_workspace_drains_and_retires_forecast(kernel_mod, kernel_cache_
             if i:
                 d.init()
             d.visit(0, [0])
-            layer, candidate, target, slot, pending, destination = _forecast(d, str(kernel_cache_dir), branch)
+            bypass, capacity = d.meta[5:7].tolist()
+            ring = d.vo[bypass:bypass + capacity]
+            assert workspace.END <= ring[0].item() < workspace.END + 8192
+            assert (ring.diff() == 8192).all()
+            layer, candidate, target, slot, pending, destination = _forecast(
+                d, str(kernel_cache_dir), branch, offset, size
+            )
             # No CPU fence or worker wait between the forecast and graph replay.
             graph.replay()
             stream.synchronize()

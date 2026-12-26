@@ -321,8 +321,8 @@ __device__ __forceinline__ void smem_pick_min_ge1_u64(
 //   [9]=next_cookie, [10]=current_epoch, [11]=comp_cursors (lo32=demand, hi32=bg), [12]=full_resident_flag,
 //   [13]=vram_hits_stat, [14]=ram_hits_stat, [15]=nvme_misses_stat
 //   Note: is_varrate_disjoint_pool() relies on tiered_moe_init_varrate_kernel() setting
-//   vram_slot_byte_off[bypass_base] == vram_used_bytes for ordinary pools. With a draft row,
-//   startup requires inclusive RAM and the bypass area starts at byte zero.
+//   vram_slot_byte_off[bypass_base] == vram_used_bytes for ordinary pools. Shared slabs and
+//   tiered draft require inclusive RAM. Their bypass start is at most vram_used_bytes.
 // Per layer l (offset 16 + 4*l):
 //   [0]=vram_base, [1]=vram_cap, [2]=ram_base, [3]=ram_cap
 //   vram_base == -1 disables victims. A smaller base negates the draft reference offset.

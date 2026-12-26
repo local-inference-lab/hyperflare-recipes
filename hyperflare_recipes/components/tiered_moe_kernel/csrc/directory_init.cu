@@ -890,6 +890,12 @@ __global__ void tiered_moe_init_varrate_kernel(
     }
     const int64_t bypass_base = v_slot_cur;
     if (draft_refs) v_byte_cur = 0;
+    // Shared slabs require an inclusive host copy. Disjoint pools, pinned
+    // draft rows and stationary prefill keep their existing address layout.
+    if (slabs.begin && !draft_refs && !pin_count && !lease_end && bypass_cap) {
+        v_byte_cur = insert_staging_ring(workspace_end, bypass_base, v_byte_cur, bypass_bytes,
+                                         vram_slot_byte_off);
+    }
     for (int64_t b = 0; b < bypass_cap; ++b) {
         vram_slot_byte_off[bypass_base + b] = static_cast<int64_t>(v_byte_cur);
         v_byte_cur += static_cast<uint64_t>(max_slab);

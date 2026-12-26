@@ -38,7 +38,30 @@ def lib(tmp_path_factory):
     handle.forget.argtypes = [*[ctypes.c_int64] * 3, *[ctypes.c_void_p] * 4]
     handle.take.argtypes = [ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
                             ctypes.c_void_p]
+    handle.insert_ring.argtypes = [*[ctypes.c_int64] * 4, ctypes.c_void_p]
+    handle.insert_ring.restype = ctypes.c_int64
     return handle
+
+
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("ring_slots", [64, 96, 128])
+def test_ring_position_retains_sizes_and_workspace(lib, tp, ring_slots):
+    random = np.random.default_rng(2304)
+    sizes = random.choice(BYTES // tp, 6400)
+    order = random.permutation(len(sizes))
+    initial = np.empty_like(sizes)
+    initial[order] = sizes[order].cumsum() - sizes[order]
+    used, length = int(sizes.sum()), ring_slots * int(BYTES.max() // tp)
+    for end in (0, 1, int(sizes[order[0]]), END, used - 1, used):
+        offsets = initial.copy()
+        base = lib.insert_ring(end, len(sizes), used, length, ptr(offsets))
+        assert base == int(sizes[initial < end].sum())
+        np.testing.assert_array_equal(offsets, initial + length * (initial >= end))
+        starts = np.append(offsets, base)
+        spans = np.append(sizes, length)
+        indices = starts.argsort()
+        np.testing.assert_array_equal(starts[indices], spans[indices].cumsum() - spans[indices])
+        assert starts[indices[-1]] + spans[indices[-1]] == used + length
 
 
 class Directory:
@@ -108,9 +131,39 @@ def test_spread_accepts_any_end(lib, end):
     assert len(set(d.offsets[:d.targets].tolist())) == d.targets and d.offsets[:d.targets].min() == 0
 
 
-def test_forget_leaves_no_reference_into_the_workspace(lib):
+@pytest.mark.parametrize("tp", [1, 2])
+@pytest.mark.parametrize("capacity", [96, 128])
+def test_move_ring_after_spread(lib, tp, capacity):
+    # Exercise the same order as directory startup, including partial final slots.
+    d = Directory(5)
+    rank_sizes = BYTES // tp
+    stride = rank_sizes.max()
+    used = lib.spread(END, LAYERS, EXPERTS, len(rank_sizes), ptr(d.order), ptr(d.rate), ptr(d.placement),
+                      ptr(rank_sizes), ptr(d.spans), ptr(d.offsets))
+    assert used == d.bytes // tp
+    count = d.targets + capacity
+    before = d.offsets[:d.targets].copy()
+    first = lib.insert_ring(END, d.targets, used, capacity * stride, ptr(d.offsets))
+    d.offsets[d.targets:count] = first + stride * np.arange(capacity)
+    meta = d.meta()
+    meta[3], meta[6] = count, capacity
+    assert END <= first < END + stride
+    assert lib.valid(END, TOTAL, ptr(meta), ptr(d.offsets))
+    np.testing.assert_array_equal(d.offsets[:d.targets] < END, before < END)
+    np.testing.assert_array_equal(d.offsets[:d.targets], before + (before >= END) * capacity * stride)
+    sizes = np.concatenate((rank_sizes[d.rate[d.owner[:d.targets]]], np.full(capacity, stride)))
+    order = np.argsort(d.offsets[:count])
+    np.testing.assert_array_equal(d.offsets[order], sizes[order].cumsum() - sizes[order])
+    assert d.offsets[order[-1]] + sizes[order[-1]] == used + capacity * stride
+
+
+@pytest.mark.parametrize("move", [False, True])
+def test_forget_leaves_no_reference_into_the_workspace(lib, move):
     d = Directory(5)
     d.spread(lib)
+    if move:
+        first = lib.insert_ring(END, d.targets, d.bytes, RING * BYTES[-1], ptr(d.offsets))
+        d.offsets[d.targets:d.targets + RING] = first + BYTES[-1] * np.arange(RING)
     rng = np.random.default_rng(5)
     resident, transfer = d.slot.copy(), np.full(TOTAL, -1, np.int32)
     passing = np.zeros(TOTAL, np.int32)
