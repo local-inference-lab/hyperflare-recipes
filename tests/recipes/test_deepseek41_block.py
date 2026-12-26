@@ -28,3 +28,4 @@ def test_block_verification_only_applies_to_packed_targets(register_catalog, ena
     assert targets and targets != set(constructed)
     for operation in constructed:
         assert operation.options.get("block_verification", False) is (enabled and operation in targets)
+        assert operation.options.get("target_offset_in_blocks", False) is (enabled and operation.width == 1)
