@@ -18,6 +18,7 @@ class Streams:
     tails: dict = field(default_factory=lambda: {"main": set()})
     current: str = "main"
     nodes: list = field(default_factory=list)
+    profiles: list[bool] = field(default_factory=list)
 
     def launch(self, name, *tensors):
         self.nodes.append((name, frozenset(self.tails[self.current]), tuple(t.clone() for t in tensors)))
@@ -105,7 +106,15 @@ def _experts(log, layer, layers, monkeypatch):
             f"{('same', 'next')[args[-5]]}{args[27] - args[-5]}.issue", args[22]
         ),
     )
-    monkeypatch.setattr(ops, "_kernel_mod", lambda cache: kernels)
+
+    def kernel_mod(cache, latency_profile=False):
+        def issue(*args):
+            log.profiles.append(latency_profile)
+            kernels.tiered_moe_direct_prefetch(*args)
+
+        return SimpleNamespace(tiered_moe_router_mix=kernels.tiered_moe_router_mix, tiered_moe_direct_prefetch=issue)
+
+    monkeypatch.setattr(ops, "_kernel_mod", kernel_mod)
     empty = torch.zeros(1)
     runtime = SimpleNamespace(
         config=SimpleNamespace(hidden_size=WIDTH, router_score_code=2, max_bg_inflight=1, router_threshold=1.1),
@@ -171,7 +180,7 @@ def _layers(log, monkeypatch, count):
     return result
 
 
-def _run(log, monkeypatch, count=3, *, overlap=True, fused_reduce=False):
+def _run(log, monkeypatch, count=3, *, overlap=True, fused_reduce=False, latency_profile=False):
     metadata = SimpleNamespace(live_counts=torch.tensor([ROWS], dtype=torch.int32), token_ids=torch.zeros(ROWS))
     generator = torch.Generator().manual_seed(7)
     x = torch.randn(ROWS, WIDTH, generator=generator)
@@ -179,6 +188,7 @@ def _run(log, monkeypatch, count=3, *, overlap=True, fused_reduce=False):
     mix, pending = torch.rand(ROWS, 4), [None]
     for layer in _layers(log, monkeypatch, count):
         layer.overlap_mhc_sublayer = overlap
+        layer.experts.runtime.config.latency_profile = latency_profile
         if fused_reduce:
             layer.ffn_fused_mhc = lambda *args, pre_mix, dependencies, hc=layer.ffn_hc: hc.post_y_norm(
                 *args, pre_mix=pre_mix,
@@ -188,8 +198,11 @@ def _run(log, monkeypatch, count=3, *, overlap=True, fused_reduce=False):
 
 
 @pytest.mark.parametrize("overlap,fused_reduce", [(True, False), (False, False), (False, True)])
-def test_forecasts_do_not_delay_the_request(streams, monkeypatch, overlap, fused_reduce):
-    _run(streams, monkeypatch, overlap=overlap, fused_reduce=fused_reduce)
+@pytest.mark.parametrize("latency_profile", [False, True])
+def test_forecasts_do_not_delay_the_request(streams, monkeypatch, overlap, fused_reduce, latency_profile):
+    _run(streams, monkeypatch, overlap=overlap, fused_reduce=fused_reduce, latency_profile=latency_profile)
+    # Three same-layer forecasts and two forecasts for the next layer.
+    assert streams.profiles == [latency_profile] * 5
     for layer in range(3):
         same = {f"same{layer}.mix", f"same{layer}.issue"}
         # Attention and the same-layer forecast run side by side. The request needs both.
