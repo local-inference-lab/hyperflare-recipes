@@ -210,12 +210,19 @@ FI void multiply(Planes x, const u32 *stream, const u8 *scales, i64 scale_bytes,
     float acc[Sets][2][4] = {};
     const u64 policy = evict_first();
     constexpr int st = 2 * nt * tw;
-    auto lw = [&]<int j, int h>(const u32 *pa, const u32 *pb, Raw<R> &dst) {
+    auto lw = [&]<int j, int h>(const u32 *pa, const u32 *pb, PrefetchRaw<R> &dst) {
         constexpr int o = 4 * (j * st + h * tw);
-        dst.w[0] = lgw_off<Arriving, o>(pa, policy);
-        dst.w[1] = lgw_off<Arriving, o>(pb, policy);
-        if constexpr (R > 0)
+        if constexpr (R == 0) {
+            dst.w[0] = lgw_off_l1no<Arriving, o>(pb, policy);
+        } else if constexpr (R == 3) {
+            const uint2 pr = lgw_off_v2_l1no<Arriving, o>(pb, policy);
+            dst.w[0] = pr.x;
+            dst.w[1] = pr.y;
+        } else {
+            dst.w[0] = lgw_off<Arriving, o>(pa, policy);
+            dst.w[1] = lgw_off<Arriving, o>(pb, policy);
             dst.w[2] = lgw_off<Arriving, o + 4>(pb, policy);
+        }
     };
     acquire_compiler_fence();
     auto accumulate = [&](int base) {
@@ -233,7 +240,7 @@ FI void multiply(Planes x, const u32 *stream, const u8 *scales, i64 scale_bytes,
 #else
             scale_words<outputs, inputs / 32, slices>(table, section, c, k0 + base, scratch, lane, sw);
 #endif
-            Raw<R> raw[2][2];
+            PrefetchRaw<R> raw[2][2];
             cfor<2>([&]<int j>() { cfor<2>([&]<int h>() { lw.template operator()<j, h>(pa, pb, raw[j][h]); }); });
             u32 sxc = *sxp;
             cfor<slices>([&]<int slice>() {
@@ -247,7 +254,11 @@ FI void multiply(Planes x, const u32 *stream, const u8 *scales, i64 scale_bytes,
                     constexpr int slot = j & 1;
 #ifdef FLARE_DERIVED_SCALES
                     u32 pair[2][2][2];
-                    cfor<2>([&]<int h>() { decode16s<R>(raw[slot][h], lc, pair[h]); });
+                    cfor<2>([&]<int h>() {
+                        Raw<R> full;
+                        expand_raw<R>(raw[slot][h], lane, full);
+                        decode16s<R>(full, lc, pair[h]);
+                    });
                     if constexpr (j < 2 || has_next) {
                         cfor<2>([&]<int h>() { lw.template operator()<j + 2, h>(pa, pb, raw[slot][h]); });
                     }
@@ -272,8 +283,10 @@ FI void multiply(Planes x, const u32 *stream, const u8 *scales, i64 scale_bytes,
                         xc[s][1] = lgx_off<32 * j + 8>(xv[s]);
                     });
                     cfor<2>([&]<int h>() {
+                        Raw<R> full;
+                        expand_raw<R>(raw[slot][h], lane, full);
                         u32 b[2][2];
-                        decode16s<R>(raw[slot][h], lc, b);
+                        decode16s<R>(full, lc, b);
                         if constexpr (j < 2 || has_next)
                             lw.template operator()<j + 2, h>(pa, pb, raw[slot][h]);
                         cfor<Sets>([&]<int s>() {
@@ -345,13 +358,17 @@ FI void multiply(Planes x, const u32 *stream, const u8 *scales, i64 scale_bytes,
             scale_words<outputs, inputs / 32, slices>(table, section, c, k0 + base, scratch, lane, sw);
 #endif
             cfor<slices>([&]<int slice>() {
-                Raw<R> raw[4][2];
+                PrefetchRaw<R> raw[4][2];
                 cfor<4>([&]<int j>() { cfor<2>([&]<int h>() { lw.template operator()<j, h>(pa, pb, raw[j][h]); }); });
                 const u32 sx_cur = *sxp;
                 cfor<4>([&]<int j>() {
 #ifdef FLARE_DERIVED_SCALES
                     u32 pair[2][2][2];
-                    cfor<2>([&]<int h>() { decode16s<R>(raw[j][h], lc, pair[h]); });
+                    cfor<2>([&]<int h>() {
+                        Raw<R> full;
+                        expand_raw<R>(raw[j][h], lane, full);
+                        decode16s<R>(full, lc, pair[h]);
+                    });
                     u32 xc[Sets][2];
                     cfor<Sets>([&]<int s>() {
                         xc[s][0] = lgx_off<32 * j>(xv[s]);
@@ -373,8 +390,10 @@ FI void multiply(Planes x, const u32 *stream, const u8 *scales, i64 scale_bytes,
                         xc[s][1] = lgx_off<32 * j + 8>(xv[s]);
                     });
                     cfor<2>([&]<int h>() {
+                        Raw<R> full;
+                        expand_raw<R>(raw[j][h], lane, full);
                         u32 b[2][2];
-                        decode16s<R>(raw[j][h], lc, b);
+                        decode16s<R>(full, lc, b);
                         cfor<Sets>([&]<int s>() {
                             mmaw<R == 3, j, h, s>(acc[s][h], b[0][0], b[1][0], b[0][1], b[1][1],
                                                   xc[s][0], xc[s][1], sw[slice], sx_cur);
@@ -551,6 +570,21 @@ __global__ void project(Planes x, const int *ids, const Tile *tiles, const int *
 }
 
 #if FLARE_TRELLIS_INTERMEDIATE == 2304
+template <int N, int Width> FI void release_lines(const float *p, const float *results) {
+    if constexpr (I != 2304)
+        return;
+    // Eight consecutive lanes consume one 128B partial line per chunk. Discard
+    // dead dirty lines from L2 only when the scratch buffer is 128B-aligned.
+    if ((reinterpret_cast<uintptr_t>(p) & 127) != (threadIdx.x & 7) * 16)
+        return;
+    asm volatile("" :: "f"(results[0]), "f"(results[1]), "f"(results[2]), "f"(results[3]) : "memory");
+    __syncwarp();
+    for (int i = threadIdx.x & 7; i < N; i += 8) {
+        const float *line = p - 4 * (threadIdx.x & 7) + i * Width;
+        asm volatile("discard.global.L2 [%0], 128;" :: "l"(line) : "memory");
+    }
+}
+
 template <int N, int Width> FI void reduce_chunks(const float *p, float *result) {
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     cfor<N>([&]<int i>() {
@@ -599,6 +633,10 @@ FI void activate_group(const float *partial, const int *ids, const u16 *rot, Pla
     cfor<2>([&]<int s>() {
         const float *p = partial + ((route * 2 + part) * chunks) * I + col + 64 * s;
         reduce_chunks<chunks, I>(p, w[s]);
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+        if constexpr (!Grouped)
+            release_lines<chunks, I>(p, w[s]);
+#endif
     });
     had128<2>(w, lane);
     cfor<2>([&]<int s>() { cfor<4>([&]<int j>() { w[s][j] *= ph(scale[part * I + col + 64 * s + j]); }); });
@@ -637,7 +675,9 @@ FI void load_rot4(const u16 *p, float *dst) {
 }
 
 FI void finish_route(const float *partial, const u16 *rot, int r, int col, float (&v)[1][4]) {
-    reduce_chunks<DownChunks, H>(partial + r * DownChunks * H + col, v[0]);
+    const float *p = partial + r * DownChunks * H + col;
+    reduce_chunks<DownChunks, H>(p, v[0]);
+    release_lines<DownChunks, H>(p, v[0]);
     had128<1>(v, threadIdx.x & 31);
     float sc[4];
     load_rot4(rot + H + E * 3 * I + col, sc);

@@ -517,3 +517,49 @@ def test_single_pass_split_wrap_cuda(projection_width, projection_cache):
             stream.synchronize()
             publisher.synchronize()
             assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+def test_single_pass_scratch_reuse_cuda(projection_width, projection_cache):
+    """Replay full and partial expert tiles at every supported cache-line offset."""
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((12, 0), (12, 1)):
+        pytest.skip("requires SM120 or SM121")
+    from hyperflare_recipes.components.tiered_moe.trellis import PreparedTrellisExperts, _project
+
+    world_size, sample = projection_width
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        p8 = sidecar(sample, torch)
+        p8.world_size = world_size
+        p8.intermediate = I // world_size
+        table = torch.zeros((E, 8), device="cuda", dtype=torch.int64)
+        table[:, 0] = 1
+        for n in (9, 12, 13, 16, 17, 64):
+            op = PreparedTrellisExperts(p8, n, projection_cache)
+            x = torch.from_numpy(sample.source[:n]).to("cuda", torch.bfloat16)
+            weights = torch.from_numpy(sample.weights[:n]).cuda()
+            ids = torch.tensor([0, 1, 2, 3, -1, 383], device="cuda", dtype=torch.int32).repeat(n, 1)
+            original = ids.clone()
+            out = torch.empty_like(x)
+            size = op.single_nbytes
+            guard = torch.empty(size + 384, device="cuda", dtype=torch.uint8)
+            # The staged path consumes at most four occurrences per weight tile.
+            cases = [(routes_in, staged(p8, projection_cache, x, routes_in, weights))
+                     for routes_in in (original, torch.full_like(ids, 383), torch.full_like(ids, -1))]
+            assert cases[0][1].count_nonzero().item()
+            for shift in (range(0, 128, 16) if n == 16 else (0,)):
+                start = 128 + (shift - guard.data_ptr()) % 128
+                scratch = guard[start:start + size]
+                assert scratch.data_ptr() % 128 == shift
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    _project(x, ids, weights, p8.w13_stream, p8.w13_expert_base_upload, p8.w2_expert_base,
+                             p8.expert_rate, p8.w13_sfb, p8.w2_sfb, p8.scale_component_packed, None, None,
+                             scratch, out, False, projection_cache, None, None, table, None, world_size)
+                guard.fill_(255)
+                for routes_in, expected in (*cases, cases[0]):
+                    ids.copy_(routes_in)
+                    out.fill_(float("nan"))
+                    graph.replay()
+                    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+                    assert (guard[:start] == 255).all() and (guard[start + size:] == 255).all()

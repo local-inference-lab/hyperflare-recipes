@@ -78,6 +78,28 @@ template <int R> FI Lc lane_const(int lane) {
 template <int R> struct Raw {
     u32 w[NW<R>];
 };
+#if FLARE_TRELLIS_INTERMEDIATE == 2304
+template <int R> constexpr int NW_PF = R == 0 ? 1 : R == 3 ? 2 : 3;
+template <int R> struct PrefetchRaw {
+    u32 w[NW_PF<R>];
+};
+template <int R> FI void expand_raw(const PrefetchRaw<R> &src_raw, u32 lane, Raw<R> &dst) {
+    if constexpr (R == 0) {
+        const u32 src = (lane & 1u) ? (lane - 1u) : ((lane - 3u) & 31u);
+        dst.w[0] = __shfl_sync(0xffffffffu, src_raw.w[0], src);
+        dst.w[1] = src_raw.w[0];
+    } else if constexpr (R == 3) {
+        const u32 src = (lane & 1u) ? (lane - 1u) : ((lane - 3u) & 31u);
+        dst.w[0] = __shfl_sync(0xffffffffu, src_raw.w[1], src);
+        dst.w[1] = src_raw.w[0];
+        dst.w[2] = src_raw.w[1];
+    } else {
+        dst.w[0] = src_raw.w[0];
+        dst.w[1] = src_raw.w[1];
+        dst.w[2] = src_raw.w[2];
+    }
+}
+#endif
 // sums of two states' halves with a constant added to the bits of both
 template <u32 A> FI u32 sum2c(u32 wa, u32 wb) {
     u32 r;
@@ -198,6 +220,32 @@ template <bool Arriving, int OFF> FI u32 lgw_off(const u32 *p, u64 pol) {
     else
         asm volatile("ld.global.nc.L2::cache_hint.b32 %0, [%1+%3], %2;" : "=r"(r) : "l"(p), "l"(pol), "n"(OFF));
     return r;
+}
+// Coherent L1-bypassing streaming weight loads for rates whose 16x16 tiles are
+// covered without per-lane duplication via warp shuffle at consume time.
+template <bool Arriving, int OFF> FI u32 lgw_off_l1no(const u32 *p, u64 pol) {
+    u32 r;
+    if constexpr (Arriving)
+        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.b32 %0, [%1+%3], %2;"
+                     : "=r"(r)
+                     : "l"(p), "l"(pol), "n"(OFF));
+    else
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.b32 %0, [%1+%3], %2;"
+                     : "=r"(r)
+                     : "l"(p), "l"(pol), "n"(OFF));
+    return r;
+}
+template <bool Arriving, int OFF> FI uint2 lgw_off_v2_l1no(const u32 *p, u64 pol) {
+    u32 r0, r1;
+    if constexpr (Arriving)
+        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v2.b32 {%0, %1}, [%2+%4], %3;"
+                     : "=r"(r0), "=r"(r1)
+                     : "l"(p), "l"(pol), "n"(OFF));
+    else
+        asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v2.b32 {%0, %1}, [%2+%4], %3;"
+                     : "=r"(r0), "=r"(r1)
+                     : "l"(p), "l"(pol), "n"(OFF));
+    return make_uint2(r0, r1);
 }
 template <int OFF> FI u32 lgx_off(const u32 *p) {
     u32 r;
