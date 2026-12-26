@@ -29,10 +29,11 @@ STREAM_LIMIT = (1 << 36) - 1
 
 @triton.jit
 def _admit_streams(Totals, Slots, Epochs, Seeds, Counts, DraftEpoch, DraftOffset,
-                   TargetEpoch, TargetOffset, N: tl.constexpr, SPAN: tl.constexpr, LIMIT: tl.constexpr):
-    # One program, ordered after validation and before the maintenance commit.
+                   TargetEpoch, TargetOffset, N: tl.constexpr, SPAN: tl.constexpr, LIMIT: tl.constexpr, WORLD: tl.constexpr):
+    # Every rank receives the same admission records and validation sums.
+    # Count peers in logical admission order before committing any changes.
     row = tl.arange(0, N)
-    active = (tl.load(Totals + row) == 0.) & (tl.load(Totals + N + row) == 1.)
+    active = (tl.load(Totals + row) == 0.) & (tl.load(Totals + N + row) == WORLD)
     key = tl.load(Seeds + row, active, other=0).to(tl.uint64)
     folded = key ^ (key >> 32)
     bucket = ((folded ^ (folded >> 16)) & 65535).to(tl.int32)
@@ -59,7 +60,7 @@ def _admit_streams(Totals, Slots, Epochs, Seeds, Counts, DraftEpoch, DraftOffset
 
 
 class AdaptiveStreams:
-    """Assign fresh speculative offsets on serialized TP1 admissions and restores.
+    """Assign fresh speculative offsets on serialized admissions and restores.
 
     Each successful round emits at least one token. Its proposal walk
     reserves at most 4 * 7 offsets and verification reserves at most 8 blocks.
@@ -67,10 +68,11 @@ class AdaptiveStreams:
     """
 
     def __init__(self, admission, speculation, counts, *, context, drafts):
-        if (speculation.weights.shard.world_size != 1 or not 1 <= drafts <= 7
+        self.world = speculation.weights.shard.world_size
+        if (self.world not in (1, 2) or not 1 <= drafts <= 7
                 or not 0 < context <= 1 << 20 or counts.shape != (STREAM_BUCKETS,)
                 or counts.dtype != torch.int64 or not counts.is_contiguous()):
-            raise ValueError("adaptive streams require TP1 64-bit draft sampling within the context bound")
+            raise ValueError("speculative streams require TP1 or TP2 64-bit draft sampling within the context bound")
         self.args = (admission.admission_slots, admission.admission_generations, admission.admission_seed_bits,
                      counts, speculation.generation, speculation.offset,
                      speculation.rng.generation, speculation.rng.target_offset)
@@ -78,7 +80,7 @@ class AdaptiveStreams:
 
     def __call__(self, totals):
         torch.library.wrap_triton(_admit_streams)[(1,)](
-            totals, *self.args, self.slots, STREAM_SPAN, STREAM_LIMIT, num_warps=1)
+            totals, *self.args, self.slots, STREAM_SPAN, STREAM_LIMIT, self.world, num_warps=1)
 
 
 @triton.jit

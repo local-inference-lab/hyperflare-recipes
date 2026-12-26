@@ -1041,6 +1041,15 @@ def _packed_rounds(config):
                  for batch, tokens in config.packed_speculative_shapes)
 
 
+def _uses_speculative_streams(config):
+    """Cover adaptive TP1 and the TP2 vocabulary sampler with shared expert slabs."""
+    if getattr(config.parameters, "draft_adaptive_pricing", False):
+        return True
+    offload = getattr(config.parameters, "tiered_moe_offload", None)
+    return bool(offload and offload.cross_layer_slabs and config.draft_tokens
+                and config.vocabulary_parallel_sampling and not config.is_dfly2 and len(config.devices) == 2)
+
+
 def _prepare_speculation_catalog(config, speculation, *, add, buffers,
                                  forward_inputs, host_allocate, device, price_states=None):
     if speculation is None:
@@ -1082,13 +1091,14 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             source = glue(PreparedParallelDraftRound(speculation, batch, depth + 1, name,
                 proposal_only=True, **options))
             source.prepare()
-            if getattr(config.parameters, "draft_adaptive_pricing", False):
+            if _uses_speculative_streams(config):
                 from hyperflare_recipes.components.markov_sampling import PreparedMarkovProposals
+                from hyperflare_recipes.components.vocabulary_sampling import PreparedVocabularySoftmax
 
                 if (source.selector is not None or source.markov is None
-                        or (source.full_proposal is not None
-                            and not isinstance(source.full_proposal, PreparedMarkovProposals))):
-                    raise ValueError("adaptive pricing requires 64-bit Markov or dense draft sampling")
+                        or (source.full_proposal is not None and not isinstance(
+                            source.full_proposal, (PreparedMarkovProposals, PreparedVocabularySoftmax)))):
+                    raise ValueError("speculative streams require 64-bit draft sampling")
             proposals[(batch, depth)] = source
             if not compact and not config.is_dfly2:
                 backbones.setdefault(batch, getattr(source, "draft", None))
@@ -3572,6 +3582,7 @@ def _prepare_rank_impl(
             forward_ns["dcp_degree"] = config.dcp_degree
         if config.parameters.draft_adaptive_pricing:
             forward_ns["draft_adaptive_pricing"] = True
+        if _uses_speculative_streams(config):
             forward_ns["adaptive_admission_streams"] = True
         if config.parameters.draft_row_pricing:
             forward_ns["draft_row_pricing"] = True
@@ -3998,11 +4009,14 @@ def _prepare_rank_impl(
                 forward_inputs=forward_inputs,
                 host_allocate=core_storage.host_allocate, device=device)
         admission_streams = None
-        if config.parameters.draft_adaptive_pricing:
+        if _uses_speculative_streams(config):
             from hyperflare_recipes.components.adaptive_pricing import AdaptiveStreams, STREAM_BUCKETS
 
-            # Start a fresh stream ledger whenever the pricing history is reset.
+            # Append only after catalog preparation. Passing an empty list
+            # to the catalog would enable row pricing on the TP2 path.
             counts = persistent_zeros((STREAM_BUCKETS,), torch.int64, device)
+            if price_states is None:
+                price_states = []
             price_states.append(counts)
             admission_streams = AdaptiveStreams(admission, speculation, counts, context=config.context,
                                                drafts=config.draft_tokens)

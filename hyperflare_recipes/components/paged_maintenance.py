@@ -36,8 +36,10 @@ class PreparedMaintenance:
         trailing_tables=None,
         admission_streams=None,
     ):
-        if admission_streams is not None and (mode == "snapshot" or (runtime is not None and runtime.world_size != 1)):
-            raise ValueError("adaptive streams require single-rank admission")
+        if admission_streams is not None and (
+            mode == "snapshot" or admission_streams.world != (1 if runtime is None else runtime.world_size)
+        ):
+            raise ValueError("speculative streams require matching admission ranks")
         self.admission_streams = admission_streams
         self.pool, self.commands, self.inputs, self.requests = pool, commands, inputs, requests
         self.page_tokens = page_tokens
