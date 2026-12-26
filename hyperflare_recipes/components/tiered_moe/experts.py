@@ -178,7 +178,7 @@ class PreparedDraftExperts:
                 row, experts, self.capacity, -1, -1, rt.cache_dir, 0, 0, 0,
                 rt.vram_slot_byte_off, rt.ram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes, rt.num_rates,
                 decayed_admission=rt.config.decayed_admission,
-                rate_slabs=rt.rate_slabs,
+                rate_slabs=rt.rate_slabs, latency_profile=rt.config.latency_profile,
             )
             # b12x captures the pool views in its plan. Keep the prior reader ahead of any overwrite.
             _op_wait_and_gather(
@@ -1017,6 +1017,7 @@ class PreparedTieredRoutedExperts:
             self._layer_handle, E, self.s_active, -1, -1, rt.cache_dir,
             self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
             decayed_admission=getattr(rt.config, "decayed_admission", False),
+            latency_profile=getattr(rt.config, "latency_profile", False),
         )
         return local_ids, local_weights
 
@@ -1051,6 +1052,7 @@ class PreparedTieredRoutedExperts:
             self.stream_handle, rt.cache_dir, self._atoms_per_expert, self._atom_bytes, self._sfb_bytes,
             rt.vram_slot_byte_off, rt.ram_slot_byte_off, rt.expert_rate_all, rt.rate_bytes, rt.num_rates,
             kind, rt.config.router_threshold, self.top_k, rate_slabs=rt.rate_slabs, early_norm=early_norm,
+            latency_profile=getattr(rt.config, "latency_profile", False),
         )
 
     def _run_p8(self, source, ids, weights, unpack_args, prequant_values, prequant_scales, prepacked=None,
@@ -1362,6 +1364,7 @@ class PreparedTieredRoutedExperts:
                     self._atoms_per_expert, self._atom_bytes, self._sfb_bytes, *demand_extra,
                     decayed_admission=rt.config.decayed_admission, rate_slabs=rt.rate_slabs,
                     groups=groups, wave=wave, reuse_bypass_slots=rt.config.reuse_bypass_slots,
+                    latency_profile=rt.config.latency_profile,
                 )
                 if not wave and self.dense_l2 is not None:
                     self.dense_l2.experts(local_ids, rt.active_count, rt.wait_comp_slots, rt.gather_src_slots)
@@ -1448,6 +1451,8 @@ class PreparedTieredRoutedExperts:
                 if slabs is not None:
                     admission["rate_slabs"] = slabs
                     admission["reuse_bypass_slots"] = rt.config.reuse_bypass_slots
+                if getattr(rt.config, "latency_profile", False):
+                    admission["latency_profile"] = True
                 snapshot = self.dense_l2.misses if self.dense_l2 is not None else None
                 if snapshot is not None:
                     admission["l2_misses"] = snapshot

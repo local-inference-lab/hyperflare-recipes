@@ -1155,8 +1155,14 @@ class TieredMoeConfig:
     prefill_workspace: bool = False
     reuse_bypass_slots: bool = False
     saved_victims: bool = False
+    latency_profile: bool = False
 
     def __post_init__(self) -> None:
+        if self.latency_profile and not (
+            self.world_size == 1 and self.saved_victims and self.single_pass_trellis_experts
+            and self.hidden_size == 5120 and self.num_experts == 384 and self.top_k == 6
+        ):
+            raise ValueError("latency profile requires TP1 single-pass DeepSeek V4.1 experts with saved victims")
         if self.prefill_workspace and not (
             self.cross_layer_slabs and self.derived_scales and self.hidden_size == 5120
             and self.saved_victims and self.num_layers == 40 and self.num_experts == 384

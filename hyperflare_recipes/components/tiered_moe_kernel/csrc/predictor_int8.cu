@@ -2651,7 +2651,9 @@ __global__ void set_tok_surv_kernel(
     tok_surv_out[t] = v;
 }
 
+#ifndef FLARE_MOE_FIRST_DEMAND
 template<bool Forecast = false>
+#endif
 __global__ void issue_prefetch_kernel(
     uint8_t* control_raw,
     uint64_t* dev_comp,
@@ -2682,7 +2684,11 @@ __global__ void issue_prefetch_kernel(
     uint8_t* ram_slot_format,
     uint8_t* vram_slot_needs_unpack,
     uint64_t* comp_slot_expected,
+#ifndef FLARE_MOE_FIRST_DEMAND
     float* logits_in,   // [T, E], written before selection in the fused path
+#else
+    const float* __restrict__ logits_in,   // [T, E]
+#endif
     const int32_t* __restrict__ num_valid_ptr,
     int target_layer, int E, int T_cap, int spec_width,
     int budget_m, int is_nvme_warm, int is_sigmoid, int max_bg_inflight,
@@ -2695,6 +2701,7 @@ __global__ void issue_prefetch_kernel(
     const int64_t* rate_bytes = nullptr,
     int num_rates = 1,
     const float* __restrict__ tok_surv = nullptr,
+#ifndef FLARE_MOE_FIRST_DEMAND
     RouterPolicy router = {-1, 0.0}, float* probabilities = nullptr, RateSlabs slabs = {},
     forecast::Gate gate = {}
 ) {
@@ -2707,6 +2714,11 @@ __global__ void issue_prefetch_kernel(
             forecast::score<16>(gate.input, gate.norm, gate.weights, gate.bias, num_valid_ptr, T_cap, logits_in);
         if (!forecast::last_scorer(logits_in + 17 * forecast::experts)) return;
     } else if (blockIdx.x != 0 || threadIdx.x >= 256) return;
+#else
+    RouterPolicy router = {-1, 0.0}, float* probabilities = nullptr, RateSlabs slabs = {}
+) {
+    if (blockIdx.x != 0 || threadIdx.x >= 256) return;
+#endif
 
     if (dir_meta[0] == 0 || dir_meta[12] != 0) return;
 
@@ -4114,11 +4126,14 @@ void tiered_moe_direct_prefetch(
     float* lg_dma_ptr = logits_scratch.data_ptr<float>();
     float* lg_nvme_ptr = lg_dma_ptr + static_cast<size_t>(8) * E;
 
+#ifndef FLARE_MOE_FIRST_DEMAND
     forecast::Gate gate{};
     const bool combine = early_norm && router_kind == 1 && do_dma && logits_scratch.numel() > 17 * E;
+#endif
     if (early_norm) {
         TORCH_CHECK(rate_slabs && router_kind >= 0 && router_top_k == 6 && h_in.device() == dir_meta.device(),
                     "early router requires a top-six gate on shared slots");
+#ifndef FLARE_MOE_FIRST_DEMAND
         if (combine) {
             gate = forecast::checked_gate(h_in, *early_norm, w_router_dma, *bias_dma, *num_valid_tokens, logits_scratch);
             // The two forecasts share a stream. Reset in the captured graph so
@@ -4127,6 +4142,9 @@ void tiered_moe_direct_prefetch(
         } else {
             early_router_scores(h_in, *early_norm, w_router_dma, *bias_dma, *num_valid_tokens, logits_scratch);
         }
+#else
+        early_router_scores(h_in, *early_norm, w_router_dma, *bias_dma, *num_valid_tokens, logits_scratch);
+#endif
     } else if (router_kind == 0) {
         activate_router_kernel<<<(T_cap * E + 255) / 256, 256, 0, stream>>>(
             h_in.data_ptr<float>(), bias_dma->data_ptr<float>(), lg_dma_ptr, T_cap * E, E, is_sigmoid);
@@ -4177,8 +4195,12 @@ void tiered_moe_direct_prefetch(
         }
     }
     if (do_dma) {
+#ifndef FLARE_MOE_FIRST_DEMAND
         auto issue = combine ? issue_prefetch_kernel<true> : issue_prefetch_kernel<false>;
         issue<<<combine ? score_blocks : 1, 256, 0, stream>>>(
+#else
+        issue_prefetch_kernel<<<1, 256, 0, stream>>>(
+#endif
             control.data_ptr<uint8_t>(), reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
             dir_meta.data_ptr<int64_t>(), vram_slot.data_ptr<int32_t>(), ram_slot.data_ptr<int32_t>(),
             inflight_slot.data_ptr<int32_t>(), inflight_is_bypass.data_ptr<int32_t>(),
@@ -4196,7 +4218,11 @@ void tiered_moe_direct_prefetch(
             tl_dma, E, tok_grid, spec_width, m_dma, 0, is_sigmoid, max_bg_inflight,
             0.0f, 0.0f, rate_slabs ? 2 : int(router_kind >= 0), router_top_k, 5, atom_cfg,
             vbo_ptr, rbo_ptr, er_ptr, rb_ptr, num_rates, ts_ptr,
+#ifndef FLARE_MOE_FIRST_DEMAND
             router, router_kind >= 0 ? lg_dma_ptr + 16 * E : nullptr, slabs, gate);
+#else
+            router, router_kind >= 0 ? lg_dma_ptr + 16 * E : nullptr, slabs);
+#endif
     }
     if (do_nvme) {
         issue_prefetch_kernel<<<1, 256, 0, stream>>>(

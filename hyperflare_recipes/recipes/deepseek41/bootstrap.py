@@ -1124,6 +1124,7 @@ def _prepare_speculation_catalog(config, speculation, *, add, buffers,
             price_states.append(price_state)
         forward = PreparedPackedSpeculativeRound(proposals[(batch, eff_drafts)], target, prefix_limits,
             confidence.device_view, name=name, price_state=price_state, adaptive=adaptive,
+            latency_profile=getattr(getattr(config, "tiered_moe_offload", None), "latency_profile", False),
             fuse_decode_prologue=bool(policy is not None and policy.decode.fuse_decode_prologue))
         packed.append((name, forward, batch, logical_width, packed_tokens, eff_drafts))
     for batch, _ in reversed(config.speculative_shapes):

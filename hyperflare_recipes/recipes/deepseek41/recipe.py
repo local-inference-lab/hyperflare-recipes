@@ -288,6 +288,16 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         default_label="off",
         help="save four eviction choices per layer and size during early routing for decode demand and idle refill",
     )
+    latency_profile: bool = param(
+        False,
+        flag="--offload-latency-profile",
+        manifest_key="offload_latency_profile",
+        dict_key="offload_latency_profile",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="on SM120 TP1, admit experts from first demand, split router scoring from issue "
+             "and lower the cost of an extra verification row for a single request",
+    )
     window_eviction: bool = param(
         False,
         flag="--offload-window-eviction",
@@ -472,7 +482,7 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         for field in (
             "request_before_shared", "defer_shared_launch", "defer_predict_join", "resident_first", "concurrent_wait",
             "fuse_trellis_experts", "single_pass_trellis_experts", "window_eviction", "cross_layer_slabs",
-            "reuse_bypass_slots", "derived_scales", "saved_victims", "prefill_workspace",
+            "reuse_bypass_slots", "derived_scales", "saved_victims", "prefill_workspace", "latency_profile",
         ):
             if type(getattr(self, field)) is not bool:
                 raise TypeError(f"{field} must be a boolean")
@@ -498,6 +508,13 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         ):
             raise UsageError("--offload-saved-victims requires --offload-early-router, --offload-cross-layer-slabs, "
                              "--offload-decayed-admission and --offload-idle-refill")
+        if self.latency_profile and (
+            not self.saved_victims or not self.single_pass_trellis_experts
+            or context.world_size not in (None, 1)
+            or (context.gpus and any(gpu.capability != (12, 0) for gpu in context.gpus))
+        ):
+            raise UsageError("--offload-latency-profile requires SM120 TP1, --offload-saved-victims "
+                             "and --single-pass-trellis-experts")
         if self.cross_layer_slabs:
             if (not self.enabled or not self.offload_only or context.world_size not in (None, 1, 2)
                     or context.lcm_shards not in (None, 1, context.world_size)):
@@ -544,6 +561,8 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
                 args.append("--offload-reuse-bypass-slots")
             if self.saved_victims:
                 args.append("--offload-saved-victims")
+            if self.latency_profile:
+                args.append("--offload-latency-profile")
             if self.derived_scales:
                 args.append("--offload-derived-scales")
             if self.prefill_workspace:
@@ -582,13 +601,13 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
             group=replace(
                 resident.group, request_before_shared=False, prefetch_policy="adaptive", router_threshold=1.1,
                 resident_first=False, concurrent_wait=False, defer_predict_join=False, defer_shared_launch=False,
-                derived_scales=False, prefill_workspace=False,
+                derived_scales=False, prefill_workspace=False, latency_profile=False,
                 fuse_trellis_experts=False, single_pass_trellis_experts=False, window_eviction=False,
             ),
             strip_flags=(
                 *resident.strip_flags, "--offload-request-before-shared", "--offload-prefetch-policy",
                 "--offload-router-threshold", "--offload-defer-shared-launch",
-                "--offload-derived-scales", "--offload-prefill-workspace",
+                "--offload-derived-scales", "--offload-prefill-workspace", "--offload-latency-profile",
                 "--offload-resident-first", "--offload-concurrent-wait", "--offload-defer-predict-join",
                 "--fuse-trellis-experts", "--single-pass-trellis-experts", "--offload-window-eviction",
             ),
@@ -1469,6 +1488,10 @@ class DeepSeek41Parameters(RecipeParameters):
         self.offload_decode_tokens(world_size=context.world_size, trellismx=None)
         if self.tiered_moe_offload.cross_layer_slabs and self.tensor_parallel not in (None, 1, 2):
             raise UsageError("--offload-cross-layer-slabs requires TP1 or TP2")
+        if self.tiered_moe_offload.latency_profile and (
+            not self.draft_adaptive_pricing or self.tensor_parallel not in (None, 1)
+        ):
+            raise UsageError("--offload-latency-profile requires TP1 and --draft-adaptive-pricing")
         if self.tiered_moe_offload.prefill_workspace and (
             self.offload_draft_experts is not None or self.prefill_tile or self.multi_host
         ):
@@ -2063,6 +2086,8 @@ class DeepSeek41Parameters(RecipeParameters):
             entries.append(("deepseek41.steering_sidecar_sha256", ParameterScope.TARGET_WEIGHT, digest))
         if not self.offload_draft_resident_first:
             entries = [item for item in entries if item[0] != "offload_draft_resident_first"]
+        if not self.tiered_moe_offload.latency_profile:
+            entries = [item for item in entries if item[0] != "offload_latency_profile"]
         if not self.draft_adaptive_pricing:
             entries = [item for item in entries if item[0] != "speculation.draft_adaptive_pricing"]
         if not self.draft_row_pricing:

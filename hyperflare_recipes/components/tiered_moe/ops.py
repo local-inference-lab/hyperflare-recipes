@@ -54,8 +54,8 @@ def temporary_expert_loading():
         _ACTIVE_STORAGE.reset(token)
 
 
-def _kernel_mod(cache_dir: str):
-    return init_tiered_kernel(Path(cache_dir))
+def _kernel_mod(cache_dir: str, latency_profile: bool = False):
+    return init_tiered_kernel(Path(cache_dir), latency_profile=latency_profile)
 
 
 @torch.library.custom_op("flare::restrict_draft_routes", mutates_args=("selected", "ids", "weights"))
@@ -179,9 +179,10 @@ def _op_demand_and_remap(
     wave: int = 0,
     reuse_bypass_slots: bool = False,
     l2_misses: torch.Tensor | None = None,
+    latency_profile: bool = False,
 ) -> None:
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
-    _kernel_mod(cache_dir).tiered_moe_demand_and_remap(
+    _kernel_mod(cache_dir, latency_profile).tiered_moe_demand_and_remap(
         state_reads[0], state_reads[1], dir_meta,
         state_reads[2], state_reads[3],
         state_reads[4], state_reads[5], state_reads[6], state_reads[7],
@@ -208,7 +209,7 @@ def _fake_demand_and_remap(
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
     vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
     num_rates=1, direct_p8_mode=0, decayed_admission=False, demand_window=None, refill=None, rate_slabs=None,
-    groups=None, wave=0, reuse_bypass_slots=False, l2_misses=None,
+    groups=None, wave=0, reuse_bypass_slots=False, l2_misses=None, latency_profile=False,
 ) -> None:
     pass
 
@@ -235,6 +236,7 @@ def _op_idle_refill(
     cache_dir: str,
     rate_slabs: torch.Tensor | None = None,
     auxiliary_stream: int = 0,
+    latency_profile: bool = False,
 ) -> None:
     stream = main = torch.cuda.current_stream(after_merge.device)
     if auxiliary_stream:
@@ -242,7 +244,7 @@ def _op_idle_refill(
         stream.wait_stream(main)
     state = [*state_reads[:2], dir_meta, *state_reads[2:]]
     with torch.cuda.stream(stream):
-        _kernel_mod(cache_dir).tiered_moe_idle_refill(
+        _kernel_mod(cache_dir, latency_profile).tiered_moe_idle_refill(
             state, active, refill, vram_offsets, ram_offsets, rates, sizes, layer, experts, rows,
             window_us, atoms_per_expert, rate_slabs,
         )
@@ -251,7 +253,7 @@ def _op_idle_refill(
 @_op_idle_refill.register_fake
 def _fake_idle_refill(
     dir_meta, state_reads, active, refill, after_merge, vram_offsets, ram_offsets, rates, sizes,
-    layer, experts, rows, window_us, atoms_per_expert, cache_dir, rate_slabs=None, auxiliary_stream=0,
+    layer, experts, rows, window_us, atoms_per_expert, cache_dir, rate_slabs=None, auxiliary_stream=0, latency_profile=False,
 ) -> None:
     pass
 
@@ -510,6 +512,7 @@ def _op_fork_direct_prefetch(
     router_top_k: int = 0,
     rate_slabs: torch.Tensor | None = None,
     early_norm: torch.Tensor | None = None,
+    latency_profile: bool = False,
 ) -> None:
     del pred_tok, order_dep
     v_ncmds, r_ncmds, inf_ncmds, rinf_ncmds, r_fmt, v_unpk, comp_expected = _canonical_state_reads(state_reads)
@@ -527,7 +530,7 @@ def _op_fork_direct_prefetch(
         auxiliary = torch.cuda.ExternalStream(auxiliary_stream, device=source.device)
         auxiliary.wait_stream(main)
     with torch.cuda.stream(auxiliary):
-        _kernel_mod(cache_dir).tiered_moe_direct_prefetch(
+        _kernel_mod(cache_dir, latency_profile).tiered_moe_direct_prefetch(
             state_reads[0], state_reads[1], dir_meta,
             state_reads[2], state_reads[3],
             state_reads[4], state_reads[5], state_reads[6], state_reads[7],
@@ -558,6 +561,7 @@ def _fake_fork_direct_prefetch(
     atoms_per_expert=0, atom_bytes=0, sfb_bytes=0,
     vram_slot_byte_off=None, ram_slot_byte_off=None, expert_rate_all=None, rate_bytes=None,
     num_rates=1, router_kind=-1, router_threshold=1.1, router_top_k=0, rate_slabs=None, early_norm=None,
+    latency_profile=False,
 ) -> None:
     pass
 

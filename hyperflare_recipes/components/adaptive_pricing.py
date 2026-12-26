@@ -181,10 +181,14 @@ def _line(base, count):
 
 
 @triton.jit
-def _threshold(History, count):
+def _threshold(History, count, LATENCY: tl.constexpr = False):
     base = History + 9 * tl.minimum(8, tl.maximum(1, count))
     w, x, xx, y, xy, slope, tokens, cycle = _line(base, count)
-    threshold = tl.minimum(1.3, tl.maximum(.2, .8 * slope * tokens / cycle))
+    marginal = .8 * slope
+    if LATENCY:
+        # A single request has no other frontier to fill unused rows.
+        marginal = tl.where(count == 1, .64 * slope, .8 * slope)
+    threshold = tl.minimum(1.3, tl.maximum(.2, marginal * tokens / cycle))
     # If the price rejects every offered row for 16 consecutive packed
     # rounds, buy one observation. Never extend the host's prefix limits.
     probe = (count <= 8) & (tl.load(base + 8) >= 16.)

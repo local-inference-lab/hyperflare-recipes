@@ -290,6 +290,7 @@ class PreparedPackedSpeculativeRound:
         early_engram_publish: bool | None = None,
         price_state: torch.Tensor | None = None,
         adaptive: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
+        latency_profile: bool = False,
     ):
         s, t = source, target
         if (
@@ -372,6 +373,9 @@ class PreparedPackedSpeculativeRound:
                     or (begin < query_begin + query_lengths.numel() * query_lengths.element_size()
                         and query_begin < end)):
                 raise ValueError("draw pricing requires matching depth and separate multi-request scratch")
+        if latency_profile and adaptive is None:
+            raise ValueError("latency profile requires adaptive pricing")
+        self.latency_profile = latency_profile
         self.adaptive = adaptive
         decode_pol = getattr(getattr(o, "policy", None), "decode", None)
         default_fuse_decode_prologue = bool(getattr(decode_pol, "fuse_decode_prologue", False))
@@ -613,6 +617,8 @@ class PreparedPackedSpeculativeRound:
             started = torch.empty((1,), device=slots.device, dtype=torch.int64)
             torch.library.wrap_triton(_start_price_sample)[(1,)](started, num_warps=1)
             adaptive_args = (adaptive[0], costs, expected)
+            if getattr(self, "latency_profile", False):
+                adaptive_args += (True,)
             paid_candidates = proposal.candidates.contiguous()
         cap, out_d = self.confidence_output.shape[1], self.confidence_output.shape[2]
         block_cap = triton.next_power_of_2(cap)

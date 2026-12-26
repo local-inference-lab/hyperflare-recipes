@@ -304,7 +304,7 @@ __global__ void idle_refill_kernel(
                 int old = d.owner[s];
                 uint64_t score = UINT64_MAX;
                 if (old >= 0 && old < experts && d.replaceable(s, l * experts + old, rate, experts, now)) {
-                    float victim = (history.faded(old) + 0.02f) / (history.age(d.used[s]) + 1.0f);
+                    float victim = (history.faded(old) + 0.02f) / (history.age(d.used[s]) + VramEviction::age_offset);
                     if (priority > victim) score = (uint64_t(VramEviction::bits(victim)) << 32) | uint32_t(old);
                 }
                 scores[j] = score;

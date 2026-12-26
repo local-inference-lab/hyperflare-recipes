@@ -480,6 +480,10 @@ class TieredMoeRuntime:
         ):
             raise ValueError("router prediction requires size classes and a correction bias for each gate")
         self.mod = init_tiered_kernel(Path(self.cache_dir))
+        if config.latency_profile:
+            # Specialize admission in the planner, request and refill kernels.
+            # Both modules must be ready before the first capture.
+            init_tiered_kernel(Path(self.cache_dir), latency_profile=True)
 
         L, E = config.num_layers, config.num_experts
         total_experts = self.directory_layers * E
@@ -829,8 +833,10 @@ class TieredMoeRuntime:
             )
         elif router or config.predictor_mode == "direct":
             self.feat_scratch = persistent_zeros((1,), dtype=torch.bfloat16, device=self.device)
-            # One private arrival counter after the scores and victim probabilities.
-            words = (rows + 1 if router else 16) * E + int(router and config.early_router)
+            # A private arrival counter selects combined scoring and issue.
+            # The latency profile uses the separate score launch.
+            combine = router and config.early_router and not config.latency_profile
+            words = (rows + 1 if router else 16) * E + int(combine)
             self.logits_scratch = persistent_zeros((words,), dtype=torch.float32, device=self.device)
             # Router mode has no learned state. Each layer owns a mean 4x4 attention mix and four pre weights.
             state_shape = (L, 20) if config.early_router else (1,)
@@ -1609,7 +1615,7 @@ class TieredMoeRuntime:
             self.dir_meta, self._state_reads, self.active_tensors, self.refill, result,
             self.vram_slot_byte_off, self.ram_slot_byte_off, self.expert_rate_all, self.rate_bytes,
             layer, self.config.num_experts, rows, self.config.refill_window_us, self.atoms_per_expert, self.cache_dir,
-            self.rate_slabs, self.stream_handle if concurrent else 0,
+            self.rate_slabs, self.stream_handle if concurrent else 0, self.config.latency_profile,
         )
 
     def __getstate__(self) -> dict[str, Any]:
@@ -2078,6 +2084,7 @@ class TieredMoeAttachment:
             prefill_workspace=getattr(params, "prefill_workspace", False),
             reuse_bypass_slots=getattr(params, "reuse_bypass_slots", False),
             saved_victims=getattr(params, "saved_victims", False),
+            latency_profile=getattr(params, "latency_profile", False),
         )
         packer = TieredExpertExtentPacker(cfg, lcm_shards=lcm_shards, group=group, kernel_cache=kernel_cache)
         return cls(params, cfg, packer, kernel_cache=kernel_cache)
@@ -2112,7 +2119,7 @@ class TieredMoeAttachment:
                 )
         flags = (
             "idle_refill", "cross_layer_slabs", "reuse_bypass_slots", "derived_scales", "saved_victims",
-            "prefill_workspace",
+            "prefill_workspace", "latency_profile",
             "decayed_eviction", "decayed_admission", "request_before_shared",
             "defer_shared_launch", "defer_predict_join", "resident_first", "concurrent_wait",
             "fuse_trellis_experts", "single_pass_trellis_experts",

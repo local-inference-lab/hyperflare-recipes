@@ -41,6 +41,16 @@ struct EvictionSweep {
 // Plane zero retains the integer admission score used by startup and legacy
 // deployments. The remaining planes follow experts across slot replacements.
 struct VramEviction {
+    // The opt-in profile lets the first demand compete for a slot. A
+    // longer age offset gives repeated visits more weight than recency.
+#ifdef FLARE_MOE_FIRST_DEMAND
+    static constexpr bool first_demand = true;
+    static constexpr float age_offset = 8.0f;
+#else
+    static constexpr bool first_demand = false;
+    static constexpr float age_offset = 1.0f;
+#endif
+
     enum Plane { Frequency, Count, Low, High, Demands, Ready, DemandVictims, PrefetchVictims, Planes };
 
     int32_t* data;
@@ -101,7 +111,7 @@ struct VramEviction {
     // Before deduplication, bound admissions without rescoring the pool for
     // cold misses. Demand compares the actual decayed count after touch().
     EVICTION_INLINE bool may_admit(int expert, bool decayed) const {
-        return decayed ? stored_count(expert) + 1.0f >= 3.0f : at(Frequency, expert) >= ADMIT_THRESHOLD - 1;
+        return decayed ? first_demand || stored_count(expert) + 1.0f >= 3.0f : at(Frequency, expert) >= ADMIT_THRESHOLD - 1;
     }
 
     EVICTION_INLINE void increment(Plane plane, int expert) const {
@@ -119,7 +129,7 @@ struct VramEviction {
     }
 
     EVICTION_INLINE bool admit(int expert, bool decayed) const {
-        return decayed ? faded(expert) >= 3.0f : at(Frequency, expert) >= ADMIT_THRESHOLD;
+        return decayed ? first_demand || faded(expert) >= 3.0f : at(Frequency, expert) >= ADMIT_THRESHOLD;
     }
 
     EVICTION_INLINE void record_demand(int victim) const {
@@ -136,7 +146,7 @@ struct VramEviction {
         if (stride) {
             // Nonnegative FP32 bits sort in value order. Reserve 0 for free
             // slots and 1 for prefetched slots with no demand since loading.
-            float priority = (faded(expert) + 0.02f) / (1.0f + age(last_use));
+            float priority = (faded(expert) + 0.02f) / (age_offset + age(last_use));
             return 2u + uint32_t(bits(priority));
         }
         int freq = at(Frequency, expert);

@@ -28,7 +28,7 @@ def _allocate(Confidence, Slots, Submitted, SourceValid, Limits, Lengths, Valid,
               ROW_STRIDE: tl.constexpr, COLUMN_STRIDE: tl.constexpr,
               B: tl.constexpr, D: tl.constexpr, P: tl.constexpr,
               CAPACITY: tl.constexpr, BLOCK: tl.constexpr, FIXED_ROWS: tl.constexpr,
-              History=None, Costs=None, Expected=None):
+              History=None, Costs=None, Expected=None, LATENCY: tl.constexpr = False):
     row = tl.arange(0, BLOCK)
     inside = row < B
     submitted = tl.load(Submitted + row, inside, other=False) != 0
@@ -51,7 +51,7 @@ def _allocate(Confidence, Slots, Submitted, SourceValid, Limits, Lengths, Valid,
     length = submitted.to(tl.int32)
     survival = tl.full((BLOCK,), 1., tl.float64)
     if History is not None:
-        threshold, probe = _threshold(History, count)
+        threshold, probe = _threshold(History, count, LATENCY)
         output = length.to(tl.float64)
     if State is not None:
         expected = count.to(tl.float64)

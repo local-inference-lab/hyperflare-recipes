@@ -78,7 +78,7 @@ struct RefillCandidate {
 
     REFILL_INLINE float score(const VramEviction& history) const {
         float age = history.age(stamp);
-        return (count * exp2f(-age / 1024.0f) + 0.02f) / (age + 1.0f);
+        return (count * exp2f(-age / 1024.0f) + 0.02f) / (age + VramEviction::age_offset);
     }
 
     REFILL_INLINE uint64_t rank(const VramEviction& history, int distance,
@@ -92,7 +92,7 @@ struct RefillCandidate {
     }
 
     REFILL_INLINE uint64_t worth(const VramEviction& history) const {
-        return 2u + uint32_t(VramEviction::bits((count + 0.02f) / (1.0f + history.age(stamp))));
+        return 2u + uint32_t(VramEviction::bits((count + 0.02f) / (VramEviction::age_offset + history.age(stamp))));
     }
 };
 
