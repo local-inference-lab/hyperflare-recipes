@@ -5531,7 +5531,9 @@ class PreparedLayer:
             )
             routed_args = (s.ffn_hc.normalized, weights.experts.experts, s.router.ids, s.router.weights, s.routed)
             if int2:
-                self.experts = PreparedInt2Experts(*routed_args)
+                self.experts = PreparedInt2Experts(
+                    *routed_args, tensor_cores=getattr(decode_pol, "draft_int2_tensor_cores", False),
+                )
             else:
                 self.experts = PreparedRoutedExperts(
                     *routed_args,

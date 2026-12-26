@@ -527,8 +527,8 @@ class PreparedInt2Experts:
     mask_draft_padding = True
     plan = None
 
-    def __init__(self, source, experts, ids, weights, output):
-        self.experts = experts
+    def __init__(self, source, experts, ids, weights, output, *, tensor_cores=False):
+        self.experts, self.tensor_cores = experts, tensor_cores
         count, hidden, packed = experts.down.values.shape
         intermediate = packed * 4
         if (source.ndim != 2 or source.dtype != torch.bfloat16 or source.shape != output.shape
@@ -561,6 +561,10 @@ class PreparedInt2Experts:
         routes = ids.numel()
         top_k = ids.shape[1]
         out = torch.empty((source.shape[0], hidden), dtype=torch.bfloat16, device=x.device)
+        if self.tensor_cores and routes <= _MAX_GROUPED_ROUTES:
+            from .draft_int2_dot import project_routes
+
+            return project_routes(x, experts, ids, weights, num_valid_tokens, out)
         if routes <= _MAX_GROUPED_ROUTES:
             block = triton.next_power_of_2(routes)
             members = torch.empty((routes, _GROUP_SIZE), dtype=torch.int32, device=x.device)

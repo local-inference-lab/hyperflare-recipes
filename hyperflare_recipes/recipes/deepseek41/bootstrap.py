@@ -192,6 +192,8 @@ def build_forward_namespace(weights, policy: DeepSeek41TP3Policy | None) -> dict
         ns["offload_short_attention"] = True
     if policy is not None and getattr(policy.decode, "offload_cluster_mhc", False):
         ns["offload_cluster_mhc"] = True
+    if policy is not None and getattr(policy.decode, "draft_int2_tensor_cores", False):
+        ns["draft_int2_tensor_cores"] = True
     # A rejected matrix retains b12x storage. Cache by actual representation,
     # not just by the requested packing policy (Claude format, Codex GPT-6 port).
     from hyperflare_recipes.components.packed_dense import PackedMXFP8
@@ -536,6 +538,7 @@ class PreparationConfig(BasePreparationConfig):
             tiered_offload=self.tiered_moe_offload.enabled,
             offload_short_attention=getattr(self.parameters, "offload_short_attention", False),
             offload_cluster_mhc=getattr(self.parameters, "offload_cluster_mhc", False),
+            draft_int2_tensor_cores=getattr(self.parameters, "draft_int2_tensor_cores", False),
             batch_embedding_loads=self.parameters.batch_embedding_loads,
             fuse_chain_checks=self.parameters.fuse_chain_checks,
             fuse_target_sampling=self.parameters.fuse_target_sampling,

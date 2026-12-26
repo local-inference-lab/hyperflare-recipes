@@ -267,6 +267,12 @@ defaulting to thinking enabled with `high` effort (`low`, `high`, `xhigh`,
       with 1,152 intermediate channels. The 200 experts occupy 902.15 MiB
       per GPU including scales. `--offload-draft-rcut` can further restrict
       the routes for later positions within a proposal.
+      With `--draft-int2-tensor-cores`, up to eight routes that pick the
+      same expert share one read of its weights, multiplied in BF16 on
+      the tensor cores. Sums can differ in the last bits from the scalar
+      kernels, so proposals can differ. The option is off by default,
+      requires `--enable-offload` and new graphs, keeps the stored
+      weights and is unqualified on device.
     - `--pack-vocabulary-head` uses an existing NVFP4 DSpark draft head
       to reconstruct the BF16 target during projection. It requires
       `--offload-only --draft-head-quantization nvfp4`. Each target row

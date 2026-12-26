@@ -1039,6 +1039,14 @@ class DeepSeek41Parameters(RecipeParameters):
         default_label="off",
         help="use five-block clusters for lagged residual mixing in single-GPU TrellisMX decode",
     )
+    draft_int2_tensor_cores: bool = param(
+        False,
+        flag="--draft-int2-tensor-cores",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="multiply INT2 DSpark experts on the tensor cores for up to eight routes per weight read",
+    )
     # Recipe capability constraints (never CLI flags or manifest entries).
     # Single-host PCIe TP=3 requires TP=3 support in b12x DcpAllToAll; cross-host RoCE ranks
     # (multi_host=True, including SM121 GB10 hosts) use roce_oneshot collectives, which support
@@ -1097,7 +1105,7 @@ class DeepSeek41Parameters(RecipeParameters):
             raise TypeError("offload_miss_slots must be an integer")
         if self.offload_draft_experts not in (None, "tiered") and type(self.offload_draft_experts) is not int:
             raise TypeError("offload_draft_experts must be an integer or 'tiered'")
-        for field in ("offload_short_attention", "offload_cluster_mhc"):
+        for field in ("offload_short_attention", "offload_cluster_mhc", "draft_int2_tensor_cores"):
             if type(getattr(self, field)) is not bool:
                 raise TypeError(f"{field} must be a boolean")
         if type(self.batch_embedding_loads) is not bool:
@@ -1259,6 +1267,7 @@ class DeepSeek41Parameters(RecipeParameters):
             tiered_offload=offload_enabled,
             offload_short_attention=self.offload_short_attention,
             offload_cluster_mhc=self.offload_cluster_mhc,
+            draft_int2_tensor_cores=self.draft_int2_tensor_cores,
             draft_expert_host_layers=self.draft_expert_host_layers,
             tiered_draft_experts=self.offload_draft_experts == "tiered",
             batch_embedding_loads=self.batch_embedding_loads,
@@ -1666,6 +1675,10 @@ class DeepSeek41Parameters(RecipeParameters):
                     "--offload-short-attention and --offload-cluster-mhc require single-GPU SM120 "
                     "offload without persistent decode or DFly2"
                 )
+        if self.draft_int2_tensor_cores and (
+            self.draft_expert_quantization != "int2" or not self.tiered_moe_offload.enabled
+        ):
+            raise UsageError("--draft-int2-tensor-cores requires --draft-quantization int2 and --enable-offload")
         if self.offload_cluster_mhc and (self.offload_split_mhc or not self.stream_overlap.enabled):
             raise UsageError("--offload-cluster-mhc requires stream overlap and replaces --offload-split-mhc")
         if self.offload_short_attention:
@@ -1782,7 +1795,9 @@ class DeepSeek41Parameters(RecipeParameters):
             active["offload_draft_rcut"] = 0
         if self.offload_draft_profile is not None:
             active["offload_draft_profile"] = None
-        for key in ("offload_short_attention", "offload_cluster_mhc"):
+        for key in (
+            "offload_short_attention", "offload_cluster_mhc", "draft_int2_tensor_cores",
+        ):
             if getattr(self, key):
                 active[key] = False
         if entries is None or (not active and not self.row_shard_prefill and self.resident_max_concurrency is None):

@@ -517,6 +517,7 @@ class DecodeFusionPolicy:
 
     offload_short_attention: bool = False
     offload_cluster_mhc: bool = False
+    draft_int2_tensor_cores: bool = False
 
     # Sampling, draft-head activation, & verification kernel tuning.
     vocab_fused_summary: bool = False
@@ -872,6 +873,7 @@ class DeepSeek41TP3Policy:
         is_roce: bool = False,
         offload_short_attention: bool = False,
         offload_cluster_mhc: bool = False,
+        draft_int2_tensor_cores: bool = False,
         tiered_offload: bool = False,
         draft_expert_host_layers: int = 0,
         tiered_draft_experts: bool = False,
@@ -1496,6 +1498,7 @@ class DeepSeek41TP3Policy:
                     offload_cluster_mhc and world == 1 and stream_overlap and not is_sm121 and not is_dfly2
                     and not offload_persistent_decode and not offload_split_mhc
                 ),
+                draft_int2_tensor_cores=draft_int2_tensor_cores and world in (1, 2),
                 fuse_window_writer=True,
                 hoist_decode_l1_engram=sharded,
                 engram_side_layers=frozenset({1, 14}) if sharded else frozenset(),
