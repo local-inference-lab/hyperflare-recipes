@@ -104,3 +104,32 @@ def test_malformed_storage(head):
                     replace(head.draft, values=head.draft.values[1:])):
         with pytest.raises(ValueError, match="storage"):
             h.ResidualHead(r, invalid)
+
+
+def test_residual_projection_per_call_ticket_isolation(head, monkeypatch):
+    """Only full-vocabulary projections use a private work ticket per invocation."""
+    source = torch.empty((4, h.WIDTH), dtype=torch.bfloat16, device="meta")
+    output = torch.empty((4, head.out_features), dtype=torch.float32, device="meta")
+    projection = h.ResidualProjection(source, head, output, session=None, name="ticket").functional(session=None)
+
+    seen_tickets = []
+
+    def stub_residual_logits(src, stored, codes, scales, gain, out, ticket=None):
+        if head.out_features == h.VOCAB:
+            assert ticket is not None
+            assert ticket.shape == (1,) and ticket.dtype == torch.int32 and ticket.device == src.device
+        else:
+            assert ticket is None
+        seen_tickets.append(ticket)
+        if len(seen_tickets) == 1:
+            # Reentrant call on the same projection instance receives an independent ticket buffer.
+            projection(src)
+
+    monkeypatch.setattr(torch.ops.flare, "residual_logits", stub_residual_logits, raising=False)
+    projection(source)
+    assert len(seen_tickets) == 2
+    if head.out_features != h.VOCAB:
+        assert seen_tickets == [None, None]
+        return
+    assert seen_tickets[0] is not seen_tickets[1]
+    assert seen_tickets[0].untyped_storage()._cdata != seen_tickets[1].untyped_storage()._cdata

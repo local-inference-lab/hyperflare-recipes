@@ -90,7 +90,7 @@ def test_paired_head_overflow(heads):
     assert torch.equal(h.persist_head(shifted, draft), shifted)
 
 
-@pytest.mark.parametrize("rows", [1, 8, 16, 17, 32, 33, 64])
+@pytest.mark.parametrize("rows", [1, 4, 8, 12, 16, 17, 32, 33, 64])
 @torch.no_grad()
 def test_checkpoint_residual_logits(heads, rows):
     target, packed = heads
@@ -228,3 +228,114 @@ def test_residual_head_compiles_in_worker(heads, tmp_path):
     output.fill_(float("nan"))
     compiled(forward)
     assert torch.equal(output, expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@torch.no_grad()
+def test_dynamic_head_ticket_reset_alignment_and_concurrency(heads, dtype):
+    """Exercise ticket resets, 16-byte stored alignment, multi-pass tails, and concurrent graphs."""
+    target, packed = heads
+    device = target.device
+    vocab = packed.out_features
+    gen = torch.Generator(device=device).manual_seed(4242)
+
+    # 1. Poisoned ticket reset, 6-arg compatibility, and ticket validation / overlap guards.
+    source = target.new_empty((4, h.WIDTH)).normal_(generator=gen, std=0.125)
+    expected = torch.empty((4, vocab), dtype=dtype, device=device)
+    actual = torch.empty((4, vocab), dtype=dtype, device=device)
+    args = (packed.residual, packed.draft.values, h._scales(packed.draft), packed.draft.global_scale)
+    torch.ops.flare.residual_logits(source, *args, expected)
+    ticket = torch.empty((1,), dtype=torch.int32, device=device)
+    for poison in (-1, 0x7FFFFFFF, 16159):
+        ticket.fill_(poison)
+        actual.fill_(float("nan"))
+        torch.ops.flare.residual_logits(source, *args, actual, ticket)
+        assert torch.equal(actual, expected)
+        if vocab == h.VOCAB:
+            assert ticket.item() >= vocab // 8
+        else:
+            assert ticket.item() == poison
+    with pytest.raises(RuntimeError, match="ticket"):
+        torch.ops.flare.residual_logits(source, *args, actual, torch.zeros((2,), dtype=torch.int32, device=device))
+    with pytest.raises(RuntimeError, match="ticket"):
+        torch.ops.flare.residual_logits(source, *args, actual, torch.zeros((1,), dtype=torch.int64, device=device))
+    if dtype == torch.float32:
+        with pytest.raises(RuntimeError):
+            torch.ops.flare.residual_logits(source, *args, actual, actual.view(torch.int32).reshape(-1)[:1])
+
+    backing = source.new_empty((4, h.WIDTH + 8))
+    padded = backing[:, :h.WIDTH]
+    padded.copy_(source)
+    for row, col in ((0, 0), (1, 0), (3, h.WIDTH - 2)):
+        alias = padded[row, col:col + 2].view(torch.int32)
+        with pytest.raises(RuntimeError, match="ticket"):
+            torch.ops.flare.residual_logits(padded, *args, actual, alias)
+    gap = backing[0, h.WIDTH:h.WIDTH + 2].view(torch.int32)
+    torch.ops.flare.residual_logits(padded, *args, actual, gap)
+    assert torch.equal(actual, expected)
+    assert torch.equal(padded, source)
+
+    # 2. 16-byte-only stored alignment exercises the Aligned32=false ld4_na fallback.
+    raw_bytes = packed.residual.numel()
+    backing = torch.empty((raw_bytes + 32,), dtype=torch.uint8, device=device)
+    base_ptr = backing.data_ptr()
+    offset = (16 - (base_ptr % 32)) % 32
+    unaligned_stored = backing[offset:offset + raw_bytes].view_as(packed.residual)
+    assert unaligned_stored.data_ptr() % 16 == 0 and unaligned_stored.data_ptr() % 32 == 16
+    unaligned_stored.copy_(packed.residual)
+    actual.fill_(float("nan"))
+    torch.ops.flare.residual_logits(source, unaligned_stored, *args[1:], actual, ticket)
+    assert torch.equal(actual, expected)
+
+    # 3. Multi-pass tail (80 = 64 + 16, 144 = 64 + 64 + 16) mixing project_wide and dynamic project.
+    for total_rows in (80, 144):
+        wide_src = target.new_empty((total_rows, h.WIDTH)).normal_(generator=gen, std=0.125)
+        wide_out = torch.empty((total_rows, vocab), dtype=dtype, device=device)
+        h.ResidualProjection(wide_src, packed, wide_out, session=None, name="multipass")(wide_src)
+        for piece, part in zip(wide_src.split(16), wide_out.split(16), strict=True):
+            ref = torch.empty_like(part)
+            h.ResidualProjection(piece, packed, ref, session=None, name="slice")(piece)
+            assert torch.equal(part, ref)
+
+    # 4. Concurrent CUDA graphs + shared functional ResidualProjection across streams under SM load.
+    s1 = torch.cuda.Stream(device=device)
+    s2 = torch.cuda.Stream(device=device)
+    bg = torch.cuda.Stream(device=device)
+    x1 = target.new_empty((4, h.WIDTH)).normal_(generator=gen, std=0.125)
+    x2 = target.new_empty((8, h.WIDTH)).normal_(generator=gen, std=0.125)
+    y1_ref = torch.empty((4, vocab), dtype=dtype, device=device)
+    y2_ref = torch.empty((8, vocab), dtype=dtype, device=device)
+    proj = h.ResidualProjection(x1, packed, y1_ref, session=None, name="shared").functional(session=None)
+    y1_ref.copy_(proj(x1))
+    y2_ref.copy_(proj(x2))
+    torch.cuda.synchronize()
+
+    y1 = torch.empty_like(y1_ref)
+    y2 = torch.empty_like(y2_ref)
+    with torch.cuda.stream(s1):
+        y1.copy_(proj(x1))
+    with torch.cuda.stream(s2):
+        y2.copy_(proj(x2))
+    torch.cuda.synchronize()
+    g1, g2 = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g1, stream=s1):
+        y1.copy_(proj(x1))
+    with torch.cuda.graph(g2, stream=s2):
+        y2.copy_(proj(x2))
+    bg_a = torch.randn((4096, 4096), dtype=torch.bfloat16, device=device)
+    bg_b = torch.randn((4096, 4096), dtype=torch.bfloat16, device=device)
+    torch.cuda.synchronize()
+
+    for _ in range(3):
+        y1.fill_(float("nan"))
+        y2.fill_(float("nan"))
+        torch.cuda.synchronize()
+        with torch.cuda.stream(bg):
+            _ = bg_a @ bg_b
+        with torch.cuda.stream(s1):
+            g1.replay()
+        with torch.cuda.stream(s2):
+            g2.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(y1, y1_ref)
+        assert torch.equal(y2, y2_ref)

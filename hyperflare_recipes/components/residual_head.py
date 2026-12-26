@@ -7,6 +7,7 @@
 
 from dataclasses import dataclass
 from functools import cache
+from hashlib import sha256
 import math
 from pathlib import Path
 
@@ -27,9 +28,11 @@ def _build(major, minor):
     if (major, minor) not in ((12, 0), (12, 1)):
         raise ValueError("paired vocabulary projection requires SM120 or SM121")
     arch = f"{major}{minor}a"
+    source = Path(__file__).parent / "csrc/residual_head.cu"
+    digest = sha256(source.read_bytes()).hexdigest()[:16]
     load(
-        name="flare_residual_head",
-        sources=[str(Path(__file__).parent / "csrc/residual_head.cu")],
+        name=f"flare_residual_head_{arch}_{digest}",
+        sources=[str(source)],
         extra_cuda_cflags=[
             "-O3",
             "-std=c++20",
@@ -40,7 +43,7 @@ def _build(major, minor):
     )
 
     @torch.library.register_fake("flare::residual_logits")
-    def meta(source, stored, codes, scales, gain, out):
+    def meta(source, stored, codes, scales, gain, out, ticket=None):
         return None
 
 
@@ -155,5 +158,10 @@ class ResidualProjection:
         out = self.output
         if out is None:
             out = torch.empty((source.shape[0], self.args[0].shape[0]), device=source.device, dtype=self.dtype)
-        torch.ops.flare.residual_logits(source, *self.args, out)
+        if self.args[0].shape[0] == VOCAB:
+            # Full vocabulary calls each own a ticket, including concurrent graphs.
+            ticket = torch.empty((1,), device=source.device, dtype=torch.int32)
+            torch.ops.flare.residual_logits(source, *self.args, out, ticket)
+        else:
+            torch.ops.flare.residual_logits(source, *self.args, out)
         return out

@@ -10,6 +10,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
+#include <optional>
 #include <torch/library.h>
 #include <type_traits>
 
@@ -156,10 +157,16 @@ __device__ __forceinline__ uint4 ld4_na(const uint8_t *p, u64 c) {
         : "l"(p), "l"(c));
     return r;
 }
-__device__ __forceinline__ void ld8_na(const uint8_t *p, uint4 &a, uint4 &b) {
+__device__ __forceinline__ void ld8_na(const uint8_t *p, u64 c, uint4 &a, uint4 &b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    (void)c;
     asm("ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
         : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w), "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
         : "l"(p));
+#else
+    a = ld4_na(p, c);
+    b = ld4_na(p + 16, c);
+#endif
 }
 __device__ __forceinline__ u32 ld1(const uint8_t *p, u64 c) {
     u32 r;
@@ -224,16 +231,24 @@ struct Q {
     uint4 d0, d1, c;
 }; // 32 weights
 } // namespace hf
-template <typename OutT, bool Aligned32>
+__global__ void clear_ticket(hres::u32 *ticket) { *ticket = 0u; }
+
+template <typename OutT, bool Aligned32, bool Dynamic>
 __global__ __launch_bounds__(320, 1) void project(const uint8_t *x, const uint8_t *R, const uint8_t *C,
                                                   const uint8_t *S, const float *gain, OutT *out, int rows,
-                                                  long long xs, long long os) {
+                                                  long long xs, long long os, hres::u32 *ticket) {
     using namespace hf;
     constexpr int TU4 = ProjectTailBytes / 16; // 36 (320 B counts + 256 B first 128 exceptions)
     const int s = threadIdx.x, wp = s >> 5, ln = s & 31, g = ln >> 2, j = ln & 3;
-    const int GT = os / 8;
-    const int ng = (GT - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
-    if (ng <= 0)
+    const u32 GT = static_cast<u32>(os / 8);
+    __shared__ u32 q_shared[2];
+    if constexpr (Dynamic) {
+        if (s == 0)
+            q_shared[0] = atomicAdd(ticket, 3u);
+        __syncthreads();
+    }
+    const u32 q0 = Dynamic ? q_shared[0] : blockIdx.x;
+    if (q0 >= GT)
         return;
     const u64 po = pol();
     __shared__ hres::Tab tb;
@@ -263,51 +278,57 @@ __global__ __launch_bounds__(320, 1) void project(const uint8_t *x, const uint8_
 #pragma unroll
     for (int i = 0; i < SharedFragments; i++)
         shared_x[320 * i + s] = make_uint4(X[i][0], X[i][1], X[i][2], X[i][3]);
-    auto tok = [&](int G, int i) {
-        const int q = (int)blockIdx.x + G * (int)gridDim.x;
-        return (q >> 4) * 128 + (q & 15) * 2 + (i & 1) + (i >> 1) * 32;
+    // A sharded vocabulary walks blockIdx.x + n * gridDim.x. Clamp
+    // speculative reads to the last group assigned to this CTA.
+    const u32 stride = Dynamic ? 1u : gridDim.x;
+    const u32 last = Dynamic ? GT - 1u : q0 + (GT - 1u - q0) / stride * stride;
+    auto tok = [&](u32 q, int i) -> long long {
+        const u32 qc = q < GT ? q : last;
+        return static_cast<long long>((qc >> 4) * 128u + (qc & 15u) * 2u +
+                                      static_cast<u32>((i & 1) + (i >> 1) * 32));
     };
-    auto rd = [&](int G, int h, Q &q) {
-        const long long t = tok(G < ng ? G : ng - 1, g);
+    auto rd = [&](u32 q, int h, Q &u) {
+        const long long t = tok(q, g);
         const uint8_t *p = R + t * ROW + c0 + h * 32;
         if constexpr (Aligned32) {
-            ld8_na(p, q.d0, q.d1);
+            ld8_na(p, po, u.d0, u.d1);
         } else {
-            q.d0 = ld4_na(p, po);
-            q.d1 = ld4_na(p + 16, po);
+            u.d0 = ld4_na(p, po);
+            u.d1 = ld4_na(p + 16, po);
         }
-        q.c = ld4_na(C + t * 2560 + (c0 >> 1) + h * 16, po);
+        u.c = ld4_na(C + t * 2560 + (c0 >> 1) + h * 16, po);
     };
-    auto rs = [&](int G, u32 &a, u32 &b) {
-        const long long t = tok(G < ng ? G : ng - 1, g);
+    auto rs = [&](u32 q, u32 &a, u32 &b) {
+        const long long t = tok(q, g);
         const uint8_t *p = S + (t >> 7) * 40960 + (t & 31) * 16 + ((t >> 5) & 3) * 4 + (c0 >> 6) * 512;
         a = ld1_na(p, po);
         b = ld1_na(p + 512, po);
     };
     const int ti = s / TU4, tj = s % TU4;
-    auto rt = [&](int G) -> uint4 {
+    auto rt = [&](u32 q) -> uint4 {
         if (ti < 8)
-            return ld4_na(R + (long long)tok(G < ng ? G : ng - 1, ti) * ROW + 5120 + tj * 16, po);
+            return ld4_na(R + tok(q, ti) * ROW + 5120 + tj * 16, po);
         return make_uint4(0, 0, 0, 0);
     };
-    auto wt = [&](int G, uint4 v) {
+    auto wt = [&](int buf, uint4 v) {
         if (ti < 8)
-            *reinterpret_cast<uint4 *>(&tail[G & 1][ti][tj * 16]) = v;
+            *reinterpret_cast<uint4 *>(&tail[buf & 1][ti][tj * 16]) = v;
     };
+    u32 cq0 = q0, cq1 = q0 + stride, cq2 = q0 + 2 * stride;
     Q A, B;
     u32 sa0, sa1, sb0, sb1;
-    rd(0, 0, A);
-    rd(0, 1, B);
-    rs(0, sa0, sa1);
-    rs(1, sb0, sb1);
-    uint4 tp = rt(0);
+    rd(cq0, 0, A);
+    rd(cq0, 1, B);
+    rs(cq0, sa0, sa1);
+    rs(cq1, sb0, sb1);
+    uint4 tp = rt(cq0);
     wt(0, tp);
-    tp = rt(1);
+    tp = rt(cq1);
     __syncthreads();
-    auto step = [&](int G, u32 &z0, u32 &z1) {
+    auto step = [&](int iter, u32 cur, u32 nxt, u32 nxt2, u32 &z0, u32 &z1) {
         float m0 = 0, m1 = 0, m2 = 0, m3 = 0;
-        const uint8_t *r_row = R + (long long)tok(G, g) * ROW;
-        const u32 tl = ta + ((G & 1) * 8 + g) * ProjectTailBytes;
+        const uint8_t *r_row = R + tok(cur, g) * ROW;
+        const u32 tl = ta + ((iter & 1) * 8 + g) * ProjectTailBytes;
         u32 idx_e = lds8(tl + (c0 >> 4));
 #pragma unroll
         for (int h = 0; h < 4; h++) {
@@ -338,18 +359,24 @@ __global__ __launch_bounds__(320, 1) void project(const uint8_t *x, const uint8_
                 }
             }
             if (h < 2)
-                rd(G, h + 2, u);
+                rd(cur, h + 2, u);
             else
-                rd(G + 1, h - 2, u);
+                rd(nxt, h - 2, u);
         } // the next 32 weights into the registers that have just become free
-        rs(G + 2, z0, z1);
-        float *o = red[G & 1][wp];
+        rs(nxt2, z0, z1);
+        float *o = red[iter & 1][wp];
         o[g * 8 + 2 * j] = m0;
         o[g * 8 + 2 * j + 1] = m1;
         o[(g + 8) * 8 + 2 * j] = m2;
         o[(g + 8) * 8 + 2 * j + 1] = m3; // [row][token of the eight]
-        wt(G + 1, tp);
-        tp = rt(G + 2);
+        wt(iter + 1, tp);
+        tp = rt(nxt2);
+        // Each CTA runs independently with no inter-block barrier, so any resident
+        // block count (>= 1) completes the full vocabulary partition without deadlock.
+        if constexpr (Dynamic) {
+            if (s == 0)
+                q_shared[(iter + 1) & 1] = (nxt2 < GT) ? atomicAdd(ticket, 1u) : GT;
+        }
         __syncthreads();
         if (s >= 64 && s < 192) {
             const int i = s - 64, r = i >> 3;
@@ -357,22 +384,28 @@ __global__ __launch_bounds__(320, 1) void project(const uint8_t *x, const uint8_
                 float v = 0;
 #pragma unroll
                 for (int q = 0; q < 10; q++)
-                    v = add_(v, red[G & 1][q][i]);
+                    v = add_(v, red[iter & 1][q][i]);
                 if constexpr (std::is_same_v<OutT, __nv_bfloat16>)
-                    out[r * os + tok(G, i & 7)] = __float2bfloat16_rn(v);
+                    out[r * os + tok(cur, i & 7)] = __float2bfloat16_rn(v);
                 else
-                    out[r * os + tok(G, i & 7)] = v;
+                    out[r * os + tok(cur, i & 7)] = v;
             }
         }
     };
+    int iter = 0;
 #pragma unroll 1
-    for (int G = 0; G < ng; G++) {
-        step(G, sa0, sa1);
+    while (cq0 < GT) {
+        step(iter, cq0, cq1, cq2, sa0, sa1);
+        const u32 cq3 = Dynamic ? q_shared[(iter + 1) & 1] : cq2 + stride;
+        cq0 = cq1;
+        cq1 = cq2;
+        cq2 = cq3;
         u32 u = sa0, v = sa1;
         sa0 = sb0;
         sa1 = sb1;
         sb0 = u;
         sb1 = v;
+        iter++;
     }
 }
 
@@ -615,8 +648,24 @@ std::tuple<Tensor, Tensor> pack(const Tensor &target, const Tensor &codes, const
     return {stored, counts};
 }
 
+// The source may have padding between rows. A general overlap check can
+// return TooHard for such a view. The writer occupies one contiguous span.
+bool overlaps_source(const Tensor &writer, const Tensor &source) {
+    const auto dst = reinterpret_cast<uintptr_t>(writer.data_ptr());
+    const auto src = reinterpret_cast<uintptr_t>(source.data_ptr());
+    if (dst <= src)
+        return src - dst < writer.nbytes();
+    const auto stride = uintptr_t(source.stride(0)) * sizeof(uint16_t);
+    const auto row = (dst - src) / stride;
+    const auto rows = uintptr_t(source.size(0));
+    if (row >= rows)
+        return false;
+    const auto offset = (dst - src) % stride;
+    return offset < K * sizeof(uint16_t) || (row + 1 < rows && writer.nbytes() > stride - offset);
+}
+
 void run(const Tensor &source, const Tensor &stored, const Tensor &codes, const Tensor &scales,
-         const Tensor &gain, Tensor out) {
+         const Tensor &gain, Tensor out, const std::optional<Tensor> &ticket = std::nullopt) {
     c10::cuda::CUDAGuard guard(codes.device());
     const int V = validate(codes, scales, gain);
     TORCH_CHECK(stored.device() == codes.device() && stored.is_contiguous() &&
@@ -632,10 +681,22 @@ void run(const Tensor &source, const Tensor &stored, const Tensor &codes, const 
                     (out.scalar_type() == at::kFloat || out.scalar_type() == at::kBFloat16) &&
                     out.is_contiguous() && out.sizes() == at::IntArrayRef({source.size(0), V}),
                 "expected contiguous FP32 or BF16 logits");
-    for (const Tensor *input : {&source, &stored, &codes, &scales, &gain})
+    TORCH_CHECK(!overlaps_source(out, source), "logits overlap the source");
+    for (const Tensor *input : {&stored, &codes, &scales, &gain})
         at::assert_no_overlap(out, *input);
+    if (ticket.has_value()) {
+        const Tensor &tk = *ticket;
+        TORCH_CHECK(tk.device() == codes.device() && tk.is_contiguous() && tk.scalar_type() == at::kInt &&
+                        tk.numel() == 1 && (uintptr_t)tk.data_ptr() % 4 == 0,
+                    "expected a contiguous 4-byte aligned int32 ticket scalar");
+        at::assert_no_overlap(out, tk);
+        TORCH_CHECK(!overlaps_source(tk, source), "ticket overlaps the source");
+        for (const Tensor *input : {&stored, &codes, &scales, &gain})
+            at::assert_no_overlap(tk, *input);
+    }
     auto stream = c10::cuda::getCurrentCUDAStream();
-    int blocks = at::cuda::getDeviceProperties(codes.get_device())->multiProcessorCount;
+    const int blocks = std::min(at::cuda::getDeviceProperties(codes.get_device())->multiProcessorCount, V / 8);
+    Tensor fallback_ticket;
     for (int64_t first = 0; first < source.size(0); first += 64) {
         int rows = std::min<int64_t>(64, source.size(0) - first);
         const auto *src = reinterpret_cast<const uint8_t *>(source.data_ptr()) + first * source.stride(0) * 2;
@@ -646,10 +707,26 @@ void run(const Tensor &source, const Tensor &stored, const Tensor &codes, const 
             if (rows <= 16) {
                 constexpr int smem = hf::SharedFragments * P * sizeof(uint4);
                 using OutT = std::remove_pointer_t<decltype(dst)>;
-                auto kernel = ((uintptr_t)r % 32 == 0) ? project<OutT, true> : project<OutT, false>;
-                C10_CUDA_CHECK(
-                    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-                kernel<<<blocks, P, smem, stream>>>(src, r, c, s, g, dst, rows, source.stride(0), V);
+                auto launch_small = [&]<bool Dynamic>() {
+                    auto kernel = ((uintptr_t)r % 32 == 0) ? project<OutT, true, Dynamic>
+                                                           : project<OutT, false, Dynamic>;
+                    C10_CUDA_CHECK(
+                        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+                    hres::u32 *tk = nullptr;
+                    if constexpr (Dynamic) {
+                        if (!ticket.has_value() && !fallback_ticket.defined())
+                            fallback_ticket = at::empty({1}, codes.options().dtype(at::kInt));
+                        tk = reinterpret_cast<hres::u32 *>(
+                            (ticket.has_value() ? *ticket : fallback_ticket).data_ptr<int>());
+                        clear_ticket<<<1, 1, 0, stream>>>(tk);
+                        C10_CUDA_KERNEL_LAUNCH_CHECK();
+                    }
+                    kernel<<<blocks, P, smem, stream>>>(src, r, c, s, g, dst, rows, source.stride(0), V, tk);
+                };
+                if (V == hres::V)
+                    launch_small.template operator()<true>();
+                else
+                    launch_small.template operator()<false>();
             } else {
                 constexpr int smem = sizeof(Tab) + 64 * (ROW - K) + 16 * 1024;
                 using OutT = std::remove_pointer_t<decltype(dst)>;
@@ -669,7 +746,7 @@ void run(const Tensor &source, const Tensor &stored, const Tensor &codes, const 
 TORCH_LIBRARY_FRAGMENT(flare, m) {
     m.def("pack_head(Tensor target, Tensor codes, Tensor scales, Tensor gain) -> (Tensor,Tensor)");
     m.def("residual_logits(Tensor source, Tensor stored, Tensor codes, Tensor scales, Tensor gain, "
-          "Tensor(a!) out) -> ()");
+          "Tensor(a!) out, Tensor(b!)? ticket=None) -> ()");
 }
 TORCH_LIBRARY_IMPL(flare, CUDA, m) {
     m.impl("pack_head", pack);
