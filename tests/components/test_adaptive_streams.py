@@ -86,9 +86,43 @@ def _exercise():
     reserve()(totals)
     assert counts[32768] == 1 and counts[2] == 1 and counts[0] == 2
     assert (draft.offset - (1 << 61)).tolist() == draft.rng.target_offset.tolist() == [i * STREAM_SPAN for i in (1, 1, 1, 2)]
-    draft.weights.shard.world_size = 2
+    draft.weights.shard.world_size = 3
     with pytest.raises(ValueError, match="TP1"):
         reserve()
+    draft.weights.shard.world_size = 2
+    totals[0, 4:] = torch.tensor([2., 1., 2., 2.])
+    # Rank agreement rejects partial participation and errors on either GPU.
+    totals[0, 2] = 1.
+    keys.zero_()
+    observed = []
+    for _ in range(2):
+        counts.zero_()
+        draft.offset.zero_()
+        draft.rng.target_offset.zero_()
+        reserve()(totals)
+        _agree[(1,)](totals, errors, rejected, 2, True, 4)
+        assert errors.tolist() == [0, 8, 8, 0]
+        assert counts[0] == counts.sum() == 2
+        assert draft.rng.target_offset.tolist() == [STREAM_SPAN, 0, 0, STREAM_SPAN * 2]
+        observed.append(draft.offset.tolist())
+    assert observed[0] == observed[1]
+
+
+@pytest.mark.parametrize(("world", "slabs", "vp", "priced", "expected"), [
+    (1, True, True, False, False), (1, True, True, True, True),
+    (2, True, True, False, True), (2, False, True, False, False),
+    (2, True, False, False, False), (3, True, True, False, False),
+])
+def test_stream_profiles(world, slabs, vp, priced, expected):
+    from hyperflare_recipes.recipes.deepseek41.bootstrap import _uses_speculative_streams
+
+    params = SimpleNamespace(draft_adaptive_pricing=priced, tiered_moe_offload=SimpleNamespace(cross_layer_slabs=slabs))
+    config = SimpleNamespace(parameters=params, draft_tokens=7, vocabulary_parallel_sampling=vp,
+                             is_dfly2=False, devices=tuple(range(world)))
+    assert _uses_speculative_streams(config) is expected
+    if world == 2:
+        config.draft_tokens = 0
+        assert not _uses_speculative_streams(config)
 
 
 def _scalar_drafts():
