@@ -129,7 +129,8 @@ __device__ __forceinline__ void hrow16(const HeadRes &h, u32 token, int piece, u
 namespace hf {
 
 using hres::u32;
-constexpr int V = hres::V, ROW = hres::ROW, SharedFragments = 14;
+constexpr int V = hres::V, ROW = hres::ROW, SharedFragments = 11,
+              ProjectTailExceptions = 128, ProjectTailBytes = 320 + 2 * ProjectTailExceptions;
 typedef unsigned long long u64;
 __device__ __forceinline__ float add_(float a, float b) {
     float r;
@@ -148,9 +149,31 @@ __device__ __forceinline__ uint4 ld4(const uint8_t *p, u64 c) {
         : "l"(p), "l"(c));
     return r;
 }
+__device__ __forceinline__ uint4 ld4_na(const uint8_t *p, u64 c) {
+    uint4 r;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.b32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+        : "l"(p), "l"(c));
+    return r;
+}
+__device__ __forceinline__ void ld8_na(const uint8_t *p, uint4 &a, uint4 &b) {
+    asm("ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=r"(a.x), "=r"(a.y), "=r"(a.z), "=r"(a.w), "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
+        : "l"(p));
+}
 __device__ __forceinline__ u32 ld1(const uint8_t *p, u64 c) {
     u32 r;
     asm("ld.global.nc.L2::cache_hint.b32 %0, [%1], %2;" : "=r"(r) : "l"(p), "l"(c));
+    return r;
+}
+__device__ __forceinline__ u32 ld1_na(const uint8_t *p, u64 c) {
+    u32 r;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.b32 %0, [%1], %2;" : "=r"(r) : "l"(p), "l"(c));
+    return r;
+}
+__device__ __forceinline__ u32 ldg_u16(const uint8_t *p) {
+    u32 r;
+    asm("ld.global.nc.u16 %0, [%1];" : "=r"(r) : "l"(p));
     return r;
 }
 __device__ __forceinline__ uint4 lx4(const uint8_t *p) {
@@ -180,15 +203,33 @@ __device__ __forceinline__ void fix(u32 z, u32 &e, u32 last, u32 &a, u32 &b) {
         y &= y - 1;
     }
 }
+__device__ __forceinline__ void fix_hybrid(u32 z, u32 &idx, u32 oe_smem, const uint8_t *r_row, u32 &a,
+                                           u32 &b) {
+    u32 x = lds16(oe_smem + 2 * min(idx, static_cast<u32>(ProjectTailExceptions - 1)));
+    if (__builtin_expect(z != 0u && idx >= static_cast<u32>(ProjectTailExceptions), 0))
+        x = ldg_u16(r_row + hres::OE + 2 * min(idx, static_cast<u32>(hres::NE - 1)));
+    hres::put(z, hres::prmt(x, x, 0x1010u), a, b);
+    u32 y = z & (z - 1), f = idx;
+    idx += __popc(z);
+    while (y) {
+        f++;
+        const u32 cur = min(f, static_cast<u32>(hres::NE - 1));
+        x = (cur < static_cast<u32>(ProjectTailExceptions)) ? lds16(oe_smem + 2 * cur)
+                                                            : ldg_u16(r_row + hres::OE + 2 * cur);
+        hres::put(y, hres::prmt(x, x, 0x1010u), a, b);
+        y &= y - 1;
+    }
+}
 struct Q {
     uint4 d0, d1, c;
 }; // 32 weights
 } // namespace hf
-template <typename OutT>
+template <typename OutT, bool Aligned32>
 __global__ __launch_bounds__(320, 1) void project(const uint8_t *x, const uint8_t *R, const uint8_t *C,
                                                   const uint8_t *S, const float *gain, OutT *out, int rows,
                                                   long long xs, long long os) {
     using namespace hf;
+    constexpr int TU4 = ProjectTailBytes / 16; // 36 (320 B counts + 256 B first 128 exceptions)
     const int s = threadIdx.x, wp = s >> 5, ln = s & 31, g = ln >> 2, j = ln & 3;
     const int GT = os / 8;
     const int ng = (GT - (int)blockIdx.x + (int)gridDim.x - 1) / (int)gridDim.x;
@@ -197,7 +238,7 @@ __global__ __launch_bounds__(320, 1) void project(const uint8_t *x, const uint8_
     const u64 po = pol();
     __shared__ hres::Tab tb;
     __shared__ float red[2][10][128];
-    __shared__ __align__(16) u32 tail[2][8][160];
+    __shared__ __align__(16) uint8_t tail[2][8][ProjectTailBytes];
     hres::tab(tb, *gain, s, 320);
     const u32 ta = (u32)__cvta_generic_to_shared(&tail[0][0][0]), tt = (u32)__cvta_generic_to_shared(&tb);
     const int c0 = wp * 512 + j * 128;
@@ -229,21 +270,30 @@ __global__ __launch_bounds__(320, 1) void project(const uint8_t *x, const uint8_
     auto rd = [&](int G, int h, Q &q) {
         const long long t = tok(G < ng ? G : ng - 1, g);
         const uint8_t *p = R + t * ROW + c0 + h * 32;
-        q.d0 = ld4(p, po);
-        q.d1 = ld4(p + 16, po);
-        q.c = ld4(C + t * 2560 + (c0 >> 1) + h * 16, po);
+        if constexpr (Aligned32) {
+            ld8_na(p, q.d0, q.d1);
+        } else {
+            q.d0 = ld4_na(p, po);
+            q.d1 = ld4_na(p + 16, po);
+        }
+        q.c = ld4_na(C + t * 2560 + (c0 >> 1) + h * 16, po);
     };
     auto rs = [&](int G, u32 &a, u32 &b) {
         const long long t = tok(G < ng ? G : ng - 1, g);
         const uint8_t *p = S + (t >> 7) * 40960 + (t & 31) * 16 + ((t >> 5) & 3) * 4 + (c0 >> 6) * 512;
-        a = ld1(p, po);
-        b = ld1(p + 512, po);
+        a = ld1_na(p, po);
+        b = ld1_na(p + 512, po);
     };
-    const int ti = s / 40, tj = s % 40;
-    auto rt = [&](int G) {
-        return ld4(R + (long long)tok(G < ng ? G : ng - 1, ti) * ROW + 5120 + tj * 16, po);
+    const int ti = s / TU4, tj = s % TU4;
+    auto rt = [&](int G) -> uint4 {
+        if (ti < 8)
+            return ld4_na(R + (long long)tok(G < ng ? G : ng - 1, ti) * ROW + 5120 + tj * 16, po);
+        return make_uint4(0, 0, 0, 0);
     };
-    auto wt = [&](int G, uint4 v) { *(uint4 *)&tail[G & 1][ti][4 * tj] = v; };
+    auto wt = [&](int G, uint4 v) {
+        if (ti < 8)
+            *reinterpret_cast<uint4 *>(&tail[G & 1][ti][tj * 16]) = v;
+    };
     Q A, B;
     u32 sa0, sa1, sb0, sb1;
     rd(0, 0, A);
@@ -256,8 +306,9 @@ __global__ __launch_bounds__(320, 1) void project(const uint8_t *x, const uint8_
     __syncthreads();
     auto step = [&](int G, u32 &z0, u32 &z1) {
         float m0 = 0, m1 = 0, m2 = 0, m3 = 0;
-        const u32 tl = ta + ((G & 1) * 8 + g) * 640;
-        u32 e = tl + 320 + 2 * lds8(tl + (c0 >> 4));
+        const uint8_t *r_row = R + (long long)tok(G, g) * ROW;
+        const u32 tl = ta + ((G & 1) * 8 + g) * ProjectTailBytes;
+        u32 idx_e = lds8(tl + (c0 >> 4));
 #pragma unroll
         for (int h = 0; h < 4; h++) {
             Q &u = h & 1 ? B : A;
@@ -275,10 +326,11 @@ __global__ __launch_bounds__(320, 1) void project(const uint8_t *x, const uint8_
                     u32 a, b;
                     const int i = p * 4 + q;
                     hres::four(dd[i], i & 1 ? cc[i >> 1] >> 16 : cc[i >> 1], t, a, b);
-                    fix(hres::flags(dd[i]), e, tl + 638, a, b);
+                    fix_hybrid(hres::flags(dd[i]), idx_e, tl + 320, r_row, a, b);
                     const int f = h * 8 + i;
-                    const uint4 xx = f < SharedFragments ? shared_x[320 * f + s]
-                                                        : make_uint4(X[f][0], X[f][1], X[f][2], X[f][3]);
+                    const uint4 xx = f < SharedFragments
+                                         ? shared_x[320 * f + s]
+                                         : make_uint4(X[f][0], X[f][1], X[f][2], X[f][3]);
                     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, "
                         "{%8,%9}, {%0,%1,%2,%3};"
                         : "+f"(m0), "+f"(m1), "+f"(m2), "+f"(m3)
@@ -594,9 +646,10 @@ void run(const Tensor &source, const Tensor &stored, const Tensor &codes, const 
             if (rows <= 16) {
                 constexpr int smem = hf::SharedFragments * P * sizeof(uint4);
                 using OutT = std::remove_pointer_t<decltype(dst)>;
+                auto kernel = ((uintptr_t)r % 32 == 0) ? project<OutT, true> : project<OutT, false>;
                 C10_CUDA_CHECK(
-                    cudaFuncSetAttribute(project<OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
-                project<<<blocks, P, smem, stream>>>(src, r, c, s, g, dst, rows, source.stride(0), V);
+                    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+                kernel<<<blocks, P, smem, stream>>>(src, r, c, s, g, dst, rows, source.stride(0), V);
             } else {
                 constexpr int smem = sizeof(Tab) + 64 * (ROW - K) + 16 * 1024;
                 using OutT = std::remove_pointer_t<decltype(dst)>;
