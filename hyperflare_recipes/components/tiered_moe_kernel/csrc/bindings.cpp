@@ -2,6 +2,36 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "kernels_decl.cuh"
+#include "prefill_workspace.cuh"
+
+namespace {
+thread_local tiered_moe::CaptureWindow workspace;
+
+void begin_workspace(const torch::Tensor& storage, int64_t used) {
+    TORCH_CHECK(!workspace.base && storage.is_cuda() && storage.is_contiguous()
+                && storage.scalar_type() == torch::kUInt8 && storage.dim() == 1
+                && storage.numel() > 0 && used >= 0 && used <= storage.numel()
+                && !(used % 512) && !(reinterpret_cast<uintptr_t>(storage.data_ptr()) % 512),
+                "invalid or nested prefill workspace");
+    workspace = {reinterpret_cast<uintptr_t>(storage.data_ptr()), static_cast<size_t>(storage.numel()),
+                 static_cast<size_t>(used), storage.get_device(), false};
+}
+
+int64_t end_workspace() {
+    const auto previous = workspace;
+    workspace = {};
+    TORCH_CHECK(previous.base && !previous.failed, "prefill capture exceeded the expert workspace");
+    return static_cast<int64_t>(previous.used);
+}
+}  // namespace
+
+// Only the private prefill MemPool uses this allocator. The external device
+// region owns the storage for the entire lifetime of the exported graphs.
+extern "C" C10_EXPORT void* flare_prefill_allocate(size_t bytes, int device, void*) {
+    return workspace.take(bytes, device);
+}
+extern "C" C10_EXPORT void flare_prefill_free(void*, size_t, int, void*) {}
+
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("tiered_moe_idle_refill", &tiered_moe::tiered_moe_idle_refill,
@@ -16,6 +46,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("w13"), py::arg("w2"), py::arg("table"), py::arg("layer"), py::arg("resident") = c10::nullopt);
     m.def("tiered_moe_check_backing", &tiered_moe::tiered_moe_check_backing);
     m.def("split_p8_routes", &tiered_moe::split_p8_routes);
+    m.def("begin_workspace", &begin_workspace);
+    m.def("end_workspace", &end_workspace);
+    m.def("stream_release_prefix", &tiered_moe::stream_release_prefix);
     m.def("stream_drain", &tiered_moe::stream_drain);
     m.def("stream_copy", &tiered_moe::stream_copy);
     m.def("stream_groups", &tiered_moe::stream_groups);

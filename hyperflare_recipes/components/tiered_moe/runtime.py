@@ -514,6 +514,10 @@ class TieredMoeRuntime:
         # 1. Runtime-sized DEVICE_POOL (back only prep capacity during capture so oversized models export on 1 GPU).
         # Cap the virtual reservation to at most 192 GiB (and 1/4 of the rank's core VMM window)
         # so multi-hundred-GiB TP1 expert pools leave headroom for ContinuationPool dynamic regions.
+        if config.prefill_workspace and (
+            core_storage is None or not self.is_trellis_p8 or packer.draft_layers or self.atoms_per_expert not in (0, 1)
+        ):
+            raise ValueError("the prefill workspace requires an exported single-extent TrellisMX target")
         if self.has_size_classes:
             assert isinstance(self.layout, SizeClassLayout)
             self.slab_bytes = 0
@@ -535,6 +539,10 @@ class TieredMoeRuntime:
             )
             if self.lease is not None:
                 prep_units = max(prep_units, (self.lease.end + unit_bytes - 1) // unit_bytes)
+            if config.prefill_workspace:
+                from .prefill_workspace import pool_bounds
+
+                prep_units, max_units = pool_bounds(config, self.layout, unit_bytes, prep_units, max_units)
             pool_shape = (prep_units, unit_bytes)
             pool_units = prep_units
             pool_maximum = max_units
@@ -1016,6 +1024,10 @@ class TieredMoeRuntime:
             self.stream_handle, self._prefetch_stream_raw = _create_dedicated_stream(self.device)
         else:
             self.stream_handle, self._prefetch_stream_raw = 0, None
+        if config.prefill_workspace:
+            from .prefill_workspace import PrefillWorkspace
+
+            core_storage.register_capture_workspace(PrefillWorkspace(self))
         self._init_graph: Any = None
         self._closed = False
 
@@ -2039,6 +2051,7 @@ class TieredMoeAttachment:
             window_eviction=getattr(params, "window_eviction", False),
             cross_layer_slabs=getattr(params, "cross_layer_slabs", False),
             derived_scales=getattr(params, "derived_scales", False),
+            prefill_workspace=getattr(params, "prefill_workspace", False),
             reuse_bypass_slots=getattr(params, "reuse_bypass_slots", False),
             saved_victims=getattr(params, "saved_victims", False),
         )
@@ -2075,6 +2088,7 @@ class TieredMoeAttachment:
                 )
         flags = (
             "idle_refill", "cross_layer_slabs", "reuse_bypass_slots", "derived_scales", "saved_victims",
+            "prefill_workspace",
             "decayed_eviction", "decayed_admission", "request_before_shared",
             "defer_shared_launch", "defer_predict_join", "resident_first", "concurrent_wait",
             "fuse_trellis_experts", "single_pass_trellis_experts",

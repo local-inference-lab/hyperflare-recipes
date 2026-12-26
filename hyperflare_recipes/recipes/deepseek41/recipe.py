@@ -426,6 +426,15 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         default_label="off",
         help="wait for transfers and unpack weights alongside the resident TrellisMX projection",
     )
+    prefill_workspace: bool = param(
+        False,
+        flag="--offload-prefill-workspace",
+        manifest_key="offload_prefill_workspace",
+        dict_key="offload_prefill_workspace",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="off",
+        help="use part of the cross-layer expert pool for large TrellisMX prefill graphs",
+    )
     derived_scales: bool = param(
         False,
         flag="--offload-derived-scales",
@@ -463,7 +472,7 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
         for field in (
             "request_before_shared", "defer_shared_launch", "defer_predict_join", "resident_first", "concurrent_wait",
             "fuse_trellis_experts", "single_pass_trellis_experts", "window_eviction", "cross_layer_slabs",
-            "reuse_bypass_slots", "derived_scales", "saved_victims",
+            "reuse_bypass_slots", "derived_scales", "saved_victims", "prefill_workspace",
         ):
             if type(getattr(self, field)) is not bool:
                 raise TypeError(f"{field} must be a boolean")
@@ -478,6 +487,8 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
                 "--offload-early-router requires TP1 or TP2 --offload-cross-layer-slabs, "
                 "--offload-predictor router and --offload-defer-predict-join"
             )
+        if self.prefill_workspace and not (self.cross_layer_slabs and self.derived_scales and self.saved_victims):
+            raise UsageError("--offload-prefill-workspace requires cross-layer slabs, derived scales and saved victims")
         if self.derived_scales and not (self.fuse_trellis_experts and self.cross_layer_slabs):
             raise UsageError("--offload-derived-scales requires --fuse-trellis-experts and --offload-cross-layer-slabs")
         if self.reuse_bypass_slots and not self.cross_layer_slabs:
@@ -535,6 +546,8 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
                 args.append("--offload-saved-victims")
             if self.derived_scales:
                 args.append("--offload-derived-scales")
+            if self.prefill_workspace:
+                args.append("--offload-prefill-workspace")
         if self.enabled and self.window_eviction:
             args.append("--offload-window-eviction")
         if self.enabled and self.fuse_trellis_experts:
@@ -569,13 +582,13 @@ class _DeepSeek41OffloadParameters(_RefillParameters):
             group=replace(
                 resident.group, request_before_shared=False, prefetch_policy="adaptive", router_threshold=1.1,
                 resident_first=False, concurrent_wait=False, defer_predict_join=False, defer_shared_launch=False,
-                derived_scales=False,
+                derived_scales=False, prefill_workspace=False,
                 fuse_trellis_experts=False, single_pass_trellis_experts=False, window_eviction=False,
             ),
             strip_flags=(
                 *resident.strip_flags, "--offload-request-before-shared", "--offload-prefetch-policy",
                 "--offload-router-threshold", "--offload-defer-shared-launch",
-                "--offload-derived-scales",
+                "--offload-derived-scales", "--offload-prefill-workspace",
                 "--offload-resident-first", "--offload-concurrent-wait", "--offload-defer-predict-join",
                 "--fuse-trellis-experts", "--single-pass-trellis-experts", "--offload-window-eviction",
             ),
@@ -1447,6 +1460,10 @@ class DeepSeek41Parameters(RecipeParameters):
         self.offload_decode_tokens(world_size=context.world_size, trellismx=None)
         if self.tiered_moe_offload.cross_layer_slabs and self.tensor_parallel not in (None, 1, 2):
             raise UsageError("--offload-cross-layer-slabs requires TP1 or TP2")
+        if self.tiered_moe_offload.prefill_workspace and (
+            self.offload_draft_experts is not None or self.prefill_tile or self.multi_host
+        ):
+            raise UsageError("--offload-prefill-workspace requires a local export without tiered draft or prefill tiling")
         if self.tiered_moe_offload.early_router and self.multi_host:
             raise UsageError("--offload-early-router requires both TP2 ranks on one host")
         if self.offload_miss_slots is not None or self.offload_draft_experts is not None:
@@ -1989,6 +2006,8 @@ class DeepSeek41Parameters(RecipeParameters):
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
         entries = super().manifest_parameters(context)
+        if not self.tiered_moe_offload.prefill_workspace:
+            entries = [entry for entry in entries if entry[0] != "offload_prefill_workspace"]
         if self.pinned_draft_ids is not None:
             profile = {str(i): [e % 128 for e in self.pinned_draft_ids if e // 128 == i] for i in range(3)}
             encoded = json.dumps(profile, separators=(",", ":"))

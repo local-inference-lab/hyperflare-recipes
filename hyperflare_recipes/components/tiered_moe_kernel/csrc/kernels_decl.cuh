@@ -56,6 +56,11 @@ inline void prematerialize_kernels_once(std::atomic<uint64_t>& loaded_mask, Kern
     }
 }
 
+void stream_release_prefix(
+    torch::Tensor meta, torch::Tensor offsets, torch::Tensor slabs, int64_t end,
+    torch::Tensor resident, torch::Tensor transfer, torch::Tensor passing, torch::Tensor commands,
+    torch::Tensor owner, torch::Tensor used, torch::Tensor pin, torch::Tensor ticket, torch::Tensor cookie,
+    torch::Tensor count, torch::Tensor unpack);
 void stream_drain(torch::Tensor control, torch::Tensor dev_comp, torch::Tensor expected, torch::Tensor directory);
 void stream_copy(torch::Tensor dst, torch::Tensor src, torch::Tensor status, torch::Tensor directory);
 void stream_groups(

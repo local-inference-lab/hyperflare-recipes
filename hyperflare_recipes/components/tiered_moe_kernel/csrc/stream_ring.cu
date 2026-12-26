@@ -4,6 +4,8 @@
 #include "abi_ring.cuh"
 #include "kernels_decl.cuh"
 #include "stream_ring.cuh"
+#include "prefill_workspace.cuh"
+#include "rate_slabs.cuh"
 
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_bf16.h>
@@ -34,6 +36,24 @@ __global__ void drain_transfers(
     uint64_t* comp = completions_ptr(hdr, dev_comp);
     for (int64_t i = blockIdx.x * blockDim.x + threadIdx.x; i < capacity; i += blockDim.x * gridDim.x) {
         if (expected[i] && !wait_cookie(hdr, comp, i, expected[i], device)) __trap();
+    }
+}
+
+// stream_drain completes both transfer partitions before this kernel.
+// Tiled prefill only writes bypass slots, so an empty slot stays empty
+// until the next decode issues a new load.
+__global__ void release_prefix(
+    PrefillRange range, const int64_t* meta, const int64_t* offsets, RateSlabs slabs,
+    int32_t* resident, int32_t* transfer, int32_t* passing, uint8_t* commands,
+    int32_t* owner, uint64_t* used, uint64_t* pin, int32_t* ticket, uint64_t* cookie,
+    uint8_t* count, uint8_t* unpack
+) {
+    if (!meta[0]) return;
+    if (!range.valid(meta, offsets)) __trap();
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < range.experts) {
+        range.forget(index, meta[5], offsets, resident, transfer, passing, commands, owner, slabs.owner_base,
+                     slabs.generation, used, pin, ticket, cookie, count, unpack);
     }
 }
 
@@ -179,6 +199,31 @@ void stream_drain(torch::Tensor control, torch::Tensor dev_comp, torch::Tensor e
         reinterpret_cast<uint64_t*>(dev_comp.data_ptr<int64_t>()),
         reinterpret_cast<const uint64_t*>(expected.data_ptr<int64_t>()),
         directory.data_ptr<int64_t>(), expected.numel());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void stream_release_prefix(
+    torch::Tensor meta, torch::Tensor offsets, torch::Tensor slabs, int64_t end,
+    torch::Tensor resident, torch::Tensor transfer, torch::Tensor passing, torch::Tensor commands,
+    torch::Tensor owner, torch::Tensor used, torch::Tensor pin, torch::Tensor ticket, torch::Tensor cookie,
+    torch::Tensor count, torch::Tensor unpack) {
+    check_storage(meta, {&offsets, &slabs, &resident, &transfer, &passing, &commands,
+                         &owner, &used, &pin, &ticket, &cookie, &count, &unpack});
+    const auto n = resident.numel();
+    TORCH_CHECK(meta.numel() >= 13 && end > 0 && n == 40 * kExperts,
+                "invalid prefill workspace dimensions");
+    for (const auto* vector : {&offsets, &transfer, &passing, &commands, &owner, &used,
+                               &pin, &ticket, &cookie, &count, &unpack}) {
+        TORCH_CHECK(vector->numel() == n, "prefill workspace directory length mismatch");
+    }
+    auto rates = RateSlabs::bind(slabs, resident);
+    release_prefix<<<(n + 255) / 256, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(
+        {end, n}, meta.data_ptr<int64_t>(), offsets.data_ptr<int64_t>(), rates,
+        resident.data_ptr<int32_t>(), transfer.data_ptr<int32_t>(), passing.data_ptr<int32_t>(),
+        commands.data_ptr<uint8_t>(), owner.data_ptr<int32_t>(),
+        reinterpret_cast<uint64_t*>(used.data_ptr<int64_t>()), reinterpret_cast<uint64_t*>(pin.data_ptr<int64_t>()),
+        ticket.data_ptr<int32_t>(), reinterpret_cast<uint64_t*>(cookie.data_ptr<int64_t>()),
+        count.data_ptr<uint8_t>(), unpack.data_ptr<uint8_t>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

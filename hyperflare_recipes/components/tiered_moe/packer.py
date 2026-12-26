@@ -1152,10 +1152,17 @@ class TieredMoeConfig:
     decoder_start: int = 0
     cross_layer_slabs: bool = False
     derived_scales: bool = False
+    prefill_workspace: bool = False
     reuse_bypass_slots: bool = False
     saved_victims: bool = False
 
     def __post_init__(self) -> None:
+        if self.prefill_workspace and not (
+            self.cross_layer_slabs and self.derived_scales and self.hidden_size == 5120
+            and self.saved_victims and self.num_layers == 40 and self.num_experts == 384
+            and self.top_k == 6 and not self.prefill_tile and not self.include_mtp
+        ):
+            raise ValueError("prefill workspace requires DeepSeek V4.1 shared target slabs and resident draft")
         if self.derived_scales and not (self.fuse_trellis_experts and self.cross_layer_slabs):
             raise ValueError("Derived scales require fused TrellisMX experts and cross-layer slabs")
         if self.reuse_bypass_slots and not self.cross_layer_slabs:
